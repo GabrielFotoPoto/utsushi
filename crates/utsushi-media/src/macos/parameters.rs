@@ -56,13 +56,17 @@ impl Parameters {
     /// Chaque jeu de `found` remplace son homonyme : même type et même identifiant.
     fn with(&self, found: &[&[u8]]) -> Result<Parameters, ErrorCode> {
         let mut sets = self.sets.clone();
-        for nal in found.iter().filter(|nal| self.is_parameter_set(nal)) {
-            let name = |nal: &[u8]| (self.nal_type(nal), self.set_id(nal));
+        // Les plus récents d'abord, dans leur ordre.
+        let mut seen = Vec::new();
+        for nal in found.iter().rev().filter(|nal| self.is_parameter_set(nal)) {
             let id = self.set_id(nal).ok_or(ErrorCode::CorruptMedia)?;
-            match sets.iter_mut().find(|old| name(old) == (self.nal_type(nal), Some(id))) {
-                Some(old) => *old = nal.to_vec(),
-                None => sets.push(nal.to_vec()),
+            // Répété dans `found`, seul le dernier compte.
+            if seen.contains(&(self.nal_type(nal), id)) {
+                continue;
             }
+            seen.push((self.nal_type(nal), id));
+            sets.retain(|old| (self.nal_type(old), self.set_id(old)) != (self.nal_type(nal), Some(id)));
+            sets.insert(0, nal.to_vec());
             if sets.len() > MAX_SETS || sets.iter().map(Vec::len).sum::<usize>() > MAX_CODEC_PRIVATE_LEN {
                 return Err(ErrorCode::LimitExceeded);
             }
@@ -79,6 +83,13 @@ impl Parameters {
             }
         }
         Ok(Parameters { sets, ..self.clone() })
+    }
+
+    /// Les mêmes, sans les SPS plus anciens que le dernier reçu.
+    pub(super) fn with_latest_sps_only(&self) -> Parameters {
+        let mut has_sps = false;
+        let is_kept = |nal: &&Vec<u8>| self.nal_type(nal) != self.sps_type() || !std::mem::replace(&mut has_sps, true);
+        Parameters { sets: self.sets.iter().filter(is_kept).cloned().collect(), ..self.clone() }
     }
 
     /// Images à retenir pour les rendre dans l'ordre d'affichage. Un SPS illisible ici laisse la valeur la plus sûre.
@@ -121,9 +132,12 @@ impl Parameters {
         Some(if self.codec == Codec::H264 { 7 } else { 33 })
     }
 
+    /// Seule la couche de base est affichée : celles d'un film stéréo (MV-HEVC) sont ignorées.
     fn is_parameter_set(&self, nal: &[u8]) -> bool {
-        let kinds = if self.codec == Codec::H264 { 7..=8 } else { 32..=34 };
-        self.nal_type(nal).is_some_and(|kind| kinds.contains(&kind))
+        let is_h264 = self.codec == Codec::H264;
+        let is_base_layer = is_h264 || matches!(nal, [first, second, ..] if first & 1 == 0 && second >> 3 == 0);
+        let kinds = if is_h264 { 7..=8 } else { 32..=34 };
+        is_base_layer && self.nal_type(nal).is_some_and(|kind| kinds.contains(&kind))
     }
 
     fn nal_type(&self, nal: &[u8]) -> Option<u8> {
@@ -281,14 +295,29 @@ mod tests {
         let parameters = Parameters::parse(Codec::H264, &avcc(&[&SPS], &[&PPS, &second])).unwrap();
         let other = [0x68, 0x4F, 0x3C, 0x80];
         let updated = parameters.updated_by(&packet(&[&other])).unwrap().unwrap();
-        assert_eq!(updated.sets, [SPS.to_vec(), PPS.to_vec(), other.to_vec()]);
+        assert_eq!(updated.sets, [SPS.to_vec(), other.to_vec(), PPS.to_vec()]);
         // Un SPS aussi : les PPS qu'un paquet ne répète pas servent encore.
         let mut sps = SPS;
         sps[3] = 31;
         let updated = parameters.updated_by(&packet(&[&sps, &PPS])).unwrap().unwrap();
         assert_eq!(updated.sets, [sps.to_vec(), PPS.to_vec(), second.to_vec()]);
         let updated = parameters.updated_by(&packet(&[&SPS, &other])).unwrap().unwrap();
-        assert_eq!(updated.sets, [SPS.to_vec(), PPS.to_vec(), other.to_vec()]);
+        assert_eq!(updated.sets, [SPS.to_vec(), other.to_vec(), PPS.to_vec()]);
+        let next = [0x67, 77, 0, 30, 0x5D, 0x01, 0x40, 0x5F, 0xF2, 0x80];
+        let updated = parameters.updated_by(&packet(&[&next])).unwrap().unwrap();
+        assert_eq!(updated.sets[..2], [next.to_vec(), SPS.to_vec()]);
+        assert_eq!(updated.with_latest_sps_only().sets, [next.to_vec(), PPS.to_vec(), second.to_vec()]);
+        // Répété dans un même paquet, le dernier l'emporte.
+        let updated = parameters.updated_by(&packet(&[&SPS, &sps])).unwrap().unwrap();
+        assert_eq!(updated.sets[0], sps.to_vec());
+    }
+
+    #[test]
+    fn the_other_layers_of_a_stereo_film_are_ignored() {
+        let hevc = Parameters { codec: Codec::Hevc, format: PixelFormat::Nv12, length_size: 4, sets: Vec::new() };
+        // SPS de la couche 1 : son champ de sous-couches vaut 7, réservé à ces couches.
+        assert_eq!(hevc.updated_by(&packet(&[&[66, 9, 0x0F, 0x80]])), Ok(None));
+        assert!(hevc.updated_by(&packet(&[&[66, 1, 0x0F, 0x80]])).is_err());
     }
 
     #[test]

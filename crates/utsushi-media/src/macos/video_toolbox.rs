@@ -46,7 +46,8 @@ impl Decoder for VideoToolbox {
     type Image = CFRetained<CVPixelBuffer>;
 
     fn configure(&mut self, parameters: &Parameters, full_range: bool, restart: bool) -> Result<(u32, u32), ErrorCode> {
-        let description = describe(parameters)?;
+        // Le système refuse ensemble des SPS de dimensions différentes : seul le plus récent compte alors.
+        let description = describe(parameters).or_else(|_| describe(&parameters.with_latest_sps_only()))?;
         // SAFETY : description vidéo valide.
         let size = unsafe { CMVideoFormatDescriptionGetDimensions(&description) };
         let size = u32::try_from(size.width).ok().zip(u32::try_from(size.height).ok());

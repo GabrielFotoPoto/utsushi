@@ -1,12 +1,15 @@
-//! Fenêtre nue : affiche une vidéo de synthèse à 60 i/s sur la surface wgpu d'une fenêtre fille (critère du
+//! Fenêtre nue : affiche une vidéo de synthèse sur la surface wgpu d'une vue fille de la fenêtre du lecteur.
 //!
-//! Windows seulement : le code est dans `imp.rs`. Hors Windows, `main` ne fait rien (la construction de
-//! l'espace de travail reste verte sur macOS, sous-lot M.0 de `docs/LOT-MACOS.md`).
+//! Le code est dans `imp.rs` pour Windows et dans `imp_macos.rs` pour macOS (sous-lot M.6 de `docs/LOT-MACOS.md`).
+//! Ailleurs, `main` ne fait rien.
 
 #[cfg(windows)]
 mod imp;
+#[cfg(target_os = "macos")]
+#[path = "imp_macos.rs"]
+mod imp;
 
 fn main() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     imp::main();
 }
