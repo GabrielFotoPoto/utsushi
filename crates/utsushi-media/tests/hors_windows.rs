@@ -1,10 +1,11 @@
-//! Hors Windows, le fils de décodage n'existe pas encore (portage macOS, sous-lot M.0) : `utsushi-decode` doit
-//! refuser de démarrer, sans attendre son entrée ni rien écrire, avec le code 3. Aucun décodage hors confinement.
+//! Hors Windows, lancé à la main, `utsushi-decode` refuse de démarrer sans attendre son entrée ni rien écrire : aucun
+//! décodage hors confinement. Code 4 sur macOS (confinement absent), 3 ailleurs (pas de décodeur).
 #![cfg(not(windows))]
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+const REFUS: i32 = if cfg!(target_os = "macos") { 4 } else { 3 };
 const DELAI: Duration = Duration::from_secs(10);
 
 fn lance(args: &[&str]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
@@ -33,10 +34,10 @@ fn lance(args: &[&str]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
 
 #[test]
 fn refuse_de_demarrer_sans_argument() {
-    assert_eq!(lance(&[]), (Some(3), Vec::new(), Vec::new()));
+    assert_eq!(lance(&[]), (Some(REFUS), Vec::new(), Vec::new()));
 }
 
 #[test]
 fn refuse_de_demarrer_meme_avec_des_arguments_de_decodage() {
-    assert_eq!(lance(&["--packet-channel"]), (Some(3), Vec::new(), Vec::new()));
+    assert_eq!(lance(&["--packet-channel"]), (Some(REFUS), Vec::new(), Vec::new()));
 }
