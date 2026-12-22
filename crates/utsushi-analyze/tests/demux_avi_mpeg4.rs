@@ -1330,3 +1330,87 @@ fn f6b2_seek_partially_flagged_idx1_finds_closer_unflagged_keyframe_and_well_fla
     assert_eq!(pkt.data, expected_180);
     assert_eq!(pkt.pts_us, 180 * 40_000);
 }
+
+/// Arbitrage Lot A (pt 2a) : GIVEN un AVI avec 600 fausses cles marquees (1..=600) suivies de 600 P non marquees (601..=1200)
+/// WHEN on seek en 1200
+/// THEN les deux phases partagent UN SEUL budget `MAX_KEYFRAME_SCAN` (<= 1000 lectures au total, pas 1200) et retombent sur 0.
+#[test]
+fn avi_seek_shares_single_max_keyframe_scan_budget_across_both_phases() {
+    use std::sync::atomic::Ordering;
+
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0-shared-budget");
+    let p = make_vop(VopType::P, b"ZZ-TEST-p-shared-budget");
+
+    let mut frames: Vec<(Vec<u8>, bool)> = Vec::with_capacity(1201);
+    frames.push((k0.clone(), true));
+    for _ in 1..=600 {
+        frames.push((p.clone(), true)); // faux drapeau AVIIF_KEYFRAME
+    }
+    for _ in 601..=1200 {
+        frames.push((p.clone(), false));
+    }
+
+    let avi = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &frames,
+        with_idx1: true,
+    });
+    let (reader, reads, _) = CountingReader::new(avi);
+    let mut d = AviDemuxer::open(reader).expect("ouverture OK sur I en 0");
+    let before = reads.load(Ordering::Relaxed);
+    d.seek(1200 * 40_000).expect("seek borne OK");
+    let delta = reads.load(Ordering::Relaxed) - before;
+    assert!(delta <= 1000, "le budget MAX_KEYFRAME_SCAN doit etre partage entre les 2 phases (delta={delta})");
+    let first = d.next_packet().expect("paquet 0").expect("present");
+    assert_eq!(first.data, k0);
+    assert_eq!(first.pts_us, 0);
+}
+
+/// Arbitrage Lot A (pt 2b) : GIVEN une cle marquee au drapeau faux en 10 et une vraie cle marquee en 5
+/// WHEN on seek en 14
+/// THEN le seek remonte avant la fausse cle 10 et atterrit sur la vraie cle 5.
+#[test]
+fn avi_seek_walks_back_past_falsely_marked_keyframe_to_real_previous_keyframe() {
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0-false-flag");
+    let k5 = make_vop(VopType::I, b"ZZ-TEST-k5-real-key");
+    let p = make_vop(VopType::P, b"ZZ-TEST-p-false-flag");
+
+    let mut frames: Vec<(Vec<u8>, bool)> = Vec::with_capacity(15);
+    frames.push((k0, true));
+    for _ in 1..=4 {
+        frames.push((p.clone(), false));
+    }
+    frames.push((k5.clone(), true));
+    for _ in 6..=9 {
+        frames.push((p.clone(), false));
+    }
+    frames.push((p.clone(), true)); // 10 : faux drapeau AVIIF_KEYFRAME
+    for _ in 11..=14 {
+        frames.push((p.clone(), false));
+    }
+
+    let avi = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &frames,
+        with_idx1: true,
+    });
+    let mut d = AviDemuxer::open(Cursor::new(avi)).expect("ouverture OK");
+    d.seek(14 * 40_000).expect("seek cible 14");
+    let pkt = d.next_packet().expect("paquet 5").expect("present");
+    assert_eq!(pkt.data, k5, "doit remonter avant la fausse cle 10 jusqu'a la vraie cle 5");
+    assert_eq!(pkt.pts_us, 5 * 40_000);
+    assert!(pkt.is_keyframe);
+    assert!(pkt.discontinuity);
+}

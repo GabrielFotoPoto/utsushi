@@ -341,8 +341,8 @@ impl AudioDecoderSession {
         let track = audio_track_by_id(format.as_ref(), self.track_id).ok_or(ErrorCode::CorruptMedia)?;
         self.time_base = track.time_base;
         self.format = Some(format);
-        if self.avi_index.is_none() {
-            self.avi_index = avi_index;
+        if let Some(idx) = avi_index {
+            self.avi_index = Some(idx);
         }
         Ok(())
     }
@@ -527,8 +527,9 @@ fn open_format_reader(
     cached_avi_index: Option<Arc<crate::avi::AviAudioIndex>>,
 ) -> Result<OpenedFormat, ErrorCode> {
     if let Some(index) = cached_avi_index {
-        let reader = crate::avi::AviAudioReader::open_with_index(source, Arc::clone(&index), wanted_track)?;
-        return Ok((Box::new(reader), Some(index)));
+        let reader = crate::avi::AviAudioReader::open_with_index(source, index, wanted_track)?;
+        let fresh_index = reader.index();
+        return Ok((Box::new(reader), Some(fresh_index)));
     }
     let mut head = [0u8; 12];
     let mut read = 0usize;

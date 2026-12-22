@@ -341,10 +341,9 @@ impl<R: Read + Seek> AviDemuxer<R> {
                 }
 
                 // 2. A defaut, utiliser la cle marquee la plus proche (en verifiant qu'il s'agit bien d'un vrai VOP I ;
-                // si faux drapeau, remonter aux cles marquees precedentes de facon bornee).
+                // si faux drapeau, remonter aux cles marquees precedentes dans le meme budget partage `MAX_KEYFRAME_SCAN`).
                 if !hit_real {
                     let mut m_end = nearest_marked.saturating_add(1).min(search_end);
-                    let mut marked_scanned = 0usize;
                     while m_end > first_key {
                         let Some(rel) = self
                             .samples
@@ -365,10 +364,10 @@ impl<R: Read + Seek> AviDemuxer<R> {
                             }
                             continue;
                         }
-                        if marked_scanned >= MAX_KEYFRAME_SCAN {
+                        if scanned >= MAX_KEYFRAME_SCAN {
                             break;
                         }
-                        marked_scanned = marked_scanned.saturating_add(1);
+                        scanned = scanned.saturating_add(1);
                         if self.verify_mpeg4_keyframe(m_idx, sample)? {
                             found = m_idx;
                             break;
