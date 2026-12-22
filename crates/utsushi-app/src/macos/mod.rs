@@ -2,10 +2,12 @@
 //! les mêmes que sous Windows.
 
 pub mod app;
+mod documents;
 mod errors;
 
 pub mod engine;
 pub mod menu;
+pub mod now_playing;
 pub mod osd;
 mod sound;
 pub mod storage;

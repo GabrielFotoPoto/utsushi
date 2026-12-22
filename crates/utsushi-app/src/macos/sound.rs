@@ -32,6 +32,8 @@ pub struct Sound<S = AudioThread> {
     pending_switch: Option<usize>,
     /// La piste demandée l'a déjà été une seconde fois.
     is_switch_retried: bool,
+    /// Le son vient de repartir de lui-même : son heure manque un instant.
+    has_restarted: bool,
     /// La vidéo est finie : le son se tait jusqu'au prochain saut.
     is_finished: bool,
     clock: AudioSyncState,
@@ -58,6 +60,7 @@ impl<S: AudioControl> Sound<S> {
             tracks: AudioTracks::from_probe(&info.tracks),
             pending_switch: None,
             is_switch_retried: false,
+            has_restarted: false,
             is_finished: false,
             clock: AudioSyncState::default(),
             is_paused,
@@ -125,6 +128,7 @@ impl<S: AudioControl> Sound<S> {
             self.seek(position_us);
             // Le fil du son applique un saut après les commandes qui le suivent, sauf une pause.
             self.set_paused(self.is_paused);
+            self.has_restarted = true;
             return self.ask_for(wanted);
         }
         match answer {
@@ -195,15 +199,14 @@ impl<S: AudioControl> Sound<S> {
 
     pub fn seek(&mut self, target_us: i64) {
         self.clock.reset();
-        if std::mem::take(&mut self.is_finished)
-            && let Some(player) = &mut self.player
-        {
-            player.set_paused(self.is_paused);
+        let was_finished = std::mem::take(&mut self.is_finished);
+        let Some(player) = &mut self.player else { return };
+        if let Err(kind) = player.seek(target_us) {
+            return self.on_failure(kind, true, target_us);
         }
-        if let Some(player) = &mut self.player
-            && let Err(kind) = player.seek(target_us)
-        {
-            self.on_failure(kind, true, target_us);
+        // Après le saut, qui vide la sortie : elle rejouerait sinon ce qu'elle gardait.
+        if was_finished {
+            player.set_paused(self.is_paused);
         }
     }
 
@@ -213,6 +216,11 @@ impl<S: AudioControl> Sound<S> {
             self.seek(position_us);
         }
         self.rate = percent;
+    }
+
+    /// Vrai une fois après que le son est reparti de lui-même.
+    pub fn take_restart(&mut self) -> bool {
+        std::mem::take(&mut self.has_restarted)
     }
 
     /// L'heure du son que l'image doit suivre ; `None` : l'horloge du système.
@@ -377,6 +385,7 @@ mod tests {
         fake.0.borrow_mut().answer = Some(Err(ErrorKind::AudioStopped));
         assert_eq!(events(&mut sound), []);
         assert_eq!(fake.take_log(), ["piste 2", "saut 700", "pause false", "piste 2"]);
+        assert!(sound.take_restart() && !sound.take_restart());
         fake.0.borrow_mut().answer = Some(Ok(2));
         assert!(matches!(events(&mut sound)[..], [SoundEvent::Switched { index: 2, total: 2, .. }]));
 
@@ -401,13 +410,13 @@ mod tests {
         sound.set_paused(false);
         assert_eq!(fake.take_log(), ["pause true"]);
         sound.seek(0);
-        assert_eq!(fake.take_log(), ["pause false", "saut 0"]);
+        assert_eq!(fake.take_log(), ["saut 0", "pause false"]);
         sound.finish();
         fake.take_log();
         sound.set_rate(100, 0);
         assert!(fake.take_log().is_empty(), "le film fini, le son ne repart pas avec la vitesse normale");
         sound.seek(0);
-        assert_eq!(fake.take_log(), ["pause false", "saut 0"]);
+        assert_eq!(fake.take_log(), ["saut 0", "pause false"]);
     }
 
     #[test]

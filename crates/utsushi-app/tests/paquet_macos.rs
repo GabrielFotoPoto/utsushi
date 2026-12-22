@@ -7,7 +7,7 @@ mod macos_commun;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use macos_commun::{Scratch, ScratchFolder, film, film_of, fixture};
@@ -18,6 +18,12 @@ use utsushi_render::ColorSetting;
 use utsushi_ui::ErrorKind;
 
 const CHILDREN: [&str; 2] = ["utsushi-reaper", "utsushi-decode"];
+
+/// Un essai à la fois : ils comptent les lecteurs ouverts.
+fn alone() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn package() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("racine");
@@ -97,6 +103,7 @@ impl Drop for Running {
 #[test]
 #[ignore = "paquet, écran et décodeur matériel exigés"]
 fn le_vrai_paquet_lit_une_video_sans_aucun_socket_reseau() {
+    let _alone = alone();
     let film = Scratch::new("paquet.mov", film());
     let home = ScratchFolder::new("maison-reseau");
     check_network(&film.0, &home.0, false);
@@ -138,11 +145,13 @@ fn check_network(film: &Path, home: &Path, has_sound: bool) {
 #[test]
 #[ignore = "paquet, écran et décodeur matériel exigés"]
 fn quitter_par_le_systeme_garde_la_position() {
+    let _alone = alone();
     let film = Scratch::new("quitter.mov", &film_of(500));
     let home = ScratchFolder::new("maison-quitter");
     let mut player = Running::open(&film.0, &home.0);
     player.wait_for_playback();
-    std::thread::sleep(Duration::from_secs(7));
+    // Le film dure 20 s ; sa position se garde de 5 à 15 s, même si la lecture tarde à partir sur une machine chargée.
+    std::thread::sleep(Duration::from_secs(10));
     let pid = i32::try_from(player.0.id()).expect("pid");
     let application = NSRunningApplication::runningApplicationWithProcessIdentifier(pid).expect("application");
     assert!(application.terminate(), "demande refusée");
@@ -154,6 +163,72 @@ fn quitter_par_le_systeme_garde_la_position() {
     let data = home.0.join("Library/Application Support/Utsushi");
     let resume = std::fs::read_to_string(data.join("resume.dat")).expect("reprise gardée");
     assert_eq!(resume.lines().count(), 2, "{resume}");
+}
+
+/// Un lancement par le système, comme un double clic dans le Finder. Rend la main une fois le fichier remis.
+fn open_with_system(film: &Path, home: &Path) {
+    let status = Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(package())
+        .args(["--env", &format!("HOME={}", home.display()), "--env", &format!("TMPDIR={}", home.display())])
+        .arg(film)
+        .status()
+        .expect("open");
+    assert!(status.success(), "open : {status}");
+}
+
+/// Les processus principaux du paquet, qu'aucun essai n'a lancés lui-même.
+fn main_processes() -> Vec<u32> {
+    let program = package().join("Contents/MacOS/utsushi");
+    let table = output("/bin/ps", &["-axo", "pid=,comm="]);
+    let rows = table.lines().filter_map(|line| line.trim().split_once(' '));
+    rows.filter(|(_, command)| Path::new(command.trim()) == program).filter_map(|(pid, _)| pid.parse().ok()).collect()
+}
+
+/// Le lecteur lancé par le système : lui seul est arrêté à la fin.
+struct Opened(u32);
+
+impl Opened {
+    fn has_children(&self, names: &[&str]) -> bool {
+        let family = descendants(self.0);
+        names.iter().all(|name| family.iter().any(|(_, command)| command.ends_with(name)))
+    }
+
+    fn wait_for(&self, names: &[&str]) {
+        let limit = Instant::now() + Duration::from_secs(15);
+        while !self.has_children(names) {
+            assert!(Instant::now() < limit, "{names:?} attendus : {:?}", descendants(self.0));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let _ = Command::new("/bin/kill").arg(self.0.to_string()).status();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// CM17 : le fichier du lancement est lu, puis un second, reconnu à son fil du son, dans le même processus.
+#[test]
+#[ignore = "paquet, écran et décodeur matériel exigés"]
+fn le_finder_ouvre_ses_fichiers_dans_le_lecteur_deja_ouvert() {
+    let _alone = alone();
+    assert_eq!(main_processes(), Vec::<u32>::new(), "fermer Utsushi avant la recette");
+    let silent = Scratch::new("finder.mov", &film_of(500));
+    let home = ScratchFolder::new("maison-finder");
+    open_with_system(&silent.0, &home.0);
+    let mut opened: Vec<Opened> = main_processes().into_iter().map(Opened).collect();
+    assert_eq!(opened.len(), 1, "un seul lecteur attendu");
+    let player = opened.remove(0);
+    let pid = player.0;
+    player.wait_for(&CHILDREN);
+    assert!(!player.has_children(&["utsushi-audio"]));
+
+    open_with_system(&fixture("ZZ-TEST-s3-h264-aac.mp4"), &home.0);
+    player.wait_for(&["utsushi-audio"]);
+    assert_eq!(main_processes(), [pid], "aucun second lecteur");
 }
 
 #[test]

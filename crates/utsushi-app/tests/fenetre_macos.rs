@@ -36,11 +36,14 @@ mod scenario {
         NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSWindow, NSWindowStyleMask,
     };
     use objc2_foundation::{NSPoint, NSString};
+    use objc2_media_player::{MPNowPlayingInfoCenter, MPRemoteCommandCenter};
     use slint::{ComponentHandle, Model as _, Timer};
     use utsushi_app::data::{Data, RecentItem};
     use utsushi_app::macos::app::{App, Launch, launch};
+    use utsushi_app::macos::now_playing::SystemRequest;
     use utsushi_app::macos::storage;
     use utsushi_app::macos::window::view_of;
+    use utsushi_app::media_controls::MediaCommand;
     use utsushi_ui::cmdline::Command;
     use utsushi_ui::{ErrorKind, MainWindow, Model, Screen};
 
@@ -81,6 +84,19 @@ mod scenario {
     struct Driver {
         app: Rc<App>,
         mtm: MainThreadMarker,
+    }
+
+    /// Le système affiche quelque chose dans « À l'écoute ».
+    #[allow(unsafe_code)]
+    /// Les touches multimédia arrivent-elles ici plutôt qu'à un autre lecteur ?
+    fn takes_media_keys() -> bool {
+        // SAFETY : simples lectures.
+        unsafe { MPRemoteCommandCenter::sharedCommandCenter().togglePlayPauseCommand().isEnabled() }
+    }
+
+    fn is_published() -> bool {
+        // SAFETY : simple lecture.
+        unsafe { MPNowPlayingInfoCenter::defaultCenter().nowPlayingInfo() }.is_some()
     }
 
     impl Driver {
@@ -253,6 +269,15 @@ mod scenario {
             self.press("⌃␣");
             pause(200).await;
             assert!(self.app.model().is_playing());
+            for (request, is_playing) in [
+                (SystemRequest::PlayPause, false),
+                (SystemRequest::Command(MediaCommand::Pause), false),
+                (SystemRequest::Command(MediaCommand::Play), true),
+                (SystemRequest::Command(MediaCommand::Play), true),
+            ] {
+                self.app.on_system_request(request);
+                assert_eq!(self.app.model().is_playing(), is_playing, "{request:?}");
+            }
             self.expect("␣", |model| !model.is_playing()).await;
             let paused_at = self.app.model().position_us();
             self.expect("⌘→", |model| model.position_us() > paused_at).await;
@@ -399,7 +424,9 @@ mod scenario {
             let resume = std::fs::read_to_string(data_folder().join("resume.dat")).expect("reprise");
             assert!(!resume.contains("DEMO") && resume.lines().count() == 2, "{resume}");
 
+            assert!(takes_media_keys());
             self.expect("⌘W", |model| *model.screen() == Screen::Empty).await;
+            assert!(!takes_media_keys(), "sans vidéo, les touches restent à un autre lecteur");
             assert!(self.main().get_recents().row_data(1).is_some_and(|row| row.name == "DEMO-long.mov"));
             self.main().invoke_open_recent(1);
             self.until_model("reprise", |model| model.has_video() && model.position_us() >= 9_000_000).await;
@@ -436,11 +463,24 @@ mod scenario {
             self.until_model("chemin détourné", |model| model.is_playing() && model.position_us() > 200_000).await;
             assert_eq!(stored().recents().len(), count, "{:?}", stored().recents());
 
+            // Ce que macOS affiche suit tout de suite une exclusion et le mode privé.
+            assert!(is_published());
+            stored().add_exclusion(&folder());
+            self.main().invoke_retry_excluded();
+            assert!(!is_published(), "dossier exclu");
+            stored().remove_exclusion(0);
+            self.main().invoke_retry_excluded();
+            assert!(is_published());
             self.main().invoke_pref_set("private".into(), 1);
+            assert!(!is_published(), "mode privé");
             assert!(self.main().get_private_mode() && !self.main().get_recents_enabled());
             let before = stored().recents();
             self.app.open_path(folder().join("DEMO-2.mov"));
             self.until_model("lecture privée", |model| model.is_playing() && model.position_us() > 200_000).await;
+            for request in [SystemRequest::PlayPause, SystemRequest::Command(MediaCommand::Pause)] {
+                self.app.on_system_request(request);
+                assert!(self.app.model().is_playing(), "aucune touche du système en mode privé");
+            }
             assert_eq!(stored().recents(), before, "le mode privé n'écrit rien");
             self.main().invoke_pref_set("private".into(), 0);
 

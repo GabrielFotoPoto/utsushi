@@ -41,6 +41,8 @@ pub mod location;
 pub mod macos;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod map;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod media_controls;
 #[cfg(windows)]
 pub mod menu_window;
 #[cfg(windows)]

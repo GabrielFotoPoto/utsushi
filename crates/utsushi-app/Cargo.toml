@@ -93,8 +93,12 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "objc2-quartz-core",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-  "std", "NSArray", "NSDate", "NSDateFormatter", "NSDictionary", "NSFormatter", "NSGeometry", "NSLocale", "NSNotification", "NSObject", "NSOperation", "NSProcessInfo", "NSRunLoop", "NSString",
+  "std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSDate", "NSDateFormatter", "NSDictionary", "NSFormatter", "NSGeometry", "NSLocale", "NSNotification", "NSObject", "NSOperation", "NSProcessInfo", "NSRunLoop", "NSString",
   "NSURL", "NSUserDefaults", "objc2-core-foundation",
+] }
+# Bloc « À l'écoute » et touches multimédia (M.11).
+objc2-media-player = { version = "0.3.2", default-features = false, features = [
+  "std", "block2", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent",
 ] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

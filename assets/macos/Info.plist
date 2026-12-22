@@ -26,6 +26,26 @@
 		<string>fr</string>
 		<string>en</string>
 	</array>
+	<!-- « Ouvrir avec » du Finder. Alternate : Utsushi ne devient jamais le lecteur par defaut de lui-meme. -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Video</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<!-- Des extensions : le type du MKV depend des autres applications installees. -->
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mp4</string>
+				<string>mov</string>
+				<string>mkv</string>
+				<string>avi</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>LSArchitecturePriority</key>
