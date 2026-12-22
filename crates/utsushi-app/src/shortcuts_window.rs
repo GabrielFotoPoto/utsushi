@@ -11,9 +11,9 @@ use std::rc::Rc;
 use slint::ComponentHandle;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 use utsushi_ui::actions::ActionTable;
-use utsushi_ui::shortcuts::{ShortcutGroup, entries_from_table};
+use utsushi_ui::shortcuts::entries_from_table;
 use utsushi_ui::theme::Theme;
-use utsushi_ui::{ShortcutRow, ShortcutsWindow, apply_theme_to_shortcuts};
+use utsushi_ui::{ShortcutsWindow, apply_theme_to_shortcuts};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SW_HIDE, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow};
 
@@ -21,6 +21,7 @@ use crate::app::hwnd_of;
 use crate::factory::{self, Rect, WindowError, WindowSpec};
 use crate::menu_window::{Anchor, Work, place_in};
 use crate::osd::fit;
+use crate::panels;
 
 /// Largeur et hauteur logiques cibles du panneau (bornées à la zone de travail de l'écran).
 const LOGICAL_WIDTH: f32 = 600.0;
@@ -62,7 +63,7 @@ impl ShortcutsPopup {
         let spec = WindowSpec { owner: Some(owner.0 as isize), rect: Some(rect), transparent: false };
         let window = factory::create(spec, ShortcutsWindow::new)?;
         apply_theme_to_shortcuts(&window, theme);
-        set_table_rows(&window, table);
+        panels::show_shortcuts(&window, entries_from_table(table));
         window.show().map_err(|error| WindowError::Create(error.to_string()))?;
         let wanted = Rc::new(Cell::new(Wanted { rect, visible: false }));
         window.window().on_winit_window_event({
@@ -130,28 +131,4 @@ impl ShortcutsPopup {
             self.applied.set(Some(false));
         }
     }
-}
-
-fn set_table_rows(window: &ShortcutsWindow, table: &ActionTable) {
-    let entries = entries_from_table(table);
-    let mut rows = Vec::with_capacity(entries.len() + ShortcutGroup::ALL.len());
-    let mut last_group: Option<ShortcutGroup> = None;
-    for entry in entries {
-        if last_group != Some(entry.group) {
-            last_group = Some(entry.group);
-            rows.push(ShortcutRow {
-                is_header: true,
-                group: entry.group.id().into(),
-                action: slint::SharedString::default(),
-                keys: slint::SharedString::default(),
-            });
-        }
-        rows.push(ShortcutRow {
-            is_header: false,
-            group: entry.group.id().into(),
-            action: entry.action.name().into(),
-            keys: entry.keys.into(),
-        });
-    }
-    window.set_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
 }

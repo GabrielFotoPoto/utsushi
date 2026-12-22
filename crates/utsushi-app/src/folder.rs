@@ -376,11 +376,15 @@ mod tests {
             folder.file(&format!("ZZ-TEST-{index:02}.mp4"));
         }
         let beyond = folder.path("ZZ-TEST-45.mp4");
-        let previous =
-            neighbor_within(&beyond, Direction::Previous, 10).expect("le fichier affiché reste dans la liste");
-        let previous = name_of(previous).expect("un précédent existe");
-        assert_ne!(previous, "ZZ-TEST-44.mp4", "les entrées au-delà de la borne ne sont pas lues");
-        assert_eq!(neighbor_within(&beyond, Direction::Next, 10), Ok(None));
+        // Seules les 10 premières entrées comptent, dans l'ordre du système : alphabétique sous Windows, quelconque ailleurs.
+        let entries = fs::read_dir(beyond.parent().unwrap()).unwrap().take(10);
+        let mut read: Vec<String> = entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        read.sort();
+        let near = |direction| name_of(neighbor_within(&beyond, direction, 10).expect("le fichier affiché reste"));
+        let before = read.iter().rev().find(|name| name.as_str() < "ZZ-TEST-45.mp4");
+        let after = read.iter().find(|name| name.as_str() > "ZZ-TEST-45.mp4");
+        assert_eq!(near(Direction::Previous).as_ref(), before);
+        assert_eq!(near(Direction::Next).as_ref(), after);
         // Une borne qui ne coupe rien donne la liste complète.
         assert_eq!(name_of(neighbor_within(&beyond, Direction::Previous, 100).unwrap()).unwrap(), "ZZ-TEST-44.mp4");
     }

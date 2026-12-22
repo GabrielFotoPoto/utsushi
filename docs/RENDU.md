@@ -75,7 +75,7 @@ Sous-lot M.6 du [portage](LOT-MACOS.md). Code : `crates/utsushi-render/src/macos
 - **Fils d'exécution** : `VideoView` se crée, se place et se détruit sur le fil principal. Le fil de rendu ne reçoit que `WindowTarget`, qui garde la couche Metal vivante. Arrêter le rendu avant de libérer la vue : dans l'autre ordre, la vue n'est jamais rendue au système (AppKit interdit qu'elle le soit hors du fil principal).
 - **Libération (CM14)** : une image n'est rendue au décodeur que remplacée à l'écran et lue en entier par le GPU. Après `quiesce_for_seek`, plus rien n'est lu ni rendu.
 - **Couleurs** : la sortie est annoncée en sRGB au système, qui l'adapte à l'écran.
-- **Fenêtre masquée** : `show` rend `Skipped` sans rien retenir ; l'appelant remontre l'image plus tard.
+- **Fenêtre masquée** (recouverte, réduite, écran verrouillé) : `show` rend `Skipped` mais retient l'image ; la lecture continue, et `refresh`, appelé en boucle, la dessine au retour de la fenêtre.
 - **`unsafe`** : `gpu.rs` (périphérique, import des plans) et `view.rs` (vue AppKit) seulement.
 
 **Tests** : `tests/gpu_macos.rs` (surfaces fabriquées, 8 essais) et, du fichier à l'image affichée avec le vrai fils confiné, `un_film_decode_sous_confinement_s_affiche_avec_ses_couleurs` dans `crates/utsushi-media/tests/decodage_macos.rs`. Ils exigent un GPU ou le décodeur matériel : ignorés par défaut, lancés par `scripts/verify.sh`. Fenêtre : `cargo run -p utsushi-render --example fenetre_nue -- 5`. Mesuré à 60 images par seconde en 720p, fenêtre redimensionnée chaque seconde : 257 images montrées, 5 jetées (une par redimensionnement), aucune fausse.

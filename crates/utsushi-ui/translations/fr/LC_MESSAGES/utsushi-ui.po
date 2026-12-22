@@ -1183,3 +1183,78 @@ msgstr "La piste active est {}."
 
 msgid "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue."
 msgstr "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue."
+
+msgid "Raccourci : ⌘O"
+msgstr "Raccourci : ⌘O"
+
+msgid "Le Finder n'a pas pu montrer ce fichier. Le fichier reste ouvert."
+msgstr "Le Finder n'a pas pu montrer ce fichier. Le fichier reste ouvert."
+
+msgid "Le décodeur vidéo de macOS n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."
+msgstr "Le décodeur vidéo de macOS n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."
+
+msgid "Ce Mac ne sait pas décoder ce format vidéo."
+msgstr "Ce Mac ne sait pas décoder ce format vidéo."
+
+msgid "À propos d'Utsushi"
+msgstr "À propos d'Utsushi"
+
+msgid "Préférences..."
+msgstr "Préférences..."
+
+msgid "Masquer Utsushi"
+msgstr "Masquer Utsushi"
+
+msgid "Masquer les autres"
+msgstr "Masquer les autres"
+
+msgid "Tout afficher"
+msgstr "Tout afficher"
+
+msgid "Quitter Utsushi"
+msgstr "Quitter Utsushi"
+
+msgid "Afficher dans le Finder"
+msgstr "Afficher dans le Finder"
+
+msgid "Lecture ou pause"
+msgstr "Lecture ou pause"
+
+msgid "Début"
+msgstr "Début"
+
+msgid "Fin"
+msgstr "Fin"
+
+msgid "Aller à un temps..."
+msgstr "Aller à un temps..."
+
+msgid "Plus vite"
+msgstr "Plus vite"
+
+msgid "Moins vite"
+msgstr "Moins vite"
+
+msgid "Vitesse normale"
+msgstr "Vitesse normale"
+
+msgid "Choisir l'action de fin..."
+msgstr "Choisir l'action de fin..."
+
+msgid "Présentation"
+msgstr "Présentation"
+
+msgid "Ordre aléatoire"
+msgstr "Ordre aléatoire"
+
+msgid "Placer dans le Dock"
+msgstr "Placer dans le Dock"
+
+msgid "Aide"
+msgstr "Aide"
+
+msgid "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4 et AVI (H.264), MKV et MOV (H.264, HEVC)."
+msgstr "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4 et AVI (H.264), MKV et MOV (H.264, HEVC)."
+
+msgid "Cette version lit les fichiers MP4 et AVI (H.264), ainsi que MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, DivX ou AV1)."
+msgstr "Cette version lit les fichiers MP4 et AVI (H.264), ainsi que MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, DivX ou AV1)."

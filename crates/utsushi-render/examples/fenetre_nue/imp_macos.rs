@@ -71,9 +71,8 @@ fn play(target: WindowTarget, sizes: &Receiver<(u32, u32)>, end: Instant) -> Res
                 };
                 let image = &images[slot as usize];
                 if renderer.show(slot, u64::from(number) + 1, image)? == Presented::Skipped {
-                    free.push(slot);
                     report.skipped += 1;
-                    thread::sleep(Duration::from_millis(8));
+                    number += 1;
                     continue;
                 }
                 report.shown += 1;

@@ -641,6 +641,71 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 78] = [
     ("F1", Context::ShortcutsShown, "close-shortcuts"),
 ];
 
+/// Liaisons de macOS (maquette M.7). « Ctrl » y est la touche ⌘ : Slint la livre ainsi. Le volume et la piste audio viendront
+/// avec le son (M.10) ; le plein écran, ⌃⌘F, n'est que dans la barre des menus ([`MacShortcut::of`]).
+pub const MACOS_BINDINGS: [Entry<'static>; 60] = [
+    ("Ctrl+O", Context::Always, "open"),
+    ("Ctrl+Shift+O", Context::Always, "open-folder"),
+    ("Ctrl+Alt+Right", Context::Always, "next-file"),
+    ("Ctrl+Alt+Left", Context::Always, "previous-file"),
+    ("Ctrl+I", Context::Always, "properties"),
+    ("Ctrl+E", Context::Always, "open-location"),
+    ("Ctrl+W", Context::Always, "close-file"),
+    ("Space", Context::Always, "play-pause"),
+    ("Click", Context::Always, "play-pause"),
+    ("Left", Context::Always, "back"),
+    ("Right", Context::Always, "forward"),
+    ("WheelLeft", Context::Always, "back"),
+    ("WheelRight", Context::Always, "forward"),
+    ("Shift+Left", Context::Always, "back-medium"),
+    ("Shift+Right", Context::Always, "forward-medium"),
+    ("Ctrl+Shift+Left", Context::Always, "back-long"),
+    ("Ctrl+Shift+Right", Context::Always, "forward-long"),
+    ("Ctrl+Right", Context::Always, "step-frame"),
+    ("Home", Context::Always, "start"),
+    ("End", Context::Always, "end"),
+    ("Alt+Right", Context::Always, "next-chapter"),
+    ("Alt+Left", Context::Always, "previous-chapter"),
+    ("Ctrl+T", Context::Always, "goto-time"),
+    ("Ctrl+Shift+Up", Context::Always, "faster"),
+    ("Ctrl+Shift+Down", Context::Always, "slower"),
+    ("Ctrl+Shift+Enter", Context::Always, "normal-rate"),
+    ("Ctrl+B", Context::Always, "set-marker-a"),
+    ("Ctrl+Shift+B", Context::Always, "set-marker-b"),
+    ("Ctrl+Alt+B", Context::Always, "clear-markers"),
+    ("Ctrl+L", Context::Always, "toggle-file-loop"),
+    ("Ctrl+Shift+L", Context::Always, "cycle-end-action"),
+    ("Ctrl+Shift+F", Context::Always, "open-end-choice"),
+    ("DoubleClick", Context::Always, "toggle-fullscreen"),
+    ("Ctrl+Shift+V", Context::Always, "toggle-minimal"),
+    ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
+    ("Ctrl+Shift+S", Context::Always, "toggle-playlist-shuffle"),
+    ("Ctrl+Shift+T", Context::Always, "toggle-remaining"),
+    ("Ctrl+Shift+D", Context::Always, "toggle-bitrate"),
+    ("Ctrl+Shift+A", Context::Always, "toggle-always-on-top"),
+    ("Ctrl+Comma", Context::Always, "preferences"),
+    ("Shift+?", Context::Always, "shortcuts"),
+    ("RightClick", Context::Always, "context-menu"),
+    ("Up", Context::PlaylistFocused, "playlist-up"),
+    ("Down", Context::PlaylistFocused, "playlist-down"),
+    ("Home", Context::PlaylistFocused, "playlist-first"),
+    ("End", Context::PlaylistFocused, "playlist-last"),
+    ("Enter", Context::PlaylistFocused, "playlist-play"),
+    ("Left", Context::EndChoiceShown, "end-choice-left"),
+    ("Right", Context::EndChoiceShown, "end-choice-right"),
+    ("Enter", Context::EndChoiceShown, "end-choice-confirm"),
+    ("Escape", Context::EndChoiceShown, "close-end-choice"),
+    ("Escape", Context::ShortcutsShown, "close-shortcuts"),
+    ("Escape", Context::PropertiesShown, "close-properties"),
+    ("Escape", Context::PreferencesShown, "close-preferences"),
+    ("Escape", Context::ErrorShown, "dismiss-error"),
+    ("Escape", Context::GotoShown, "close-goto"),
+    ("Escape", Context::PlaylistShown, "close-playlist"),
+    ("Escape", Context::Fullscreen, "exit-fullscreen"),
+    ("Escape", Context::Minimal, "exit-minimal"),
+    ("Tab", Context::FullscreenOutsideBar, "focus-bar"),
+];
+
 /// Liaison propre au plein écran : Tab entre dans la barre de commandes (C37, atteignable au clavier).
 pub const FULLSCREEN_BINDINGS: [Entry<'static>; 1] = [("Tab", Context::FullscreenOutsideBar, "focus-bar")];
 
@@ -669,6 +734,11 @@ impl ActionTable {
         ActionTable::new(&all)
     }
 
+    /// La table de la version macOS.
+    pub fn macos() -> Result<ActionTable, TableError> {
+        ActionTable::new(&MACOS_BINDINGS)
+    }
+
     /// L'action liée à `input` dans l'état `state`, la liaison du contexte le plus prioritaire d'abord. Une entrée
     /// non liée ne donne rien : rien ne se passe.
     pub fn resolve(&self, input: Input, state: ContextState) -> Option<ActionId> {
@@ -690,6 +760,110 @@ impl ActionTable {
         inputs.sort_by_key(ToString::to_string);
         inputs.dedup();
         inputs
+    }
+}
+
+// --- Les touches écrites et reconnues à la façon de macOS ----------------------------------------------------------
+
+/// Une touche de la barre des menus : le caractère qu'AppKit attend et ses modificateurs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MacShortcut {
+    code: KeyCode,
+    pub control: bool,
+    pub option: bool,
+    pub shift: bool,
+    pub command: bool,
+}
+
+impl MacShortcut {
+    const fn command(c: char) -> MacShortcut {
+        MacShortcut { code: KeyCode::Char(c), control: false, option: false, shift: false, command: true }
+    }
+
+    /// Commandes du système, hors de la table : elles n'agissent pas sur la lecture.
+    pub const QUIT: MacShortcut = MacShortcut::command('q');
+    pub const HIDE: MacShortcut = MacShortcut::command('h');
+    pub const HIDE_OTHERS: MacShortcut = MacShortcut { option: true, ..MacShortcut::command('h') };
+    pub const MINIMIZE: MacShortcut = MacShortcut::command('m');
+    /// La table ne connaît pas ⌃ : Slint ne le transmet pas à part.
+    const FULLSCREEN: MacShortcut = MacShortcut { control: true, ..MacShortcut::command('f') };
+
+    fn from_input(input: Input) -> Option<MacShortcut> {
+        let Input::Key(code, Modifiers { ctrl, alt, shift }) = input else { return None };
+        Some(MacShortcut { code, control: false, option: alt, shift, command: ctrl })
+    }
+
+    /// La touche qui déclenche `action` depuis tout écran, ou rien.
+    pub fn of(table: &ActionTable, action: ActionId) -> Option<MacShortcut> {
+        if action == ActionId::ToggleFullscreen {
+            return Some(MacShortcut::FULLSCREEN);
+        }
+        let bound =
+            table.bindings.iter().filter(|((_, context), bound)| *context == Context::Always && **bound == action);
+        bound.filter_map(|((input, _), _)| MacShortcut::from_input(*input)).min_by_key(ToString::to_string)
+    }
+
+    /// L'équivalent clavier d'un `NSMenuItem` : un caractère, tel que la touche l'écrit. AppKit ne reconnaît ⇧⌘B que par
+    /// « B » : « b » accompagné de Maj ne répond jamais.
+    pub fn equivalent(self) -> char {
+        match self.code {
+            KeyCode::Char(c) if self.shift => c.to_ascii_uppercase(),
+            KeyCode::Char(c) => c,
+            KeyCode::Space => ' ',
+            KeyCode::Enter => '\r',
+            KeyCode::Escape => '\u{1b}',
+            KeyCode::Tab => '\t',
+            KeyCode::Backspace => '\u{8}',
+            KeyCode::Up => '\u{f700}',
+            KeyCode::Down => '\u{f701}',
+            KeyCode::Left => '\u{f702}',
+            KeyCode::Right => '\u{f703}',
+            KeyCode::Home => '\u{f729}',
+            KeyCode::End => '\u{f72b}',
+            KeyCode::PageUp => '\u{f72c}',
+            KeyCode::PageDown => '\u{f72d}',
+            KeyCode::Menu => '\u{f735}',
+            KeyCode::F(number) => char::from_u32(0xf703 + u32::from(number)).unwrap_or(' '),
+        }
+    }
+
+    /// Vrai si [`MacShortcut::equivalent`] dit déjà Maj (« B », « ? ») : ce n'est alors plus un modificateur du menu.
+    pub fn is_shift_implied(self) -> bool {
+        self.shift && matches!(self.code, KeyCode::Char(_))
+    }
+
+    /// Vrai si la touche s'écrit avec Maj (« ? ») : Maj n'est alors pas un modificateur à montrer.
+    fn is_shifted_symbol(self) -> bool {
+        self.shift && matches!(self.code, KeyCode::Char(c) if c.is_ascii_punctuation())
+    }
+}
+
+/// « ⇧⌘O », « ⌥← », « ? »... : l'ordre et les signes des menus de macOS.
+impl fmt::Display for MacShortcut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shift = self.shift && !self.is_shifted_symbol();
+        for (on, sign) in [(self.control, "⌃"), (self.option, "⌥"), (shift, "⇧"), (self.command, "⌘")] {
+            if on {
+                f.write_str(sign)?;
+            }
+        }
+        f.write_str(match self.code {
+            KeyCode::Left => "←",
+            KeyCode::Right => "→",
+            KeyCode::Up => "↑",
+            KeyCode::Down => "↓",
+            KeyCode::Home => "↖",
+            KeyCode::End => "↘",
+            KeyCode::PageUp => "⇞",
+            KeyCode::PageDown => "⇟",
+            KeyCode::Enter => "↩",
+            KeyCode::Escape => "⎋",
+            KeyCode::Tab => "⇥",
+            KeyCode::Backspace => "⌫",
+            KeyCode::Space => "␣",
+            KeyCode::Char(c) => return write!(f, "{}", c.to_uppercase()),
+            KeyCode::Menu | KeyCode::F(_) => return f.write_str(&key_name(self.code)),
+        })
     }
 }
 
@@ -770,6 +944,25 @@ pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
     None
 }
 
+/// Comme [`input_from_slint`], pour macOS. Slint y annonce Maj ou ⌘ par un caractère de contrôle que Windows emploie pour
+/// Ctrl+P ou Ctrl+Q : tenir ⌘ puis Maj ouvrirait sinon la liste de lecture. macOS donne toujours la lettre elle-même.
+pub fn input_from_slint_on_macos(text: &str, modifiers: Modifiers) -> Option<Input> {
+    use slint::platform::Key;
+    let modifier_keys = [
+        Key::Shift,
+        Key::ShiftR,
+        Key::Control,
+        Key::ControlR,
+        Key::Alt,
+        Key::AltGr,
+        Key::CapsLock,
+        Key::Meta,
+        Key::MetaR,
+    ];
+    let is_modifier = modifier_keys.iter().any(|key| text == char::from(*key).to_string());
+    if is_modifier { None } else { input_from_slint(text, modifiers) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,6 +988,85 @@ mod tests {
     /// Actions sans touche propre, atteignables au clavier par le menu contextuel (Menu ou Maj+F10, flèches, Entrée) :
     /// « Ouvrir un fichier de sous-titres... » (lot T.2b). Le choix de leur touche appartient à l'utilisateur.
     const MENU_ONLY: [ActionId; 1] = [ActionId::OpenSubtitles];
+
+    #[test]
+    fn la_table_de_macos_suit_la_maquette() {
+        let table = ActionTable::macos().expect("la table de macOS est valide");
+        assert_eq!(table.len(), MACOS_BINDINGS.len());
+        // Le tableau de la maquette M.7, touche de macOS comprise.
+        let mockup = [
+            (ActionId::Preferences, "⌘,"),
+            (ActionId::Open, "⌘O"),
+            (ActionId::OpenFolder, "⇧⌘O"),
+            (ActionId::NextFile, "⌥⌘→"),
+            (ActionId::PreviousFile, "⌥⌘←"),
+            (ActionId::Properties, "⌘I"),
+            (ActionId::OpenLocation, "⌘E"),
+            (ActionId::CloseFile, "⌘W"),
+            (ActionId::PlayPause, "␣"),
+            (ActionId::Back, "←"),
+            (ActionId::Forward, "→"),
+            (ActionId::BackMedium, "⇧←"),
+            (ActionId::ForwardMedium, "⇧→"),
+            (ActionId::BackLong, "⇧⌘←"),
+            (ActionId::ForwardLong, "⇧⌘→"),
+            (ActionId::StepFrame, "⌘→"),
+            (ActionId::Start, "↖"),
+            (ActionId::End, "↘"),
+            (ActionId::NextChapter, "⌥→"),
+            (ActionId::PreviousChapter, "⌥←"),
+            (ActionId::GotoTime, "⌘T"),
+            (ActionId::Faster, "⇧⌘↑"),
+            (ActionId::Slower, "⇧⌘↓"),
+            (ActionId::NormalRate, "⇧⌘↩"),
+            (ActionId::SetMarkerA, "⌘B"),
+            (ActionId::SetMarkerB, "⇧⌘B"),
+            (ActionId::ClearMarkers, "⌥⌘B"),
+            (ActionId::ToggleFileLoop, "⌘L"),
+            (ActionId::CycleEndAction, "⇧⌘L"),
+            (ActionId::OpenEndChoice, "⇧⌘F"),
+            (ActionId::ToggleFullscreen, "⌃⌘F"),
+            (ActionId::ToggleMinimal, "⇧⌘V"),
+            (ActionId::TogglePlaylist, "⇧⌘P"),
+            (ActionId::TogglePlaylistShuffle, "⇧⌘S"),
+            (ActionId::ToggleRemaining, "⇧⌘T"),
+            (ActionId::ToggleBitrate, "⇧⌘D"),
+            (ActionId::ToggleAlwaysOnTop, "⇧⌘A"),
+            (ActionId::Shortcuts, "?"),
+        ];
+        for (action, key) in mockup {
+            assert_eq!(MacShortcut::of(&table, action).map(|key| key.to_string()).as_deref(), Some(key), "{action:?}");
+        }
+        // Le son vient en M.10 : aucune commande sans effet avant.
+        for action in [ActionId::VolumeUp, ActionId::VolumeDown, ActionId::ToggleMute, ActionId::NextAudioTrack] {
+            assert!(table.inputs_of(action).is_empty(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn tenir_les_modificateurs_ne_declenche_rien_sur_macos() {
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, alt: false };
+        for code in 0x10..=0x18 {
+            let text = char::from(code).to_string();
+            if text != "\u{13}" {
+                assert_eq!(input_from_slint_on_macos(&text, ctrl_shift), None, "{code:#x}");
+            }
+        }
+        let playlist = Input::Key(KeyCode::Char('p'), ctrl_shift);
+        assert_eq!(input_from_slint_on_macos("P", ctrl_shift), Some(playlist));
+    }
+
+    #[test]
+    fn une_touche_de_menu_a_l_equivalent_qu_appkit_attend() {
+        let table = ActionTable::macos().unwrap();
+        let equivalent = |action| MacShortcut::of(&table, action).unwrap().equivalent();
+        assert_eq!(equivalent(ActionId::Open), 'o');
+        assert_eq!(equivalent(ActionId::OpenFolder), 'O');
+        assert_eq!(equivalent(ActionId::Shortcuts), '?');
+        assert_eq!(equivalent(ActionId::NextChapter), '\u{f703}');
+        assert_eq!(equivalent(ActionId::NormalRate), '\r');
+        assert_eq!([MacShortcut::QUIT, MacShortcut::HIDE_OTHERS].map(|key| key.to_string()), ["⌘Q", "⌥⌘H"]);
+    }
 
     #[test]
     fn given_every_action_of_the_lot_when_the_table_is_read_then_each_has_an_input() {

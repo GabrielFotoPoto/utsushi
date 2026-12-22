@@ -5,6 +5,7 @@
 //! - `inbox` : files d'entrée bornées ; `parameters` : lecture de `avcC` et `hvcC` ; `reorder` : ordre d'affichage ;
 //! - `video_toolbox` : le décodeur du système.
 
+mod bitrate;
 mod inbox;
 mod parameters;
 pub mod player;
