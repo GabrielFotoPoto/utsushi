@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use utsushi_ipc::ErrorCode;
 use utsushi_ipc::limits::MAX_DIMENSION;
-use utsushi_ipc::mpeg4::{VolError, VolInfo, VolReject, find_and_parse_vol, validate_packet_vols};
+use utsushi_ipc::mpeg4::{VolError, VolInfo, VolReject, validate_packet_vols};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFMediaBuffer, IMFMediaType, IMFSample, IMFShutdown, IMFTransform, MF_E_NO_MORE_TYPES,
@@ -59,6 +59,9 @@ const MAX_STREAM_CHANGES: usize = 4;
 
 /// Plafond de retours `ProcessOutput == Ok(())` sans sample sur un seul appel `pull_one_output`.
 const MAX_EMPTY_OUTPUTS: usize = 4;
+
+/// Plafond d'enumeration des types de sortie disponibles (`GetOutputAvailableType`).
+pub const MAX_MPEG4S_OUTPUT_TYPES: u32 = 64;
 
 /// Verifie qu'un candidat MFT MPEG-4 Part 2 correspond exactement a la liste blanche (CLSID + nom amical).
 pub fn is_allowed_mpeg4s_mft(clsid: Option<GUID>, friendly_name: Option<&str>) -> bool {
@@ -403,6 +406,8 @@ pub struct Mpeg4sMft {
     reference_vol: Option<VolInfo>,
     prev_tail: [u8; 3],
     prev_tail_len: usize,
+    #[cfg(any(test, feature = "test-hooks"))]
+    process_input_calls: u64,
     _module: Arc<LoadedMpeg4sLibrary>,
 }
 
@@ -509,6 +514,8 @@ impl Mpeg4sMft {
                 reference_vol: None,
                 prev_tail: [0u8; 3],
                 prev_tail_len: 0,
+                #[cfg(any(test, feature = "test-hooks"))]
+                process_input_calls: 0,
                 _module: module,
             })
         }
@@ -520,6 +527,12 @@ impl Mpeg4sMft {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Compteur des appels reels a `IMFTransform::ProcessInput` (tests / `test-hooks` uniquement).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn process_input_calls(&self) -> u64 {
+        self.process_input_calls
     }
 
     /// Fixe ou reverifie le VOL de reference (issu de `StreamInit`, y compris apres `FLUSH`)
@@ -603,20 +616,17 @@ impl Mpeg4sMft {
         if has_split_mpeg4_header(&self.prev_tail[..self.prev_tail_len], packet) {
             return Err(Fail::new(ErrorCode::CorruptMedia, "mpeg4 split header across packets"));
         }
-        if let Some(ref expected) = self.reference_vol {
-            validate_packet_vols(expected, packet).map_err(map_vol_error)?;
-        } else {
-            match find_and_parse_vol(packet) {
-                Ok(vol) => {
-                    self.set_reference_vol(&vol)?;
-                    validate_packet_vols(&vol, packet).map_err(map_vol_error)?;
-                }
-                Err(VolError::NotFound) => {}
-                Err(e) => return Err(map_vol_error(e)),
-            }
-        }
+        // Reference VOL obligatoire : aucun `ProcessInput` sans `set_reference_vol` prealable.
+        let Some(ref expected) = self.reference_vol else {
+            return Err(Fail::new(ErrorCode::CorruptMedia, "mpeg4 reference vol missing"));
+        };
+        validate_packet_vols(expected, packet).map_err(map_vol_error)?;
 
         let len_u32 = u32::try_from(packet.len()).map_err(|_| Fail::new(ErrorCode::LimitExceeded, "packet > u32"))?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.process_input_calls = self.process_input_calls.saturating_add(1);
+        }
         let mft = self.mft()?;
         // SAFETY : copie bornee dans `IMFMediaBuffer` puis passage a `ProcessInput`.
         unsafe {
@@ -788,17 +798,22 @@ unsafe fn configure_nv12_output(
 ) -> Result<Option<u32>, Fail> {
     let mut idx = 0u32;
     loop {
+        if idx >= MAX_MPEG4S_OUTPUT_TYPES {
+            return Err(Fail::new(ErrorCode::DecoderFailed, "mpeg4s too many output types"));
+        }
         match unsafe { transform.GetOutputAvailableType(0, idx) } {
             Ok(mt) => {
                 if let Ok(st) = unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }
                     && st == MFVideoFormat_NV12
                 {
-                    let (actual_w, actual_h) = match unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) } {
-                        Ok(packed) => unpack_u64(packed),
-                        Err(_) => (expected_w, expected_h),
-                    };
+                    let packed = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) }.map_err(|e| Fail {
+                        code: ErrorCode::DecoderFailed,
+                        at: "GetOutputAvailableType frame_size mp4s",
+                        hresult: Some(e.code().0),
+                    })?;
+                    let (actual_w, actual_h) = unpack_u64(packed);
                     let default_stride = unsafe { mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.ok().map(|v| v as i32);
-                    let stride = validate_negotiated_nv12_params(
+                    let _stride = validate_negotiated_nv12_params(
                         st,
                         expected_w,
                         expected_h,
@@ -811,23 +826,26 @@ unsafe fn configure_nv12_output(
                         at: "SetOutputType NV12 mp4s",
                         hresult: Some(e.code().0),
                     })?;
-                    // Relit le type courant effectif apres SetOutputType pour confirmer dimensions/stride.
-                    if let Ok(cur) = unsafe { transform.GetOutputCurrentType(0) } {
-                        let cur_st = unsafe { cur.GetGUID(&MF_MT_SUBTYPE) }.map_err(|e| Fail {
-                            code: ErrorCode::DecoderFailed,
-                            at: "GetOutputCurrentType subtype mp4s",
-                            hresult: Some(e.code().0),
-                        })?;
-                        let (cur_w, cur_h) = match unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE) } {
-                            Ok(packed) => unpack_u64(packed),
-                            Err(_) => (expected_w, expected_h),
-                        };
-                        let cur_stride = unsafe { cur.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.ok().map(|v| v as i32);
-                        return validate_negotiated_nv12_params(
-                            cur_st, expected_w, expected_h, cur_w, cur_h, cur_stride,
-                        );
-                    }
-                    return Ok(stride);
+                    // Relit le type courant effectif apres SetOutputType : obligatoire pour confirmer
+                    // sous-type NV12, dimensions et pas de ligne reels.
+                    let cur = unsafe { transform.GetOutputCurrentType(0) }.map_err(|e| Fail {
+                        code: ErrorCode::DecoderFailed,
+                        at: "GetOutputCurrentType mp4s",
+                        hresult: Some(e.code().0),
+                    })?;
+                    let cur_st = unsafe { cur.GetGUID(&MF_MT_SUBTYPE) }.map_err(|e| Fail {
+                        code: ErrorCode::DecoderFailed,
+                        at: "GetOutputCurrentType subtype mp4s",
+                        hresult: Some(e.code().0),
+                    })?;
+                    let cur_packed = unsafe { cur.GetUINT64(&MF_MT_FRAME_SIZE) }.map_err(|e| Fail {
+                        code: ErrorCode::DecoderFailed,
+                        at: "GetOutputCurrentType frame_size mp4s",
+                        hresult: Some(e.code().0),
+                    })?;
+                    let (cur_w, cur_h) = unpack_u64(cur_packed);
+                    let cur_stride = unsafe { cur.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.ok().map(|v| v as i32);
+                    return validate_negotiated_nv12_params(cur_st, expected_w, expected_h, cur_w, cur_h, cur_stride);
                 }
                 idx += 1;
             }

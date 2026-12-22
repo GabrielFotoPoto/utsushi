@@ -17,8 +17,8 @@ use utsushi_media::gpu::{Gpu, validate_nv12_upload_layout};
 use utsushi_media::mft::MftDecoder;
 use utsushi_media::mft_mpeg4s::{
     ALLOWED_MPEG4S_MFT_CLSID, ALLOWED_MPEG4S_MFT_DLL, ALLOWED_MPEG4S_MFT_NAME, MAX_MPEG4S_OUTPUT_BUFFER_BYTES,
-    Mpeg4sMft, has_split_mpeg4_header, is_allowed_mpeg4s_mft, is_allowed_system_mpeg4s_dll, validate_lock2d_bounds,
-    validate_mpeg4s_dimensions, validate_negotiated_nv12_params, validate_output_buffer_size,
+    MAX_MPEG4S_OUTPUT_TYPES, Mpeg4sMft, has_split_mpeg4_header, is_allowed_mpeg4s_mft, is_allowed_system_mpeg4s_dll,
+    validate_lock2d_bounds, validate_mpeg4s_dimensions, validate_negotiated_nv12_params, validate_output_buffer_size,
 };
 use utsushi_media::packet_decoder::PacketDecoder;
 use utsushi_process::{
@@ -376,28 +376,44 @@ fn given_corrupt_mpeg4_packets_when_decoded_then_exact_typed_errors_and_no_panic
     let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
     let mut mft = MftDecoder::open(&gpu, Codec::Mpeg4Part2, 512, 272).expect("MftDecoder::open Mpeg4Part2");
 
-    // 1. Paquet vide -> CorruptMedia AVANT ProcessInput.
+    // 0. Sans VOL de reference pose (Point 1) : refuse avant ProcessInput (compteur == 0).
+    let err_no_ref = mft.push_packet(&gpu, &[0x00, 0x00, 0x01, 0xB6, 0x00], 0).unwrap_err();
+    assert_eq!(err_no_ref.code, ErrorCode::CorruptMedia);
+    assert_eq!(err_no_ref.at, "mpeg4 reference vol missing");
+    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
+
+    // Pose du VOL de reference valide avant les tests de paquets corrompus.
+    let valid_vol = utsushi_ipc::mpeg4::find_and_parse_vol(&synth_vol(512, 272, 1, 8, false, false, false))
+        .expect("VOL de reference valide");
+    mft.set_mpeg4_vol(&valid_vol).expect("set_mpeg4_vol");
+
+    // 1. Paquet vide -> CorruptMedia AVANT ProcessInput (compteur reste a 0).
     let err_empty = mft.push_packet(&gpu, &[], 0).unwrap_err();
     assert_eq!(err_empty.code, ErrorCode::CorruptMedia);
     assert_eq!(err_empty.at, "empty mpeg4 packet");
+    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
 
-    // 2. VOL tronque et VOL malforme dans un paquet -> CorruptMedia AVANT ProcessInput.
+    // 2. VOL tronque et VOL malforme dans un paquet -> CorruptMedia AVANT ProcessInput (compteur reste a 0).
     let err_trunc = mft.push_packet(&gpu, &[0x00, 0x00, 0x01, 0x20, 0x00], 33_367).unwrap_err();
     assert_eq!(err_trunc.code, ErrorCode::CorruptMedia);
     assert_eq!(err_trunc.at, "mpeg4 vol truncated");
+    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
 
     let err_malformed = mft.push_packet(&gpu, &[0x00, 0x00, 0x01, 0x20, 0x00, 0x84, 0x00, 0x00], 33_367).unwrap_err();
     assert_eq!(err_malformed.code, ErrorCode::CorruptMedia);
     assert_eq!(err_malformed.at, "mpeg4 vol malformed");
+    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
 
     // 3. VOL QPel et GMC injectes directement dans MftDecoder -> UnsupportedProfile AVANT ProcessInput.
     let err_qpel = mft.push_packet(&gpu, &synth_vol(512, 272, 1, 8, false, false, true), 66_734).unwrap_err();
     assert_eq!(err_qpel.code, ErrorCode::UnsupportedProfile);
-    assert_eq!(err_qpel.at, "mpeg4 vol qpel");
+    assert_eq!(err_qpel.at, "mpeg4 vol changed");
+    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
 
     let err_gmc = mft.push_packet(&gpu, &synth_vol(512, 272, 1, 8, false, true, false), 100_101).unwrap_err();
     assert_eq!(err_gmc.code, ErrorCode::UnsupportedProfile);
-    assert_eq!(err_gmc.at, "mpeg4 vol gmc");
+    assert_eq!(err_gmc.at, "mpeg4 vol changed");
+    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
 
     // 4. Bruit pur sans VOL (ne panique pas et ne produit aucune image fantome, ou renvoie une erreur typee).
     for (i, payload) in [&[0x00, 0x00, 0x01, 0xB6][..], &[0xFF; 17][..], &[0x00; 7][..]].iter().enumerate() {
@@ -733,7 +749,8 @@ fn given_repeated_vol_in_stream_and_after_flush_when_identical_accepted_when_dif
         .expect("StreamInit valide");
     assert!(decoder.mft().is_some());
 
-    // 1. VOL repete identique suivi d'un VOP : accepte par le controle VOL (pas d'erreur UnsupportedProfile).
+    // 1. VOL repete identique suivi d'un VOP : accepte et envoye une fois a ProcessInput.
+    assert_eq!(decoder.mft().expect("mft").mpeg4s_process_input_calls(), 0);
     let mut same_vol_pkt = valid_vol.clone();
     same_vol_pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x00]);
     assert!(
@@ -744,10 +761,12 @@ fn given_repeated_vol_in_stream_and_after_flush_when_identical_accepted_when_dif
                 dts_us: None,
                 is_keyframe: true,
                 discontinuity: false,
-                data: same_vol_pkt,
+                data: same_vol_pkt.clone(),
             }))
             .is_ok()
     );
+    let calls_after_valid = decoder.mft().expect("mft").mpeg4s_process_input_calls();
+    assert_eq!(calls_after_valid, 1, "un paquet valide doit incrementer ProcessInput");
 
     // 2. VOL repete different (dimensions) ou QPel/GMC en cours de flux : refuse AVANT tout envoi a la MFT.
     for (label, bad_vol) in [
@@ -769,12 +788,75 @@ fn given_repeated_vol_in_stream_and_after_flush_when_identical_accepted_when_dif
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::UnsupportedProfile, "cas {label}");
         assert_eq!(err.at, "mpeg4 vol changed", "cas {label} : doit echouer avant push_packet MFT");
+        assert_eq!(
+            decoder.mft().expect("mft").mpeg4s_process_input_calls(),
+            calls_after_valid,
+            "cas {label} : ProcessInput ne doit pas augmenter"
+        );
     }
 
-    // 3. Apres FLUSH (StreamInit epoque 2) avec un VOL QPel : refuse avant tout envoi a la MFT.
-    let err = decoder
+    // 3. Vrai FLUSH via StreamInit valide (epoque 2) : reset_for_seek -> MFT_MESSAGE_COMMAND_FLUSH.
+    decoder
         .handle_message(&PacketMessage::StreamInit(StreamInit {
             epoch: 2,
+            codec: Codec::Mpeg4Part2,
+            width: 512,
+            height: 272,
+            matrix: ColorMatrix::Bt601,
+            full_range: false,
+            sar: Sar::new(1, 1),
+            rotation: Rotation::Deg0,
+            codec_private: valid_vol.clone(),
+        }))
+        .expect("StreamInit valide epoque 2 (vrai FLUSH)");
+    assert_eq!(decoder.mft().expect("mft").mpeg4s_process_input_calls(), calls_after_valid);
+
+    // 4. Apres le vrai FLUSH : chaque refus (dimensions, QPel, GMC) echoue sans incrementer ProcessInput.
+    for (label, bad_vol) in [
+        ("dimensions post-flush", synth_vol(640, 360, 1, 8, false, false, false)),
+        ("QPel post-flush", synth_vol(512, 272, 1, 8, false, false, true)),
+        ("GMC post-flush", synth_vol(512, 272, 1, 8, false, true, false)),
+    ] {
+        let mut pkt = bad_vol;
+        pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x00]);
+        let err = decoder
+            .handle_message(&PacketMessage::VideoPacket(VideoPacket {
+                epoch: 2,
+                pts_us: 0,
+                dts_us: None,
+                is_keyframe: true,
+                discontinuity: true,
+                data: pkt,
+            }))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnsupportedProfile, "cas {label}");
+        assert_eq!(
+            decoder.mft().expect("mft").mpeg4s_process_input_calls(),
+            calls_after_valid,
+            "cas {label} : ProcessInput ne doit pas augmenter apres vrai FLUSH"
+        );
+    }
+
+    // 5. Un paquet valide apres le vrai FLUSH est bien envoye a ProcessInput.
+    assert!(
+        decoder
+            .handle_message(&PacketMessage::VideoPacket(VideoPacket {
+                epoch: 2,
+                pts_us: 0,
+                dts_us: None,
+                is_keyframe: true,
+                discontinuity: true,
+                data: same_vol_pkt,
+            }))
+            .is_ok()
+    );
+    let calls_post_flush_valid = decoder.mft().expect("mft").mpeg4s_process_input_calls();
+    assert_eq!(calls_post_flush_valid, calls_after_valid + 1);
+
+    // 6. StreamInit epoque 3 avec VOL QPel : refuse avant FLUSH et sans appeler ProcessInput.
+    let err = decoder
+        .handle_message(&PacketMessage::StreamInit(StreamInit {
+            epoch: 3,
             codec: Codec::Mpeg4Part2,
             width: 512,
             height: 272,
@@ -787,6 +869,7 @@ fn given_repeated_vol_in_stream_and_after_flush_when_identical_accepted_when_dif
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::UnsupportedProfile);
     assert_eq!(err.at, "mpeg4 vol qpel");
+    assert_eq!(decoder.mft().expect("mft").mpeg4s_process_input_calls(), calls_post_flush_valid);
 }
 
 #[test]
@@ -824,25 +907,34 @@ fn given_split_vol_start_code_across_two_packets_when_pushed_to_mft_then_refused
         let p2 = &vol_other[split..];
 
         assert!(mft.try_push_input(&p1, 0).expect("p1 accepted"));
+        let calls_before = mft.process_input_calls();
+        assert_eq!(calls_before, 1);
         let err = mft.try_push_input(p2, 33_367).unwrap_err();
         assert_eq!(err.code, ErrorCode::CorruptMedia, "split={split}");
         assert_eq!(err.at, "mpeg4 split header across packets", "split={split}");
+        assert_eq!(mft.process_input_calls(), calls_before, "split={split} : ProcessInput ne doit pas augmenter");
     }
 
     // 2. Coupure sur 3 paquets courts ([0x00], [0x00], [0x01, 0x20, ...]) egalement refusee.
     {
         let mut mft = Mpeg4sMft::open(512, 272).expect("open Mpeg4sMft");
+        let parsed_ref = utsushi_ipc::mpeg4::find_and_parse_vol(&vol_ref).expect("parse vol_ref");
+        mft.set_reference_vol(&parsed_ref).expect("set_reference_vol");
         assert!(mft.try_push_input(&[0x00], 0).expect("p1"));
         assert!(mft.try_push_input(&[0x00], 33_367).expect("p2"));
+        let calls_before = mft.process_input_calls();
         let err = mft.try_push_input(&vol_other[2..], 66_734).unwrap_err();
         assert_eq!(err.code, ErrorCode::CorruptMedia);
         assert_eq!(err.at, "mpeg4 split header across packets");
+        assert_eq!(mft.process_input_calls(), calls_before);
     }
 
     // 3. Apres flush(), la queue est reinitialisee : un paquet commencant par 0x20 n'est plus
     // combine avec le 00 00 01 d'avant le seek.
     {
         let mut mft = Mpeg4sMft::open(512, 272).expect("open Mpeg4sMft");
+        let parsed_ref = utsushi_ipc::mpeg4::find_and_parse_vol(&vol_ref).expect("parse vol_ref");
+        mft.set_reference_vol(&parsed_ref).expect("set_reference_vol");
         assert!(mft.try_push_input(&[0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x01], 0).expect("pre-flush"));
         mft.flush().expect("flush");
         let res = mft.try_push_input(&[0x20, 0x00, 0x00], 33_367);
@@ -920,4 +1012,84 @@ fn cf6b4_given_missing_mp4sdecd_dll_in_packet_bridge_then_reports_decoder_failed
         messages.iter().any(|m| matches!(m, Message::Error { code: ErrorCode::DecoderFailed })),
         "ErrorCode::DecoderFailed attendu sur le tube de controle, recu : {messages:?}"
     );
+}
+
+/// Point 1 + Point 5 : sans VOL de reference pose par `set_reference_vol`, aucun `ProcessInput` ne doit
+/// jamais etre appele (meme si le paquet ne contient pas de VOL, `NotFound` n'est jamais ignore).
+#[test]
+fn given_no_reference_vol_when_try_push_input_called_then_refused_before_process_input() {
+    let _rt = Runtime::start().expect("MF runtime");
+    assert_eq!(MAX_MPEG4S_OUTPUT_TYPES, 64);
+    let mut mft = Mpeg4sMft::open(512, 272).expect("open Mpeg4sMft");
+    assert_eq!(mft.process_input_calls(), 0);
+    let err = mft.try_push_input(&[0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x00], 0).unwrap_err();
+    assert_eq!(err.code, ErrorCode::CorruptMedia);
+    assert_eq!(err.at, "mpeg4 reference vol missing");
+    assert_eq!(mft.process_input_calls(), 0);
+}
+
+/// Point 7 :
+/// 1. Echec de `ProcessInput` (apres `begin_drain` sur paquet finissant par `00 00 01`) suivi de `flush` :
+///    `prev_tail` n'est pas pollue et un paquet valide commencant par `0x20` passe apres `flush`.
+/// 2. Flux Xvid dont les paquets se terminent par du bourrage `0x00` / `0x00 0x00` suivis d'un VOP normal
+///    (`00 00 01 B6 ...`) : reste entierement lisible et decodable.
+#[test]
+fn given_process_input_failure_then_flush_and_trailing_zero_padding_then_stream_stays_readable() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let vol_ref = synth_vol(512, 272, 1, 8, false, false, false);
+    let parsed_ref = utsushi_ipc::mpeg4::find_and_parse_vol(&vol_ref).expect("parse vol_ref");
+
+    // 1. Echec / refus ProcessInput apres begin_drain sur paquet finissant par `00 00 01`, puis FLUSH.
+    {
+        let mut mft = Mpeg4sMft::open(512, 272).expect("open Mpeg4sMft");
+        mft.set_reference_vol(&parsed_ref).expect("set_reference_vol");
+        mft.begin_drain().expect("begin_drain");
+        let trailing_sc = [0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x01];
+        let push_res = mft.try_push_input(&trailing_sc, 0);
+        // Apres drain, ProcessInput peut retourner Err ou Ok(false) ; dans tous les cas on flush ensuite.
+        let _ = push_res;
+        mft.flush().expect("flush post-drain");
+        let after = mft.try_push_input(&[0x20, 0x00, 0x00], 33_367);
+        assert!(
+            !matches!(after, Err(ref e) if e.at == "mpeg4 split header across packets"),
+            "prev_tail ne doit pas etre pollue apres echec + flush : {after:?}"
+        );
+    }
+
+    // 2. Bourrage `0x00` et `0x00 0x00` en fin de paquet suivi d'un VOP normal `00 00 01 B6 ...` :
+    //    ne doit jamais declencher `has_split_mpeg4_header` ni echouer au decodage.
+    assert!(!has_split_mpeg4_header(&[0xAA, 0x00], &[0x00, 0x00, 0x01, 0xB6, 0x50]));
+    assert!(!has_split_mpeg4_header(&[0x00, 0x00], &[0x00, 0x00, 0x01, 0xB6, 0x50]));
+    assert!(!has_split_mpeg4_header(&[0x00, 0x00, 0x00], &[0x00, 0x00, 0x01, 0xB6, 0x50]));
+
+    if let Some(avi) = generate_synth_xvid_avi() {
+        let packets = parse_synth_avi_video_packets(&avi);
+        assert!(packets.len() >= 10);
+        let first_vol = utsushi_ipc::mpeg4::find_and_parse_vol(&packets[0].data).expect("VOL Xvid");
+        let mut mft = Mpeg4sMft::open(first_vol.width, first_vol.height).expect("open Mpeg4sMft Xvid");
+        mft.set_reference_vol(&first_vol).expect("set_reference_vol Xvid");
+        let mut decoded = 0usize;
+        for (i, pkt) in packets.iter().take(15).enumerate() {
+            let mut padded = pkt.data.clone();
+            // Ajoute 1 ou 2 octets 0x00 en fin de paquet (padding courant sur flux Xvid/AVI).
+            padded.extend_from_slice(if i % 2 == 0 { &[0x00] } else { &[0x00, 0x00] });
+            let pts_us = (pkt.index as i64) * 33_367;
+            loop {
+                if mft.try_push_input(&padded, pts_us).expect("paquet avec bourrage 00 accepte") {
+                    break;
+                }
+                while mft.pull_one_output().expect("pull").is_some() {
+                    decoded += 1;
+                }
+            }
+            while mft.pull_one_output().expect("pull").is_some() {
+                decoded += 1;
+            }
+        }
+        mft.begin_drain().expect("drain");
+        while mft.pull_one_output().expect("pull drain").is_some() {
+            decoded += 1;
+        }
+        assert!(decoded >= 10, "flux Xvid avec bourrage 00 en fin de paquet doit decoder (recu {decoded})");
+    }
 }
