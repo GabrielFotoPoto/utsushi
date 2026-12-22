@@ -991,6 +991,12 @@ impl MftDecoder {
         Ok(())
     }
 
+    /// Compteur des appels reels a `IMFTransform::ProcessInput` de `Mpeg4sMft` (tests / `test-hooks` uniquement).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn mpeg4s_process_input_calls(&self) -> u64 {
+        self.mpeg4s.as_ref().map_or(0, Mpeg4sMft::process_input_calls)
+    }
+
     /// Réinitialise la MFT pour un seek sans recréer le pool (mode pont `utsushi-ipc` v3, F.2d.2).
     pub fn reset_for_seek_fixed_pool(&mut self, gpu: &Gpu) -> Result<(), Fail> {
         self.reset_for_seek_inner(gpu, false)

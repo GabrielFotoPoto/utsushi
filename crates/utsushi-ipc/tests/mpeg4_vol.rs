@@ -677,3 +677,30 @@ fn given_repeated_identical_b5_in_packet_when_validated_then_accepted() {
     assert_eq!(validate_packet_vols(&vol_v5, &b5_v2), Err(VolError::Changed));
     assert_eq!(validate_packet_vols(&vol_v5, &b5_v1), Err(VolError::Changed));
 }
+
+/// Point 3 (regle unique B5) : VOL avec identifiant explicite (verid=2) different du B5 (verid=1),
+/// B5 repete a l'identique -> accepte a l'ouverture (`find_and_parse_vol`) comme en lecture
+/// (`validate_packet_vols`), et B5 de verid different du dernier verid herite refuse des deux cotes.
+#[test]
+fn given_vol_with_explicit_verid_different_from_b5_when_b5_repeated_then_consistent_open_and_packet() {
+    let b5_v1 = [0x00, 0x00, 0x01, 0xB5, 0x09];
+    let b5_v2 = [0x00, 0x00, 0x01, 0xB5, 0x91, 0x13];
+    let vol_explicit_v2 = build_vol(&VolSpec { verid: Some(2), ..Default::default() });
+
+    // B5(v1) + VOL(explicite v2) + B5(v1) : meme B5 repete -> accepte partout.
+    let mut stream_same_b5 = b5_v1.to_vec();
+    stream_same_b5.extend_from_slice(&vol_explicit_v2);
+    stream_same_b5.extend_from_slice(&b5_v1);
+
+    let parsed = find_and_parse_vol(&stream_same_b5).expect("B5(v1) repete apres VOL(explicite v2) doit passer");
+    assert_eq!((parsed.verid, parsed.visual_object_verid), (2, 1));
+    assert_eq!(validate_packet_vols(&parsed, &stream_same_b5), Ok(()));
+    assert_eq!(validate_packet_vols(&parsed, &b5_v1), Ok(()));
+
+    // B5(v1) + VOL(explicite v2) + B5(v2) : B5 change par rapport au verid herite (1) -> refuse partout.
+    let mut stream_diff_b5 = b5_v1.to_vec();
+    stream_diff_b5.extend_from_slice(&vol_explicit_v2);
+    stream_diff_b5.extend_from_slice(&b5_v2);
+    assert_eq!(find_and_parse_vol(&stream_diff_b5), Err(VolError::Changed));
+    assert_eq!(validate_packet_vols(&parsed, &b5_v2), Err(VolError::Changed));
+}

@@ -186,10 +186,26 @@ pub fn mpeg4_vol_check(bytes: &[u8]) -> Result<(), String> {
                 return Err("VOL accepte hors bornes F.6b".to_owned());
             }
             let prefix = &bytes[..bytes.len().min(utsushi_ipc::mpeg4::MAX_VOL_SCAN_BYTES)];
-            if let Err(e) = utsushi_ipc::mpeg4::validate_packet_vols(&vol, prefix)
-                && e != utsushi_ipc::mpeg4::VolError::Changed
-            {
-                return Err("validate_packet_vols a echoue sur son propre VOL valide".to_owned());
+            // `find_and_parse_vol` et `validate_packet_vols` appliquent la meme regle sur tout B5
+            // apres le premier VOL (`b5_verid != vol.visual_object_verid`). Le seul cas justifie ou
+            // `validate_packet_vols(&vol, prefix)` peut renvoyer `Changed` est la presence de >= 2 B5
+            // de `verid` differents AVANT le premier VOL (seul le dernier fixe `visual_object_verid`
+            // a l'ouverture ; la revalidation stricte rejette le B5 anterieur). Dans ce cas, la tranche
+            // a partir du premier VOL doit tout de meme passer `validate_packet_vols` sans erreur.
+            if let Err(e) = utsushi_ipc::mpeg4::validate_packet_vols(&vol, prefix) {
+                let first_vol = prefix
+                    .windows(4)
+                    .position(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && (0x20..=0x2F).contains(&w[3]));
+                let b5_before_vol = first_vol
+                    .map(|pos| prefix[..pos].windows(4).filter(|w| *w == [0, 0, 1, 0xB5]).count())
+                    .unwrap_or(0);
+                let justified = e == utsushi_ipc::mpeg4::VolError::Changed
+                    && b5_before_vol >= 2
+                    && first_vol
+                        .is_some_and(|pos| utsushi_ipc::mpeg4::validate_packet_vols(&vol, &prefix[pos..]).is_ok());
+                if !justified {
+                    return Err(format!("validate_packet_vols a echoue sur son propre VOL valide : {e:?}"));
+                }
             }
             let _ = utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes);
         }

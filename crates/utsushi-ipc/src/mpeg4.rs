@@ -310,17 +310,17 @@ fn scan_units_linear(
 /// Recherche le premier en-tete VOL (`00 00 01 20..=2F`) dans la borne `MAX_VOL_SCAN_BYTES`
 /// (meme precede de VOS `B0`, Visual Object `B5`, VO `00..=1F` ou UserData `B2`) et l'analyse.
 /// Si le bloc contient plusieurs VOL, tous doivent etre identiques (sinon `Err(VolError::Changed)`).
-/// Un `B5` place apres le VOL avec un `verid` different de celui utilise par ce VOL est refuse
-/// des l'ouverture (`Err(VolError::Changed)`).
+/// Regle unique partout (ouverture comme lecture) : apres le premier VOL, tout `B5` dont le `verid`
+/// differe du dernier `verid` herite (`vol.visual_object_verid`) est refuse (`Err(VolError::Changed)`),
+/// que le VOL possede ou non son propre identifiant explicite.
 pub fn find_and_parse_vol(data: &[u8]) -> Result<VolInfo, VolError> {
     let mut first: Option<VolInfo> = None;
     scan_units_linear(data, MAX_VOL_SCAN_BYTES, 1, |unit| match unit {
         ScannedUnit::VisualObject(b5_verid) => {
-            if let Some(ref mut vol) = first {
-                if b5_verid != vol.verid {
-                    return Err(VolError::Changed);
-                }
-                vol.visual_object_verid = b5_verid;
+            if let Some(ref vol) = first
+                && b5_verid != vol.visual_object_verid
+            {
+                return Err(VolError::Changed);
             }
             Ok(())
         }
