@@ -596,3 +596,62 @@ fn f6b1_given_cbsize_ge_12_and_cbsize_0_when_probed_then_mp3_accepted() {
     let info0 = probe(&mut Cursor::new(build_avi_with_audio_strf(&strf_0))).expect("cbSize=0 tolere");
     assert_eq!(info0.tracks[1].codec, Codec::Mp3);
 }
+
+fn build_avi_with_handler_and_strf(handler_fourcc: &[u8; 4], strf_fourcc: &[u8; 4]) -> Vec<u8> {
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&25u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&640u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&360u32.to_le_bytes());
+
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(handler_fourcc);
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    strh[32..36].copy_from_slice(&25u32.to_le_bytes());
+
+    let mut strf = [0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&640i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&360i32.to_le_bytes());
+    strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+    strf[16..20].copy_from_slice(strf_fourcc);
+
+    let mut strl_body = Vec::new();
+    push_chunk(&mut strl_body, b"strh", &strh);
+    push_chunk(&mut strl_body, b"strf", &strf);
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &strl_body));
+
+    let mut riff_payload = b"AVI ".to_vec();
+    riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+    riff_payload.extend_from_slice(&make_list(b"movi", &[]));
+
+    let mut file = b"RIFF".to_vec();
+    file.extend_from_slice(&(riff_payload.len() as u32).to_le_bytes());
+    file.extend_from_slice(&riff_payload);
+    file
+}
+
+/// F.6b.4 : un AVI avec `strf` = `DIV3`, `MP43` ou `MPG4` et `fccHandler` = `XVID` ne doit jamais
+/// se replier sur le handler `XVID` : il reste refuse (`Codec::Unknown`).
+#[test]
+fn f6b4_given_refused_strf_and_xvid_handler_when_probed_then_does_not_fallback_to_handler() {
+    for refused in [b"DIV3", b"MP43", b"MPG4"] {
+        let bytes = build_avi_with_handler_and_strf(b"XVID", refused);
+        let info = probe(&mut Cursor::new(&bytes)).expect("sonde AVI avec strf refuse");
+        assert_eq!(info.container, Container::Avi);
+        let video = info.video.expect("piste video presente");
+        assert_eq!(
+            video.codec,
+            Codec::Unknown,
+            "strf {:?} avec fccHandler XVID ne doit pas se replier sur Mpeg4Part2",
+            refused
+        );
+    }
+}

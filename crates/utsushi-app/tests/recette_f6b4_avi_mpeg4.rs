@@ -7,13 +7,14 @@
 mod commun;
 mod f2d4_commun;
 
+use std::fs::File;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use commun::{Harness, Scratch, WAIT, failure_kind, is_failed, is_started, positions};
+use commun::{Harness, Scratch, WAIT, child_exe, failure_kind, is_failed, is_started, positions};
 use f2d4_commun::{
     GPU, RECETTE_LOCK, assert_packet_pair_confined_and_no_sockets, assert_zero_sockets_for_pids, direct_children,
     wait_for_zero_children,
@@ -25,7 +26,12 @@ use utsushi_analyze::demux::avi::AviDemuxer;
 use utsushi_analyze::probe;
 use utsushi_app::engine::{Command, Event};
 use utsushi_app::map;
-use utsushi_ipc::{Codec, Container, ErrorCode, TrackKind};
+use utsushi_ipc::{Codec, Container, ErrorCode, Message, Peer, PixelFormat, SeekMode, TrackKind};
+use utsushi_process::{
+    AppContainerProfile, ChildSpec, Confinement, Event as ChildEvent, Policies, Supervisor, Timeouts,
+    create_duplex_pipe, ensure_appcontainer_profile, profile_ac_dir,
+};
+use utsushi_render::{Presented, Renderer, RendererConfig, SourceProcess};
 use utsushi_ui::{ErrorKind, Language, MainWindow, Texts};
 
 struct Headless;
@@ -227,7 +233,7 @@ fn cf6b5_given_refused_fourccs_and_vol_options_then_clear_user_error_without_pat
     }
 
     // 2. QPel, GMC, entrelace dans un AVI XVID : acceptes a la sonde mais refuses a l'ouverture du demux
-    // avec UnsupportedProfile -> ErrorKind::UnsupportedProfile.
+    // avec UnsupportedProfile -> ErrorKind::UnsupportedVideoVariant (sans accuser la carte graphique).
     for (label, vol) in [
         ("QPel", build_vol(320, 240, true, false, false)),
         ("GMC", build_vol(320, 240, false, true, false)),
@@ -238,13 +244,22 @@ fn cf6b5_given_refused_fourccs_and_vol_options_then_clear_user_error_without_pat
         assert_eq!(map::check_probe(&info), Ok(()), "{label}");
         let err = AviDemuxer::open(Cursor::new(&avi)).err().expect("demux doit refuser");
         assert_eq!(err.code(), ErrorCode::UnsupportedProfile, "{label}: {err:?}");
-        assert_eq!(map::kind_of_code(err.code()), ErrorKind::UnsupportedProfile, "{label}");
+        assert_eq!(
+            map::kind_of_code_for_codec(err.code(), info.video.as_ref().map(|v| v.codec)),
+            ErrorKind::UnsupportedVideoVariant,
+            "{label}"
+        );
     }
 
-    // 3. Messages FR/EN verifies pour Unsupported, UnsupportedProfile et DecoderFailed (CF6b-4 / CF6b-5, C29).
+    // 3. Messages FR/EN verifies pour Unsupported, UnsupportedVideoVariant, UnsupportedProfile et DecoderFailed (CF6b-4 / CF6b-5, C29).
     let main = headless_main_window();
     let texts = main.global::<Texts>();
-    for kind in [ErrorKind::Unsupported, ErrorKind::UnsupportedProfile, ErrorKind::DecoderFailed] {
+    for kind in [
+        ErrorKind::Unsupported,
+        ErrorKind::UnsupportedVideoVariant,
+        ErrorKind::UnsupportedProfile,
+        ErrorKind::DecoderFailed,
+    ] {
         for lang in [Language::French, Language::English] {
             lang.apply().expect("apply lang");
             let title = texts.invoke_error_title(kind.id().into()).to_string();
@@ -253,6 +268,13 @@ fn cf6b5_given_refused_fourccs_and_vol_options_then_clear_user_error_without_pat
             assert!(!detail.is_empty(), "{kind:?} {lang:?}");
             for forbidden in ["C:\\", "ZZ-TEST", ".avi", "mp4sdecd"] {
                 assert!(!title.contains(forbidden) && !detail.contains(forbidden), "C29 {kind:?}: {title} / {detail}");
+            }
+            if kind == ErrorKind::UnsupportedVideoVariant {
+                let lower = format!("{title} {detail}").to_lowercase();
+                assert!(
+                    !lower.contains("carte graphique") && !lower.contains("graphics card"),
+                    "UnsupportedVideoVariant ne doit pas accuser le GPU : {title} / {detail}"
+                );
             }
         }
     }
@@ -462,9 +484,14 @@ fn cf6b5_given_refused_avi_variants_when_opened_in_engine_then_failed_cleanly_an
         ("ZZ-TEST-div3.avi", *b"DIV3", vol_ok.clone(), ErrorKind::Unsupported),
         ("ZZ-TEST-mp43.avi", *b"MP43", vol_ok.clone(), ErrorKind::Unsupported),
         ("ZZ-TEST-mpg4.avi", *b"MPG4", vol_ok.clone(), ErrorKind::Unsupported),
-        ("ZZ-TEST-qpel.avi", *b"XVID", build_vol(320, 240, true, false, false), ErrorKind::UnsupportedProfile),
-        ("ZZ-TEST-gmc.avi", *b"XVID", build_vol(320, 240, false, true, false), ErrorKind::UnsupportedProfile),
-        ("ZZ-TEST-interlaced.avi", *b"XVID", build_vol(320, 240, false, false, true), ErrorKind::UnsupportedProfile),
+        ("ZZ-TEST-qpel.avi", *b"XVID", build_vol(320, 240, true, false, false), ErrorKind::UnsupportedVideoVariant),
+        ("ZZ-TEST-gmc.avi", *b"XVID", build_vol(320, 240, false, true, false), ErrorKind::UnsupportedVideoVariant),
+        (
+            "ZZ-TEST-interlaced.avi",
+            *b"XVID",
+            build_vol(320, 240, false, false, true),
+            ErrorKind::UnsupportedVideoVariant,
+        ),
     ] {
         let path = scratch.write(name, &build_synth_avi_single_frame(fourcc, 320, 240, &vol));
         let t0 = Instant::now();
@@ -565,4 +592,183 @@ fn f6b4_given_non_mod16_and_mod16_xvid_avis_when_played_confined_then_exact_dime
             direct_children()
         );
     }
+}
+
+/// F.6b.4 : controle des dimensions exactes (640x358 non-mod16) ET du contenu video rendu a deux instants
+/// connus (rouge a t=0 s, bleu apres seek a t=1,2 s) avec les vrais fils confines AppContainer + GPU.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn f6b4_given_xvid_color_switch_avi_when_decoded_and_rendered_then_exact_dimensions_and_expected_distinct_frames() {
+    let _ = GPU;
+    let _guard = RECETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (w, h) = (640u32, 358u32);
+    let scratch = Scratch::new("ZZ-TEST-f6b4-pixels");
+    let avi_path = scratch.path("ZZ-TEST-xvid-red-blue-640x358.avi");
+
+    // 1 s rouge puis 1 s bleu en Xvid 640x358 (non-mod16), cle toutes les 25 images (1 s).
+    let status = ProcessCommand::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c=red:s={w}x{h}:r=25:d=1"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c=blue:s={w}x{h}:r=25:d=1"),
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libxvid",
+            "-vtag",
+            "XVID",
+            "-g",
+            "25",
+            "-b:v",
+            "800k",
+            "-an",
+        ])
+        .arg(&avi_path)
+        .status()
+        .expect("ffmpeg requis pour le test de contenu video F.6b.4");
+    assert!(status.success(), "ffmpeg a echoue sur le flux rouge/bleu {w}x{h}");
+
+    // Copier les binaires dans le dossier AC de chaque profil AppContainer (comme Harness).
+    let stage = |profile: &AppContainerProfile, exe_name: &str| -> (PathBuf, PathBuf) {
+        ensure_appcontainer_profile(profile).expect("profil AppContainer");
+        let dir = profile_ac_dir(profile)
+            .expect("dossier AC")
+            .join(format!("ZZ-TEST-f6b4-px-{}-{exe_name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dossier stage");
+        let src = child_exe(exe_name);
+        let dst = dir.join(src.file_name().expect("nom exe"));
+        std::fs::copy(&src, &dst).expect("copie exe");
+        (dir, dst)
+    };
+    let (analyze_dir, analyze_exe) = stage(&AppContainerProfile::ANALYZE, "utsushi-analyze-child");
+    let (decode_dir, decode_exe) = stage(&AppContainerProfile::DECODE, "utsushi-decode");
+    struct CleanupDirs(Vec<PathBuf>);
+    impl Drop for CleanupDirs {
+        fn drop(&mut self) {
+            for d in &self.0 {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+    let _cleanup = CleanupDirs(vec![analyze_dir, decode_dir]);
+
+    let sup = Supervisor::new().expect("Supervisor");
+    let mut renderer = Renderer::new(RendererConfig::default(), None).expect("Renderer::new");
+    let luid = renderer.luid();
+    let timeouts = Timeouts::default();
+
+    let (analyze_pipe, decode_pipe) = create_duplex_pipe().expect("create_duplex_pipe");
+    let mut demux = sup.spawn_demux_stream(analyze_exe, &analyze_pipe, timeouts).expect("spawn demux");
+    drop(analyze_pipe);
+
+    let decode_spec = ChildSpec {
+        exe: decode_exe,
+        args: vec!["--luid".into(), format!("{luid:x}"), "--packet-ipc".into()],
+        work_dir: None,
+        policies: Policies::STRICT,
+        confinement: Confinement::AppContainer(AppContainerProfile::DECODE),
+    };
+    let mut decode = sup.spawn(&decode_spec, Peer::Decode, timeouts).expect("spawn decode");
+
+    let file = File::open(&avi_path).expect("open avi");
+    let mut decode_pipe = Some(decode_pipe);
+    let mut demux_opened = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let pool = loop {
+        assert!(Instant::now() < deadline, "timeout attente PoolInit");
+        if let Some(ev) = demux.next_event(Duration::from_millis(5)) {
+            match ev {
+                ChildEvent::Message(Message::Hello { .. }) if !demux_opened => {
+                    demux.open(&file, 1, 0).expect("open demux");
+                    demux_opened = true;
+                }
+                ChildEvent::Message(Message::Probe(_)) => {}
+                ChildEvent::Failed(f) => panic!("demux a echoue avant PoolInit: {f:?}"),
+                other => panic!("evenement demux inattendu: {other:?}"),
+            }
+        }
+        if let Some(ev) = decode.next_event(Duration::from_millis(5)) {
+            match ev {
+                ChildEvent::Message(Message::Hello { .. }) => {
+                    let pipe = decode_pipe.take().expect("decode_pipe");
+                    decode.open_pipe_duplex(&pipe, 1, 0).expect("open_pipe_duplex");
+                    drop(pipe);
+                }
+                ChildEvent::Message(Message::PoolInit(pool)) => break pool,
+                ChildEvent::Failed(f) => panic!("decode a echoue avant PoolInit: {f:?}"),
+                other => panic!("evenement decode inattendu avant PoolInit: {other:?}"),
+            }
+        }
+    };
+
+    assert_eq!((pool.width, pool.height), (w, h), "dimensions exactes du PoolInit");
+    assert_eq!(pool.pixel_format, PixelFormat::Nv12, "format NV12 attendu");
+    renderer.import_pool(&pool, SourceProcess::Child(&decode)).expect("import_pool");
+
+    let wait_frame = |demux: &mut utsushi_process::DemuxChild,
+                      decode: &mut utsushi_process::Child,
+                      epoch: u32|
+     -> (u32, u64, i64) {
+        let dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < dl, "timeout attente FrameReady epoch={epoch}");
+            while let Some(ev) = demux.next_event(Duration::ZERO) {
+                if let ChildEvent::Failed(f) = ev
+                    && !matches!(f, utsushi_process::Failure::Exited(0))
+                {
+                    panic!("demux a echoue sur epoch={epoch}: {f:?}");
+                }
+            }
+            if let Some(ev) = decode.next_event(Duration::from_millis(5)) {
+                match ev {
+                    ChildEvent::Message(Message::FrameReady { epoch: e, slot, fence_val, pts_us }) if e == epoch => {
+                        return (slot, fence_val, pts_us);
+                    }
+                    ChildEvent::Message(Message::FrameReady { epoch: old, slot, fence_val, .. }) if old < epoch => {
+                        let _ = decode.send(Message::FrameRelease { epoch: old, slot, fence_val });
+                    }
+                    ChildEvent::Failed(f) => panic!("decode a echoue sur epoch={epoch}: {f:?}"),
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    // Instant 1 (t ~ 0 s) : image rouge aux dimensions exactes 640x358.
+    let (slot1, fence1, _pts1) = wait_frame(&mut demux, &mut decode, 1);
+    decode.fence_signaled(fence1);
+    assert_eq!(renderer.show(slot1, fence1).expect("show 1"), Presented::Yes);
+    let cap1 = renderer.capture().expect("capture 1");
+    assert_eq!((cap1.width, cap1.height), (w, h), "dimensions capture 1");
+    let px1 = cap1.rgb(w / 2, h / 2);
+    assert!(px1[0] > 180 && px1[1] < 60 && px1[2] < 60, "image t=0 s attendue rouge, obtenu RGB={px1:?}");
+
+    // Instant 2 (seek vers t=1,2 s) : image bleue aux dimensions exactes 640x358, distincte de t=0 s.
+    renderer.quiesce_for_seek().expect("quiesce_for_seek");
+    decode.seek(2, SeekMode::Keyframe, 1_200_000).expect("seek decode");
+    demux.seek(2, SeekMode::Keyframe, 1_200_000).expect("seek demux");
+    let (slot2, fence2, _pts2) = wait_frame(&mut demux, &mut decode, 2);
+    decode.fence_signaled(fence2);
+    assert_eq!(renderer.show(slot2, fence2).expect("show 2"), Presented::Yes);
+    let cap2 = renderer.capture().expect("capture 2");
+    assert_eq!((cap2.width, cap2.height), (w, h), "dimensions capture 2");
+    let px2 = cap2.rgb(w / 2, h / 2);
+    assert!(px2[2] > 180 && px2[0] < 60 && px2[1] < 60, "image t=1.2 s attendue bleue, obtenu RGB={px2:?}");
+    assert_ne!(cap1.bgra, cap2.bgra, "les deux images rendues doivent etre distinctes");
+
+    drop(renderer);
+    drop(decode);
+    drop(demux);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "fils restants : {:?}", direct_children());
 }

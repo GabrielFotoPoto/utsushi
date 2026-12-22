@@ -12,6 +12,12 @@ use utsushi_render::RenderError;
 use utsushi_ui::ErrorKind;
 
 pub fn kind_of_code(code: ErrorCode) -> ErrorKind {
+    kind_of_code_for_codec(code, None)
+}
+
+/// Comme [`kind_of_code`], en tenant compte du codec vidéo ouvert : pour MPEG-4 Part 2 (décodage CPU),
+/// `UnsupportedProfile` correspond à une variante non prise en charge (QPel, GMC, entrelacé) sans accuser le GPU.
+pub fn kind_of_code_for_codec(code: ErrorCode, codec: Option<Codec>) -> ErrorKind {
     match code {
         ErrorCode::OpenFailed => ErrorKind::OpenFailed,
         ErrorCode::UnsupportedFormat => ErrorKind::Unsupported,
@@ -21,6 +27,7 @@ pub fn kind_of_code(code: ErrorCode) -> ErrorKind {
         // Une commande réservée (`Rate`) que le principal ne devrait pas envoyer avant 2.14.
         ErrorCode::Internal | ErrorCode::NotSupported => ErrorKind::Internal,
         ErrorCode::SystemExtensionMissing => ErrorKind::SystemExtensionMissing,
+        ErrorCode::UnsupportedProfile if codec == Some(Codec::Mpeg4Part2) => ErrorKind::UnsupportedVideoVariant,
         ErrorCode::UnsupportedProfile => ErrorKind::UnsupportedProfile,
         ErrorCode::DecoderFailed => ErrorKind::DecoderFailed,
         ErrorCode::UnsupportedAudioAc3 => ErrorKind::UnsupportedAudioAc3,
@@ -35,12 +42,17 @@ pub fn kind_of_code(code: ErrorCode) -> ErrorKind {
 
 /// Pourquoi un fils s'est arrêté (C8, C10, C13, C15).
 pub fn kind_of_failure(failure: &Failure) -> ErrorKind {
+    kind_of_failure_for_codec(failure, None)
+}
+
+/// Comme [`kind_of_failure`], en précisant le codec vidéo en cours de lecture.
+pub fn kind_of_failure_for_codec(failure: &Failure, codec: Option<Codec>) -> ErrorKind {
     match failure {
         // Un fils d'une autre version du protocole : composant incompatible (C44), pas des données invalides.
         Failure::IncompatibleHandshake(_) => ErrorKind::Incompatible,
         failure if failure.is_incompatible() => ErrorKind::Incompatible,
         Failure::Ipc(_) => ErrorKind::DecoderFault,
-        Failure::Reported(code) => kind_of_code(*code),
+        Failure::Reported(code) => kind_of_code_for_codec(*code, codec),
         Failure::Exited(_) | Failure::Lost | Failure::Overloaded => ErrorKind::DecoderStopped,
         Failure::HandshakeTimeout | Failure::ProbeTimeout | Failure::NoFrame | Failure::SubtitleWindowTimeout => {
             ErrorKind::Timeout
@@ -242,6 +254,28 @@ mod tests {
             utsushi_ui::UserError::new(ErrorKind::UnsupportedBitDepth).title(),
             "Vidéo 10 bits non prise en charge"
         );
+        // F.6b.4 : QPel/GMC/entrelacé en MPEG-4 Part 2 -> variante vidéo non prise en charge (sans accuser le GPU).
+        assert_eq!(
+            kind_of_code_for_codec(ErrorCode::UnsupportedProfile, Some(Codec::Mpeg4Part2)),
+            ErrorKind::UnsupportedVideoVariant
+        );
+        assert_eq!(
+            kind_of_failure_for_codec(&Failure::Reported(ErrorCode::UnsupportedProfile), Some(Codec::Mpeg4Part2)),
+            ErrorKind::UnsupportedVideoVariant
+        );
+        // Les autres codecs matériels gardent UnsupportedProfile (message GPU).
+        for codec in [None, Some(Codec::H264), Some(Codec::Hevc), Some(Codec::Mpeg2)] {
+            assert_eq!(
+                kind_of_code_for_codec(ErrorCode::UnsupportedProfile, codec),
+                ErrorKind::UnsupportedProfile,
+                "{codec:?}"
+            );
+            assert_eq!(
+                kind_of_failure_for_codec(&Failure::Reported(ErrorCode::UnsupportedProfile), codec),
+                ErrorKind::UnsupportedProfile,
+                "{codec:?}"
+            );
+        }
     }
 
     #[test]

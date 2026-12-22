@@ -176,6 +176,7 @@ export global Texts {
         if (kind == "location-failed") { return @tr("" => "Emplacement impossible à ouvrir"); }
         if (kind == "system-extension-missing") { return @tr("" => "Extension système requise"); }
         if (kind == "unsupported-profile") { return @tr("" => "Profil ou matériel incompatible"); }
+        if (kind == "unsupported-video-variant") { return @tr("" => "Variante vidéo non prise en charge"); }
         if (kind == "decoder-failed") { return @tr("" => "Échec du décodeur système"); }
         if (kind == "sandbox-folder-unreadable") { return @tr("" => "Utsushi ne peut pas démarrer depuis ce dossier"); }
         if (kind == "unsupported-audio-dolby") { return @tr("" => "Format audio non pris en charge (AC-3 et E-AC-3)"); }
@@ -212,6 +213,7 @@ export global Texts {
         if (kind == "location-failed") { return @tr("" => "L'Explorateur n'a pas pu montrer ce fichier. Le fichier reste ouvert."); }
         if (kind == "system-extension-missing") { return @tr("" => "Ce format nécessite une extension vidéo Windows (par exemple HEVC, AV1 ou VP9) qui n'est pas installée sur cet ordinateur. Installez-la vous-même depuis le Microsoft Store, puis rouvrez le fichier."); }
         if (kind == "unsupported-profile") { return @tr("" => "La carte graphique de cet ordinateur ne sait pas décoder ce profil vidéo en matériel. Utsushi ne bascule pas sur un décodage logiciel."); }
+        if (kind == "unsupported-video-variant") { return @tr("" => "Cette variante de la vidéo (par exemple QPel, GMC ou entrelacée) n'est pas prise en charge par cette version d'Utsushi. Choisissez un autre fichier."); }
         if (kind == "decoder-failed") { return @tr("" => "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."); }
         if (kind == "sandbox-folder-unreadable") { return @tr("" => "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files."); }
         if (kind == "unsupported-audio-dolby") { return @tr("" => "Cette version d'Utsushi ne décode pas encore les pistes audio AC-3 et E-AC-3. Aucun son ne peut être lu pour ce fichier. Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo."); }

@@ -506,6 +506,7 @@ const AUDIO_CLOCK_STALL_TIMEOUT_US: u64 = 500_000;
 
 struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     child: C,
+    video_codec: Option<Codec>,
     packet_channel: Option<PacketPair<D>>,
     audio: Option<S>,
     /// Bascule automatique vers la piste audio suivante tant que rien n'a joué (R4).
@@ -826,6 +827,7 @@ impl Worker {
         let initial_tracks = audio_tracks.menu_entries();
         self.phase = Phase::Playing(Box::new(Play {
             child,
+            video_codec: info.video.as_ref().map(|v| v.codec),
             packet_channel,
             audio,
             audio_retry,
@@ -1229,12 +1231,14 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// `DecoderStopped`), même si l'EOF arrive avant que Windows ne signale la fin du processus (CF2d.3-3).
     fn attribute_decode_failure(&mut self, decode_failure: &utsushi_process::Failure) -> Stop {
         let Some(pair) = self.packet_channel.as_mut() else {
-            return Stop::Kind(map::kind_of_failure(decode_failure));
+            return Stop::Kind(map::kind_of_failure_for_codec(decode_failure, self.video_codec));
         };
         while let Some(ev) = pair.demux.next_event(Duration::ZERO) {
             match ev {
                 ChildEvent::Failed(utsushi_process::Failure::Exited(0)) => self.demux_finished = true,
-                ChildEvent::Failed(demux_failure) => return Stop::Kind(map::kind_of_failure(&demux_failure)),
+                ChildEvent::Failed(demux_failure) => {
+                    return Stop::Kind(map::kind_of_failure_for_codec(&demux_failure, self.video_codec));
+                }
                 ChildEvent::Message(Message::Probe(_)) => {}
                 ChildEvent::Message(_) => return Stop::Kind(ErrorKind::DecoderFault),
             }
@@ -1242,7 +1246,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if pair.demux.has_exited() && !self.demux_finished && pair.demux.exit_code() != Some(0) {
             return Stop::Kind(ErrorKind::DecoderStopped);
         }
-        Stop::Kind(map::kind_of_failure(decode_failure))
+        Stop::Kind(map::kind_of_failure_for_codec(decode_failure, self.video_codec))
     }
 
     /// Supervise le fils `utsushi-analyze-child --demux-stream` en mode canal de paquets v1 :
@@ -1261,7 +1265,9 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 }
                 ChildEvent::Message(Message::Probe(_)) => {}
                 ChildEvent::Failed(utsushi_process::Failure::Exited(0)) => self.demux_finished = true,
-                ChildEvent::Failed(failure) => return Err(Stop::Kind(map::kind_of_failure(&failure))),
+                ChildEvent::Failed(failure) => {
+                    return Err(Stop::Kind(map::kind_of_failure_for_codec(&failure, self.video_codec)));
+                }
                 ChildEvent::Message(_) => return Err(Stop::Kind(ErrorKind::DecoderFault)),
             }
         }
@@ -2111,6 +2117,7 @@ mod recyclage_fils_tests {
         });
         Play {
             child,
+            video_codec: None,
             packet_channel: None,
             audio: None,
             audio_retry: None,
@@ -2475,6 +2482,7 @@ mod recyclage_fils_tests {
         let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
         Play {
             child: FakeChild { sent: Vec::new(), events: decode_events.into_iter().collect() },
+            video_codec: None,
             packet_channel: Some(PacketPair { demux, decode_pipe: None, hevc_store_dir: None }),
             audio: None,
             audio_retry: None,
@@ -3169,6 +3177,7 @@ mod son_s3_tests {
         let _ = seek.on_pool_ready();
         Play {
             child: ScriptedChild::default(),
+            video_codec: None,
             packet_channel: None,
             audio: Some(audio),
             audio_retry: None,
@@ -3722,6 +3731,7 @@ mod son_s3_tests {
         let _ = seek.on_pool_ready();
         Play {
             child: SimpleVideoChild { events: video_events.into_iter().collect() },
+            video_codec: None,
             packet_channel: None,
             audio: Some(audio),
             audio_retry: None,
@@ -3922,6 +3932,7 @@ mod son_s3_tests {
                     ChildEvent::Message(Message::FrameReady { epoch: 2, slot: 1, fence_val: 2, pts_us: 1_500_000 }),
                 ]),
             },
+            video_codec: None,
             packet_channel: None,
             audio: None,
             audio_retry: None,
@@ -3998,6 +4009,7 @@ mod son_s3_tests {
                     ChildEvent::Message(Message::FrameReady { epoch: 1, slot: 1, fence_val: 2, pts_us: 33_333 }),
                 ]),
             },
+            video_codec: None,
             packet_channel: None,
             audio: None,
             audio_retry: None,

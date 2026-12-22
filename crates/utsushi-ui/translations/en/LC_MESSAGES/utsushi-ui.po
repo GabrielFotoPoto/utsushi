@@ -166,6 +166,9 @@ msgstr "System extension required"
 msgid "Profil ou matériel incompatible"
 msgstr "Incompatible profile or hardware"
 
+msgid "Variante vidéo non prise en charge"
+msgstr "Unsupported video variant"
+
 msgid "Échec du décodeur système"
 msgstr "System decoder failed"
 
@@ -213,6 +216,9 @@ msgstr "This format requires a Windows video extension (for example HEVC, AV1 or
 
 msgid "La carte graphique de cet ordinateur ne sait pas décoder ce profil vidéo en matériel. Utsushi ne bascule pas sur un décodage logiciel."
 msgstr "This computer's graphics card cannot decode this video profile in hardware. Utsushi does not fall back to software decoding."
+
+msgid "Cette variante de la vidéo (par exemple QPel, GMC ou entrelacée) n'est pas prise en charge par cette version d'Utsushi. Choisissez un autre fichier."
+msgstr "This video variant (for example QPel, GMC, or interlaced) is not supported by this version of Utsushi. Choose another file."
 
 msgid "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."
 msgstr "The system decoder (Media Foundation) could not process this stream. Open the file again or choose another one."
