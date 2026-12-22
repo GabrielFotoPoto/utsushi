@@ -2124,7 +2124,7 @@ impl App {
         self.menu_last_anchor.set(Some(anchor));
         self.menu_pending.set(Some(anchor));
         self.menu_blurred_at.set(None);
-        // Les lignes ne prennent leur taille qu'après un tour de la boucle d'événements : la pose se fait ensuite.
+        // La fenêtre système n'existe qu'après un tour de la boucle d'événements à sa création : la pose se fait ensuite.
         self.settle_menu(0);
     }
 
@@ -2328,7 +2328,7 @@ impl App {
         });
     }
 
-    /// Pose le menu dès que sa fenêtre système existe et que ses lignes ont leur taille, puis lui donne le clavier.
+    /// Pose le menu dès que sa fenêtre système existe, puis lui donne le clavier.
     fn settle_menu(&self, tries: u32) {
         let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
         Timer::single_shot(Duration::from_millis(u64::from(tries.min(10))), move || {

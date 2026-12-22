@@ -248,6 +248,29 @@ fn given_a_real_player_with_its_video_window_when_the_menu_opens_then_it_is_abov
     pump(200);
     assert_eq!(popup.physical_size(scale), size, "retour au menu de départ");
 
+    // Dix ouvertures de suite, comme le programme : lignes, taille lue aussitôt (fenêtre cachée, sans tour de boucle),
+    // pose ; une fois sur deux on entre dans le sous-menu et on ferme dessus. La première réouverture compte : jamais de
+    // menu à la taille du précédent.
+    let top = ContextMenu::open(&PlaylistState::new(), &table);
+    let show = |menu: &ContextMenu| {
+        popup.set_content(menu);
+        let wanted = popup.physical_size(scale);
+        assert!(popup.place((x, y, wanted.0, wanted.1), true));
+        pump(30);
+        wanted
+    };
+    popup.set_content(&audio_menu);
+    popup.hide();
+    for turn in 0..10 {
+        assert_eq!(show(&top), size, "ouverture {turn} : premier niveau complet");
+        assert_eq!(popup.screen_rect().map(|r| (r.2, r.3)), Some(size), "ouverture {turn} : fenêtre à sa taille");
+        if turn % 2 == 0 {
+            assert_eq!(show(&audio_menu), submenu, "ouverture {turn} : sous-menu à sa taille");
+        }
+        popup.hide();
+        assert!(!visible(hwnd), "ouverture {turn} : rien ne reste affiché");
+    }
+
     drop(popup);
     pump(200);
     assert!(!visible(hwnd), "plus de menu à l'écran");
