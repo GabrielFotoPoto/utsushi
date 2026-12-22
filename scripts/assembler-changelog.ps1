@@ -2,7 +2,7 @@
 # Usage : powershell -NoProfile -File scripts/assembler-changelog.ps1 [-Root <dossier>]
 # Tous les fragments sont valides avant toute ecriture : en cas d'erreur, CHANGELOG.md et les
 # fragments restent inchanges. Sans fragment, CHANGELOG.md n'est pas touche.
-# Categories : corrige, ajoute, code-tests-cadrage (voir changelog/README.md).
+# Categories : securite, corrige, ajoute, modifie, code-tests-cadrage (voir changelog/README.md).
 
 [CmdletBinding()]
 param(
@@ -25,13 +25,15 @@ $fragmentsDir = Join-Path $Root 'changelog'
 
 # L'ordre des categories fixe l'ordre de creation des rubriques manquantes.
 $categories = @(
+    [pscustomobject]@{ Folder = 'securite'; Heading = ('### S' + [char]0x00E9 + 'curit' + [char]0x00E9) },
     [pscustomobject]@{ Folder = 'corrige'; Heading = ('### Corrig' + [char]0x00E9) },
     [pscustomobject]@{ Folder = 'ajoute'; Heading = ('### Ajout' + [char]0x00E9) },
+    [pscustomobject]@{ Folder = 'modifie'; Heading = ('### Modifi' + [char]0x00E9) },
     [pscustomobject]@{ Folder = 'code-tests-cadrage'; Heading = '### Code, tests et cadrage' }
 )
 $categoryFolders = @($categories | ForEach-Object { $_.Folder })
 $nonPublieHeading = '## Non publi' + [char]0x00E9
-$filePattern = '\A[0-9]+-[a-z0-9]+(-[a-z0-9]+)*\.md\z'
+$filePattern = '\A([0-9]+-)?[a-z0-9]+(-[a-z0-9]+)*\.md\z'
 
 function Get-FragmentEntries {
     param([string]$CategoryDir, [string]$CategoryFolder, [string]$CategoryHeading)
@@ -46,7 +48,7 @@ function Get-FragmentEntries {
             throw "Fragment mal place : '$($entry.Name)' est un sous-dossier de $CategoryFolder"
         }
         if (-not [regex]::IsMatch($entry.Name, $filePattern)) {
-            throw "Fragment mal nomme : '$($entry.Name)' dans $CategoryFolder (attendu : <numero-PR>-<sujet>.md en minuscules ASCII avec tirets)"
+            throw "Fragment mal nomme : '$($entry.Name)' dans $CategoryFolder (attendu : <sujet>.md ou <numero-PR>-<sujet>.md en minuscules ASCII avec tirets)"
         }
         try {
             $raw = $utf8Strict.GetString([System.IO.File]::ReadAllBytes($entry.FullName))

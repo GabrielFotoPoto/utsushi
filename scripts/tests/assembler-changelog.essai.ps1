@@ -19,6 +19,8 @@ $oe = [char]0x0153
 $hNonPublie = '## Non publi' + $e
 $hCorrige = '### Corrig' + $e
 $hAjoute = '### Ajout' + $e
+$hSecurite = '### S' + $e + 'curit' + $e
+$hModifie = '### Modifi' + $e
 $hCode = '### Code, tests et cadrage'
 $echecs = 0
 
@@ -145,18 +147,21 @@ try {
     $frag102 = '- ' + $accents + "`n" + $accentsDetail
     $frag103 = '- Correction 103 ZZ-TEST'
     $frag104 = '- Script 104 ZZ-TEST'
+    $fragSansNumero = '- Sujet sans numero ZZ-TEST'
     Write-Utf8File (Join-Path $root 'CHANGELOG.md') $baseText -Crlf
     Write-Utf8File (Join-Path $root 'changelog\README.md') "# Fragments ZZ-TEST`n"
     $paths = @(
         (Join-Path $root 'changelog\ajoute\102-accents.md'),
         (Join-Path $root 'changelog\ajoute\101-alpha.md'),
         (Join-Path $root 'changelog\corrige\103-fix.md'),
-        (Join-Path $root 'changelog\code-tests-cadrage\104-script.md')
+        (Join-Path $root 'changelog\code-tests-cadrage\104-script.md'),
+        (Join-Path $root 'changelog\ajoute\avi-opendml.md')
     )
     Write-Utf8File $paths[0] ($frag102 + "`n")
     Write-Utf8File $paths[1] ($frag101 + "`n") -Crlf
     Write-Utf8File $paths[2] ($frag103 + "`n")
     Write-Utf8File $paths[3] ($frag104 + "`n")
+    Write-Utf8File $paths[4] ($fragSansNumero + "`n")
     $result = Invoke-Assemble $root
     Verifier 'fragments valides : succes' $result.Ok
     if (-not $result.Ok) { Write-Host ("  " + $result.Error) }
@@ -176,6 +181,7 @@ try {
         $frag101,
         ('- ' + $accents),
         $accentsDetail,
+        $fragSansNumero,
         '',
         $hCode,
         '',
@@ -220,8 +226,10 @@ try {
         '- Ancienne version ZZ-TEST'
     )
     Write-Utf8File $changelogPath (($emptyUnreleased -join "`n") + "`n")
+    Write-Utf8File (Join-Path $root 'changelog\securite\301-securite.md') "- Securite 301 ZZ-TEST`n"
     Write-Utf8File (Join-Path $root 'changelog\corrige\201-corrige.md') "- Corrige 201 ZZ-TEST`n"
     Write-Utf8File (Join-Path $root 'changelog\ajoute\202-ajoute.md') "- Ajoute 202 ZZ-TEST`n"
+    Write-Utf8File (Join-Path $root 'changelog\modifie\302-modifie.md') "- Modifie 302 ZZ-TEST`n"
     Write-Utf8File (Join-Path $root 'changelog\code-tests-cadrage\203-code.md') "- Code 203 ZZ-TEST`n"
     $result = Invoke-Assemble $root
     Verifier 'sections creees : succes' $result.Ok
@@ -230,6 +238,10 @@ try {
         '',
         $hNonPublie,
         '',
+        $hSecurite,
+        '',
+        '- Securite 301 ZZ-TEST',
+        '',
         $hCorrige,
         '',
         '- Corrige 201 ZZ-TEST',
@@ -237,6 +249,10 @@ try {
         $hAjoute,
         '',
         '- Ajoute 202 ZZ-TEST',
+        '',
+        $hModifie,
+        '',
+        '- Modifie 302 ZZ-TEST',
         '',
         $hCode,
         '',
@@ -288,7 +304,7 @@ function Test-InvalidFragment {
     }
 }
 
-Test-InvalidFragment 'mal nomme' 'changelog\ajoute\notes.md' ($Utf8NoBom.GetBytes("- Mauvais nom ZZ-TEST`n")) 'mal nomme'
+Test-InvalidFragment 'mal nomme' 'changelog\ajoute\Notes.md' ($Utf8NoBom.GetBytes("- Mauvais nom ZZ-TEST`n")) 'mal nomme'
 Test-InvalidFragment 'vide' 'changelog\corrige\105-vide.md' ($Utf8NoBom.GetBytes(" `n`n")) 'vide'
 Test-InvalidFragment 'categorie inconnue' 'changelog\inconnue\106-x.md' ($Utf8NoBom.GetBytes("- Entree ZZ-TEST`n")) 'Categorie inconnue'
 Test-InvalidFragment 'utf8 invalide' 'changelog\ajoute\107-utf8.md' ([byte[]](0x2D, 0x20, 0xFF, 0x80, 0x0A)) 'UTF-8 invalide'

@@ -6,11 +6,13 @@ Chaque PR ajoute son entrée dans un petit fichier Markdown, au lieu de modifier
 
 Sous-dossier de la catégorie, correspondant à la rubrique de `CHANGELOG.md` :
 
-- `changelog/ajoute/` : « Ajouté » ;
+- `changelog/securite/` : « Sécurité » ;
 - `changelog/corrige/` : « Corrigé » ;
+- `changelog/ajoute/` : « Ajouté » ;
+- `changelog/modifie/` : « Modifié » ;
 - `changelog/code-tests-cadrage/` : « Code, tests et cadrage ».
 
-Nom du fichier : `<numéro-PR>-<sujet>.md`, en minuscules ASCII avec des tirets (par exemple `123-lecture-avancee.md`). Un fichier par PR ; plusieurs fragments d'une même catégorie sont insérés par ordre de nom.
+Nom du fichier : `<sujet>.md` ou `<numéro-PR>-<sujet>.md`, en minuscules ASCII avec des tirets (par exemple `avi-opendml.md` ou `123-lecture-avancee.md`). Conseil : reprendre le nom de la branche sans son préfixe (pour `feat/avi-opendml`, `avi-opendml.md`), car le numéro de PR n'est connu qu'après le premier push et l'ajouter après coup relance la CI. Un fichier par PR ; plusieurs fragments d'une même catégorie sont insérés par ordre de nom.
 
 Contenu : encodage UTF-8, une entrée Markdown commençant par `- `. Les sous-puces indentées (`  - ...`) sont permises ; aucun titre Markdown (`#`). Un fragment vide, mal nommé, hors catégorie ou avec un titre fait échouer le rassemblement sans rien modifier.
 
