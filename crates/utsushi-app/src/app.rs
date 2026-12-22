@@ -19,7 +19,7 @@ use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandl
 use slint::winit_030::winit::window::WindowLevel;
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use utsushi_render::{ColorSetting, LogicalRect, VideoWindow, to_physical};
-use utsushi_store::ColorChoice;
+use utsushi_store::{ColorChoice, WindowPlacement};
 use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, input_from_slint};
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
@@ -41,8 +41,8 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, IsIconic, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowPos, ShowWindow,
+    GetForegroundWindow, GetWindowRect, IsIconic, IsZoomed, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
 };
 
 use crate::clock::{local_date, unix_now};
@@ -398,6 +398,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         menu_pending: Cell::new(None),
         pointer: Cell::new((0.0, 0.0)),
         menu_blurred_at: Cell::new(None),
+        last_normal: Cell::new(None),
         properties: RefCell::new(None),
         properties_unavailable: Cell::new(false),
         properties_pending: Cell::new(false),
@@ -575,6 +576,8 @@ struct App {
     pointer: Cell<(f64, f64)>,
     /// Quand le menu a perdu le premier plan : le clic qui l'a fait perdre ne doit rien déclencher (M0.6).
     menu_blurred_at: Cell<Option<Instant>>,
+    /// Dernière place de la fenêtre dans son état normal, pendant cette session.
+    last_normal: Cell<Option<WindowPlacement>>,
     /// Fenêtre Propriétés (lot T2) : créée à la première ouverture, au-dessus de la vidéo DX12.
     properties: RefCell<Option<PropertiesPopup>>,
     properties_unavailable: Cell<bool>,
@@ -808,6 +811,7 @@ impl App {
                 ) && let Some(app) = with_app(&weak)
                 {
                     app.sync_overlay();
+                    app.note_window_place();
                     // Un menu resté ouvert ne suivrait plus ce qu'il montre : il se ferme.
                     app.close_menu(false);
                 }
@@ -1617,18 +1621,42 @@ impl App {
         self.main.window().with_winit_window(|window| window.set_window_level(level));
     }
 
-    /// À la fermeture : la position et la taille de la fenêtre sont retenues pour la prochaine ouverture (D18), sauf
-    /// en plein écran, agrandie ou réduite, et sans rien écrire en mode privé (C87). Le zoom n'est pas retenu (C105).
+    /// À la fermeture : la position et la taille de la fenêtre sont retenues pour la prochaine ouverture (D18), sans
+    /// rien écrire en mode privé (C87). Le zoom n'est pas retenu (C105). En plein écran, agrandie ou réduite, ces états
+    /// ne sont pas retenus : la dernière place normale connue l'est, sur l'écran où se trouve la fenêtre.
     fn remember_window(&self) {
+        let placement = self.normal_placement().or_else(|| {
+            let normal = self.last_normal.get().or(self.data.borrow().preferences().window)?;
+            Some(match placement::monitor_of(self.main_hwnd) {
+                Some(screen) => placement::on_screen(normal, screen),
+                None => normal,
+            })
+        });
+        if let Some(placement) = placement {
+            self.data.borrow_mut().remember_window(placement);
+        }
+    }
+
+    /// La place de la fenêtre si elle est dans son état normal. Lue sur le système : pendant un changement d'état,
+    /// Slint peut encore avoir l'ancienne taille.
+    fn normal_placement(&self) -> Option<WindowPlacement> {
         let window = self.main.window();
+        // SAFETY : fenêtre du lecteur, vivante.
+        let (maximized, minimized) =
+            unsafe { (IsZoomed(self.main_hwnd).as_bool(), IsIconic(self.main_hwnd).as_bool()) };
         let state = WindowState {
             fullscreen: self.model.borrow().is_fullscreen() || window.is_fullscreen(),
-            maximized: window.is_maximized(),
-            minimized: window.is_minimized(),
+            maximized,
+            minimized,
         };
-        let (position, size) = (window.position(), window.size());
-        if let Some(placement) = placement::capture((position.x, position.y), (size.width, size.height), state) {
-            self.data.borrow_mut().remember_window(placement);
+        let (position, size) = (window.position(), window.with_winit_window(|winit| winit.inner_size())?);
+        placement::capture((position.x, position.y), (size.width, size.height), state)
+    }
+
+    /// La fenêtre a bougé ou changé de taille : la place normale est notée, en mémoire seulement.
+    fn note_window_place(&self) {
+        if let Some(placement) = self.normal_placement() {
+            self.last_normal.set(Some(placement));
         }
     }
 
