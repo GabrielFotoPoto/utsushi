@@ -760,16 +760,23 @@ mod tests {
 }
 
 /// Les pistes intégrées déjà lues du fichier ouvert (lot S-a) : en mémoire seulement, jamais écrites ni journalisées.
-/// `clear` change de génération : une piste lue de l'ancien fichier et arrivée en retard est jetée.
+/// `clear` change de génération : une piste lue de l'ancien fichier et arrivée en retard est jetée. Les plafonds du fils
+/// bornent une session, pas leur cumul (jusqu'à 64 pistes demandées une à une) : le cache borne donc son total, et une
+/// piste qui n'y tient pas est simplement relue à la demande.
 #[derive(Debug)]
 pub struct TrackCache<T> {
     generation: u32,
     tracks: std::collections::HashMap<u32, T>,
+    bytes: usize,
 }
+
+/// Octets de répliques gardés pour un fichier : de quoi tenir un ensemble complet du fils (16 Mio de texte et ses
+/// 100 000 répliques) avec de la marge.
+pub const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 impl<T> Default for TrackCache<T> {
     fn default() -> Self {
-        Self { generation: 0, tracks: std::collections::HashMap::new() }
+        Self { generation: 0, tracks: std::collections::HashMap::new(), bytes: 0 }
     }
 }
 
@@ -778,9 +785,12 @@ impl<T> TrackCache<T> {
         self.generation
     }
 
-    pub fn insert(&mut self, generation: u32, track_id: u32, track: T) {
-        if generation == self.generation {
+    /// Garde la piste, qui pèse `bytes`, si elle est du fichier en cours, pas déjà là et sous le plafond.
+    pub fn insert(&mut self, generation: u32, track_id: u32, track: T, bytes: usize) {
+        let total = self.bytes.saturating_add(bytes);
+        if generation == self.generation && total <= MAX_CACHE_BYTES && !self.tracks.contains_key(&track_id) {
             self.tracks.insert(track_id, track);
+            self.bytes = total;
         }
     }
 
@@ -791,5 +801,6 @@ impl<T> TrackCache<T> {
     pub fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.tracks.clear();
+        self.bytes = 0;
     }
 }

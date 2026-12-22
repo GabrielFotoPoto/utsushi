@@ -97,3 +97,16 @@ fn given_extra_tracks_when_their_total_exceeds_the_set_caps_then_the_session_clo
     assert_eq!(MAX_SUBTITLE_SET_CUES, 100_000);
     assert_eq!(MAX_SUBTITLE_SET_BYTES, 16 * 1024 * 1024);
 }
+
+/// Une ouverture refusée (hors séquence) ne change rien : la piste choisie reste celle de l'ouverture acceptée.
+#[test]
+fn given_a_refused_second_open_when_extra_tracks_follow_then_the_primary_track_is_unchanged() {
+    let mut session = opened(3);
+    let again =
+        Message::OpenSubtitles { epoch: 2, file_handle: 7, aux_handle: 0, track_id: 4, format_hint: Codec::Srt };
+    assert!(matches!(session.send(&again), Err(IpcError::OutOfSequence { .. })));
+    session.receive(&cues(1, 3, true)).unwrap();
+    session.receive(&next(4)).expect("la piste 4 est une autre piste");
+    session.receive(&cues(1, 3, true)).unwrap();
+    assert!(session.receive(&next(3)).is_err(), "la piste 3 reste la piste choisie");
+}

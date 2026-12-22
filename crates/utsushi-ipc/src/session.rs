@@ -197,8 +197,9 @@ impl Session {
             Message::OpenAudio { epoch, .. } if self.peer == Peer::Audio => self.send_open(*epoch),
             Message::OpenAudio { .. } => Err(self.out_of_sequence(msg)),
             Message::OpenSubtitles { epoch, format_hint, track_id, .. } if self.peer == Peer::Subtitles => {
+                self.send_open_subtitles(*epoch, is_image_subtitle_codec(*format_hint))?;
                 self.primary_track = *track_id;
-                self.send_open_subtitles(*epoch, is_image_subtitle_codec(*format_hint))
+                Ok(())
             }
             Message::OpenSubtitles { .. } => Err(self.out_of_sequence(msg)),
             Message::SubtitleWindow { epoch, from_ms, to_ms }

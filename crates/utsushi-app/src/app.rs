@@ -2820,11 +2820,13 @@ impl App {
                 let id = other.unwrap_or(track_id);
                 // Une piste que la sonde n'a pas annoncée n'est pas gardée.
                 let Some((_, name)) = labels.iter().find(|(known, _)| *known == id) else { return };
-                let track = SubtitleTrack::new(name, timed_text(&cues));
+                let texts = timed_text(&cues);
+                let bytes = texts.iter().map(|cue| std::mem::size_of_val(cue) + cue.text.len()).sum();
+                let track = SubtitleTrack::new(name, texts);
                 let name = name.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
-                        app.subtitle_cache.borrow_mut().insert(generation, id, track.clone());
+                        app.subtitle_cache.borrow_mut().insert(generation, id, track.clone(), bytes);
                         if other.is_none() {
                             app.subtitles_loaded(serial, &name, Ok(track));
                         }

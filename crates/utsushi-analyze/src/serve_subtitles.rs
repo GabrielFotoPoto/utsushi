@@ -38,7 +38,9 @@ use crate::subtitles::dispatch::{
 use crate::subtitles::image::ImageCue;
 use crate::subtitles::pgs::MAX_PGS_STREAM_BYTES;
 use crate::subtitles::text::MAX_TEXT_BYTES;
-use crate::subtitles::transport::{check_wire_limits, cue_messages, image_messages, select_window_images};
+use crate::subtitles::transport::{
+    check_cue_limits, check_wire_limits, cue_messages, image_messages, select_window_images,
+};
 
 /// Messages du principal gardés en attente entre deux lectures du service.
 const MAX_QUEUED_MESSAGES: usize = 16;
@@ -352,6 +354,7 @@ fn serve_core<R: Read, T: Into<TrackSet>>(
 }
 
 fn wire_messages(cues: &[Cue]) -> Result<Vec<Message>, ErrorCode> {
+    check_cue_limits(cues)?;
     let messages = cue_messages(cues);
     check_wire_limits(&messages)?;
     Ok(messages)
