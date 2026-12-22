@@ -138,7 +138,9 @@ pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
         (Container::Mov | Container::Mkv, Codec::H264 | Codec::Hevc) => Ok(()),
         // F.6a : AVI en H.264 via IMFSourceReader confiné (D10, liste blanche MFT).
         // F.6b.4 : AVI en MPEG-4 Part 2 (Xvid/DivX) via canal de paquets v2 + Mpeg4s Decoder MFT confiné.
-        (Container::Avi, Codec::H264 | Codec::Mpeg4Part2) => Ok(()),
+        (Container::Avi, Codec::H264) => Ok(()),
+        // VideoToolbox ne décode pas Xvid et DivX : refus dès la sonde sur macOS.
+        (Container::Avi, Codec::Mpeg4Part2) if cfg!(windows) => Ok(()),
         _ => Err(ErrorKind::Unsupported),
     }
 }
@@ -218,7 +220,8 @@ mod tests {
 
         let mut xvid = probe(Codec::Mpeg4Part2, 640, 360, 1);
         xvid.container = Container::Avi;
-        assert_eq!(check_probe(&xvid), Ok(()));
+        let expected = if cfg!(windows) { Ok(()) } else { Err(ErrorKind::Unsupported) };
+        assert_eq!(check_probe(&xvid), expected);
 
         // DIV3, MP43, MPG4 sont sondes en Codec::Unknown et restent refuses.
         let mut div3 = probe(Codec::Unknown, 640, 360, 1);

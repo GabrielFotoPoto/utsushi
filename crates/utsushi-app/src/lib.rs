@@ -29,9 +29,9 @@ pub mod dialog;
 pub mod engine;
 #[cfg(windows)]
 pub mod factory;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod folder;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod formats;
 #[cfg(windows)]
 pub mod location;
@@ -43,6 +43,8 @@ pub mod map;
 pub mod menu_window;
 #[cfg(windows)]
 pub mod osd;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod panels;
 #[cfg(windows)]
 pub mod piste_audio;
 #[cfg(windows)]

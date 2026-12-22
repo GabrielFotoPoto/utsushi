@@ -21,8 +21,7 @@ use utsushi_process::{
     Child, ChildRole, ChildSpec, DemuxChild, Event as ChildEvent, Failure, Launcher, PacketEnd, Timeouts, packet_link,
 };
 use utsushi_render::{
-    ColorSetting, Decision, Matrix, Pacer, Presented, RenderError, Renderer, RendererConfig, WindowTarget,
-    display_aspect,
+    ColorSetting, Decision, Matrix, Pacer, RenderError, Renderer, RendererConfig, WindowTarget, display_aspect,
 };
 use utsushi_ui::seek::SeekGate;
 use utsushi_ui::{ErrorKind, UserError};
@@ -69,6 +68,8 @@ pub enum Command {
     SetColor(ColorSetting),
     /// Vitesse en pour cent, ramenée à 25 - 400, puis à ce que le décodeur tient ([`Event::Limited`]).
     Rate(i32),
+    /// Demande le débit vidéo courant (C74) : répond par [`Event::Bitrate`], sauf hors lecture ou pendant un saut.
+    Stats,
     /// Fermer le fichier, sans erreur.
     Close,
     Shutdown,
@@ -86,6 +87,7 @@ impl fmt::Debug for Command {
             Command::Resize { .. } => "Resize",
             Command::SetColor(_) => "SetColor",
             Command::Rate(_) => "Rate",
+            Command::Stats => "Stats",
             Command::Close => "Close",
             Command::Shutdown => "Shutdown",
         })
@@ -95,6 +97,10 @@ impl fmt::Debug for Command {
 /// Ce que le moteur annonce à l'interface.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// Le fichier est reconnu : ses propriétés, avant la première image.
+    Probed { info: Box<ProbeInfo>, file_size: Option<u64>, serial: u32 },
+    /// Débit vidéo en bits par seconde ; `None` : inconnu (C75).
+    Bitrate(Option<u32>),
     /// La première image est prête.
     Started(Started),
     /// Le décodeur ne tient pas la vitesse `requested` (C72) : la lecture continue à `percent`.
@@ -102,7 +108,7 @@ pub enum Event {
     /// Heure de l'image montrée.
     Position { us: i64, serial: u32 },
     /// La dernière image a été montrée.
-    Ended,
+    Ended { serial: u32 },
     /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
     Failed { error: UserError, serial: u32 },
 }
@@ -273,6 +279,7 @@ impl Worker {
             Command::Pause => play.paused = true,
             Command::Resume => play.resume(self.renderer.as_mut())?,
             Command::StepFrame => play.step_frame()?,
+            Command::Stats => play.ask_bitrate()?,
             Command::Seek { target_us, .. } => play.request_seek(target_us, self.renderer.as_mut())?,
             Command::Rate(percent) => {
                 play.requested_rate = percent.clamp(25, 400);
@@ -285,11 +292,17 @@ impl Worker {
 
     fn step(&mut self) -> Result<(), Stop> {
         let Some(play) = &mut self.play else { return Ok(()) };
+        let was_probed = play.info.is_some();
         play.poll_analysis(&self.launcher, &self.config)?;
+        if !was_probed && let Some(info) = &play.info {
+            let file_size = play.file.metadata().ok().map(|metadata| metadata.len());
+            (self.sink)(Event::Probed { info: Box::new(info.clone()), file_size, serial: self.serial });
+        }
         let Some(message) = play.poll_decoder()? else {
             return match &mut self.renderer {
                 Some(renderer) => {
                     play.present(renderer, &self.sink, self.serial, self.origin)?;
+                    renderer.refresh()?;
                     play.release_shown(renderer)
                 }
                 None => Ok(()),
@@ -300,6 +313,10 @@ impl Worker {
             self.renderer = Some(Renderer::new(config, self.window.clone())?);
         }
         let Some(renderer) = &mut self.renderer else { return Ok(()) };
+        if let Message::StatsReply { video_bitrate_bps, .. } = message {
+            (self.sink)(Event::Bitrate((video_bitrate_bps != 0).then_some(video_bitrate_bps)));
+            return Ok(());
+        }
         play.receive(message, renderer)
     }
 
@@ -388,8 +405,6 @@ struct Play {
     /// Le décodeur ne livre plus que sur `Step`.
     is_stepping: bool,
     end: End,
-    /// La fenêtre est masquée : rien ne presse.
-    is_hidden: bool,
     last_shown_us: Option<i64>,
     last_announced_us: Option<i64>,
 }
@@ -432,7 +447,6 @@ impl Play {
             pending_steps: 0,
             is_stepping: false,
             end: End::NotYet,
-            is_hidden: false,
             last_shown_us: None,
             last_announced_us: None,
         })
@@ -460,7 +474,7 @@ impl Play {
 
     /// Prochain message du décodeur qui concerne la lecture.
     fn poll_decoder(&mut self) -> Result<Option<Message>, Stop> {
-        let is_due = !self.paused && !self.is_hidden && !self.queue.is_empty();
+        let is_due = !self.paused && !self.queue.is_empty();
         let Some(decoder) = &mut self.decoder else { return Ok(None) };
         match decoder.next_event(if is_due { Duration::from_millis(1) } else { POLL }) {
             None => Ok(None),
@@ -607,6 +621,13 @@ impl Play {
         Ok(())
     }
 
+    fn ask_bitrate(&mut self) -> Result<(), Stop> {
+        match &mut self.decoder {
+            Some(decoder) if self.is_ready && !self.seeking => Ok(decoder.send(Message::Stats { epoch: self.epoch })?),
+            _ => Ok(()),
+        }
+    }
+
     fn present(&mut self, renderer: &mut Renderer, sink: &Sink, serial: u32, origin: Instant) -> Result<(), Stop> {
         let now_us = origin.elapsed().as_micros() as u64;
         while let (Some(&frame), Some(decoder)) = (self.queue.front(), &mut self.decoder) {
@@ -631,14 +652,10 @@ impl Play {
                 }
                 Decision::Show => {
                     let image = decoder.image(frame.slot).ok_or(ErrorKind::DecoderFault)?;
-                    let presented = renderer.show(frame.slot, frame.fence_val, image)?;
-                    // Même derrière une autre fenêtre, l'interface doit savoir que la lecture a commencé.
+                    // Fenêtre masquée : le film avance quand même, et sa dernière image attend le retour de la fenêtre.
+                    renderer.show(frame.slot, frame.fence_val, image)?;
                     if let Some(started) = self.announcement.take() {
                         sink(Event::Started(Started { serial, ..started }));
-                    }
-                    self.is_hidden = presented == Presented::Skipped;
-                    if self.is_hidden {
-                        break;
                     }
                     self.queue.pop_front();
                     let is_step = !self.show_one && self.pending_steps > 0;
@@ -662,7 +679,7 @@ impl Play {
             if let Some(started) = self.announcement.take() {
                 sink(Event::Started(Started { serial, ..started }));
             }
-            sink(Event::Ended);
+            sink(Event::Ended { serial });
         }
         Ok(())
     }

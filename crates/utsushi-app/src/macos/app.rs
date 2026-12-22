@@ -1,0 +1,1335 @@
+//! L'application sur macOS : la fenêtre du lecteur, ses menus et ses fenêtres filles, branchées sur le modèle de `utsushi-ui`
+//! et sur le moteur. Le modèle décide, ce module exécute ses effets.
+//!
+//! Rien n'est encore gardé d'une session à l'autre (M.9) et il n'y a pas de son (M.10) : l'interface ne propose ni l'un ni
+//! l'autre ([`Platform`]).
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSApplication, NSEventPhase, NSWindow, NSWindowStyleMask};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
+use slint::winit_030::winit::event_loop::EventLoop;
+use slint::winit_030::winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+use slint::winit_030::winit::window::WindowLevel;
+use slint::winit_030::{EventResult, WinitWindowAccessor};
+use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
+use utsushi_ipc::ProbeInfo;
+use utsushi_render::{ColorSetting, LogicalRect, Matrix, VideoView, to_physical};
+use utsushi_ui::actions::input_from_slint_on_macos;
+use utsushi_ui::cmdline::{Command, checked_path};
+use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
+use utsushi_ui::osd::{OSD_DURATION, Osd, OsdMessage};
+use utsushi_ui::power::SleepGuard;
+use utsushi_ui::shortcuts::macos_entries;
+use utsushi_ui::theme::{Theme, ThemeId};
+use utsushi_ui::wheel::{WheelAccumulator, scroll_inputs};
+use utsushi_ui::{
+    ActionId, ActionTable, BarWindow, ContextState, Effect, ErrorKind, Gesture, Input, Language, MainWindow, Model,
+    Modifiers, Platform, PropertiesWindow, Screen, ShortcutsWindow, Texts, UserError, apply_theme_to_bar,
+    apply_theme_to_main, apply_theme_to_properties, apply_theme_to_shortcuts, sanitize_display_name,
+    wire_seek_time_bar, wire_seek_time_main,
+};
+
+use super::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started};
+use super::menu::{Commands, ItemState, Menus};
+use super::osd::Overlay;
+use super::system::{self, Activity, Pick};
+use super::window::{self, ChildWindow, bottom_strip, centered};
+use crate::folder::{self, Direction};
+use crate::panels;
+
+/// Barre du plein écran, en points : sa hauteur et sa marge aux bords de l'écran (C37).
+const BAR_HEIGHT: f64 = 72.0;
+const BAR_MARGIN: f64 = 24.0;
+const SHORTCUTS_SIZE: NSSize = NSSize::new(600.0, 520.0);
+/// Rythme du débit affiché (C74).
+const BITRATE_POLL: Duration = Duration::from_secs(1);
+/// Pas de la vérification d'inactivité en plein écran.
+const IDLE_POLL: Duration = Duration::from_millis(200);
+/// Un second fichier déposé presque en même temps que le premier est ignoré.
+const DROP_WINDOW: Duration = Duration::from_millis(400);
+
+/// Pourquoi l'application n'a pas démarré. Sans chemin (C29).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartError {
+    Theme(String),
+    Window(String),
+    Engine(String),
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StartError::Theme(why) => write!(f, "thème illisible : {why}"),
+            StartError::Window(why) => write!(f, "fenêtre impossible à créer : {why}"),
+            StartError::Engine(why) => write!(f, "moteur de lecture impossible à démarrer : {why}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+fn window_error(error: impl fmt::Display) -> StartError {
+    StartError::Window(error.to_string())
+}
+
+/// Ce que l'utilisateur règle, le temps de la session.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Preferences {
+    /// `None` : celle du système.
+    language: Option<Language>,
+    theme: ThemeId,
+    color: ColorSetting,
+    is_always_on_top: bool,
+}
+
+type OnReady = Box<dyn FnOnce(&Rc<App>)>;
+
+/// Comment lancer l'application.
+pub struct Launch {
+    pub command: Command,
+    /// Dossier des exécutables des processus fils.
+    pub children: PathBuf,
+    /// Sans icône dans le Dock et sans prendre le premier plan (tests).
+    pub is_background: bool,
+    pub on_ready: Option<OnReady>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+fn with_app(run: impl FnOnce(&Rc<App>)) {
+    // L'emprunt se termine avant l'appel, qui peut fermer l'application.
+    let app = APP.with(|slot| slot.borrow().clone());
+    if let Some(app) = app {
+        run(&app);
+    }
+}
+
+/// Lance le lecteur ; revient quand sa fenêtre se ferme.
+pub fn run(command: Command) -> Result<(), StartError> {
+    let exe = std::env::current_exe().map_err(|error| StartError::Engine(error.kind().to_string()))?;
+    let children = exe.parent().map(Path::to_owned).unwrap_or_default();
+    launch(Launch { command, children, is_background: false, on_ready: None })
+}
+
+pub fn launch(launch: Launch) -> Result<(), StartError> {
+    let theme = Theme::builtin(ThemeId::default()).map_err(|error| StartError::Theme(error.to_string()))?;
+    let mut event_loop = EventLoop::with_user_event();
+    // Notre barre des menus remplace celle de winit.
+    event_loop.with_default_menu(false);
+    if launch.is_background {
+        event_loop.with_activation_policy(ActivationPolicy::Accessory).with_activate_ignoring_other_apps(false);
+    }
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .with_winit_event_loop_builder(event_loop)
+        .select()
+        .map_err(window_error)?;
+
+    let main = MainWindow::new().map_err(window_error)?;
+    system::language().apply().map_err(window_error)?;
+    announce_platform(&main.global::<Platform>());
+    apply_theme_to_main(&main, &theme);
+    wire_seek_time_main(&main);
+    main.show().map_err(window_error)?;
+
+    // La vue AppKit n'existe qu'après un tour de la boucle d'événements : la suite s'y fait.
+    let failure: Rc<RefCell<Option<StartError>>> = Rc::default();
+    finish_when_ready(Rc::new(RefCell::new(Some((main, theme, launch)))), failure.clone());
+    let result = slint::run_event_loop().map_err(window_error);
+    if let Some(app) = APP.with(|slot| slot.borrow_mut().take()) {
+        app.shut_down();
+    }
+    failure.take().map_or(result, Err)
+}
+
+type Pending = Rc<RefCell<Option<(MainWindow, Theme, Launch)>>>;
+
+fn finish_when_ready(pending: Pending, failure: Rc<RefCell<Option<StartError>>>) {
+    Timer::single_shot(Duration::from_millis(1), move || {
+        let is_ready = pending
+            .borrow()
+            .as_ref()
+            .is_some_and(|(main, ..)| window::view_of(main.window()).and_then(|view| view.window()).is_some());
+        if !is_ready {
+            return finish_when_ready(pending, failure);
+        }
+        let Some((main, theme, launch)) = pending.take() else { return };
+        if let Err(error) = App::start(main, theme, launch) {
+            *failure.borrow_mut() = Some(error);
+            let _ = slint::quit_event_loop();
+        }
+    });
+}
+
+fn announce_platform(platform: &Platform<'_>) {
+    platform.set_macos(true);
+    platform.set_has_sound(false);
+    platform.set_has_subtitles(false);
+    platform.set_has_storage(false);
+}
+
+/// Le fichier ouvert ou en cours d'ouverture.
+struct OpenFile {
+    path: PathBuf,
+    /// Les événements d'une demande plus ancienne ne le concernent pas.
+    serial: u32,
+    probe: Option<(Box<ProbeInfo>, Option<u64>)>,
+}
+
+pub struct App {
+    weak: Weak<App>,
+    main: MainWindow,
+    window: Retained<NSWindow>,
+    mtm: MainThreadMarker,
+    model: RefCell<Model>,
+    preferences: Cell<Preferences>,
+    theme: RefCell<Theme>,
+    /// Arrêté avant que la vue ne soit libérée.
+    engine: RefCell<Option<Engine>>,
+    events: Arc<Mutex<VecDeque<Event>>>,
+    video: VideoView,
+    video_rect: Cell<LogicalRect>,
+    overlay: Overlay,
+    osd: RefCell<Osd>,
+    osd_timer: Timer,
+    bitrate_timer: Timer,
+    menus: RefCell<Option<Menus>>,
+    bar: RefCell<Option<ChildWindow<BarWindow>>>,
+    shortcuts: RefCell<Option<ChildWindow<ShortcutsWindow>>>,
+    properties: RefCell<Option<ChildWindow<PropertiesWindow>>>,
+    file: RefCell<Option<OpenFile>>,
+    /// Les fichiers du dossier ouvert, dans l'ordre de la liste.
+    playlist: RefCell<Vec<PathBuf>>,
+    playlist_opening: Cell<Option<usize>>,
+    playlist_auto_advance: Cell<bool>,
+    guard: RefCell<SleepGuard<Activity>>,
+    bar_idle: RefCell<IdleTimer>,
+    cursor_idle: RefCell<IdleTimer>,
+    idle_timer: Timer,
+    wheel: RefCell<[WheelAccumulator; 3]>,
+    was_covered: Cell<bool>,
+    is_control_held: Cell<bool>,
+    last_drop: Cell<Option<Instant>>,
+    wants_fullscreen: Cell<bool>,
+    origin: Instant,
+}
+
+impl App {
+    fn start(main: MainWindow, theme: Theme, launch: Launch) -> Result<(), StartError> {
+        let missing = || StartError::Window("vue introuvable".into());
+        let view = window::view_of(main.window()).ok_or_else(missing)?;
+        let window = view.window().ok_or_else(missing)?;
+        let mtm = MainThreadMarker::from(&*window);
+        let table = ActionTable::macos().map_err(window_error)?;
+
+        let video = VideoView::create(&view);
+        video.set_visible(false);
+        let overlay = Overlay::create(&view, &theme);
+        let events: Arc<Mutex<VecDeque<Event>>> = Arc::default();
+        let queue = events.clone();
+        let size = main.window().size();
+        let engine = Engine::start(
+            EngineConfig {
+                reaper_exe: launch.children.join("utsushi-reaper"),
+                analyze_exe: launch.children.join("utsushi-analyze-child"),
+                decode_exe: launch.children.join("utsushi-decode"),
+                timeouts: utsushi_process::Timeouts::default(),
+                color: ColorSetting::default(),
+            },
+            Some(video.target(size.width.max(1), size.height.max(1))),
+            move |event| {
+                if let Ok(mut queue) = queue.lock() {
+                    queue.push_back(event);
+                }
+                let _ = slint::invoke_from_event_loop(|| with_app(|app| app.drain_events()));
+            },
+        )
+        .map_err(|error| StartError::Engine(error.to_string()))?;
+
+        let app = Rc::new_cyclic(|weak| App {
+            weak: weak.clone(),
+            main,
+            window,
+            mtm,
+            model: RefCell::new(Model::new(table)),
+            preferences: Cell::default(),
+            theme: RefCell::new(theme),
+            engine: RefCell::new(Some(engine)),
+            events,
+            video,
+            video_rect: Cell::new(LogicalRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }),
+            overlay,
+            osd: RefCell::new(Osd::new()),
+            osd_timer: Timer::default(),
+            bitrate_timer: Timer::default(),
+            menus: RefCell::default(),
+            bar: RefCell::default(),
+            shortcuts: RefCell::default(),
+            properties: RefCell::default(),
+            file: RefCell::default(),
+            playlist: RefCell::default(),
+            playlist_opening: Cell::default(),
+            playlist_auto_advance: Cell::default(),
+            guard: RefCell::new(SleepGuard::new(Activity::default())),
+            bar_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
+            cursor_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
+            idle_timer: Timer::default(),
+            wheel: RefCell::new([WheelAccumulator::new(), WheelAccumulator::new(), WheelAccumulator::new()]),
+            was_covered: Cell::default(),
+            is_control_held: Cell::default(),
+            last_drop: Cell::default(),
+            wants_fullscreen: Cell::new(launch.command.fullscreen),
+            origin: Instant::now(),
+        });
+        app.wire();
+        let menus = Menus::install(mtm, app.model.borrow().table(), &app.menu_labels(), MenuCommands(app.weak.clone()));
+        *app.menus.borrow_mut() = Some(menus);
+        APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
+        let main = &app.main;
+        app.place_video(LogicalRect {
+            x: main.get_vx(),
+            y: main.get_vy(),
+            width: main.get_vw(),
+            height: main.get_vh(),
+        });
+        app.show_preferences();
+        app.refresh();
+        if let Some(path) = launch.command.open {
+            app.open_path(path);
+        }
+        if let Some(on_ready) = launch.on_ready {
+            on_ready(&app);
+        }
+        Ok(())
+    }
+
+    /// Un rappel qui ne garde pas l'application en vie.
+    fn callback<A: 'static>(&self, run: impl Fn(&App, A) + 'static) -> impl Fn(A) + 'static {
+        let weak = self.weak.clone();
+        move |argument| {
+            if let Some(app) = weak.upgrade() {
+                run(&app, argument);
+            }
+        }
+    }
+
+    fn wire(&self) {
+        let main = &self.main;
+        let weak = self.weak.clone();
+        main.on_key_event(move |text, command, option, shift, repeat| {
+            let modifiers = Modifiers { ctrl: command, alt: option, shift };
+            weak.upgrade().is_some_and(|app| app.on_key(&text, modifiers, repeat, false))
+        });
+        main.on_action(self.callback(|app, name: slint::SharedString| app.on_action_name(&name)));
+        main.on_gesture(self.callback(|app, name: slint::SharedString| match name.as_str() {
+            "click" => app.on_input(Input::gesture(Gesture::Click)),
+            "double-click" => app.on_input(Input::gesture(Gesture::DoubleClick)),
+            _ => {}
+        }));
+        let on_wheel = self.callback(|app, (x, y, shift)| app.on_wheel(x, y, shift));
+        main.on_wheel(move |x, y, shift| on_wheel((x, y, shift)));
+        main.on_seek_to(self.callback(|app, seconds| app.on_seek(seconds)));
+        main.on_choose_rate(self.callback(|app, rate| app.change(|model| model.set_rate(rate))));
+        main.on_goto_submit(
+            self.callback(|app, text: slint::SharedString| app.change(|model| model.submit_goto(&text))),
+        );
+        main.on_end_choice_pick(self.callback(|app, index: i32| {
+            app.change(|model| model.pick_end_choice(usize::try_from(index).unwrap_or(0)));
+        }));
+        main.on_playlist_pick(self.callback(|app, index: i32| {
+            if let Ok(index) = usize::try_from(index) {
+                app.change(|model| model.pick_playlist_index(index));
+            }
+        }));
+        main.on_playlist_focus_changed(self.callback(|app, focused| {
+            app.model.borrow_mut().set_playlist_focused(focused);
+            app.refresh();
+        }));
+        let on_dismiss = self.callback(|app, ()| app.clear_folder_notice());
+        main.on_dismiss_folder_notice(move || on_dismiss(()));
+        let on_rect = self.callback(|app, rect| app.place_video(rect));
+        main.on_video_rect(move |x, y, width, height| on_rect(LogicalRect { x, y, width, height }));
+        let on_moved = self.callback(|app, ()| app.on_activity());
+        main.on_pointer_moved(move || on_moved(()));
+        let on_set = self.callback(|app, (name, value): (slint::SharedString, i32)| app.on_preference(&name, value));
+        main.on_pref_set(move |name, value| on_set((name, value)));
+        main.window().on_close_requested(|| {
+            let _ = slint::quit_event_loop();
+            CloseRequestResponse::HideWindow
+        });
+        let weak = self.weak.clone();
+        main.window().on_winit_window_event(move |_, event| {
+            weak.upgrade().map_or(EventResult::Propagate, |app| app.on_window_event(event))
+        });
+    }
+
+    // --- Entrées ------------------------------------------------------------------------------------------------
+
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+
+    /// Ce que Slint ne transmet pas, ou transmet autrement que sur macOS.
+    fn on_window_event(&self, event: &WindowEvent) -> EventResult {
+        match event {
+            WindowEvent::Focused(_) => self.keep_menus(),
+            WindowEvent::DroppedFile(path) => self.on_drop(path.clone()),
+            WindowEvent::ModifiersChanged(modifiers) => self.is_control_held.set(modifiers.state().control_key()),
+            WindowEvent::MouseInput { state, button, .. } => {
+                // ⌃ clic vaut un clic droit : il ne met pas aussi la vidéo en pause.
+                let is_control_click = *button == MouseButton::Left && self.is_control_held.get();
+                if *state == ElementState::Released && (is_control_click || *button == MouseButton::Right) {
+                    self.on_input(Input::gesture(Gesture::RightClick));
+                }
+                if is_control_click {
+                    return EventResult::PreventDefault;
+                }
+            }
+            // L'élan du pavé tactile, après le geste, ne règle rien.
+            WindowEvent::MouseWheel { .. } if is_scroll_momentum(self.mtm) => return EventResult::PreventDefault,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                // Slint n'a pas encore traité l'événement : la nouvelle échelle se lit au tour suivant.
+                let weak = self.weak.clone();
+                Timer::single_shot(Duration::ZERO, move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.place_video(app.video_rect.get());
+                        app.follow_fullscreen();
+                    }
+                });
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    }
+
+    /// Slint pose sa barre des menus à tout changement de focus, même perdu, en traitant l'événement en cours : la nôtre revient juste après.
+    fn keep_menus(&self) {
+        let on_handled = self.callback(|app, ()| {
+            if let Some(menus) = app.menus.borrow().as_ref() {
+                menus.show();
+            }
+        });
+        Timer::single_shot(Duration::ZERO, move || on_handled(()));
+    }
+
+    /// À brancher sur chaque fenêtre fille.
+    fn keep_menus_over(&self, window: &slint::Window) {
+        let on_focused = self.callback(|app, ()| app.keep_menus());
+        window.on_winit_window_event(move |_, event| {
+            if matches!(event, WindowEvent::Focused(_)) {
+                on_focused(());
+            }
+            EventResult::Propagate
+        });
+    }
+
+    fn on_key(&self, text: &str, modifiers: Modifiers, repeat: bool, from_bar: bool) -> bool {
+        self.on_activity();
+        // Slint ne dit rien de ⌃, qui appartient au système.
+        if self.is_control_held.get() {
+            return false;
+        }
+        let Some(input) = input_from_slint_on_macos(text, modifiers) else { return false };
+        {
+            let mut model = self.model.borrow_mut();
+            model.set_bar_focused(from_bar);
+            model.set_control_focused(!from_bar && self.main.get_arrows_owned_by_control());
+        }
+        let is_bound = self.model.borrow().is_bound(input);
+        if is_bound {
+            let now = self.now();
+            self.change(|model| model.handle_key(input, repeat, now));
+        }
+        is_bound
+    }
+
+    fn on_input(&self, input: Input) {
+        let now = self.now();
+        self.change(|model| model.handle(input, now));
+    }
+
+    fn on_action_name(&self, name: &str) {
+        if let Some(action) = ActionId::from_name(name) {
+            self.change(|model| model.perform(action));
+        }
+    }
+
+    /// Une ligne de menu ou sa touche. ⌘W ferme d'abord ce qui est devant : un panneau, puis le fichier, puis la fenêtre.
+    fn on_menu(&self, action: ActionId) {
+        self.on_activity();
+        if action != ActionId::CloseFile {
+            return self.change(|model| model.perform(action));
+        }
+        let has_key_window = NSApplication::sharedApplication(self.mtm).keyWindow().is_some();
+        if self.properties.borrow().as_ref().is_some_and(|panel| panel.is_in_front(has_key_window)) {
+            return self.close_properties();
+        }
+        if self.shortcuts.borrow().as_ref().is_some_and(|panel| panel.is_in_front(has_key_window)) {
+            return self.change(|model| model.perform(ActionId::CloseShortcuts));
+        }
+        let closing = {
+            let model = self.model.borrow();
+            match model.screen() {
+                _ if model.preferences_open() => Some(ActionId::ClosePreferences),
+                _ if model.error().is_some() => Some(ActionId::DismissError),
+                Screen::Empty => None,
+                _ => Some(ActionId::CloseFile),
+            }
+        };
+        match closing {
+            // Pas encore de vidéo : le modèle n'aurait rien à fermer.
+            Some(ActionId::CloseFile) if !self.model.borrow().has_video() => self.close_file(),
+            Some(action) => self.change(|model| model.perform(action)),
+            None => self.quit(),
+        }
+    }
+
+    fn on_wheel(&self, x: f32, y: f32, shift: bool) {
+        let inputs = {
+            let [vertical, with_shift, horizontal] = &mut *self.wheel.borrow_mut();
+            // Deux doigts vers la droite avancent, que le défilement soit « naturel » ou non.
+            let x = if is_scroll_natural(self.mtm) { -x } else { x };
+            scroll_inputs(vertical, with_shift, horizontal, x, y, shift)
+        };
+        inputs.into_iter().for_each(|input| self.on_input(input));
+    }
+
+    fn on_seek(&self, seconds: f32) {
+        self.change(|model| model.seek_absolute((f64::from(seconds) * 1_000_000.0) as i64));
+    }
+
+    fn on_drop(&self, path: PathBuf) {
+        let now = Instant::now();
+        let is_second = self.last_drop.replace(Some(now)).is_some_and(|last| now - last < DROP_WINDOW);
+        if !is_second {
+            self.open_path(path);
+        }
+    }
+
+    /// Souris ou touche : en plein écran, la barre et le pointeur réapparaissent.
+    fn on_activity(&self) {
+        if !self.model.borrow().is_fullscreen() {
+            return;
+        }
+        let now = self.now();
+        if self.bar_idle.borrow_mut().activity(now) {
+            self.show_bar();
+        }
+        if self.cursor_idle.borrow_mut().activity(now) {
+            self.main.set_cursor_hidden(false);
+        }
+    }
+
+    // --- Effets ---------------------------------------------------------------------------------------------------
+
+    /// Seul passage par le modèle : ce qu'il répond est exécuté aussitôt.
+    fn change(&self, run: impl FnOnce(&mut Model) -> Vec<Effect>) {
+        let effects = run(&mut self.model.borrow_mut());
+        self.apply(effects);
+    }
+
+    fn apply(&self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Rate(percent) => self.send(EngineCommand::Rate(percent)),
+                Effect::Pause => self.send(EngineCommand::Pause),
+                Effect::Resume => self.send(EngineCommand::Resume),
+                Effect::StepFrame => self.send(EngineCommand::StepFrame),
+                Effect::Seek { target_us, serial } => self.send(EngineCommand::Seek { target_us, serial }),
+                Effect::OpenDialog => self.pick(Pick::File),
+                Effect::OpenFolderDialog => self.pick(Pick::Folder),
+                Effect::PlayPlaylistIndex(index) => self.open_playlist_index(index, false),
+                Effect::FocusPlaylist => self.main.invoke_focus_playlist(),
+                Effect::FocusWindow => self.main.invoke_focus_window(),
+                Effect::SetFullscreen(on) => self.set_fullscreen(on),
+                Effect::FocusBar => self.focus_bar(),
+                Effect::Osd(message) => self.show_osd(message),
+                Effect::ToggleBitrate(on) => self.set_bitrate_polling(on),
+                Effect::ToggleAlwaysOnTop => {
+                    let is_on_top = self.preferences.get().is_always_on_top;
+                    self.on_preference("always-on-top", i32::from(!is_on_top));
+                }
+                Effect::OpenPreferences => self.show_preferences(),
+                Effect::NextFile => self.open_neighbor(Direction::Next),
+                Effect::PreviousFile => self.open_neighbor(Direction::Previous),
+                Effect::OpenLocation => self.open_location(),
+                Effect::CloseFile => self.close_file(),
+                Effect::Quit => self.quit(),
+                Effect::OpenContextMenu => {
+                    if let Some(menus) = self.menus.borrow().as_ref() {
+                        menus.pop_up_context();
+                    }
+                }
+                Effect::SetShortcutsOpen(is_open) => self.set_shortcuts_open(is_open),
+                Effect::OpenProperties => self.open_properties(),
+                // Ni son ni sous-titres dans cette version, et aucune touche ni aucun menu n'y mène.
+                Effect::Volume(_)
+                | Effect::NextAudioTrack
+                | Effect::OpenSubtitleDialog
+                | Effect::SelectSubtitleTrack(_)
+                | Effect::NextSubtitleTrack => {}
+            }
+        }
+        self.refresh();
+    }
+
+    fn send(&self, command: EngineCommand) {
+        if let Some(engine) = self.engine.borrow().as_ref() {
+            engine.send(command);
+        }
+    }
+
+    // --- Fichiers -------------------------------------------------------------------------------------------------
+
+    fn pick(&self, kind: Pick) {
+        if self.window.attachedSheet().is_some() {
+            return;
+        }
+        let prompt = self.main.global::<Texts>().get_open();
+        system::pick(&self.window, kind, &prompt, self.callback(|app, path| app.open_path(path)));
+    }
+
+    /// Fichier ou dossier : ligne de commande, dialogue et glisser-déposer suivent ce seul chemin.
+    pub fn open_path(&self, path: PathBuf) {
+        if path.is_dir() {
+            return self.open_folder(&path);
+        }
+        self.clear_playlist();
+        self.open_file(path);
+    }
+
+    fn open_folder(&self, dir: &Path) {
+        match folder::list_folder(dir) {
+            Ok(listing) => {
+                self.clear_folder_notice();
+                let name = |path: &PathBuf| path.file_name().map(|name| name.to_string_lossy().into_owned());
+                let names = listing.files.iter().map(|path| name(path).unwrap_or_default()).collect();
+                *self.playlist.borrow_mut() = listing.files;
+                let mut model = self.model.borrow_mut();
+                model.load_playlist(&listing.folder_name, names, listing.ignored, listing.truncated);
+                drop(model);
+                self.open_playlist_index(0, true);
+            }
+            Err(error) => {
+                let ignored = i32::try_from(error.ignored_count()).unwrap_or(i32::MAX);
+                if self.model.borrow().has_video() {
+                    // La lecture en cours continue.
+                    self.main.set_folder_notice_kind(error.kind().id().into());
+                    self.main.set_folder_notice_ignored(ignored);
+                } else {
+                    self.main.set_error_ignored_count(ignored);
+                    self.refuse(error.kind());
+                }
+            }
+        }
+    }
+
+    fn open_playlist_index(&self, index: usize, is_automatic: bool) {
+        let Some(path) = self.playlist.borrow().get(index).cloned() else { return };
+        self.playlist_opening.set(Some(index));
+        self.playlist_auto_advance.set(is_automatic);
+        self.open_file(path);
+    }
+
+    fn open_file(&self, path: PathBuf) {
+        self.clear_folder_notice();
+        self.main.set_error_ignored_count(0);
+        // Même contrôle que la ligne de commande (C42).
+        let Ok(path) = checked_path(path.into_os_string()) else {
+            return self.refuse(ErrorKind::OpenFailed);
+        };
+        let effects = self.model.borrow_mut().opening();
+        let serial = self.model.borrow().seek_serial();
+        *self.file.borrow_mut() = Some(OpenFile { path: path.clone(), serial, probe: None });
+        self.show_matrix_notice(None);
+        self.show_properties();
+        self.send(EngineCommand::Open { path, serial });
+        self.apply(effects);
+    }
+
+    fn open_neighbor(&self, direction: Direction) {
+        if !self.playlist.borrow().is_empty() {
+            let index = {
+                let mut model = self.model.borrow_mut();
+                let index = match direction {
+                    Direction::Next => model.playlist().next_index(),
+                    Direction::Previous => model.playlist().previous_index(),
+                };
+                if let Some(index) = index {
+                    model.playlist_mut().set_current(index);
+                }
+                index
+            };
+            if let Some(index) = index {
+                self.open_playlist_index(index, direction == Direction::Next);
+            }
+            return;
+        }
+        let Some(path) = self.shown_path() else { return };
+        match folder::neighbor(&path, direction) {
+            Ok(Some(neighbor)) => self.open_file(neighbor),
+            Ok(None) => {}
+            Err(error) => self.change(|model| model.report(UserError::new(error.kind()))),
+        }
+    }
+
+    fn open_location(&self) {
+        if self.shown_path().is_some_and(|path| !system::reveal(&path)) {
+            self.change(|model| model.report(UserError::new(ErrorKind::LocationFailed)));
+        }
+    }
+
+    fn shown_path(&self) -> Option<PathBuf> {
+        self.file.borrow().as_ref().map(|file| file.path.clone())
+    }
+
+    fn close_file(&self) {
+        self.send(EngineCommand::Close);
+        self.bitrate_timer.stop();
+        self.forget_file();
+        self.clear_playlist();
+        self.clear_folder_notice();
+        self.change(Model::closed);
+    }
+
+    fn forget_file(&self) {
+        *self.file.borrow_mut() = None;
+        self.show_matrix_notice(None);
+        self.show_properties();
+    }
+
+    fn clear_playlist(&self) {
+        self.playlist.borrow_mut().clear();
+        self.playlist_opening.set(None);
+        self.playlist_auto_advance.set(false);
+        self.model.borrow_mut().playlist_mut().clear();
+    }
+
+    fn clear_folder_notice(&self) {
+        self.main.set_folder_notice_kind("".into());
+        self.main.set_folder_notice_ignored(0);
+    }
+
+    // --- Moteur ---------------------------------------------------------------------------------------------------
+
+    fn drain_events(&self) {
+        loop {
+            let event = self.events.lock().ok().and_then(|mut events| events.pop_front());
+            let Some(event) = event else { return };
+            self.on_engine_event(event);
+        }
+    }
+
+    /// Vrai si l'événement vient du fichier ouvert, et non d'un précédent.
+    fn is_current(&self, serial: u32) -> bool {
+        self.file.borrow().as_ref().is_some_and(|file| serial >= file.serial)
+    }
+
+    fn on_engine_event(&self, event: Event) {
+        match event {
+            Event::Probed { info, file_size, serial } => {
+                if self.is_current(serial) {
+                    if let Some(file) = self.file.borrow_mut().as_mut() {
+                        file.probe = Some((info, file_size));
+                    }
+                    self.show_properties();
+                }
+            }
+            Event::Started(started) => {
+                if self.is_current(started.serial) {
+                    self.on_started(&started);
+                }
+            }
+            Event::Position { us, serial } => self.change(|model| model.position(us, serial)),
+            Event::Limited { percent, requested } => self.change(|model| model.limited(percent, requested)),
+            Event::Bitrate(value) => {
+                let message = self.model.borrow().bitrate_message(value);
+                if let Some(message) = message {
+                    self.show_osd(message);
+                }
+            }
+            // Un saut ou un autre fichier demandé entre-temps : ce n'est plus la fin.
+            Event::Ended { serial } if serial < self.model.borrow().seek_serial() => {}
+            Event::Ended { .. } => self.change(Model::ended),
+            Event::Failed { error, serial } => {
+                if self.is_current(serial) {
+                    self.on_failed(error);
+                }
+            }
+        }
+    }
+
+    fn on_started(&self, started: &Started) {
+        {
+            let mut model = self.model.borrow_mut();
+            model.started(started.duration_us);
+            let chapter = |chapter: &utsushi_ipc::ChapterInfo| utsushi_ui::Chapter {
+                start_us: i64::try_from(chapter.start_ms).unwrap_or(i64::MAX).saturating_mul(1_000),
+                title: chapter.title.as_str().to_owned(),
+            };
+            model.set_chapters(started.chapters.iter().map(chapter).collect());
+            if let Some(index) = self.playlist_opening.get() {
+                model.playlist_mut().mark_started(index);
+                self.playlist_auto_advance.set(false);
+            }
+        }
+        self.show_matrix_notice(Some(started));
+        self.refresh();
+        let is_fullscreen = self.model.borrow().is_fullscreen();
+        if self.wants_fullscreen.replace(false) && !is_fullscreen {
+            self.change(|model| model.perform(ActionId::ToggleFullscreen));
+        }
+        self.follow_fullscreen();
+    }
+
+    /// Une demande refusée avant d'atteindre le moteur : le fichier qu'il ouvrait encore ne doit pas la recouvrir.
+    fn refuse(&self, kind: ErrorKind) {
+        self.send(EngineCommand::Close);
+        self.forget_file();
+        self.wants_fullscreen.set(false);
+        self.change(|model| model.failed(UserError::new(kind)));
+    }
+
+    fn on_failed(&self, error: UserError) {
+        if let Some(index) = self.playlist_opening.take()
+            && !self.playlist.borrow().is_empty()
+        {
+            let is_automatic = self.playlist_auto_advance.replace(false);
+            let next = self.model.borrow_mut().playlist_mut().mark_unreadable(index, is_automatic);
+            if let Some(next) = next {
+                return self.open_playlist_index(next, true);
+            }
+        }
+        self.forget_file();
+        self.wants_fullscreen.set(false);
+        self.change(|model| model.failed(error));
+    }
+
+    /// Matrice de couleur devinée (C5) : jamais silencieuse.
+    fn show_matrix_notice(&self, started: Option<&Started>) {
+        let guessed = started.filter(|started| started.matrix_guessed);
+        let name = guessed.map_or("", |started| match started.matrix {
+            Matrix::Bt601 => "BT.601",
+            Matrix::Bt709 => "BT.709",
+        });
+        self.main.set_notice_matrix(name.into());
+        self.main.set_notice_lines(guessed.map_or(0, |started| i32::try_from(started.height).unwrap_or(i32::MAX)));
+    }
+
+    // --- Affichage ------------------------------------------------------------------------------------------------
+
+    /// Recopie le modèle dans les fenêtres, l'anti-veille et le titre.
+    fn refresh(&self) {
+        let model = self.model.borrow();
+        panels::show_model(&self.main, &model);
+        if let Some(bar) = self.bar.borrow().as_ref() {
+            panels::show_model_in_bar(bar.component(), &model);
+        }
+        let is_covered = model.preferences_open() || model.notice_shown();
+        let is_shown = model.has_video() && !is_covered;
+        self.guard.borrow_mut().update(model.is_playing());
+        let title = if model.has_video() { self.shown_name() } else { None };
+        drop(model);
+        self.window.setTitle(&NSString::from_str(title.as_deref().unwrap_or("Utsushi")));
+        self.video.set_visible(is_shown);
+        if !is_shown {
+            self.clear_osd();
+        }
+        if self.was_covered.replace(is_covered) && !is_covered {
+            self.main.invoke_focus_window();
+        }
+    }
+
+    fn shown_name(&self) -> Option<String> {
+        let path = self.shown_path()?;
+        Some(sanitize_display_name(&path.file_name()?.to_string_lossy()))
+    }
+
+    /// Place la vue de la vidéo sur la zone que l'interface lui réserve, et le dit au rendu (C7).
+    fn place_video(&self, rect: LogicalRect) {
+        self.video_rect.set(rect);
+        let physical = to_physical(rect, self.main.window().scale_factor());
+        self.video.place(physical);
+        self.send(EngineCommand::Resize { width: physical.width, height: physical.height });
+        if let Some(text) = self.overlay.text() {
+            self.overlay.show(&text, self.video_frame());
+        }
+    }
+
+    fn video_frame(&self) -> NSRect {
+        let LogicalRect { x, y, width, height } = self.video_rect.get();
+        NSRect::new(NSPoint::new(x.into(), y.into()), NSSize::new(width.into(), height.into()))
+    }
+
+    fn show_osd(&self, message: OsdMessage) {
+        let texts = self.main.global::<Texts>();
+        let text = match message.kind() {
+            "limited" => texts.invoke_limited(message.amount(), message.requested()),
+            "chapter" => texts.invoke_chapter(message.amount(), message.requested(), message.detail().into()),
+            kind => texts.invoke_osd(kind.into(), message.amount()),
+        };
+        self.osd.borrow_mut().show(message, self.now());
+        self.overlay.show(&text, self.video_frame());
+        let on_expired = self.callback(|app, ()| {
+            if app.osd.borrow_mut().expire(app.now()) {
+                app.overlay.hide();
+            }
+        });
+        self.osd_timer.start(TimerMode::SingleShot, OSD_DURATION, move || on_expired(()));
+    }
+
+    /// Démarre ou arrête le sondage du débit (C74) : arrêté, il ne coûte rien.
+    fn set_bitrate_polling(&self, on: bool) {
+        if on {
+            self.send(EngineCommand::Stats);
+            let on_poll = self.callback(|app, ()| app.send(EngineCommand::Stats));
+            self.bitrate_timer.start(TimerMode::Repeated, BITRATE_POLL, move || on_poll(()));
+        } else {
+            self.bitrate_timer.stop();
+            if self.osd.borrow_mut().clear_debit() {
+                self.osd_timer.stop();
+                self.overlay.hide();
+            }
+        }
+    }
+
+    fn clear_osd(&self) {
+        if self.osd.borrow_mut().clear() {
+            self.osd_timer.stop();
+        }
+        self.overlay.hide();
+    }
+
+    // --- Plein écran ----------------------------------------------------------------------------------------------
+
+    /// Le plein écran de macOS : la fenêtre a son propre bureau.
+    fn set_fullscreen(&self, on: bool) {
+        self.main.window().set_fullscreen(on);
+        if on {
+            let now = self.now();
+            self.bar_idle.borrow_mut().reset(now);
+            self.cursor_idle.borrow_mut().reset(now);
+            let on_poll = self.callback(|app, ()| app.poll_idle());
+            self.idle_timer.start(TimerMode::Repeated, IDLE_POLL, move || on_poll(()));
+        } else {
+            self.idle_timer.stop();
+            self.hide_bar();
+            self.main.set_cursor_hidden(false);
+        }
+    }
+
+    /// Le bouton vert, Mission Control ou l'ouverture d'un fichier ont pu changer l'état sans passer par le modèle.
+    fn follow_fullscreen(&self) {
+        let is_full = self.main.window().with_winit_window(|window| window.fullscreen().is_some()) == Some(true);
+        let model = self.model.borrow();
+        let (is_known, has_video) = (model.is_fullscreen(), model.has_video());
+        drop(model);
+        if is_full && !is_known && has_video {
+            self.change(|model| model.perform(ActionId::ToggleFullscreen));
+        } else if !is_full && is_known {
+            self.change(|model| model.perform(ActionId::ExitFullscreen));
+        }
+        if is_known && self.bar.borrow().as_ref().is_some_and(ChildWindow::is_visible) {
+            self.show_bar();
+        }
+    }
+
+    /// La transition vers le plein écran dure environ une seconde : une fenêtre fille montrée avant resterait sur l'autre
+    /// bureau.
+    fn is_settled_in_fullscreen(&self) -> bool {
+        self.model.borrow().is_fullscreen() && self.window.styleMask().contains(NSWindowStyleMask::FullScreen)
+    }
+
+    fn poll_idle(&self) {
+        let is_bar_visible = self.bar.borrow().as_ref().is_some_and(ChildWindow::is_visible);
+        if !is_bar_visible && !self.bar_idle.borrow().is_hidden() && self.is_settled_in_fullscreen() {
+            // Les 3 secondes se comptent depuis son apparition.
+            self.bar_idle.borrow_mut().reset(self.now());
+            self.show_bar();
+        }
+        let now = self.now();
+        let is_bar_focused =
+            self.bar.borrow().as_ref().is_some_and(|bar| bar.component().get_controls_focused() && bar.is_key());
+        if self.bar_idle.borrow_mut().poll(now, is_bar_focused) {
+            self.hide_bar();
+        }
+        if self.cursor_idle.borrow_mut().poll(now, false) {
+            self.main.set_cursor_hidden(true);
+        }
+    }
+
+    fn show_bar(&self) {
+        if !self.is_settled_in_fullscreen() {
+            return;
+        }
+        let frame = bottom_strip(self.window.frame(), BAR_HEIGHT, BAR_MARGIN);
+        if let Some(bar) = self.bar.borrow().as_ref() {
+            return bar.show(frame);
+        }
+        // Sans barre, le plein écran reste utilisable au clavier et par les menus.
+        let Ok(bar) = ChildWindow::create(self.main.window(), frame, false, BarWindow::new) else { return };
+        self.wire_bar(bar.component());
+        panels::show_model_in_bar(bar.component(), &self.model.borrow());
+        *self.bar.borrow_mut() = Some(bar);
+    }
+
+    fn wire_bar(&self, bar: &BarWindow) {
+        self.keep_menus_over(bar.window());
+        announce_platform(&bar.global::<Platform>());
+        apply_theme_to_bar(bar, &self.theme.borrow());
+        wire_seek_time_bar(bar);
+        let weak = self.weak.clone();
+        bar.on_key_event(move |text, command, option, shift, repeat| {
+            let modifiers = Modifiers { ctrl: command, alt: option, shift };
+            weak.upgrade().is_some_and(|app| app.on_key(&text, modifiers, repeat, true))
+        });
+        bar.on_action(self.callback(|app, name: slint::SharedString| {
+            app.on_activity();
+            app.on_action_name(&name);
+        }));
+        bar.on_seek_to(self.callback(|app, seconds| app.on_seek(seconds)));
+        let on_moved = self.callback(|app, ()| app.on_activity());
+        bar.on_pointer_moved(move || on_moved(()));
+    }
+
+    fn hide_bar(&self) {
+        if let Some(bar) = self.bar.borrow().as_ref() {
+            bar.hide();
+        }
+    }
+
+    fn focus_bar(&self) {
+        self.on_activity();
+        self.show_bar();
+        if let Some(bar) = self.bar.borrow().as_ref() {
+            bar.focus();
+            bar.component().invoke_focus_first();
+        }
+    }
+
+    // --- Panneaux -------------------------------------------------------------------------------------------------
+
+    fn set_shortcuts_open(&self, is_open: bool) {
+        if !is_open {
+            if let Some(panel) = self.shortcuts.borrow().as_ref() {
+                panel.hide();
+            }
+            return;
+        }
+        let frame = centered(self.window.frame(), SHORTCUTS_SIZE);
+        if let Some(panel) = self.shortcuts.borrow().as_ref() {
+            panel.show(frame);
+            return panel.component().invoke_take_focus();
+        }
+        let Ok(panel) = ChildWindow::create(self.main.window(), frame, true, ShortcutsWindow::new) else {
+            self.model.borrow_mut().close_shortcuts();
+            return;
+        };
+        let window = panel.component();
+        self.keep_menus_over(window.window());
+        apply_theme_to_shortcuts(window, &self.theme.borrow());
+        panels::show_shortcuts(window, macos_entries(self.model.borrow().table()));
+        let on_close = self.callback(|app, ()| app.change(|model| model.perform(ActionId::CloseShortcuts)));
+        window.on_close_requested(move || on_close(()));
+        let state = ContextState { shortcuts_shown: true, ..ContextState::default() };
+        window.on_key_event(self.panel_keys(state, ActionId::CloseShortcuts));
+        window.invoke_take_focus();
+        *self.shortcuts.borrow_mut() = Some(panel);
+    }
+
+    /// Dans un panneau, seule la touche qui le ferme agit.
+    fn panel_keys(
+        &self,
+        state: ContextState,
+        close: ActionId,
+    ) -> impl Fn(slint::SharedString, bool, bool, bool) -> bool + 'static {
+        let weak = self.weak.clone();
+        move |text, command, option, shift| {
+            let Some(app) = weak.upgrade() else { return false };
+            let input = input_from_slint_on_macos(&text, Modifiers { ctrl: command, alt: option, shift });
+            let action = input.and_then(|input| app.model.borrow().table().resolve(input, state));
+            if action != Some(close) {
+                return false;
+            }
+            if close == ActionId::CloseProperties {
+                app.close_properties();
+            } else {
+                app.change(|model| model.perform(close));
+            }
+            true
+        }
+    }
+
+    fn open_properties(&self) {
+        if self.properties.borrow().is_none() {
+            let size = NSSize::new(540.0, 450.0);
+            let frame = centered(self.window.frame(), size);
+            let Ok(panel) = ChildWindow::create(self.main.window(), frame, true, PropertiesWindow::new) else { return };
+            let window = panel.component();
+            self.keep_menus_over(window.window());
+            apply_theme_to_properties(window, &self.theme.borrow());
+            let on_close = self.callback(|app, ()| app.close_properties());
+            window.on_close_requested(move || on_close(()));
+            let on_copy = self.callback(|app, ()| app.copy_properties());
+            window.on_copy_requested(move || on_copy(()));
+            let state = ContextState { properties_shown: true, ..ContextState::default() };
+            window.on_key_event(self.panel_keys(state, ActionId::CloseProperties));
+            *self.properties.borrow_mut() = Some(panel);
+        }
+        self.show_properties();
+        if let Some(panel) = self.properties.borrow().as_ref() {
+            let window = panel.component();
+            let size = NSSize::new(window.get_content_width().into(), window.get_content_height().into());
+            panel.show(centered(self.window.frame(), size));
+            window.invoke_take_focus();
+        }
+    }
+
+    fn close_properties(&self) {
+        if let Some(panel) = self.properties.borrow().as_ref() {
+            panel.hide();
+        }
+    }
+
+    /// Met à jour le panneau des propriétés, s'il existe.
+    fn show_properties(&self) {
+        if let Some(panel) = self.properties.borrow().as_ref() {
+            panels::show_properties(panel.component(), self.file_properties().as_ref());
+        }
+    }
+
+    fn file_properties(&self) -> Option<utsushi_ui::properties::FileProperties> {
+        let file = self.file.borrow();
+        let file = file.as_ref()?;
+        let (info, size) = file.probe.as_ref()?;
+        Some(panels::from_probe(Some(&file.path.to_string_lossy()), *size, info, self.language()))
+    }
+
+    fn copy_properties(&self) {
+        let is_copied = self
+            .file_properties()
+            .is_some_and(|properties| system::copy(&properties.format_clipboard_text(self.language())));
+        if let Some(panel) = self.properties.borrow().as_ref() {
+            panel.component().set_copy_state(if is_copied { 1 } else { 2 });
+        }
+    }
+
+    // --- Préférences ----------------------------------------------------------------------------------------------
+
+    fn language(&self) -> Language {
+        Language::resolve(self.preferences.get().language, system::language())
+    }
+
+    fn on_preference(&self, name: &str, value: i32) {
+        let mut preferences = self.preferences.get();
+        match (name, value) {
+            ("language", 1) => preferences.language = Some(Language::French),
+            ("language", 2) => preferences.language = Some(Language::English),
+            ("language", _) => preferences.language = None,
+            ("theme", 1) => preferences.theme = ThemeId::Light,
+            ("theme", 2) => preferences.theme = ThemeId::HighContrast,
+            ("theme", _) => preferences.theme = ThemeId::Dark,
+            ("matrix", 1) => preferences.color = ColorSetting::Bt601,
+            ("matrix", 2) => preferences.color = ColorSetting::Bt709,
+            ("matrix", _) => preferences.color = ColorSetting::Auto,
+            ("always-on-top", _) => preferences.is_always_on_top = value != 0,
+            _ => return,
+        }
+        let before = self.preferences.replace(preferences);
+        if before.language != preferences.language {
+            self.apply_language();
+        }
+        if before.theme != preferences.theme {
+            self.apply_theme(preferences.theme);
+        }
+        if before.color != preferences.color {
+            self.send(EngineCommand::SetColor(preferences.color));
+        }
+        if before.is_always_on_top != preferences.is_always_on_top {
+            let level = if preferences.is_always_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
+            self.main.window().with_winit_window(|window| window.set_window_level(level));
+        }
+        self.show_preferences();
+    }
+
+    fn show_preferences(&self) {
+        let preferences = self.preferences.get();
+        self.main.set_pref_language(match preferences.language {
+            None => 0,
+            Some(Language::French) => 1,
+            Some(Language::English) => 2,
+        });
+        self.main.set_pref_theme(match preferences.theme {
+            ThemeId::Dark => 0,
+            ThemeId::Light => 1,
+            ThemeId::HighContrast => 2,
+        });
+        self.main.set_pref_matrix(match preferences.color {
+            ColorSetting::Auto => 0,
+            ColorSetting::Bt601 => 1,
+            ColorSetting::Bt709 => 2,
+        });
+        self.main.set_pref_always_on_top(preferences.is_always_on_top);
+    }
+
+    fn menu_labels(&self) -> impl Fn(&str) -> String {
+        let main = self.main.clone_strong();
+        move |name| main.global::<Texts>().invoke_mac_menu(name.into()).into()
+    }
+
+    fn apply_language(&self) {
+        // Les traductions sont dans le programme : la bascule n'échoue pas.
+        let _ = self.language().apply();
+        let label = self.menu_labels();
+        if let Some(menus) = self.menus.borrow_mut().as_mut() {
+            menus.set_language(self.mtm, self.model.borrow().table(), &label);
+        }
+        self.show_properties();
+    }
+
+    fn apply_theme(&self, id: ThemeId) {
+        // Le thème reste celui d'avant si le nouveau est illisible.
+        let Ok(theme) = Theme::builtin(id) else { return };
+        apply_theme_to_main(&self.main, &theme);
+        self.overlay.set_theme(&theme);
+        if let Some(bar) = self.bar.borrow().as_ref() {
+            apply_theme_to_bar(bar.component(), &theme);
+        }
+        if let Some(panel) = self.shortcuts.borrow().as_ref() {
+            apply_theme_to_shortcuts(panel.component(), &theme);
+        }
+        if let Some(panel) = self.properties.borrow().as_ref() {
+            apply_theme_to_properties(panel.component(), &theme);
+        }
+        *self.theme.borrow_mut() = theme;
+    }
+
+    // --- Menus ----------------------------------------------------------------------------------------------------
+
+    fn menu_state(&self, action: ActionId) -> ItemState {
+        let model = self.model.borrow();
+        let has_file = model.has_video() && !model.preferences_open() && !model.notice_shown();
+        let is_enabled = match action {
+            ActionId::Open
+            | ActionId::OpenFolder
+            | ActionId::Preferences
+            | ActionId::Shortcuts
+            | ActionId::Properties
+            | ActionId::CloseFile
+            | ActionId::ToggleAlwaysOnTop => true,
+            ActionId::TogglePlaylist => !model.playlist().is_empty(),
+            ActionId::TogglePlaylistShuffle => has_file && !model.playlist().is_empty(),
+            ActionId::GotoTime | ActionId::OpenEndChoice => has_file && !model.is_fullscreen(),
+            ActionId::NextChapter | ActionId::PreviousChapter => has_file && !model.chapters().is_empty(),
+            _ => has_file,
+        };
+        let is_checked = match action {
+            ActionId::ToggleFileLoop => model.file_loop(),
+            ActionId::ToggleFullscreen => model.is_fullscreen(),
+            ActionId::ToggleMinimal => model.is_minimal(),
+            ActionId::TogglePlaylist => model.playlist().is_open(),
+            ActionId::TogglePlaylistShuffle => model.playlist().is_shuffled(),
+            ActionId::ToggleRemaining => model.remaining(),
+            ActionId::ToggleBitrate => model.is_bitrate_shown(),
+            ActionId::ToggleAlwaysOnTop => self.preferences.get().is_always_on_top,
+            _ => false,
+        };
+        ItemState { is_enabled, is_checked }
+    }
+
+    // --- Fermeture ------------------------------------------------------------------------------------------------
+
+    fn quit(&self) {
+        let _ = slint::quit_event_loop();
+    }
+
+    /// Le moteur s'arrête avant que la vue ne disparaisse.
+    fn shut_down(&self) {
+        self.guard.borrow_mut().update(false);
+        self.idle_timer.stop();
+        self.osd_timer.stop();
+        self.bitrate_timer.stop();
+        drop(self.engine.take());
+        *self.bar.borrow_mut() = None;
+        *self.shortcuts.borrow_mut() = None;
+        *self.properties.borrow_mut() = None;
+        let _ = self.main.hide();
+    }
+
+    // --- Observation (essais) --------------------------------------------------------------------------------------
+
+    pub fn model(&self) -> std::cell::Ref<'_, Model> {
+        self.model.borrow()
+    }
+
+    pub fn window(&self) -> &NSWindow {
+        &self.window
+    }
+
+    pub fn main_window(&self) -> &MainWindow {
+        &self.main
+    }
+
+    pub fn osd_text(&self) -> Option<String> {
+        self.overlay.text()
+    }
+
+    pub fn is_always_on_top(&self) -> bool {
+        self.preferences.get().is_always_on_top
+    }
+
+    pub fn is_bar_visible(&self) -> bool {
+        self.bar.borrow().as_ref().is_some_and(ChildWindow::is_visible)
+    }
+
+    pub fn is_properties_visible(&self) -> bool {
+        self.properties.borrow().as_ref().is_some_and(ChildWindow::is_visible)
+    }
+}
+
+struct MenuCommands(Weak<App>);
+
+impl Commands for MenuCommands {
+    fn perform(&self, action: ActionId) {
+        if let Some(app) = self.0.upgrade() {
+            app.on_menu(action);
+        }
+    }
+
+    fn state(&self, action: ActionId) -> ItemState {
+        self.0.upgrade().map(|app| app.menu_state(action)).unwrap_or_default()
+    }
+
+    fn quit(&self) {
+        if let Some(app) = self.0.upgrade() {
+            app.quit();
+        }
+    }
+}
+
+fn is_scroll_momentum(mtm: MainThreadMarker) -> bool {
+    let event = NSApplication::sharedApplication(mtm).currentEvent();
+    event.is_some_and(|event| is_scroll(&event) && event.momentumPhase() != NSEventPhase::empty())
+}
+
+fn is_scroll_natural(mtm: MainThreadMarker) -> bool {
+    let event = NSApplication::sharedApplication(mtm).currentEvent();
+    event.is_some_and(|event| is_scroll(&event) && event.isDirectionInvertedFromDevice())
+}
+
+fn is_scroll(event: &objc2_app_kit::NSEvent) -> bool {
+    event.r#type() == objc2_app_kit::NSEventType::ScrollWheel
+}

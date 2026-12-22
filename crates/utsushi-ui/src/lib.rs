@@ -25,7 +25,7 @@ pub mod temps;
 pub mod theme;
 pub mod wheel;
 
-pub use actions::{ActionId, ActionTable, Context, ContextState, Gesture, Input, KeyCode, Modifiers};
+pub use actions::{ActionId, ActionTable, Context, ContextState, Gesture, Input, KeyCode, MacShortcut, Modifiers};
 pub use cmdline::Command;
 pub use errors::{ErrorKind, UserError};
 pub use i18n::Language;
@@ -45,7 +45,7 @@ pub mod view {
 }
 
 pub use view::{
-    BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow,
+    BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, Platform, PlaylistRow, PropertiesWindow, PropertyChapterRow,
     PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow, SubtitleStyleView, Texts,
 };
 

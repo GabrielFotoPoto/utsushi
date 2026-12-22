@@ -11,15 +11,9 @@ use std::rc::Rc;
 
 use slint::ComponentHandle;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
-use utsushi_ipc::{Codec, Container, ProbeInfo, TrackKind};
-use utsushi_ui::Language;
-use utsushi_ui::properties::{
-    FileProperties, MAX_TITLE_CHARS, PropertiesChapter, PropertiesTrack, TrackCategory, UNKNOWN_VALUE, file_name_only,
-    format_channels, format_codec_label, format_duration_ms, format_file_size, format_language_code, format_resolution,
-    format_sample_rate, sanitize_plain_text,
-};
+use utsushi_ui::properties::FileProperties;
 use utsushi_ui::theme::Theme;
-use utsushi_ui::{PropertiesWindow, PropertyChapterRow, PropertyTrackRow, apply_theme_to_properties};
+use utsushi_ui::{PropertiesWindow, apply_theme_to_properties};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
@@ -29,107 +23,7 @@ use crate::app::hwnd_of;
 use crate::factory::{self, Rect, WindowError, WindowSpec};
 use crate::menu_window::{Anchor, place_in, work_area_near};
 use crate::osd::fit;
-
-/// Libelle court d'un conteneur pour l'affichage et la copie.
-pub fn container_label(container: Container) -> &'static str {
-    match container {
-        Container::Unknown => UNKNOWN_VALUE,
-        Container::Mp4 => "MP4",
-        Container::Mov => "MOV",
-        Container::Mkv => "MKV",
-        Container::WebM => "WebM",
-        Container::Ogg => "Ogg",
-        Container::Wav => "WAV",
-        Container::Flac => "FLAC",
-        Container::Mp3 => "MP3",
-        Container::Avi => "AVI",
-        Container::MpegTs => "MPEG-TS",
-    }
-}
-
-/// Libelle court d'un codec pour l'affichage et la copie.
-pub fn codec_label(codec: Codec) -> &'static str {
-    match codec {
-        Codec::Unknown => UNKNOWN_VALUE,
-        Codec::H264 => "H.264",
-        Codec::Hevc => "HEVC",
-        Codec::Av1 => "AV1",
-        Codec::Vp9 => "VP9",
-        Codec::Vp8 => "VP8",
-        Codec::Mpeg2 => "MPEG-2",
-        Codec::Aac => "AAC",
-        Codec::Flac => "FLAC",
-        Codec::Vorbis => "Vorbis",
-        Codec::Opus => "Opus",
-        Codec::Mp3 => "MP3",
-        Codec::Pcm => "PCM",
-        Codec::Alac => "ALAC",
-        Codec::Ac3 => "AC-3",
-        Codec::Eac3 => "E-AC-3",
-        Codec::Srt => "SRT",
-        Codec::Ass => "ASS",
-        Codec::WebVtt => "WebVTT",
-        Codec::Tx3g => "tx3g",
-        Codec::Pgs => "PGS",
-        Codec::VobSub => "VobSub",
-        Codec::Mpeg4Part2 => "MPEG-4 Part 2",
-    }
-}
-
-fn track_category(kind: TrackKind) -> TrackCategory {
-    match kind {
-        TrackKind::Video => TrackCategory::Video,
-        TrackKind::Audio => TrackCategory::Audio,
-        TrackKind::Subtitle => TrackCategory::Subtitle,
-        TrackKind::Other => TrackCategory::Other,
-    }
-}
-
-/// Construit [`FileProperties`] depuis un [`ProbeInfo`] existant, sans re-sonder le fichier.
-/// `raw_path` ne sort jamais de cette fonction : seul le nom du fichier assaini est conserve.
-pub fn from_probe(
-    raw_path: Option<&str>,
-    file_size: Option<u64>,
-    info: &ProbeInfo,
-    language: Language,
-) -> FileProperties {
-    let file_name = raw_path.map(file_name_only).unwrap_or_else(|| UNKNOWN_VALUE.to_owned());
-    let (video_codec, video_resolution) = match &info.video {
-        Some(video) => (format_codec_label(codec_label(video.codec)), format_resolution(video.width, video.height)),
-        None => (UNKNOWN_VALUE.to_owned(), UNKNOWN_VALUE.to_owned()),
-    };
-    let tracks = info
-        .tracks
-        .iter()
-        .map(|track| PropertiesTrack {
-            category: track_category(track.kind),
-            codec: format_codec_label(codec_label(track.codec)),
-            language: format_language_code(track.language),
-            title: sanitize_plain_text(track.title.as_str(), MAX_TITLE_CHARS),
-            channels: format_channels(track.channels),
-            sample_rate: format_sample_rate(track.sample_rate),
-            is_default: track.default,
-        })
-        .collect();
-    let chapters = info
-        .chapters
-        .iter()
-        .map(|chapter| PropertiesChapter {
-            time: format_duration_ms(chapter.start_ms),
-            title: sanitize_plain_text(chapter.title.as_str(), MAX_TITLE_CHARS),
-        })
-        .collect();
-    FileProperties {
-        file_name,
-        file_size: format_file_size(file_size, language),
-        container: container_label(info.container).to_owned(),
-        duration: format_duration_ms(info.duration_ms),
-        video_codec,
-        video_resolution,
-        tracks,
-        chapters,
-    }
-}
+use crate::panels;
 
 /// Erreur de copie dans le presse-papiers Windows (aucune donnee personnelle ni contenu du texte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,51 +143,7 @@ impl PropertiesPopup {
 
     /// Met a jour le contenu affiche (`None` affiche « Aucun fichier ouvert » sans plantage).
     pub fn set_content(&self, props: Option<&FileProperties>) {
-        self.window.set_copy_state(0);
-        let Some(props) = props else {
-            self.window.set_has_file(false);
-            self.window.set_file_name("".into());
-            self.window.set_file_size("".into());
-            self.window.set_container("".into());
-            self.window.set_duration("".into());
-            self.window.set_video_codec("".into());
-            self.window.set_video_resolution("".into());
-            self.window.set_tracks(slint::ModelRc::new(slint::VecModel::from(Vec::new())));
-            self.window.set_chapters(slint::ModelRc::new(slint::VecModel::from(Vec::new())));
-            return;
-        };
-        self.window.set_has_file(true);
-        self.window.set_file_name(props.file_name.as_str().into());
-        self.window.set_file_size(props.file_size.as_str().into());
-        self.window.set_container(props.container.as_str().into());
-        self.window.set_duration(props.duration.as_str().into());
-        self.window.set_video_codec(props.video_codec.as_str().into());
-        self.window.set_video_resolution(props.video_resolution.as_str().into());
-
-        let tracks: Vec<PropertyTrackRow> = props
-            .tracks
-            .iter()
-            .map(|track| PropertyTrackRow {
-                category: track.category.id().into(),
-                codec: track.codec.as_str().into(),
-                language: track.language.as_str().into(),
-                title: track.title.as_str().into(),
-                channels: track.channels.as_str().into(),
-                sample_rate: track.sample_rate.as_str().into(),
-                is_default: track.is_default,
-            })
-            .collect();
-        self.window.set_tracks(slint::ModelRc::new(slint::VecModel::from(tracks)));
-
-        let chapters: Vec<PropertyChapterRow> = props
-            .chapters
-            .iter()
-            .map(|chapter| PropertyChapterRow {
-                time: chapter.time.as_str().into(),
-                title: chapter.title.as_str().into(),
-            })
-            .collect();
-        self.window.set_chapters(slint::ModelRc::new(slint::VecModel::from(chapters)));
+        panels::show_properties(&self.window, props);
     }
 
     pub fn set_copy_state(&self, state: i32) {
@@ -355,123 +205,5 @@ impl PropertiesPopup {
 impl Drop for PropertiesPopup {
     fn drop(&mut self) {
         let _ = self.window.hide();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use utsushi_ipc::{ChapterInfo, Rotation, Title, TrackInfo, VideoInfo};
-
-    fn sample_probe(with_video: bool) -> ProbeInfo {
-        ProbeInfo {
-            container: Container::Mkv,
-            duration_ms: 125_000,
-            video: with_video.then_some(VideoInfo {
-                width: 1920,
-                height: 1080,
-                codec: Codec::Hevc,
-                pixel_format: utsushi_ipc::PixelFormat::Nv12,
-                sar: None,
-                rotation: Rotation::Deg0,
-            }),
-            tracks: vec![
-                TrackInfo {
-                    kind: TrackKind::Audio,
-                    language: Some(*b"fra"),
-                    title: Title::sanitized("Piste\u{202E}Audio"),
-                    codec: Codec::Flac,
-                    channels: 2,
-                    sample_rate: 48_000,
-                    default: true,
-                    track_id: 1,
-                    forced: false,
-                    hearing_impaired: false,
-                },
-                TrackInfo {
-                    kind: TrackKind::Subtitle,
-                    language: None,
-                    title: Title::sanitized("ST\0Test"),
-                    codec: Codec::Unknown,
-                    channels: 0,
-                    sample_rate: 0,
-                    default: false,
-                    track_id: 2,
-                    forced: false,
-                    hearing_impaired: false,
-                },
-            ],
-            chapters: vec![ChapterInfo { start_ms: 30_000, title: Title::sanitized("Chapitre\u{2066}Un") }],
-        }
-    }
-
-    #[test]
-    fn given_a_probe_with_video_and_tracks_when_converted_then_fields_are_sanitized_and_pathless() {
-        let info = sample_probe(true);
-        let props = from_probe(Some(r"C:\Users\Alice\Videos\demo.mkv"), Some(4_096), &info, Language::French);
-        assert_eq!(props.file_name, "demo.mkv");
-        assert_eq!(props.file_size, "4,0 Ko");
-        assert_eq!(props.container, "MKV");
-        assert_eq!(props.duration, "02:05");
-        assert_eq!(props.video_codec, "HEVC");
-        assert_eq!(props.video_resolution, "1920 x 1080");
-        assert_eq!(props.tracks.len(), 2);
-        assert_eq!(props.tracks[0].channels, "2");
-        assert_eq!(props.tracks[0].sample_rate, "48 kHz");
-        assert_eq!(props.tracks[0].language, "fra");
-        assert_eq!(props.tracks[0].title, "PisteAudio");
-        assert_eq!(props.tracks[1].channels, "-");
-        assert_eq!(props.tracks[1].sample_rate, "-");
-        assert_eq!(props.tracks[1].language, "-");
-        assert_eq!(props.chapters.len(), 1);
-        assert_eq!(props.chapters[0].time, "00:30");
-        assert_eq!(props.chapters[0].title, "ChapitreUn");
-    }
-
-    #[test]
-    fn given_an_audio_only_probe_when_converted_then_video_fields_are_dashes_without_panic() {
-        let info = sample_probe(false);
-        let props = from_probe(None, None, &info, Language::English);
-        assert_eq!(props.file_name, "-");
-        assert_eq!(props.file_size, "-");
-        assert_eq!(props.video_codec, "-");
-        assert_eq!(props.video_resolution, "-");
-    }
-
-    #[test]
-    fn given_hevc_video_and_unknown_subtitle_tracks_when_converted_then_codecs_are_hevc_and_dash() {
-        let mut info = sample_probe(true);
-        info.tracks.push(TrackInfo {
-            kind: TrackKind::Video,
-            language: None,
-            title: Title::default(),
-            codec: Codec::Hevc,
-            channels: 0,
-            sample_rate: 0,
-            default: true,
-            track_id: 3,
-            forced: false,
-            hearing_impaired: false,
-        });
-        info.tracks.push(TrackInfo {
-            kind: TrackKind::Subtitle,
-            language: Some(*b"fra"),
-            title: Title::default(),
-            codec: Codec::Unknown,
-            channels: 0,
-            sample_rate: 0,
-            default: false,
-            track_id: 4,
-            forced: false,
-            hearing_impaired: false,
-        });
-        let props = from_probe(Some("film.mkv"), Some(1_024), &info, Language::French);
-        assert_eq!(props.tracks[0].codec, "FLAC");
-        assert_eq!(props.tracks[1].codec, "-");
-        assert_eq!(props.tracks[2].codec, "HEVC");
-        assert_eq!(props.tracks[3].codec, "-");
-        let text = props.format_clipboard_text(Language::French);
-        assert!(text.contains("codec=HEVC"));
-        assert!(text.contains("codec=-"));
     }
 }
