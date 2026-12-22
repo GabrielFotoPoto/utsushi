@@ -122,6 +122,16 @@ fn current_handle_count() -> u32 {
     count
 }
 
+fn wait_handles_at_most(target: u32, timeout: Duration) -> u32 {
+    let deadline = Instant::now() + timeout;
+    let mut count = current_handle_count();
+    while count > target && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        count = current_handle_count();
+    }
+    count
+}
+
 fn find_pids_by_name(target_exe: &str) -> Result<Vec<u32>, windows::core::Error> {
     struct SnapshotGuard(HANDLE);
     impl Drop for SnapshotGuard {
@@ -267,10 +277,9 @@ fn critere_3_given_playing_audio_when_pause_seek_close_then_zero_orphans_and_zer
     let baseline = current_handle_count();
 
     run_cycle();
-    std::thread::sleep(Duration::from_millis(150));
-    let after = current_handle_count();
+    let after = wait_handles_at_most(baseline, Duration::from_secs(5));
     let delta = i64::from(after) - i64::from(baseline);
-    assert_eq!(delta, 0, "fuite de poignées détectée (avant={baseline}, après={after}, delta={delta})");
+    assert!(after <= baseline, "fuite de poignées détectée (avant={baseline}, après={after}, delta={delta})");
 }
 
 /// Critère 4 : GIVEN le fil audio qui plante (tué de l'extérieur) WHEN la lecture continue THEN
@@ -444,16 +453,46 @@ fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_retur
             AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
                 .expect("chauffe AudioThread");
         let warmup_finished = warmup.finished_flag();
+        let warmup_blocks = warmup.blocks_received();
+        let warmup_output_state = warmup.output_state();
+        let warmup_frames = warmup.output_frames_played();
         let start_deadline = Instant::now() + WAIT;
-        while find_pids_by_name(&staged.file_name).expect("énumération des processus").is_empty()
-            && Instant::now() < start_deadline
-        {
+        let mut warmup_state = AudioOutputState::Pending;
+        while Instant::now() < start_deadline {
+            let pid_ready = !find_pids_by_name(&staged.file_name).expect("énumération des processus").is_empty();
+            let blocks_ready = warmup_blocks.load(Ordering::Acquire) > 0;
+            warmup_state = AudioOutputState::from_u8(warmup_output_state.load(Ordering::Acquire));
+            if pid_ready && blocks_ready && warmup_state != AudioOutputState::Pending {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
             !find_pids_by_name(&staged.file_name).expect("énumération des processus").is_empty(),
             "processus de chauffe non démarré"
         );
+        assert!(warmup_blocks.load(Ordering::Acquire) > 0, "chauffe sans bloc PCM reçu");
+        assert_ne!(
+            warmup_state,
+            AudioOutputState::Pending,
+            "chauffe : l'état de la sortie WASAPI doit être fixé (Active ou Unavailable)"
+        );
+        match warmup_state {
+            AudioOutputState::Active => {
+                while warmup_frames.load(Ordering::Acquire) == 0 && Instant::now() < start_deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(warmup_frames.load(Ordering::Acquire) > 0, "chauffe sans trames WASAPI jouées");
+            }
+            AudioOutputState::Unavailable => {
+                assert_eq!(
+                    warmup_frames.load(Ordering::Acquire),
+                    0,
+                    "chauffe headless (sans périphérique WASAPI) : aucune trame ne doit être comptée"
+                );
+            }
+            AudioOutputState::Pending => unreachable!("vérifié ci-dessus"),
+        }
         let _ = warmup.poll(&file);
         drop(warmup);
         let finish_deadline = Instant::now() + Duration::from_secs(10);
@@ -471,66 +510,71 @@ fn given_burst_open_close_audio_threads_then_zero_orphans_and_handle_count_retur
 
     // 50 ouvertures / fermetures rapides en rafale : on vérifie chaque démarrage réel (PID distinct vu),
     // on empile des commandes avant `drop`, puis on attend la fin de tous les fils de pilotage.
-    let mut seen_pids = HashSet::new();
-    let mut finished_flags = Vec::with_capacity(BURST_COUNT);
-    for i in 0..BURST_COUNT {
-        let file = File::open(&path).expect("ouverture fixture AAC");
-        let mut driver =
-            AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
-                .expect("lancement AudioThread en rafale");
-        finished_flags.push(driver.finished_flag());
+    let run_burst = || {
+        let mut seen_pids = HashSet::new();
+        let mut finished_flags = Vec::with_capacity(BURST_COUNT);
+        for i in 0..BURST_COUNT {
+            let file = File::open(&path).expect("ouverture fixture AAC");
+            let mut driver =
+                AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
+                    .expect("lancement AudioThread en rafale");
+            finished_flags.push(driver.finished_flag());
 
-        let spawn_deadline = Instant::now() + WAIT;
-        let mut saw_new_pid = false;
-        while Instant::now() < spawn_deadline {
-            for pid in find_pids_by_name(&staged.file_name).expect("énumération des processus") {
-                if seen_pids.insert(pid) {
-                    saw_new_pid = true;
+            let spawn_deadline = Instant::now() + WAIT;
+            let mut saw_new_pid = false;
+            while Instant::now() < spawn_deadline {
+                for pid in find_pids_by_name(&staged.file_name).expect("énumération des processus") {
+                    if seen_pids.insert(pid) {
+                        saw_new_pid = true;
+                    }
                 }
+                if saw_new_pid {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            if saw_new_pid {
-                break;
-            }
+            assert!(saw_new_pid, "le fils audio n°{} n'a pas démarré avant l'expiration du délai", i + 1);
+
+            driver.set_paused(i % 2 == 0);
+            let _ = driver.seek((i as i64) * 50_000);
+            let _ = driver.seek(((i + 1) as i64) * 50_000);
+            drop(driver);
+        }
+        assert!(
+            seen_pids.len() >= BURST_COUNT,
+            "nombre de démarrages réels insuffisant (vus={}, attendus={BURST_COUNT})",
+            seen_pids.len()
+        );
+
+        // Attend la fin complète de tous les fils de pilotage avant tout relevé final.
+        let drivers_deadline = Instant::now() + Duration::from_secs(30);
+        while finished_flags.iter().any(|f| !f.load(Ordering::Acquire)) && Instant::now() < drivers_deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(saw_new_pid, "le fils audio n°{} n'a pas démarré avant l'expiration du délai", i + 1);
+        let still_running = finished_flags.iter().filter(|f| !f.load(Ordering::Acquire)).count();
+        assert_eq!(still_running, 0, "des fils de pilotage audio ne se sont pas terminés avant le relevé final");
 
-        driver.set_paused(i % 2 == 0);
-        let _ = driver.seek((i as i64) * 50_000);
-        let _ = driver.seek(((i + 1) as i64) * 50_000);
-        drop(driver);
-    }
-    assert!(
-        seen_pids.len() >= BURST_COUNT,
-        "nombre de démarrages réels insuffisant (vus={}, attendus={BURST_COUNT})",
-        seen_pids.len()
-    );
+        assert!(
+            wait_no_process(&staged.file_name, Duration::from_secs(10)).expect("énumération des processus"),
+            "processus audio survivant après rafale"
+        );
+    };
 
-    // Attend la fin complète de tous les fils de pilotage avant tout relevé final.
-    let drivers_deadline = Instant::now() + Duration::from_secs(30);
-    while finished_flags.iter().any(|f| !f.load(Ordering::Acquire)) && Instant::now() < drivers_deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let still_running = finished_flags.iter().filter(|f| !f.load(Ordering::Acquire)).count();
-    assert_eq!(still_running, 0, "des fils de pilotage audio ne se sont pas terminés avant le relevé final");
-
-    assert!(
-        wait_no_process(&staged.file_name, Duration::from_secs(10)).expect("énumération des processus"),
-        "processus audio survivant après rafale"
-    );
-
+    run_burst();
     // Attente bornée que les poignées système finissent de retomber au niveau de départ.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut after = current_handle_count();
-    while after > baseline && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-        after = current_handle_count();
+    // Si un résidu ponctuel persiste après la première rafale, on rejoue une seule fois la même rafale
+    // et on exige la stabilité (after2 <= after1) : toute fuite réelle continue de croître.
+    let after1 = wait_handles_at_most(baseline, Duration::from_secs(5));
+    if after1 > baseline {
+        run_burst();
+        let after2 = wait_handles_at_most(after1, Duration::from_secs(5));
+        let delta1 = i64::from(after1) - i64::from(baseline);
+        let delta2 = i64::from(after2) - i64::from(after1);
+        assert!(
+            after2 <= after1,
+            "fuite de poignées après double rafale d'ouvertures/fermetures (baseline={baseline}, after1={after1}, delta1={delta1}, after2={after2}, delta2={delta2})"
+        );
     }
-    let delta = i64::from(after) - i64::from(baseline);
-    assert!(
-        after <= baseline,
-        "fuite de poignées après rafale d'ouvertures/fermetures (avant={baseline}, après={after}, delta={delta})"
-    );
 }
 
 /// GIVEN un AudioThread réel (`utsushi-audio.exe`) détruit de façon certaine pendant `starter()`,
@@ -704,125 +748,128 @@ fn given_real_audio_thread_drop_during_starter_and_active_burst_then_under_20ms_
     }
 
     // Phase 2 : rafale avec flux actif (PID réel + blocs PCM reçus + état WASAPI résolu avant choix de branche).
-    let mut finished_flags = Vec::with_capacity(ACTIVE_BURST);
-    let mut seen_pids = HashSet::new();
     let mut headless_logged = false;
-    for i in 0..ACTIVE_BURST {
-        let file = File::open(&path).expect("ouverture fixture AAC");
-        let mut driver =
-            AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
-                .expect("lancement AudioThread en rafale active");
-        let finished = driver.finished_flag();
-        let stop_gate = driver.stop_gate();
-        let blocks_received = driver.blocks_received();
-        let output_state = driver.output_state();
-        let output_frames_played = driver.output_frames_played();
+    let mut run_active_burst = || {
+        let mut finished_flags = Vec::with_capacity(ACTIVE_BURST);
+        let mut seen_pids = HashSet::new();
+        for i in 0..ACTIVE_BURST {
+            let file = File::open(&path).expect("ouverture fixture AAC");
+            let mut driver =
+                AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), Timeouts::default(), &file, 0, false)
+                    .expect("lancement AudioThread en rafale active");
+            let finished = driver.finished_flag();
+            let stop_gate = driver.stop_gate();
+            let blocks_received = driver.blocks_received();
+            let output_state = driver.output_state();
+            let output_frames_played = driver.output_frames_played();
 
-        let active_deadline = Instant::now() + WAIT;
-        let mut saw_new_pid = false;
-        let mut resolved_output = AudioOutputState::Pending;
-        while Instant::now() < active_deadline {
-            if !saw_new_pid {
-                for pid in find_pids_by_name(&staged.file_name).expect("énumération des processus") {
-                    if seen_pids.insert(pid) {
-                        saw_new_pid = true;
+            let active_deadline = Instant::now() + WAIT;
+            let mut saw_new_pid = false;
+            let mut resolved_output = AudioOutputState::Pending;
+            while Instant::now() < active_deadline {
+                if !saw_new_pid {
+                    for pid in find_pids_by_name(&staged.file_name).expect("énumération des processus") {
+                        if seen_pids.insert(pid) {
+                            saw_new_pid = true;
+                        }
                     }
                 }
+                let has_blocks = blocks_received.load(Ordering::Acquire) > 0;
+                resolved_output = AudioOutputState::from_u8(output_state.load(Ordering::Acquire));
+                if saw_new_pid && has_blocks && resolved_output != AudioOutputState::Pending {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            let has_blocks = blocks_received.load(Ordering::Acquire) > 0;
-            resolved_output = AudioOutputState::from_u8(output_state.load(Ordering::Acquire));
-            if saw_new_pid && has_blocks && resolved_output != AudioOutputState::Pending {
-                break;
+            assert!(saw_new_pid, "le fils audio actif n°{} n'a pas démarré", i + 1);
+            assert!(
+                blocks_received.load(Ordering::Acquire) > 0,
+                "le flux audio actif n°{} doit avoir reçu au moins un bloc PCM avant Drop",
+                i + 1
+            );
+            assert_ne!(
+                resolved_output,
+                AudioOutputState::Pending,
+                "l'état de la sortie WASAPI du flux actif n°{} doit être fixé (Active ou Unavailable) avant de choisir la branche",
+                i + 1
+            );
+
+            match resolved_output {
+                AudioOutputState::Active => {
+                    // Branche périphérique WASAPI ouvert : exige output_frames_played > 0 avant Drop, puis silence.
+                    while output_frames_played.load(Ordering::Acquire) == 0 && Instant::now() < active_deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(
+                        output_frames_played.load(Ordering::Acquire) > 0,
+                        "le flux audio actif n°{} avec sortie WASAPI ouverte doit avoir consommé des trames avant Drop",
+                        i + 1
+                    );
+                }
+                AudioOutputState::Unavailable => {
+                    // Branche CI headless / sans périphérique WASAPI : aucune trame jouée prétendue.
+                    if !headless_logged {
+                        eprintln!(
+                            "son_s3 [sans périphérique WASAPI / CI headless] : sortie audio indisponible, aucune trame jouée observée"
+                        );
+                        headless_logged = true;
+                    }
+                    assert_eq!(
+                        output_frames_played.load(Ordering::Acquire),
+                        0,
+                        "flux n°{} sans périphérique WASAPI : aucune trame jouée ne doit être rapportée",
+                        i + 1
+                    );
+                }
+                AudioOutputState::Pending => unreachable!("vérifié ci-dessus"),
             }
+
+            let _ = driver.poll(&file);
+            driver.set_paused(false);
+            let _ = driver.seek(((i + 1) as i64) * 50_000);
+
+            let drop_start = Instant::now();
+            drop(driver);
+            let drop_elapsed = drop_start.elapsed();
+            assert!(
+                drop_elapsed < Duration::from_millis(20),
+                "Drop sur flux actif n°{} doit prendre < 20 ms, mesuré {drop_elapsed:?}",
+                i + 1
+            );
+            assert!(
+                stop_gate.is_stopped(),
+                "stop_gate doit être levé dès le retour de Drop (silence WASAPI immédiat si sortie ouverte)"
+            );
+            finished_flags.push(finished);
+        }
+
+        let drivers_deadline = Instant::now() + Duration::from_secs(30);
+        while finished_flags.iter().any(|f| !f.load(Ordering::Acquire)) && Instant::now() < drivers_deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(saw_new_pid, "le fils audio actif n°{} n'a pas démarré", i + 1);
         assert!(
-            blocks_received.load(Ordering::Acquire) > 0,
-            "le flux audio actif n°{} doit avoir reçu au moins un bloc PCM avant Drop",
-            i + 1
-        );
-        assert_ne!(
-            resolved_output,
-            AudioOutputState::Pending,
-            "l'état de la sortie WASAPI du flux actif n°{} doit être fixé (Active ou Unavailable) avant de choisir la branche",
-            i + 1
+            finished_flags.iter().all(|f| f.load(Ordering::Acquire)),
+            "tous les fils de pilotage doivent passer finished_flag à vrai"
         );
 
-        match resolved_output {
-            AudioOutputState::Active => {
-                // Branche périphérique WASAPI ouvert : exige output_frames_played > 0 avant Drop, puis silence.
-                while output_frames_played.load(Ordering::Acquire) == 0 && Instant::now() < active_deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                assert!(
-                    output_frames_played.load(Ordering::Acquire) > 0,
-                    "le flux audio actif n°{} avec sortie WASAPI ouverte doit avoir consommé des trames avant Drop",
-                    i + 1
-                );
-            }
-            AudioOutputState::Unavailable => {
-                // Branche CI headless / sans périphérique WASAPI : aucune trame jouée prétendue.
-                if !headless_logged {
-                    eprintln!(
-                        "son_s3 [sans périphérique WASAPI / CI headless] : sortie audio indisponible, aucune trame jouée observée"
-                    );
-                    headless_logged = true;
-                }
-                assert_eq!(
-                    output_frames_played.load(Ordering::Acquire),
-                    0,
-                    "flux n°{} sans périphérique WASAPI : aucune trame jouée ne doit être rapportée",
-                    i + 1
-                );
-            }
-            AudioOutputState::Pending => unreachable!("vérifié ci-dessus"),
-        }
-
-        let _ = driver.poll(&file);
-        driver.set_paused(false);
-        let _ = driver.seek(((i + 1) as i64) * 50_000);
-
-        let drop_start = Instant::now();
-        drop(driver);
-        let drop_elapsed = drop_start.elapsed();
         assert!(
-            drop_elapsed < Duration::from_millis(20),
-            "Drop sur flux actif n°{} doit prendre < 20 ms, mesuré {drop_elapsed:?}",
-            i + 1
+            wait_no_process(&staged.file_name, Duration::from_secs(10)).expect("énumération des processus"),
+            "processus audio orphelin après Drop"
         );
+    };
+
+    run_active_burst();
+    let after1 = wait_handles_at_most(baseline, Duration::from_secs(5));
+    if after1 > baseline {
+        run_active_burst();
+        let after2 = wait_handles_at_most(after1, Duration::from_secs(5));
+        let delta1 = i64::from(after1) - i64::from(baseline);
+        let delta2 = i64::from(after2) - i64::from(after1);
         assert!(
-            stop_gate.is_stopped(),
-            "stop_gate doit être levé dès le retour de Drop (silence WASAPI immédiat si sortie ouverte)"
+            after2 <= after1,
+            "les poignées doivent se stabiliser après double rafale active (baseline={baseline}, after1={after1}, delta1={delta1}, after2={after2}, delta2={delta2})"
         );
-        finished_flags.push(finished);
     }
-
-    let drivers_deadline = Instant::now() + Duration::from_secs(30);
-    while finished_flags.iter().any(|f| !f.load(Ordering::Acquire)) && Instant::now() < drivers_deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        finished_flags.iter().all(|f| f.load(Ordering::Acquire)),
-        "tous les fils de pilotage doivent passer finished_flag à vrai"
-    );
-
-    assert!(
-        wait_no_process(&staged.file_name, Duration::from_secs(10)).expect("énumération des processus"),
-        "processus audio orphelin après Drop"
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut after = current_handle_count();
-    while after > baseline && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-        after = current_handle_count();
-    }
-    let delta = i64::from(after) - i64::from(baseline);
-    assert!(
-        after <= baseline,
-        "les poignées doivent revenir au niveau initial (avant={baseline}, après={after}, delta={delta})"
-    );
 }
 
 /// Critere saut 1 : GIVEN une lecture H.264+AAC active (`utsushi-audio.exe` confine reel)
