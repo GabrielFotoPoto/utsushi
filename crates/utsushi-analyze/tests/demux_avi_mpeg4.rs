@@ -1414,3 +1414,48 @@ fn avi_seek_walks_back_past_falsely_marked_keyframe_to_real_previous_keyframe() 
     assert!(pkt.is_keyframe);
     assert!(pkt.discontinuity);
 }
+
+/// GIVEN un AVI avec une vraie cle marquee en 0, une vraie cle marquee en 100, puis 1200 images P non marquees
+/// WHEN on seek a la fin (indice 1300)
+/// THEN le seek reprend sur la cle marquee en 100 (pas en 0) tout en restant <= MAX_KEYFRAME_SCAN (1000 lectures).
+#[test]
+fn avi_seek_reserves_budget_for_phase2_marked_keyframe_after_long_p_run() {
+    use std::sync::atomic::Ordering;
+
+    let vol = build_vol(320, 240, false, false, false);
+    let k0 = make_vop(VopType::I, b"ZZ-TEST-k0-reserve-phase2");
+    let k100 = make_vop(VopType::I, b"ZZ-TEST-k100-reserve-phase2");
+    let p = make_vop(VopType::P, b"ZZ-TEST-p-reserve-phase2");
+
+    let mut frames: Vec<(Vec<u8>, bool)> = Vec::with_capacity(1301);
+    frames.push((k0, true));
+    for _ in 1..100 {
+        frames.push((p.clone(), false));
+    }
+    frames.push((k100.clone(), true));
+    for _ in 0..1200 {
+        frames.push((p.clone(), false));
+    }
+
+    let avi = build_mpeg4_avi(&Mpeg4AviSpec {
+        fourcc: *b"XVID",
+        width: 320,
+        height: 240,
+        scale: 1,
+        rate: 25,
+        strf_extra: &vol,
+        frames: &frames,
+        with_idx1: true,
+    });
+    let (reader, reads, _) = CountingReader::new(avi);
+    let mut d = AviDemuxer::open(reader).expect("ouverture OK sur I en 0");
+    let before = reads.load(Ordering::Relaxed);
+    d.seek(1300 * 40_000).expect("seek a la fin OK");
+    let delta = reads.load(Ordering::Relaxed) - before;
+    assert!(delta <= 1000, "le total des lectures des deux phases doit rester <= MAX_KEYFRAME_SCAN (delta={delta})");
+    let pkt = d.next_packet().expect("paquet 100").expect("present");
+    assert_eq!(pkt.data, k100, "doit reprendre a la cle marquee 100, pas retomber a 0");
+    assert_eq!(pkt.pts_us, 100 * 40_000);
+    assert!(pkt.is_keyframe);
+    assert!(pkt.discontinuity);
+}
