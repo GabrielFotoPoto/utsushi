@@ -360,13 +360,31 @@ try {
     $afterNorm = $afterText.Replace("`r`n", "`n")
     $beforeLines = $beforeNorm.TrimEnd([char[]]@([char]10)).Split([char[]]@([char]10))
     $afterLines = $afterNorm.TrimEnd([char[]]@([char]10)).Split([char[]]@([char]10))
-    $kept = New-Object System.Collections.Generic.List[string]
+    # Une rubrique absente de la section Non publie est creee : titre, ligne vide, entree, ligne vide.
+    # Ces lignes exactes, et elles seules, s'ajoutent a l'entree ; tout autre ecart reste une erreur.
+    $creates = @{}
+    $inUnreleased = $false
+    $unreleasedHeadings = @()
+    foreach ($line in $beforeLines) {
+        if ($line -match '^##\s') { $inUnreleased = $line.TrimEnd() -ceq $hNonPublie }
+        elseif ($inUnreleased -and $line -match '^###\s') { $unreleasedHeadings += $line.TrimEnd() }
+    }
+    foreach ($heading in @($hAjoute, $hCorrige)) { $creates[$heading] = $unreleasedHeadings -cnotcontains $heading }
+    $added = New-Object System.Collections.Generic.HashSet[int]
     $seenAjoute = 0
     $seenCorrige = 0
-    foreach ($line in $afterLines) {
-        if ($seenAjoute -eq 0 -and $line -ceq $addedAjoute) { $seenAjoute = 1; continue }
-        if ($seenCorrige -eq 0 -and $line -ceq $addedCorrige) { $seenCorrige = 1; continue }
-        $kept.Add($line)
+    for ($i = 0; $i -lt $afterLines.Count; $i++) {
+        if ($seenAjoute -eq 0 -and $afterLines[$i] -ceq $addedAjoute) { $seenAjoute = 1; $heading = $hAjoute }
+        elseif ($seenCorrige -eq 0 -and $afterLines[$i] -ceq $addedCorrige) { $seenCorrige = 1; $heading = $hCorrige }
+        else { continue }
+        [void]$added.Add($i)
+        if ($creates[$heading] -and $i -ge 2 -and $afterLines[$i - 2] -ceq $heading -and $afterLines[$i - 1] -ceq '' -and $afterLines[$i + 1] -ceq '') {
+            foreach ($index in @(($i - 2), ($i - 1), ($i + 1))) { [void]$added.Add($index) }
+        }
+    }
+    $kept = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $afterLines.Count; $i++) {
+        if (-not $added.Contains($i)) { $kept.Add($afterLines[$i]) }
     }
     Verifier 'fichier reel : entrees existantes conservees a l identique' (($kept.ToArray() -join "`n") -ceq ($beforeLines -join "`n"))
     Verifier 'fichier reel : deux entrees ajoutees' ($seenAjoute -eq 1 -and $seenCorrige -eq 1)
@@ -387,9 +405,13 @@ try {
         }
     }
     Verifier 'fichier reel : chaque entree dans sa rubrique' ($ajouteHeadingSeen -and $corrigeHeadingSeen)
-    $beforeCorrigeCount = @($beforeLines | Where-Object { $_.TrimEnd() -ceq $hCorrige }).Count
-    $afterCorrigeCount = @($afterLines | Where-Object { $_.TrimEnd() -ceq $hCorrige }).Count
-    Verifier 'fichier reel : sections existantes non fusionnees ni supprimees' ($beforeCorrigeCount -eq $afterCorrigeCount)
+    $headingCountsOk = $true
+    foreach ($heading in @($hAjoute, $hCorrige)) {
+        $expectedCount = @($beforeLines | Where-Object { $_.TrimEnd() -ceq $heading }).Count + [int]$creates[$heading]
+        $afterCount = @($afterLines | Where-Object { $_.TrimEnd() -ceq $heading }).Count
+        if ($afterCount -ne $expectedCount) { $headingCountsOk = $false }
+    }
+    Verifier 'fichier reel : sections existantes non fusionnees ni supprimees' $headingCountsOk
 } finally {
     Remove-TempRoot $root
 }
