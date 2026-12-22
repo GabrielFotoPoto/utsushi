@@ -164,6 +164,56 @@ pub fn analyse_track(
     track: Option<(u32, Codec)>,
     cancel: &AtomicBool,
 ) -> Result<Vec<SubtitleCue>, SubtitleError> {
+    let mut primary = Vec::new();
+    analyse_tracks(config, file, track, cancel, |id, cues| {
+        if id.is_none() {
+            primary = cues;
+        }
+    })?;
+    Ok(primary)
+}
+
+/// Comme [`analyse_track`], avec les autres pistes texte lues par le fils au même passage (v10) : `deliver(None, cues)`
+/// pour la piste demandée, dès qu'elle est là, puis `deliver(Some(track_id), cues)` pour chacune des autres. Un échec
+/// **après** la piste demandée n'est pas une erreur : les pistes manquantes seront lues à la demande.
+///
+/// `deliver` tourne sur un fil à part : la file de réception du fils est courte et son débordement le tue, la boucle de
+/// réception ne doit donc jamais attendre le traitement d'une piste. La mémoire en attente reste bornée par les plafonds
+/// d'ensemble de la session.
+pub fn analyse_tracks(
+    config: &SubtitleConfig,
+    file: &File,
+    track: Option<(u32, Codec)>,
+    cancel: &AtomicBool,
+    mut deliver: impl FnMut(Option<u32>, Vec<SubtitleCue>) + Send,
+) -> Result<(), SubtitleError> {
+    let mut delivered = false;
+    let outcome = std::thread::scope(|scope| {
+        let (sender, tracks) = std::sync::mpsc::channel::<(Option<u32>, Vec<SubtitleCue>)>();
+        scope.spawn(move || {
+            for (id, cues) in tracks {
+                deliver(id, revalidate_cues(cues));
+            }
+        });
+        run_session(config, file, track, cancel, |id, cues| {
+            delivered = true;
+            // Le récepteur vit aussi longtemps que l'émetteur : l'envoi ne peut échouer que si `deliver` a paniqué.
+            let _ = sender.send((id, cues));
+        })
+    });
+    match outcome {
+        Err(_) if delivered && !cancel.load(Ordering::Acquire) => Ok(()),
+        outcome => outcome,
+    }
+}
+
+fn run_session(
+    config: &SubtitleConfig,
+    file: &File,
+    track: Option<(u32, Codec)>,
+    cancel: &AtomicBool,
+    mut deliver: impl FnMut(Option<u32>, Vec<SubtitleCue>),
+) -> Result<(), SubtitleError> {
     if cancel.load(Ordering::Acquire) {
         return Err(SubtitleError::Failed);
     }
@@ -183,6 +233,8 @@ pub fn analyse_track(
     };
     let mut child = supervisor.spawn(&spec, Peer::Subtitles, config.timeouts).map_err(|_| SubtitleError::Failed)?;
     let mut cues: Vec<SubtitleCue> = Vec::new();
+    // La piste en cours de réception : `None` pour la piste demandée.
+    let mut current: Option<u32> = None;
     loop {
         if cancel.load(Ordering::Acquire) {
             return Err(SubtitleError::Failed);
@@ -202,10 +254,17 @@ pub fn analyse_track(
             }
             Some(Event::Message(Message::SubtitleCues { last, cues: batch })) => {
                 cues.extend(batch);
+                // Pour une piste intégrée, la session continue jusqu'à `SubtitleTracksDone` (la suite est vérifiée par
+                // l'automate) ; un fichier externe finit au dernier lot.
                 if last {
-                    return Ok(revalidate_cues(cues));
+                    deliver(current, std::mem::take(&mut cues));
+                    if track.is_none() {
+                        return Ok(());
+                    }
                 }
             }
+            Some(Event::Message(Message::SubtitleNextTrack { track_id })) => current = Some(track_id),
+            Some(Event::Message(Message::SubtitleTracksDone)) => return Ok(()),
             Some(Event::Message(_)) => return Err(SubtitleError::Failed),
             Some(Event::Failed(failure)) => return Err(error_of(&failure)),
         }

@@ -325,7 +325,7 @@ ligne"
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use utsushi_app::subtitles::analyse_track;
+use utsushi_app::subtitles::{analyse_track, analyse_tracks};
 use utsushi_process::SUBTITLE_MEMORY_LIMIT_BYTES;
 
 /// Critère 9.4 (ouvert par ST.9, fermé ici) : le fils de sous-titres tourne sous un Job Object à plafond mémoire, et un SRT
@@ -607,4 +607,84 @@ fn given_un_sup_proche_du_budget_pgs_when_le_fils_le_sert_par_fenetres_then_le_p
         stream.len() / (1024 * 1024),
         peak / (1024 * 1024)
     );
+}
+
+/// Lot S-a (S17, S20) : GIVEN un MKV à trois pistes texte WHEN l'une est choisie THEN le **même** fils confiné rend la
+/// piste demandée d'abord, puis les deux autres.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_un_mkv_a_trois_pistes_when_une_est_choisie_then_les_autres_arrivent_de_la_meme_session() {
+    use utsushi_analyze::corpus_subtitles::{MkvSubtitleTrack, build_mkv_subtitles};
+
+    let dir = Scratch::new("sa-pistes");
+    let tracks = [2, 3, 4].map(|number| MkvSubtitleTrack::srt(number, "fre", "ZZ-TEST"));
+    let video = dir.write("ZZ-TEST-pistes.mkv", &build_mkv_subtitles(&tracks));
+    let file = File::open(&video).expect("fichier");
+    let mut received = Vec::new();
+    analyse_tracks(&config(), &file, Some((3, Codec::Srt)), &AtomicBool::new(false), |id, cues| {
+        received.push((id, cues.len()));
+    })
+    .expect("analyse");
+    assert_eq!(received, [(None, 1), (Some(2), 1), (Some(4), 1)]);
+}
+
+/// Lot S-a : GIVEN de grosses pistes (des centaines de lots) WHEN le principal met du temps à traiter la piste affichée
+/// THEN les autres pistes arrivent quand même : la file de réception bornée ne déborde pas.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_de_grosses_pistes_when_le_principal_traine_then_toutes_les_pistes_arrivent() {
+    use utsushi_analyze::corpus_subtitles::{MkvSubtitleBlock, MkvSubtitleTrack, build_mkv_subtitles};
+
+    let dir = Scratch::new("sa-grosses");
+    let tracks = [2, 3, 4, 5].map(|number| {
+        let mut track = MkvSubtitleTrack::srt(number, "fre", "ZZ-TEST");
+        track.blocks = (0..20_000)
+            .map(|i| MkvSubtitleBlock {
+                timestamp_ms: (i % 30_000) as i16,
+                duration_ms: Some(1),
+                data: format!("ZZ-TEST replique fictive numero {i}, assez longue pour remplir des lots").into_bytes(),
+            })
+            .collect();
+        track
+    });
+    let video = dir.write("ZZ-TEST-grosses.mkv", &build_mkv_subtitles(&tracks));
+    let file = File::open(&video).expect("fichier");
+    let mut received = Vec::new();
+    analyse_tracks(&config(), &file, Some((2, Codec::Srt)), &AtomicBool::new(false), |id, _| {
+        std::thread::sleep(Duration::from_millis(500));
+        received.push(id);
+    })
+    .expect("analyse");
+    assert_eq!(received, [None, Some(3), Some(4), Some(5)]);
+}
+
+/// Lot S-a (S19) : GIVEN des pistes au plafond d'ensemble (près de 100 000 cues et 16 Mio) WHEN l'une est choisie THEN le
+/// pic mémoire du fils, mesuré par le noyau, reste sous le plafond de son Job Object.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_des_pistes_au_plafond_d_ensemble_when_le_fils_les_lit_then_le_pic_memoire_reste_sous_le_plafond() {
+    use utsushi_analyze::corpus_subtitles::{MkvSubtitleBlock, MkvSubtitleTrack, build_mkv_subtitles};
+
+    let dir = Scratch::new("sa-memoire");
+    let tracks = [2, 3, 4].map(|number| {
+        let mut track = MkvSubtitleTrack::srt(number, "fre", "ZZ-TEST");
+        track.blocks = (0..49_000)
+            .map(|i| MkvSubtitleBlock {
+                timestamp_ms: (i % 30_000) as i16,
+                duration_ms: Some(1),
+                data: format!("<b>ZZ-TEST</b> replique fictive {i}\nseconde ligne fictive {i:0>100}").into_bytes(),
+            })
+            .collect();
+        track
+    });
+    let video = dir.write("ZZ-TEST-plafond.mkv", &build_mkv_subtitles(&tracks));
+    let file = File::open(&video).expect("fichier");
+    let (_supervisor, mut child) = spawn_subtitles_child();
+    child.open_subtitles(&file, 1, 2, Codec::Srt).expect("OpenSubtitles");
+    let events = wait_for(&mut child, |e| matches!(e, Event::Message(Message::SubtitleTracksDone)));
+    let extras = events.iter().filter(|e| matches!(e, Event::Message(Message::SubtitleNextTrack { .. }))).count();
+    assert!(matches!(events.last(), Some(Event::Message(Message::SubtitleTracksDone))), "session incomplète");
+    let peak = child.peak_memory_bytes().expect("pic mesuré");
+    assert!(peak <= SUBTITLE_MEMORY_LIMIT_BYTES, "pic {peak} octets > plafond");
+    eprintln!("pic mémoire du fils : {} Mio, {extras} autre(s) piste(s)", peak / (1024 * 1024));
 }

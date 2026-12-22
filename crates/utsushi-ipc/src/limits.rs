@@ -79,6 +79,13 @@ pub const MAX_SUBTITLE_BATCHES: usize = 2_048;
 pub const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
 /// Fragments de style cumulés (l'analyseur plafonne les balises d'un fichier à 100 000).
 pub const MAX_SUBTITLE_SPANS: usize = 200_000;
+
+/// Pistes texte envoyées en plus de la piste choisie, au plus (v10, lot S-a).
+pub const MAX_SUBTITLE_EXTRA_TRACKS: usize = 32;
+/// Plafonds de l'ensemble (piste choisie comprise, v10) ; au-delà, les autres pistes sont lues à la demande.
+pub const MAX_SUBTITLE_SET_CUES: usize = 2 * MAX_SUBTITLE_CUES;
+pub const MAX_SUBTITLE_SET_BYTES: usize = 2 * MAX_SUBTITLE_BYTES;
+pub const MAX_SUBTITLE_SET_SPANS: usize = 2 * MAX_SUBTITLE_SPANS;
 /// Bornes de l'ouverture d'une piste intégrée et des images de sous-titres (contrat IPC v8, lot ST.0).
 /// Durée d'une fenêtre de temps demandée au fils (30 s en usage ; la borne laisse de la marge, un saut en demande une).
 pub const MAX_SUBTITLE_WINDOW_MS: i64 = 120_000;

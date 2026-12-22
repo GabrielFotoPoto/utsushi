@@ -1,4 +1,4 @@
-# Protocole IPC d'Utsushi (version 9)
+# Protocole IPC d'Utsushi (version 10)
 
 Contrat entre le processus principal et ses trois fils (analyse, décodage, audio). Code : `crates/utsushi-ipc` (sous-lot 1.2 du [lot 1](LOT-1.md), issue #41 ; version 2 : sous-lot 2.1 du [lot 2](LOT-2.md), issue #63 ; version 3 : sous-lot F.1 de [LOT-FORMATS.md](LOT-FORMATS.md) ; version 4 : sous-lot S.1 de [LOT-SON.md](LOT-SON.md)). Le contrat ne connaît ni tube, ni processus, ni GPU : il définit des messages, leurs bornes et la séquence permise. Il est écrit à la main, sans dépendance (D4), et chaque fils est considéré comme **compromettable** ([modèle de menace](MODELE-MENACE.md), menaces 2, 3, 8 et 13).
 
@@ -101,6 +101,15 @@ Le fils livré (`utsushi-analyze-child --subtitles`, confiné, `forbid(unsafe_co
 - **Piste d'un conteneur** (`track_id` non nul) : un lecteur de blocs est branché par la fonction de service (`serve_subtitles_session`) ; ses blocs (minutage du conteneur) passent par les mêmes analyseurs (SRT, WebVTT, ASS avec `CodecPrivate`, tx3g, PGS). Les plafonds valent pour **toute la piste** : octets de texte, nombre de blocs (50 000 cues, 20 000 événements ASS), balises (100 000), et pour le PGS le budget de 32 Mio d'octets vivants du décodeur (pas de vidage en cours de route). Tant que le lecteur MKV (ST.7) et MP4 (ST.8) n'est pas fusionné, le fils livré répond `UnsupportedSubtitle`.
 - **Image** (`Pgs`) : le décodage se fait à la **première** fenêtre, donc sous l'échéance de 2 s du chien de garde. Chaque fenêtre `[from_ms, to_ms[` reçoit les images dont l'affichage la rencontre, par début croissant, avec les plafonds que l'automate du principal fait respecter (16 images vivantes, 2 048 images et 32 Mio par fenêtre : le fils écarte ce qui ferait fermer la session), chacune en un en-tête et des morceaux de 15 Kio (tous pleins sauf le dernier), puis `SubtitleWindowDone` (écho de `from_ms`). Un fil de lecture voit arriver une fenêtre d'une époque supérieure entre deux images : le travail en cours est abandonné, **avant chaque message** (y compris entre les morceaux d'une image : un 1080p en a jusqu'à 274, plus que les 64 messages périmés tolérés) et avant `SubtitleWindowDone`, qui n'est alors pas envoyé ; la nouvelle fenêtre est servie. Une fenêtre d'une époque inférieure, ou tout autre message, est une faute du principal : le fils s'arrête.
 
+### Autres pistes d'un même passage (v10, lot S-a)
+
+Pour une piste **intégrée en texte** (`track_id` non nul), le fils lit le MKV **une seule fois** : après les lots de la piste choisie (jusqu'à `last`), il envoie pour chaque autre piste texte `SubtitleNextTrack { track_id }` (étiquette 26) suivi de ses lots, puis `SubtitleTracksDone` (étiquette 27). Un fichier externe (`track_id` 0) et les sessions en images ne changent pas ; un MP4 envoie seulement `SubtitleTracksDone`.
+
+- **Automate** : `SubtitleNextTrack` n'est permis qu'après un lot `last`, pour une piste non nulle, différente de la piste choisie et jamais répétée, 32 au plus (`track_id`). Les plafonds d'une piste repartent de zéro ; ceux de l'**ensemble** ferment la session : 100 000 cues (`set_cues`), 16 Mio de texte (`set_bytes`), 400 000 fragments (`set_spans`).
+- **Fils** : une autre piste illisible, trop grande ou qui ferait dépasser un plafond d'ensemble est omise sans erreur (le principal la demandera à part) ; jamais au détriment de la piste choisie.
+- **Délai** : l'échéance globale de l'`Open` couvre aussi les autres pistes ; elle est levée par `SubtitleTracksDone`. Un échec après la piste choisie n'est pas signalé à l'utilisateur.
+- **Principal** : les pistes reçues sont gardées en mémoire (jamais écrites ni journalisées) jusqu'à la fermeture ou au changement de fichier.
+
 ## Bornes (`utsushi_ipc::limits`)
 
 | Champ | Borne |
@@ -121,7 +130,7 @@ Les mêmes contrôles (`Message::validate`) s'appliquent à l'encodage (on n'ém
 
 ## Version
 
-La version (u16, aujourd'hui **8**) n'est portée que par `Hello`, premier message de chaque sens. **La version est exacte, sans négociation** (D11) : le principal et ses deux fils sont livrés ensemble. Une autre valeur, plus ancienne ou plus récente, donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; le principal arrête le fils (jamais d'échange de fonctionnalités), et le lecteur affiche « Composant incompatible » (`ErrorKind::Incompatible`) en restant utilisable. Un fils qui lit un `Hello` de version différente s'arrête sans répondre. Un changement de format incompatible incrémente la version.
+La version (u16, aujourd'hui **10**) n'est portée que par `Hello`, premier message de chaque sens. **La version est exacte, sans négociation** (D11) : le principal et ses deux fils sont livrés ensemble. Une autre valeur, plus ancienne ou plus récente, donne `UnsupportedVersion(v)`, un marqueur faux `BadMagic` ; le principal arrête le fils (jamais d'échange de fonctionnalités), et le lecteur affiche « Composant incompatible » (`ErrorKind::Incompatible`) en restant utilisable. Un fils qui lit un `Hello` de version différente s'arrête sans répondre. Un changement de format incompatible incrémente la version.
 
 ## Automate de session (C15)
 
@@ -147,7 +156,11 @@ stateDiagram-v2
     SubtitleImages --> SubtitleImages: envoi SubtitleWindow, reçu SubtitleImage/SubtitleImageData/SubtitleWindowDone
     AwaitProbe --> Done: reçu Probe
     AwaitCues --> AwaitCues: reçu SubtitleCues (pas le dernier, 50 000 cues au plus)
-    AwaitCues --> Done: reçu SubtitleCues (last)
+    AwaitCues --> Done: reçu SubtitleCues (last, fichier externe)
+    AwaitCues --> AwaitNextTrack: reçu SubtitleCues (last, piste intégrée)
+    AwaitNextTrack --> AwaitCues: reçu SubtitleNextTrack (32 pistes au plus)
+    AwaitNextTrack --> Done: reçu SubtitleTracksDone
+    AwaitNextTrack --> Closed: erreur du fils ou violation
     AwaitPoolInit --> Streaming: reçu PoolInit (époque de l'Open)
     AwaitAudioRingInit --> Streaming: reçu AudioRingInit (époque de l'Open)
     Streaming --> Streaming: reçu FrameReady/AudioBlockReady, envoi FrameRelease/AudioBlockRelease, envoi Seek/Step/SelectAudioTrack/Stats
@@ -172,7 +185,7 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 
 ### Règles
 
-- **Sens** : le fils n'envoie jamais `Open`, `OpenAudio`, `OpenSubtitles`, `SubtitleWindow`, `Seek`, `Step`, `Rate`, `Stats`, `FrameRelease`, `SelectAudioTrack` ni `AudioBlockRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `AudioRingInit`, `AudioBlockReady`, `Eos`, `Error` ni `StatsReply`, `SubtitleCues`, `SubtitleImage`, `SubtitleImageData` ni `SubtitleWindowDone` (`WrongDirection`).
+- **Sens** : le fils n'envoie jamais `Open`, `OpenAudio`, `OpenSubtitles`, `SubtitleWindow`, `Seek`, `Step`, `Rate`, `Stats`, `FrameRelease`, `SelectAudioTrack` ni `AudioBlockRelease`, le principal n'envoie jamais `Probe`, `PoolInit`, `FrameReady`, `AudioRingInit`, `AudioBlockReady`, `Eos`, `Error` ni `StatsReply`, `SubtitleCues`, `SubtitleImage`, `SubtitleImageData`, `SubtitleWindowDone`, `SubtitleNextTrack` ni `SubtitleTracksDone` (`WrongDirection`).
 - **Un seul `Open`** par session : il donne le fichier et fixe l'époque. Un second `Open` est hors séquence.
 - **Un seul `PoolInit`** par session (le pool survit aux seeks) ; `FrameReady` et `Eos` avant `PoolInit`, ou `FrameReady` après `Eos` de la même époque, sont hors séquence.
 - **Époques** : `PoolInit` doit porter l'époque de l'`Open`. Un **`Seek`** porte une époque **strictement supérieure** à la courante (`EpochNotIncreasing` sinon) ; il rend tous les emplacements au fils. Après lui, un `FrameReady` ou un `Eos` d'une époque antérieure (déjà en route) est jeté (`Verdict::Stale`) sans effet, au plus 64 fois par `Seek` (`StaleFlood` au-delà) ; une époque postérieure à la courante est refusée.
@@ -197,6 +210,7 @@ Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](di
 
 ## Historique des versions
 
+- **10** (lot S-a) : `SubtitleNextTrack` (26) et `SubtitleTracksDone` (27) : les autres pistes texte suivent la piste choisie, lues au même passage. Un pair v9 est refusé dès le `Hello`.
 - **9** (lot F.6b) : ajout du codec `Mpeg4Part2` (22) pour AVI Xvid/DivX ; le canal de paquets passe en version 2 (`PACKET_PROTOCOL_VERSION = 2`) et `StreamInit` accepte `H264`, `Hevc` et `Mpeg4Part2`. Un pair v8 est refusé dès le `Hello` (`UnsupportedVersion`), et un pair paquets v1 dès le `Hello` `UTPK`.
 - **8** (lot ST.0) : codecs `Srt`, `Ass`, `WebVtt`, `Tx3g`, `Pgs`, `VobSub` (16 à 21) ; `OpenSubtitles` (21), `SubtitleWindow` (22), `SubtitleImage` (23), `SubtitleImageData` (24), `SubtitleWindowDone` (25) ; cue stylée (drapeaux d'alignement et de troncature, couleur par fragment) ; codes d'erreur `UnsupportedSubtitle` (16) et `SubtitleTooLarge` (17). Un seul saut pour tous les lots de sous-titres complets. Un pair v7 est refusé dès le `Hello`.
 - **7** (lot T.2a) : drapeaux `forced` et `hearing_impaired` dans chaque piste de la sonde (deux octets de plus par piste, après `track_id`) et message `SubtitleCues` (étiquette 20) pour transporter les cues de sous-titres, avec la session `Peer::Subtitles`. Les deux changements partagent **une seule** incrémentation. Un pair v6 est refusé dès le `Hello`.

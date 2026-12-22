@@ -224,7 +224,7 @@ fn st7b_given_mkv_srt_et_ass_valides_when_servis_then_cues_texte_recues() {
     assert_eq!(cues.len(), 1);
     assert_eq!((cues[0].start_ms, cues[0].end_ms), (4_000, 6_000));
     assert!(cues[0].lines[0].spans.iter().any(|s| s.bold && s.text == "gras"));
-    assert!(matches!(messages.last(), Some(Message::SubtitleCues { last: true, .. })));
+    assert!(matches!(messages.last(), Some(Message::SubtitleTracksDone)));
 
     // ASS MKV avec CodecPrivate et bloc au format MKV (`ReadOrder,Layer,Style,Name,ML,MR,MV,Effect,Text`) : piste 3.
     let mut ass = MkvSubtitleTrack::ass(3, "eng", "ZZ-TEST ASS");

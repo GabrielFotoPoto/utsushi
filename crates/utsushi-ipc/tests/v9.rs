@@ -39,8 +39,8 @@ fn sample_mpeg4_stream_init(epoch: u32) -> StreamInit {
 
 #[test]
 fn given_hello_v8_when_decoded_then_unsupported_version_and_v9_succeeds() {
-    assert_eq!(PROTOCOL_VERSION, 9);
-    for bad in [0u16, 7, 8, 10, u16::MAX] {
+    const { assert!(PROTOCOL_VERSION >= 9) };
+    for bad in [0u16, 7, 8, PROTOCOL_VERSION + 1, u16::MAX] {
         let mut frame = vec![1];
         frame.extend_from_slice(b"UTSU");
         frame.extend_from_slice(&bad.to_le_bytes());

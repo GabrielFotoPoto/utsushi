@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use std::fmt;
 
-use utsushi_ipc::limits::MAX_POSITION_US;
+use utsushi_ipc::limits::{MAX_POSITION_US, MAX_SUBTITLE_EXTRA_TRACKS, MAX_SUBTITLE_SET_BYTES, MAX_SUBTITLE_SET_CUES};
 use utsushi_ipc::{Codec, TrackInfo};
 
 use super::{
@@ -157,15 +157,50 @@ fn is_file_anomaly(error: DemuxError) -> bool {
     !matches!(error, DemuxError::Io(_) | DemuxError::Cancelled | DemuxError::LimitExceeded)
 }
 
-/// État d'une lecture en cours.
-struct Scan<F> {
+/// Ce qui est lu d'une piste pendant un passage.
+struct Slot {
     track: MkvSubtitleTrack,
-    limits: ScanLimits,
-    elapsed: F,
-    elements: u32,
     blocks: Vec<MkvSubtitleBlock>,
     total_bytes: usize,
     partial: bool,
+}
+
+impl Slot {
+    fn new(track: MkvSubtitleTrack) -> Self {
+        Self { track, blocks: Vec::new(), total_bytes: 0, partial: false }
+    }
+}
+
+/// État d'une lecture en cours. La première piste est celle demandée ; les autres sont lues au passage et abandonnées
+/// au moindre dépassement, sans jamais faire échouer la première.
+struct Scan<F> {
+    slots: Vec<Slot>,
+    limits: ScanLimits,
+    elapsed: F,
+    elements: u32,
+}
+
+impl<F> Scan<F> {
+    /// Fait de la place pour `size` octets dans la piste `index` sous les plafonds d'ensemble. Faux : la piste `index`
+    /// (jamais la première) a été abandonnée.
+    fn make_room(&mut self, index: usize, size: usize) -> bool {
+        loop {
+            let bytes: usize = self.slots.iter().map(|slot| slot.total_bytes).sum();
+            let cues: usize = self.slots.iter().map(|slot| slot.blocks.len()).sum();
+            if bytes.saturating_add(size) <= MAX_SUBTITLE_SET_BYTES && cues < MAX_SUBTITLE_SET_CUES {
+                return true;
+            }
+            if index > 0 {
+                self.slots.remove(index);
+                return false;
+            }
+            // Seule, la première piste reste sous ses propres plafonds, inférieurs à ceux de l'ensemble.
+            if self.slots.len() <= 1 {
+                return true;
+            }
+            self.slots.pop();
+        }
+    }
 }
 
 /// Pourquoi la lecture s'arrête.
@@ -213,6 +248,33 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         limits: ScanLimits,
         elapsed: impl FnMut() -> Duration,
     ) -> Result<SubtitleScan, DemuxError> {
+        let track = self.readable_track(track_number)?;
+        let mut scans = self.scan_tracks(vec![track], limits, elapsed)?;
+        Ok(scans.remove(0).1)
+    }
+
+    /// Lit en **un seul passage** la piste `track_number` puis, si elle est en texte, les autres pistes texte lisibles
+    /// (`MAX_SUBTITLE_EXTRA_TRACKS` au plus). La première rendue est la piste demandée ; les autres qui dépassent un
+    /// plafond (de piste ou d'ensemble) sont omises.
+    pub fn read_subtitle_blocks_with_others(
+        &mut self,
+        track_number: u64,
+    ) -> Result<Vec<(u64, SubtitleScan)>, DemuxError> {
+        let primary = self.readable_track(track_number)?;
+        let mut tracks = vec![primary];
+        if tracks.iter().all(|track| !is_image_codec(track.codec)) {
+            let others = self.subtitle_tracks.iter().filter(|track| {
+                track.track_number != track_number
+                    && !is_image_codec(track.codec)
+                    && self.readable_track(track.track_number).is_ok()
+            });
+            tracks.extend(others.take(MAX_SUBTITLE_EXTRA_TRACKS).cloned());
+        }
+        let started = Instant::now();
+        self.scan_tracks(tracks, ScanLimits::default(), move || started.elapsed())
+    }
+
+    fn readable_track(&self, track_number: u64) -> Result<MkvSubtitleTrack, DemuxError> {
         let track = self
             .subtitle_tracks
             .iter()
@@ -230,24 +292,38 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             SubtitleCompression::HeaderStripTooLarge => return Err(DemuxError::HeaderStripTooLarge),
             SubtitleCompression::None | SubtitleCompression::HeaderStrip(_) => {}
         }
+        Ok(track)
+    }
+
+    fn scan_tracks(
+        &mut self,
+        tracks: Vec<MkvSubtitleTrack>,
+        limits: ScanLimits,
+        elapsed: impl FnMut() -> Duration,
+    ) -> Result<Vec<(u64, SubtitleScan)>, DemuxError> {
         self.cursor.check_usable()?;
-        let mut scan = Scan { track, limits, elapsed, elements: 0, blocks: Vec::new(), total_bytes: 0, partial: false };
+        let slots = tracks.into_iter().map(Slot::new).collect();
+        let mut scan = Scan { slots, limits, elapsed, elements: 0 };
         let outcome = self.scan_segment(&mut scan);
         let restored = self.rewind_to_first_cluster();
         match outcome {
             Ok(()) => {}
-            Err(Stop::Partial) => scan.partial = true,
+            Err(Stop::Partial) => scan.slots.iter_mut().for_each(|slot| slot.partial = true),
             Err(Stop::Fatal(error)) => return Err(error),
         }
         restored?;
         if (scan.elapsed)() >= scan.limits.max_duration {
             return Err(DemuxError::LimitExceeded);
         }
-        scan.blocks.sort_by_key(|b| b.start_us);
+        scan.slots.iter_mut().for_each(|slot| slot.blocks.sort_by_key(|b| b.start_us));
         if (scan.elapsed)() >= scan.limits.max_duration {
             return Err(DemuxError::LimitExceeded);
         }
-        Ok(SubtitleScan { blocks: scan.blocks, partial: scan.partial })
+        Ok(scan
+            .slots
+            .into_iter()
+            .map(|slot| (slot.track.track_number, SubtitleScan { blocks: slot.blocks, partial: slot.partial }))
+            .collect())
     }
 
     fn rewind_to_first_cluster(&mut self) -> Result<(), DemuxError> {
@@ -355,44 +431,56 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         }
         let mut header = [0u8; 3];
         self.cursor.read_exact_bounded(&mut header, block_end).map_err(Stop::from_error)?;
-        if track_number != scan.track.track_number {
+        let Some(index) = scan.slots.iter().position(|slot| slot.track.track_number == track_number) else {
             return Ok(());
-        }
+        };
+        let Some(slot) = scan.slots.get_mut(index) else { return Ok(()) };
         let [hi, lo, flags] = header;
         if flags & 0x06 != 0 {
-            scan.partial = true;
+            slot.partial = true;
             return Ok(());
         }
-        let strip: &[u8] = match &scan.track.compression {
+        let strip: &[u8] = match &slot.track.compression {
             SubtitleCompression::HeaderStrip(prefix) => prefix,
             _ => &[],
         };
         let strip_len = strip.len();
         let payload_len = usize::try_from(block_end.saturating_sub(self.cursor.pos))
             .map_err(|_| Stop::Fatal(DemuxError::LimitExceeded))?;
-        let (block_cap, total_cap) = if is_image_codec(scan.track.codec) {
+        let (block_cap, total_cap) = if is_image_codec(slot.track.codec) {
             (MAX_SUBTITLE_IMAGE_BLOCK_BYTES, MAX_SUBTITLE_IMAGE_TOTAL_BYTES)
         } else {
             (MAX_SUBTITLE_TEXT_BLOCK_BYTES, MAX_SUBTITLE_TEXT_TOTAL_BYTES)
         };
         let size = strip_len.checked_add(payload_len).ok_or(Stop::Fatal(DemuxError::LimitExceeded))?;
-        let new_total = scan.total_bytes.checked_add(size).ok_or(Stop::Fatal(DemuxError::LimitExceeded))?;
-        if size > block_cap || new_total > total_cap || scan.blocks.len() >= MAX_SUBTITLE_CUES {
-            return Err(Stop::Fatal(DemuxError::LimitExceeded));
+        let new_total = slot.total_bytes.checked_add(size).ok_or(Stop::Fatal(DemuxError::LimitExceeded))?;
+        if size > block_cap || new_total > total_cap || slot.blocks.len() >= MAX_SUBTITLE_CUES {
+            if index == 0 {
+                return Err(Stop::Fatal(DemuxError::LimitExceeded));
+            }
+            scan.slots.remove(index);
+            return Ok(());
         }
+        let strip = strip.to_vec();
         let rel_ts = i16::from_be_bytes([hi, lo]);
         // Le minutage se contrôle avant toute réservation ou lecture de la charge : un bloc écarté n'est jamais lu.
         let Some((start_us, duration_us)) = self.block_timing(rel_ts, duration) else {
-            scan.partial = true;
+            slot.partial = true;
             return Ok(());
         };
+        // Les images ne partagent leur passage avec aucune autre piste : les plafonds d'ensemble sont ceux du texte.
+        if !is_image_codec(slot.track.codec) && !scan.make_room(index, size) {
+            return Ok(());
+        }
         let mut data = Vec::with_capacity(size);
-        data.extend_from_slice(strip);
+        data.extend_from_slice(&strip);
         data.resize(size, 0);
         let payload = data.get_mut(strip_len..).ok_or(Stop::Partial)?;
         self.cursor.read_exact_bounded(payload, block_end).map_err(Stop::from_error)?;
-        scan.total_bytes = new_total;
-        scan.blocks.push(MkvSubtitleBlock { start_us, duration_us, data });
+        if let Some(slot) = scan.slots.get_mut(index) {
+            slot.total_bytes = new_total;
+            slot.blocks.push(MkvSubtitleBlock { start_us, duration_us, data });
+        }
         Ok(())
     }
 

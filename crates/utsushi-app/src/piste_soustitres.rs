@@ -517,3 +517,38 @@ mod tests {
         assert_eq!(SubtitleTracks::default(), next);
     }
 }
+
+/// Les pistes intégrées déjà lues du fichier ouvert (lot S-a) : en mémoire seulement, jamais écrites ni journalisées.
+/// `clear` change de génération : une piste lue de l'ancien fichier et arrivée en retard est jetée.
+#[derive(Debug)]
+pub struct TrackCache<T> {
+    generation: u32,
+    tracks: std::collections::HashMap<u32, T>,
+}
+
+impl<T> Default for TrackCache<T> {
+    fn default() -> Self {
+        Self { generation: 0, tracks: std::collections::HashMap::new() }
+    }
+}
+
+impl<T> TrackCache<T> {
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    pub fn insert(&mut self, generation: u32, track_id: u32, track: T) {
+        if generation == self.generation {
+            self.tracks.insert(track_id, track);
+        }
+    }
+
+    pub fn get(&self, track_id: u32) -> Option<&T> {
+        self.tracks.get(&track_id)
+    }
+
+    pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.tracks.clear();
+    }
+}

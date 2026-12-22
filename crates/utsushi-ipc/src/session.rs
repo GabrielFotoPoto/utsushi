@@ -14,8 +14,9 @@ use std::collections::VecDeque;
 
 use crate::limits::{
     MAX_AUDIO_PENDING_BLOCKS, MAX_IMAGE_CHUNK, MAX_LIVE_IMAGES, MAX_OUTSTANDING_WINDOWS, MAX_POOL_SLOTS,
-    MAX_STALE_MESSAGES, MAX_SUBTITLE_BATCHES, MAX_SUBTITLE_BYTES, MAX_SUBTITLE_CUES, MAX_SUBTITLE_SPANS,
-    MAX_WINDOW_IMAGE_BYTES, MAX_WINDOW_IMAGES,
+    MAX_STALE_MESSAGES, MAX_SUBTITLE_BATCHES, MAX_SUBTITLE_BYTES, MAX_SUBTITLE_CUES, MAX_SUBTITLE_EXTRA_TRACKS,
+    MAX_SUBTITLE_SET_BYTES, MAX_SUBTITLE_SET_CUES, MAX_SUBTITLE_SET_SPANS, MAX_SUBTITLE_SPANS, MAX_WINDOW_IMAGE_BYTES,
+    MAX_WINDOW_IMAGES,
 };
 use crate::message::{Kind, Message, Role, SubtitleCue, SubtitleImageHeader, is_image_subtitle_codec};
 
@@ -50,6 +51,8 @@ pub enum State {
     AwaitProbe,
     /// Analyse de sous-titres : `Open` envoyé, des lots de cues sont attendus jusqu'à `last`.
     AwaitCues,
+    /// Piste intégrée (v10) : ses cues sont reçues, une autre piste ou `SubtitleTracksDone` est attendu.
+    AwaitNextTrack,
     /// Sous-titres en images (v8) : `OpenSubtitles` avec un indice image envoyé ; le principal demande des fenêtres de temps
     /// et le fils répond des images à palette par morceaux, jusqu'à la fermeture de la session.
     SubtitleImages,
@@ -98,6 +101,11 @@ pub struct Session {
     batch_total: usize,
     byte_total: usize,
     span_total: usize,
+    /// Piste intégrée demandée (0 : fichier externe) et autres pistes déjà annoncées (v10).
+    primary_track: u32,
+    extra_tracks: Vec<u32>,
+    /// Totaux de toutes les pistes de la session : cues, octets, fragments.
+    set_totals: [usize; 3],
     /// Fenêtres d'images demandées et pas encore terminées : (époque, début, fin), dans l'ordre d'envoi.
     windows: VecDeque<(u32, i64, i64)>,
     /// Image en cours de réception : en-tête, octets déjà reçus, prochain numéro de morceau.
@@ -124,6 +132,9 @@ impl Session {
             audio_channels: 0,
             audio_select_pending: None,
             audio_pending: Vec::new(),
+            primary_track: 0,
+            extra_tracks: Vec::new(),
+            set_totals: [0; 3],
             cue_total: 0,
             batch_total: 0,
             byte_total: 0,
@@ -185,7 +196,8 @@ impl Session {
             Message::Open { epoch, .. } => self.send_open(*epoch),
             Message::OpenAudio { epoch, .. } if self.peer == Peer::Audio => self.send_open(*epoch),
             Message::OpenAudio { .. } => Err(self.out_of_sequence(msg)),
-            Message::OpenSubtitles { epoch, format_hint, .. } if self.peer == Peer::Subtitles => {
+            Message::OpenSubtitles { epoch, format_hint, track_id, .. } if self.peer == Peer::Subtitles => {
+                self.primary_track = *track_id;
                 self.send_open_subtitles(*epoch, is_image_subtitle_codec(*format_hint))
             }
             Message::OpenSubtitles { .. } => Err(self.out_of_sequence(msg)),
@@ -230,7 +242,9 @@ impl Session {
             | Message::SubtitleCues { .. }
             | Message::SubtitleImage(_)
             | Message::SubtitleImageData { .. }
-            | Message::SubtitleWindowDone { .. } => Err(IpcError::WrongDirection(msg.kind())),
+            | Message::SubtitleWindowDone { .. }
+            | Message::SubtitleNextTrack { .. }
+            | Message::SubtitleTracksDone => Err(IpcError::WrongDirection(msg.kind())),
         }
     }
 
@@ -266,8 +280,18 @@ impl Session {
             Message::SubtitleCues { last, cues } if self.peer == Peer::Subtitles && self.state == State::AwaitCues => {
                 self.accept_cues(cues)?;
                 if *last {
-                    self.state = State::Done;
+                    self.state = if self.primary_track == 0 { State::Done } else { State::AwaitNextTrack };
                 }
+                Ok(Verdict::Deliver)
+            }
+            Message::SubtitleNextTrack { track_id }
+                if self.peer == Peer::Subtitles && self.state == State::AwaitNextTrack =>
+            {
+                self.accept_next_track(*track_id)?;
+                Ok(Verdict::Deliver)
+            }
+            Message::SubtitleTracksDone if self.peer == Peer::Subtitles && self.state == State::AwaitNextTrack => {
+                self.state = State::Done;
                 Ok(Verdict::Deliver)
             }
             Message::SubtitleImage(header) if self.peer == Peer::Subtitles && self.state == State::SubtitleImages => {
@@ -509,7 +533,14 @@ impl Session {
         self.cue_total += cues.len();
         self.byte_total += bytes;
         self.span_total += spans;
+        for (total, added) in self.set_totals.iter_mut().zip([cues.len(), bytes, spans]) {
+            *total += added;
+        }
+        let [set_cues, set_bytes, set_spans] = self.set_totals;
         for (over, field) in [
+            (set_cues > MAX_SUBTITLE_SET_CUES, "set_cues"),
+            (set_bytes > MAX_SUBTITLE_SET_BYTES, "set_bytes"),
+            (set_spans > MAX_SUBTITLE_SET_SPANS, "set_spans"),
             (self.batch_total > MAX_SUBTITLE_BATCHES, "batches"),
             (self.cue_total > MAX_SUBTITLE_CUES, "cues"),
             (self.byte_total > MAX_SUBTITLE_BYTES, "bytes"),
@@ -519,6 +550,21 @@ impl Session {
                 return Err(IpcError::InvalidField(field));
             }
         }
+        Ok(())
+    }
+
+    /// Une autre piste (v10) : ni la piste choisie ni une piste déjà reçue, en nombre borné. Ses plafonds de piste
+    /// repartent de zéro, ceux de l'ensemble continuent.
+    fn accept_next_track(&mut self, track_id: u32) -> Result<(), IpcError> {
+        if track_id == self.primary_track
+            || self.extra_tracks.contains(&track_id)
+            || self.extra_tracks.len() >= MAX_SUBTITLE_EXTRA_TRACKS
+        {
+            return Err(IpcError::InvalidField("track_id"));
+        }
+        self.extra_tracks.push(track_id);
+        (self.batch_total, self.cue_total, self.byte_total, self.span_total) = (0, 0, 0, 0);
+        self.state = State::AwaitCues;
         Ok(())
     }
 

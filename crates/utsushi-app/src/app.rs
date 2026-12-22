@@ -56,7 +56,7 @@ use crate::location;
 use crate::menu_window::{Anchor, MenuPopup, place_in, work_area_near};
 use crate::osd::Overlay;
 use crate::panels::{self, from_probe};
-use crate::piste_soustitres::{NextChoice, SelectRefusal, Shown, SubtitleTracks, language_rank};
+use crate::piste_soustitres::{NextChoice, SelectRefusal, Shown, SubtitleTracks, TrackCache, language_rank};
 use crate::placement::{self, WindowState};
 use crate::properties_window::{PropertiesPopup, copy_text_to_clipboard};
 use crate::shortcuts_window::{ShortcutsPopup, centered_rect};
@@ -65,7 +65,9 @@ use crate::single::{Commit, Listener, Server};
 use crate::sizing;
 use crate::smtc::{MediaCommand, Smtc, WindowsSmtc, compute_snapshot, resolve_action};
 use crate::snapping;
-use crate::subtitles::{SubtitleConfig, SubtitleError, SubtitleJobs, analyse_track, open_subtitle_file, timed_text};
+use crate::subtitles::{
+    SubtitleConfig, SubtitleError, SubtitleJobs, analyse_track, analyse_tracks, open_subtitle_file, timed_text,
+};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -388,6 +390,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         subtitle_enabled: Cell::new(false),
         subtitle_tracks: RefCell::new(SubtitleTracks::default()),
         subtitle_jobs: SubtitleJobs::default(),
+        subtitle_cache: RefCell::default(),
         subtitle_loading: Cell::new(None),
         subtitle_external: Cell::new(false),
         external_track: RefCell::new(None),
@@ -555,6 +558,8 @@ struct App {
     subtitle_tracks: RefCell<SubtitleTracks>,
     /// Arrête le travail de sous-titres en cours (fils compris) : levé au changement de fichier, à la fermeture et à chaque nouveau choix.
     subtitle_jobs: SubtitleJobs,
+    /// Pistes intégrées déjà lues du fichier ouvert, en mémoire seulement : vidées avec lui.
+    subtitle_cache: RefCell<TrackCache<SubtitleTrack>>,
     /// Le rang de la piste intégrée en cours de chargement (confirmée active à la réponse du fils).
     subtitle_loading: Cell<Option<usize>>,
     /// Vrai quand la piste montrée ou retenue vient d'un fichier externe choisi (et non d'une piste du fichier vidéo).
@@ -2642,7 +2647,8 @@ impl App {
         let label = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let config = self.subtitle_config.clone();
         std::thread::spawn(move || {
-            let result = analyse_track(&config, &file, None, &cancel);
+            let result =
+                analyse_track(&config, &file, None, &cancel).map(|cues| SubtitleTrack::new(&label, timed_text(&cues)));
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
                     app.subtitles_loaded(serial, &label, result);
@@ -2653,14 +2659,12 @@ impl App {
 
     /// Le fils a répondu : la piste s'affiche (un seul fichier externe à la fois) ou un avis dit pourquoi pas. Un résultat
     /// d'un chargement périmé (autre fichier choisi depuis, ou fichier vidéo changé) est jeté.
-    fn subtitles_loaded(&self, serial: u32, label: &str, result: Result<Vec<utsushi_ipc::SubtitleCue>, SubtitleError>) {
+    fn subtitles_loaded(&self, serial: u32, label: &str, result: Result<SubtitleTrack, SubtitleError>) {
         if !self.subtitle_jobs.is_current(serial) {
             return;
         }
         match result {
-            Ok(cues) => {
-                let timed = timed_text(&cues);
-                let track = SubtitleTrack::new(label, timed);
+            Ok(track) => {
                 if self.subtitle_loading.get().is_none() {
                     *self.external_track.borrow_mut() = Some(track.clone());
                 }
@@ -2723,16 +2727,45 @@ impl App {
         };
         let serial = self.next_subtitle_job();
         self.subtitle_loading.set(Some(index));
-        let cancel = self.subtitle_jobs.token();
+        let labels: Vec<(u32, String)> = self
+            .subtitle_tracks
+            .borrow()
+            .entries()
+            .iter()
+            .filter_map(|entry| Some((entry.track_id?, entry.label.clone())))
+            .collect();
         let label = self.subtitle_tracks.borrow().entries()[index].label.clone();
+        // Déjà lue avec une autre piste : affichée tout de suite, sans fils ni relecture.
+        let kept = self.subtitle_cache.borrow().get(track_id).cloned();
+        if let Some(track) = kept {
+            return self.subtitles_loaded(serial, &label, Ok(track));
+        }
+        let generation = self.subtitle_cache.borrow().generation();
+        let cancel = self.subtitle_jobs.token();
         let config = self.subtitle_config.clone();
         std::thread::spawn(move || {
-            let result = analyse_track(&config, &file, Some((track_id, hint)), &cancel);
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
-                    app.subtitles_loaded(serial, &label, result);
-                }
+            let outcome = analyse_tracks(&config, &file, Some((track_id, hint)), &cancel, |other, cues| {
+                let id = other.unwrap_or(track_id);
+                // Une piste que la sonde n'a pas annoncée n'est pas gardée.
+                let Some((_, name)) = labels.iter().find(|(known, _)| *known == id) else { return };
+                let track = SubtitleTrack::new(name, timed_text(&cues));
+                let name = name.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                        app.subtitle_cache.borrow_mut().insert(generation, id, track.clone());
+                        if other.is_none() {
+                            app.subtitles_loaded(serial, &name, Ok(track));
+                        }
+                    }
+                });
             });
+            if let Err(error) = outcome {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                        app.subtitles_loaded(serial, &label, Err(error));
+                    }
+                });
+            }
         });
     }
 
@@ -2805,6 +2838,7 @@ impl App {
     fn clear_subtitles(&self) {
         self.next_subtitle_job();
         self.subtitle_loading.set(None);
+        self.subtitle_cache.borrow_mut().clear();
         *self.subtitle_tracks.borrow_mut() = SubtitleTracks::default();
         self.sync_subtitle_info();
         *self.subtitle_track.borrow_mut() = None;
@@ -3150,6 +3184,19 @@ fn sandbox_repair_ui_error(err: &utsushi_process::RepairError) -> (i32, String, 
 
 #[cfg(test)]
 mod tests {
+    /// Lot S-a (S17, S21) : une piste gardée est rendue avant tout fils, et changer de fichier vide les pistes gardées.
+    /// Garde de régression sur la source.
+    #[test]
+    fn given_the_kept_tracks_when_read_then_they_are_used_before_any_child_and_cleared_with_the_file() {
+        let source = include_str!("app.rs");
+        let from = source.find("fn select_subtitle_track").expect("choix d'une piste");
+        let body = &source[from..];
+        let kept = body.find("subtitle_cache.borrow().get(track_id)").expect("pistes gardées consultées");
+        assert!(kept < body.find("analyse_tracks(").expect("lecture par le fils"), "relue alors qu'elle est gardée");
+        let from = source.find("fn clear_subtitles").expect("oubli");
+        assert!(source[from..from + 600].contains("subtitle_cache.borrow_mut().clear()"));
+    }
+
     /// Une erreur fatale d'ouverture ou de lecture efface les sous-titres externes comme la fermeture et l'ouverture d'un
     /// fichier : aucune cue ne reste affichée après `Event::Failed`. Garde de régression sur la source du bras
     /// `Event::Failed` (`App` n'est pas constructible sans fenêtre).

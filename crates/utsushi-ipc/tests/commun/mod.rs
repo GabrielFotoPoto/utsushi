@@ -180,6 +180,8 @@ pub fn exemple(kind: Kind) -> Message {
         }),
         Kind::SubtitleImageData => Message::SubtitleImageData { epoch: 1, index: 0, bytes: vec![0xAB; 1000] },
         Kind::SubtitleWindowDone => Message::SubtitleWindowDone { epoch: 1, from_ms: 0 },
+        Kind::SubtitleNextTrack => Message::SubtitleNextTrack { track_id: 4 },
+        Kind::SubtitleTracksDone => Message::SubtitleTracksDone,
     }
 }
 

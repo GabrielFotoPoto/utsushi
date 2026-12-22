@@ -8,6 +8,10 @@
 //!   le travail en cours. Le décodage se fait à la première fenêtre, donc sous l'échéance de 2 s du chien de garde du
 //!   principal ; le fils ne se donne aucun délai de plus.
 //!
+//! **Piste intégrée en texte (v10, lot S-a)** : après la piste choisie, les autres pistes texte lues dans le même passage
+//! suivent (`SubtitleNextTrack` puis ses lots), sous des plafonds d'ensemble, puis `SubtitleTracksDone`. Une autre piste
+//! illisible ou trop grande est omise sans erreur : le principal la demandera à part.
+//!
 //! Comme `serve`, elle ne connaît ni tube ni poignée du système : l'ouverture est un paramètre. Une piste d'un conteneur
 //! (`track_id` non nul) passe par un second paramètre qui lit ses blocs (ST.7 pour MKV, ST.8 pour MP4).
 //!
@@ -17,12 +21,15 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 
-use utsushi_ipc::limits::MAX_OUTSTANDING_WINDOWS;
+use utsushi_ipc::limits::{
+    MAX_OUTSTANDING_WINDOWS, MAX_SUBTITLE_SET_BYTES, MAX_SUBTITLE_SET_CUES, MAX_SUBTITLE_SET_SPANS,
+};
 use utsushi_ipc::{Codec, ErrorCode, IpcError, Kind, Message, Role, is_image_subtitle_codec, read_message};
 
 use crate::demux::DemuxError as MkvDemuxError;
-use crate::demux::mkv::MkvDemuxer;
+use crate::demux::mkv::{MkvDemuxer, MkvSubtitleTrack, SubtitleScan};
 use crate::demux_mov::DemuxError as MovDemuxError;
+use crate::seek_buffered::SeekBuffered;
 use crate::serve::{ServeError, send};
 use crate::subtitles::cue::Cue;
 use crate::subtitles::dispatch::{
@@ -112,27 +119,41 @@ pub fn serve_subtitles<R: Read>(
     output: &mut impl Write,
     open: impl FnOnce(u64) -> io::Result<R>,
 ) -> Result<(), ServeError> {
-    serve_subtitles_tracks(input, output, open, |_, _| Err(ErrorCode::UnsupportedSubtitle))
+    serve_subtitles_tracks(input, output, open, |_, _| Err::<TrackData, _>(ErrorCode::UnsupportedSubtitle))
+}
+
+/// Ce qu'un lecteur de conteneur rend : la piste choisie et, lues au même passage, d'autres pistes texte.
+#[derive(Debug)]
+pub struct TrackSet {
+    pub primary: TrackData,
+    /// (`track_id`, blocs) des autres pistes.
+    pub others: Vec<(u32, TrackData)>,
+}
+
+impl From<TrackData> for TrackSet {
+    fn from(primary: TrackData) -> Self {
+        Self { primary, others: Vec::new() }
+    }
 }
 
 /// Comme [`serve_subtitles`], avec un lecteur de pistes de conteneur : `tracks(fichier, track_id)` rend les blocs de la
-/// piste choisie par le principal.
-pub fn serve_subtitles_tracks<R: Read>(
+/// piste choisie par le principal (un [`TrackData`], ou un [`TrackSet`] avec d'autres pistes).
+pub fn serve_subtitles_tracks<R: Read, T: Into<TrackSet>>(
     input: &mut impl Read,
     output: &mut impl Write,
     open: impl FnOnce(u64) -> io::Result<R>,
-    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
+    tracks: impl FnOnce(R, u32) -> Result<T, ErrorCode>,
 ) -> Result<(), ServeError> {
     serve_core(&mut Direct(input), output, open, tracks)
 }
 
 /// Comme [`serve_subtitles_tracks`], avec un fil de lecture : une fenêtre d'époque supérieure abandonne le travail en
 /// cours. C'est la boucle du fils livré.
-pub fn serve_subtitles_session<R: Read>(
+pub fn serve_subtitles_session<R: Read, T: Into<TrackSet>>(
     input: impl Read + Send + 'static,
     output: &mut impl Write,
     open: impl FnOnce(u64) -> io::Result<R>,
-    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
+    tracks: impl FnOnce(R, u32) -> Result<T, ErrorCode>,
 ) -> Result<(), ServeError> {
     serve_core(&mut Threaded::spawn(input)?, output, open, tracks)
 }
@@ -146,15 +167,21 @@ const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
 /// Le conteneur est reconnu par ses premiers octets (jamais par l'extension). Les plafonds cumulés ST.9 restent
 /// appliqués ensuite par `track_cues` ; une piste MKV compressée zlib (`UnsupportedEncoding`) ou un `track_id`
 /// inconnu/forgé renvoie `ErrorCode::UnsupportedSubtitle`.
-pub fn read_container_subtitle_track<R: Read + Seek>(mut reader: R, track_id: u32) -> Result<TrackData, ErrorCode> {
+pub fn read_container_subtitle_track<R: Read + Seek>(reader: R, track_id: u32) -> Result<TrackData, ErrorCode> {
+    read_container_subtitle_tracks(reader, track_id).map(|set| set.primary)
+}
+
+/// Comme [`read_container_subtitle_track`], avec les autres pistes texte d'un MKV lues dans le même passage (aucune pour
+/// un MP4).
+pub fn read_container_subtitle_tracks<R: Read + Seek>(mut reader: R, track_id: u32) -> Result<TrackSet, ErrorCode> {
     if track_id == 0 {
         return Err(ErrorCode::UnsupportedSubtitle);
     }
     let (head, filled) = read_magic(&mut reader)?;
     if head.get(..filled).is_some_and(|prefix| prefix.starts_with(&EBML_MAGIC)) {
-        read_mkv_subtitle_track(reader, track_id)
+        read_mkv_subtitle_tracks(reader, track_id)
     } else if filled >= 8 && head.get(4..8) == Some(b"ftyp") {
-        read_mp4_subtitle_track(reader, track_id)
+        read_mp4_subtitle_track(reader, track_id).map(TrackSet::from)
     } else {
         Err(ErrorCode::UnsupportedSubtitle)
     }
@@ -177,12 +204,18 @@ fn read_magic(reader: &mut (impl Read + Seek)) -> Result<([u8; 8], usize), Error
     Ok((head, filled))
 }
 
-fn read_mkv_subtitle_track<R: Read + Seek>(reader: R, track_id: u32) -> Result<TrackData, ErrorCode> {
-    let mut demux = MkvDemuxer::open(reader).map_err(mkv_subtitle_error)?;
-    let track_num = u64::from(track_id);
-    let scan = demux.read_subtitle_blocks(track_num).map_err(mkv_subtitle_error)?;
-    let track =
-        demux.subtitle_tracks().iter().find(|t| t.track_number == track_num).ok_or(ErrorCode::UnsupportedSubtitle)?;
+fn read_mkv_subtitle_tracks<R: Read + Seek>(reader: R, track_id: u32) -> Result<TrackSet, ErrorCode> {
+    let mut demux = MkvDemuxer::open(SeekBuffered::new(reader)).map_err(mkv_subtitle_error)?;
+    let scans = demux.read_subtitle_blocks_with_others(u64::from(track_id)).map_err(mkv_subtitle_error)?;
+    let mut tracks = scans.into_iter().filter_map(|(number, scan)| {
+        let track = demux.subtitle_tracks().iter().find(|t| t.track_number == number)?;
+        Some((u32::try_from(number).ok()?, track_data(track, scan)))
+    });
+    let (_, primary) = tracks.next().ok_or(ErrorCode::UnsupportedSubtitle)?;
+    Ok(TrackSet { primary, others: tracks.collect() })
+}
+
+fn track_data(track: &MkvSubtitleTrack, scan: SubtitleScan) -> TrackData {
     let blocks = scan
         .blocks
         .into_iter()
@@ -196,8 +229,7 @@ fn read_mkv_subtitle_track<R: Read + Seek>(reader: R, track_id: u32) -> Result<T
     // envoyer de `TrackData`. `scan.partial` ne couvre plus qu'un fichier tronqué ou un bloc isolé abîmé : on conserve
     // les répliques valides déjà lues (la vidéo est coupée au même endroit). L'utilisateur n'est pas prévenu car le
     // protocole IPC v8 n'a pas de drapeau « partiel » (à prévoir dans un lot futur si besoin).
-    let _ = scan.partial;
-    Ok(TrackData { codec: track.codec, codec_private: track.codec_private.clone(), blocks })
+    TrackData { codec: track.codec, codec_private: track.codec_private.clone(), blocks }
 }
 
 fn read_mp4_subtitle_track<R: Read + Seek>(reader: R, track_id: u32) -> Result<TrackData, ErrorCode> {
@@ -281,11 +313,11 @@ struct Request {
     legacy: bool,
 }
 
-fn serve_core<R: Read>(
+fn serve_core<R: Read, T: Into<TrackSet>>(
     input: &mut impl Incoming,
     output: &mut impl Write,
     open: impl FnOnce(u64) -> io::Result<R>,
-    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
+    tracks: impl FnOnce(R, u32) -> Result<T, ErrorCode>,
 ) -> Result<(), ServeError> {
     let request = hello_and_open(input, output)?;
     let images = is_image_subtitle_codec(request.hint);
@@ -302,20 +334,66 @@ fn serve_core<R: Read>(
     if images {
         return serve_windows(input, output, request.epoch, source, tracks);
     }
-    let prepared = text_cues(source, tracks).and_then(|cues| {
-        let messages = cue_messages(&cues);
-        check_wire_limits(&messages)?;
-        Ok(messages)
-    });
+    let prepared = text_cues(source, tracks).and_then(|(cues, others)| Ok((wire_messages(&cues)?, others)));
     match prepared {
-        Ok(messages) => {
+        Ok((messages, others)) => {
+            let sent_total = wire_totals(&messages);
             for message in messages {
                 send(output, &message)?;
+            }
+            if request.track_id != 0 {
+                send_other_tracks(output, others, sent_total)?;
             }
             Ok(())
         }
         Err(code) => fail(output, report_code(code, request.legacy)),
     }
+}
+
+fn wire_messages(cues: &[Cue]) -> Result<Vec<Message>, ErrorCode> {
+    let messages = cue_messages(cues);
+    check_wire_limits(&messages)?;
+    Ok(messages)
+}
+
+/// (cues, octets de texte, fragments) d'une suite de lots.
+fn wire_totals(messages: &[Message]) -> [usize; 3] {
+    let mut totals = [0; 3];
+    for message in messages {
+        let Message::SubtitleCues { cues, .. } = message else { continue };
+        totals[0] += cues.len();
+        for span in cues.iter().flat_map(|cue| &cue.lines).flat_map(|line| &line.spans) {
+            totals[1] += span.text.len();
+            totals[2] += 1;
+        }
+    }
+    totals
+}
+
+/// Les autres pistes, converties et libérées une à une (une seule en mémoire sous sa forme analysée), tant que les
+/// plafonds d'ensemble le permettent. Une piste illisible est omise : la demander à part dira pourquoi.
+fn send_other_tracks(
+    output: &mut impl Write,
+    others: Vec<(u32, TrackData)>,
+    mut total: [usize; 3],
+) -> Result<(), ServeError> {
+    let caps = [MAX_SUBTITLE_SET_CUES, MAX_SUBTITLE_SET_BYTES, MAX_SUBTITLE_SET_SPANS];
+    for (track_id, data) in others {
+        let Ok(TrackCues::Text(cues)) = track_cues(&data) else { continue };
+        drop(data);
+        let Ok(messages) = wire_messages(&cues) else { continue };
+        let added = wire_totals(&messages);
+        let next = [total[0] + added[0], total[1] + added[1], total[2] + added[2]];
+        if next.iter().zip(caps).any(|(value, cap)| *value > cap) {
+            continue;
+        }
+        total = next;
+        send(output, &Message::SubtitleNextTrack { track_id })?;
+        for message in messages {
+            send(output, &message)?;
+        }
+    }
+    send(output, &Message::SubtitleTracksDone)
 }
 
 /// Le code d'erreur annoncé au principal. L'ancien `Open` (T.2b) ne connaît que `CorruptMedia` et `LimitExceeded` ;
@@ -373,30 +451,36 @@ fn read_bounded(reader: impl Read, max: usize) -> Result<Vec<u8>, ErrorCode> {
     Ok(bytes)
 }
 
-/// Les cues d'une session texte : le contenu décide du format, et il doit être du texte.
-fn text_cues<R: Read>(
+/// Les cues de la piste d'une session texte : le contenu décide du format, et il doit être du texte. Avec elles, les
+/// autres pistes du conteneur encore à convertir.
+type TextCues = (Vec<Cue>, Vec<(u32, TrackData)>);
+
+fn text_cues<R: Read, T: Into<TrackSet>>(
     source: Source<R>,
-    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
-) -> Result<Vec<Cue>, ErrorCode> {
+    tracks: impl FnOnce(R, u32) -> Result<T, ErrorCode>,
+) -> Result<TextCues, ErrorCode> {
     match source {
         Source::File(reader) => {
             let bytes = read_bounded(reader, MAX_TEXT_BYTES)?;
             match detect_format(&bytes) {
-                Some(format) if !format.is_image() => parse_text(format, &bytes),
+                Some(format) if !format.is_image() => Ok((parse_text(format, &bytes)?, Vec::new())),
                 _ => Err(ErrorCode::UnsupportedSubtitle),
             }
         }
-        Source::Track(reader, track_id) => match track_cues(&tracks(reader, track_id)?)? {
-            TrackCues::Text(cues) => Ok(cues),
-            TrackCues::Images(_) => Err(ErrorCode::UnsupportedSubtitle),
-        },
+        Source::Track(reader, track_id) => {
+            let set = tracks(reader, track_id)?.into();
+            match track_cues(&set.primary)? {
+                TrackCues::Text(cues) => Ok((cues, set.others)),
+                TrackCues::Images(_) => Err(ErrorCode::UnsupportedSubtitle),
+            }
+        }
     }
 }
 
 /// Les cues d'une session image : un flux `.sup` (le contenu doit être PGS) ou une piste image (PGS, VobSub MKV).
-fn image_cues<R: Read>(
+fn image_cues<R: Read, T: Into<TrackSet>>(
     source: Source<R>,
-    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
+    tracks: impl FnOnce(R, u32) -> Result<T, ErrorCode>,
 ) -> Result<Vec<ImageCue>, ErrorCode> {
     match source {
         Source::File(reader) => {
@@ -406,7 +490,7 @@ fn image_cues<R: Read>(
                 _ => Err(ErrorCode::UnsupportedSubtitle),
             }
         }
-        Source::Track(reader, track_id) => match track_cues(&tracks(reader, track_id)?)? {
+        Source::Track(reader, track_id) => match track_cues(&tracks(reader, track_id)?.into().primary)? {
             TrackCues::Images(cues) => Ok(cues),
             TrackCues::Text(_) => Err(ErrorCode::UnsupportedSubtitle),
         },
@@ -451,12 +535,12 @@ impl Windows {
     }
 }
 
-fn serve_windows<R: Read>(
+fn serve_windows<R: Read, T: Into<TrackSet>>(
     input: &mut impl Incoming,
     output: &mut impl Write,
     epoch: u32,
     source: Source<R>,
-    tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
+    tracks: impl FnOnce(R, u32) -> Result<T, ErrorCode>,
 ) -> Result<(), ServeError> {
     let mut state = Windows { epoch, queue: VecDeque::new() };
     // Le décodage attend la première fenêtre : la lecture et l'analyse se font sous son échéance.

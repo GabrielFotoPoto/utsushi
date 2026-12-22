@@ -57,6 +57,8 @@ wire_enum! {
         SubtitleImage = 23,
         SubtitleImageData = 24,
         SubtitleWindowDone = 25,
+        SubtitleNextTrack = 26,
+        SubtitleTracksDone = 27,
     }
 }
 
@@ -585,6 +587,13 @@ pub enum Message {
         epoch: u32,
         from_ms: i64,
     },
+    /// Fils vers principal (v10) : les lots de cues qui suivent sont ceux de la piste intégrée `track_id`, lue dans le
+    /// même passage que la piste choisie.
+    SubtitleNextTrack {
+        track_id: u32,
+    },
+    /// Fils vers principal (v10) : plus aucune autre piste, la session d'une piste intégrée est finie.
+    SubtitleTracksDone,
 }
 
 impl Message {
@@ -615,6 +624,8 @@ impl Message {
             Message::SubtitleImage(_) => Kind::SubtitleImage,
             Message::SubtitleImageData { .. } => Kind::SubtitleImageData,
             Message::SubtitleWindowDone { .. } => Kind::SubtitleWindowDone,
+            Message::SubtitleNextTrack { .. } => Kind::SubtitleNextTrack,
+            Message::SubtitleTracksDone => Kind::SubtitleTracksDone,
         }
     }
 
@@ -637,6 +648,8 @@ impl Message {
             }
             Message::Probe(p) => validate_probe(p),
             Message::SubtitleCues { last, cues } => validate_cues(*last, cues),
+            Message::SubtitleNextTrack { track_id } => check(*track_id != 0, "track_id"),
+            Message::SubtitleTracksDone => Ok(()),
             Message::OpenSubtitles { file_handle, aux_handle, format_hint, .. } => {
                 check(is_handle(*file_handle), "file_handle")?;
                 check(*aux_handle == 0 || (is_handle(*aux_handle) && aux_handle != file_handle), "aux_handle")?;

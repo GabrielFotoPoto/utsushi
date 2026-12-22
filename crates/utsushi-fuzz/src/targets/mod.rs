@@ -674,6 +674,7 @@ fn demux_mkv_seeds() -> Vec<Vec<u8>> {
     const MAX_SEED_LEN: usize = 64 * 1024;
     let mut seeds =
         vec![reference_mkv_h264(), reference_mkv_hevc(), reference_mkv_header_strip(), reference_mkv_with_chapters()];
+    seeds.push(utsushi_analyze::corpus_subtitles::reference_mkv_all_subtitles());
     seeds.extend(mkv_samples().into_iter().map(|s| s.bytes).filter(|bytes| bytes.len() <= MAX_SEED_LEN));
     seeds
 }
@@ -705,6 +706,19 @@ pub fn demux_mkv_check(bytes: &[u8]) -> Result<(), String> {
     }
     if chapters.iter().any(|c| c.start_ms > utsushi_ipc::limits::MAX_DURATION_MS) {
         return Err("chapitre MKV au-delà de MAX_DURATION_MS".to_owned());
+    }
+    // Lecture des sous-titres en un passage (v10) : la piste choisie puis les autres, sous les plafonds d'ensemble.
+    let numbers: Vec<u64> = demux.subtitle_tracks().iter().map(|track| track.track_number).take(4).collect();
+    for number in numbers {
+        let Ok(tracks) = demux.read_subtitle_blocks_with_others(number) else { continue };
+        let blocks = tracks.iter().flat_map(|(_, scan)| &scan.blocks);
+        if tracks.first().is_none_or(|(first, _)| *first != number)
+            || tracks.len() > 1 + utsushi_ipc::limits::MAX_SUBTITLE_EXTRA_TRACKS
+            || (tracks.len() > 1
+                && blocks.map(|block| block.data.len()).sum::<usize>() > utsushi_ipc::limits::MAX_SUBTITLE_SET_BYTES)
+        {
+            return Err("lecture des pistes de sous-titres hors bornes".to_owned());
+        }
     }
     for _ in 0..64 {
         match demux.next_packet() {
@@ -1041,6 +1055,8 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
         }),
         Message::SubtitleImageData { epoch: 1, index: 0, bytes: vec![0xAB; 40] },
         Message::SubtitleWindowDone { epoch: 1, from_ms: 0 },
+        Message::SubtitleNextTrack { track_id: 4 },
+        Message::SubtitleTracksDone,
     ];
     if let Ok(info) = utsushi_analyze::probe(Cursor::new(reference_file())) {
         messages.push(Message::Probe(info));

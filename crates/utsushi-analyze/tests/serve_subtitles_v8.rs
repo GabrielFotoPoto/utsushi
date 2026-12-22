@@ -438,7 +438,7 @@ fn cancelled_after(on: Kind, file: Vec<u8>) -> Vec<Message> {
         input,
         &mut output,
         |_| Ok(Cursor::new(file)),
-        |_, _| Err(ErrorCode::UnsupportedSubtitle),
+        |_, _| Err::<TrackData, _>(ErrorCode::UnsupportedSubtitle),
     );
     assert!(result.is_ok() || matches!(result, Err(ServeError::Disconnected)), "{result:?}");
     sent(&output.out)
@@ -595,7 +595,7 @@ fn given_a_srt_track_when_served_then_blocks_become_sanitised_timed_cues() {
     assert!(cues[0].lines[0].spans.iter().any(|s| s.italic && s.text == "une"));
     let all_text: String = cues.iter().flat_map(|c| &c.lines).flat_map(|l| &l.spans).map(|s| s.text.as_str()).collect();
     assert!(!all_text.contains('\u{202E}'));
-    assert!(matches!(replies.last(), Some(Message::SubtitleCues { last: true, .. })));
+    assert!(matches!(replies.last(), Some(Message::SubtitleTracksDone)));
     principal_accepts(&open_subtitles(Codec::Srt, 3), &[], &replies);
 }
 
