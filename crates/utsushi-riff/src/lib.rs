@@ -1011,6 +1011,9 @@ where
                 if sub_payload_end > file_len {
                     return Err(RiffError::Truncated);
                 }
+                if sub_payload_end > max_seg_end {
+                    return Err(RiffError::OutOfSegments);
+                }
                 // Controle l'appartenance du sous-index a un segment RIFF valide et l'absence de chevauchement / doublon.
                 if !range_inside_riff_segments(segments, qw_offset, sub_payload_end) {
                     return Err(RiffError::MalformedData);
@@ -1319,6 +1322,9 @@ where
                     sub_hdr_end.checked_add(u64::from(sub_riff_size)).ok_or(RiffError::MalformedData)?;
                 if sub_payload_end > file_len {
                     return Err(RiffError::Truncated);
+                }
+                if sub_payload_end > max_seg_end {
+                    return Err(RiffError::OutOfSegments);
                 }
                 if !range_inside_riff_segments(segments, qw_offset, sub_payload_end) {
                     return Err(RiffError::MalformedData);
@@ -1693,6 +1699,10 @@ where
         if id == *b"LIST" {
             if size < 4 {
                 return Err(RiffError::MalformedData);
+            }
+            if accept_on_limit && bytes_read.saturating_add(4) > max_bytes_read {
+                *skipped_chunks = max_tail_chunks.saturating_add(1);
+                return Ok(());
             }
             let list_type = read_fixed_budgeted::<_, 4>(source, header_end, bytes_read, max_bytes_read)?;
             if list_type == *b"rec " {
@@ -2687,5 +2697,134 @@ mod tests {
                 .expect("ID3/remplissage doit etre ignore");
             assert_eq!(segs.len(), 1);
         }
+    }
+
+    #[test]
+    fn riff_opendml_subindex_straddling_riff_end_returns_out_of_segments() {
+        // `ix00` place dans un `JUNK` en fin de `RIFF AVI ` de sorte que `qwOffset + dwSize == riff_end`
+        // (`dwSize == sub_riff_size`, sans les 8 o d'en-tete) tandis que la vraie fin
+        // `qwOffset + 8 + sub_riff_size == riff_end + 8` deborde sur 8 octets hors RIFF.
+        let mut body = b"AVI ".to_vec();
+        let super_len = 24 + 16;
+        let mut hdrl_body = Vec::new();
+        push_chunk(&mut hdrl_body, b"indx", &vec![0u8; super_len]);
+        body.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+
+        let movi_list_pos = (8 + body.len()) as u64;
+        let mut movi_body = Vec::new();
+        let r0 = movi_body.len() as u64;
+        push_chunk(&mut movi_body, b"00dc", b"ZZ-TEST");
+        body.extend_from_slice(&make_list(b"movi", &movi_body));
+
+        let mut ix_payload = build_opendml_header(2, 0, 1, 1, b"00dc", movi_list_pos + 8);
+        ix_payload.extend_from_slice(&((4 + r0 + 8) as u32).to_le_bytes());
+        ix_payload.extend_from_slice(&7u32.to_le_bytes());
+        let sub_riff_size = ix_payload.len() as u32; // 32 octets
+
+        // On coupe les 8 derniers octets de l'`ix00` apres la fin du RIFF.
+        let mut ix_full = Vec::with_capacity(8 + ix_payload.len());
+        ix_full.extend_from_slice(b"ix00");
+        ix_full.extend_from_slice(&sub_riff_size.to_le_bytes());
+        ix_full.extend_from_slice(&ix_payload);
+
+        let qw_offset = (8 + body.len() + 8) as u64; // debut de la charge du chunk `JUNK`
+        push_chunk(&mut body, b"JUNK", &ix_full[..ix_payload.len()]);
+
+        let mut file = Vec::new();
+        push_chunk(&mut file, b"RIFF", &body);
+        let riff_end = file.len() as u64;
+        assert_eq!(qw_offset + u64::from(sub_riff_size), riff_end);
+        // Ajoute les 8 derniers octets de `ix00` derriere le RIFF (premier octet != 'R', < 12 o).
+        file.extend_from_slice(&ix_full[ix_payload.len()..]);
+
+        let mut super_idx = build_opendml_header(4, 0, 0, 1, b"00dc", 0);
+        super_idx.extend_from_slice(&qw_offset.to_le_bytes());
+        super_idx.extend_from_slice(&sub_riff_size.to_le_bytes()); // dwSize = charge seule sans 8 o
+        super_idx.extend_from_slice(&1u32.to_le_bytes());
+        let indx_pos = file.windows(4).position(|w| w == b"indx").expect("indx");
+        let indx_start = (indx_pos + 8) as u64;
+        file[indx_pos + 8..indx_pos + 8 + super_idx.len()].copy_from_slice(&super_idx);
+
+        let segs = parse_riff_segments(&mut Cursor::new(&file), file.len() as u64, MAX_RIFF_SEGMENTS)
+            .expect("segment RIFF valide");
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].riff_end, riff_end);
+
+        assert_eq!(
+            parse_opendml_index(
+                &mut Cursor::new(&file),
+                file.len() as u64,
+                indx_start,
+                super_idx.len() as u64,
+                &segs,
+                |id| id == *b"00dc",
+                100,
+                1024,
+                false,
+            ),
+            Err(RiffError::OutOfSegments)
+        );
+
+        let mut bytes_read = 0u64;
+        assert_eq!(
+            probe_opendml_index_budgeted(
+                &mut Cursor::new(&file),
+                file.len() as u64,
+                indx_start,
+                super_idx.len() as u64,
+                &segs,
+                |id| id == *b"00dc",
+                100,
+                1024,
+                false,
+                &mut bytes_read,
+                64 * 1024,
+            ),
+            Err(RiffError::OutOfSegments)
+        );
+    }
+
+    #[test]
+    fn riff_verify_movi_tails_budgeted_list_type_respects_accept_on_limit_at_64k() {
+        const BUDGET_64K: u64 = 64 * 1024;
+        let mut movi = Vec::new();
+        movi.extend_from_slice(&make_list(b"rec ", &[]));
+        let movis = [(0u64, movi.len() as u64)];
+
+        // Exactement 8 octets disponibles avant la limite 64 Kio : la lecture de l'en-tete `LIST` (8 o)
+        // atteint 64 Kio, puis la lecture du type `LIST` (4 o) franchit le seuil.
+        let mut br_accept = BUDGET_64K - 8;
+        assert_eq!(
+            verify_movi_tails_budgeted(
+                &mut Cursor::new(&movi),
+                &movis,
+                &[None],
+                8_192,
+                32,
+                true,
+                &mut br_accept,
+                BUDGET_64K,
+                |id, _| id == *b"00dc",
+            ),
+            Ok(())
+        );
+        assert_eq!(br_accept, BUDGET_64K);
+
+        // Sans `accept_on_limit`, le meme seuil exact doit refuser avec `ReadBudgetExceeded`.
+        let mut br_reject = BUDGET_64K - 8;
+        assert_eq!(
+            verify_movi_tails_budgeted(
+                &mut Cursor::new(&movi),
+                &movis,
+                &[None],
+                8_192,
+                32,
+                false,
+                &mut br_reject,
+                BUDGET_64K,
+                |id, _| id == *b"00dc",
+            ),
+            Err(RiffError::ReadBudgetExceeded)
+        );
     }
 }

@@ -1260,3 +1260,94 @@ fn c4_probe_defers_avih_duration_when_strh_is_valid() {
     // strh nul -> repli avih hors borne -> refuse.
     assert!(probe(&mut Cursor::new(&build(0, 0, 0))).is_err());
 }
+
+/// Retouche finale 1 (TDD) : AVI mono-segment avec `idx1` valide et `ix00` final a cheval
+/// sur la fin du RIFF (`dwSize` = charge seule sans 8 o, 8 octets derriere le RIFF) ->
+/// refuse par la sonde ET le demultiplexeur video (pas de repli sur `idx1`).
+#[test]
+fn c5_rejects_ix_straddling_riff_end_with_valid_idx1_in_probe_and_demux() {
+    let sps: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1E, 0xDA, 0x05, 0x82, 0x59];
+    let pps: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80];
+    let idr: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x33, 0xFF];
+    let mut frame = Vec::new();
+    frame.extend_from_slice(sps);
+    frame.extend_from_slice(pps);
+    frame.extend_from_slice(idr);
+
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"H264");
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    strh[32..36].copy_from_slice(&1u32.to_le_bytes());
+
+    let mut strf = vec![0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    strf[16..20].copy_from_slice(b"H264");
+
+    let mut strl = Vec::new();
+    push_chunk(&mut strl, b"strh", &strh);
+    push_chunk(&mut strl, b"strf", &strf);
+    push_chunk(&mut strl, b"indx", &[0u8; 24 + 16]);
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &strl));
+    let hdrl = make_list(b"hdrl", &hdrl_body);
+
+    let mut body = b"AVI ".to_vec();
+    body.extend_from_slice(&hdrl);
+    let movi_list_pos = (8 + body.len()) as u64;
+    let mut movi_body = Vec::new();
+    let r0 = movi_body.len() as u64;
+    push_chunk(&mut movi_body, b"00dc", &frame);
+    body.extend_from_slice(&make_list(b"movi", &movi_body));
+
+    // `idx1` valide pointant vers la trame `00dc` (offset relatif a `movi`).
+    let mut idx1 = Vec::new();
+    idx1.extend_from_slice(b"00dc");
+    idx1.extend_from_slice(&0x10u32.to_le_bytes());
+    idx1.extend_from_slice(&((4 + r0) as u32).to_le_bytes());
+    idx1.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    push_chunk(&mut body, b"idx1", &idx1);
+
+    // `ix00` a cheval sur la fin du RIFF : `qwOffset + dwSize == riff_end`, 8 octets derriere le RIFF.
+    let mut ix_payload = build_opendml_header(2, 0, 1, 1, b"00dc", movi_list_pos + 8);
+    ix_payload.extend_from_slice(&((4 + r0 + 8) as u32).to_le_bytes());
+    ix_payload.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    let sub_riff_size = ix_payload.len() as u32;
+    let mut ix_full = Vec::with_capacity(8 + ix_payload.len());
+    ix_full.extend_from_slice(b"ix00");
+    ix_full.extend_from_slice(&sub_riff_size.to_le_bytes());
+    ix_full.extend_from_slice(&ix_payload);
+
+    let qw_offset = (8 + body.len() + 8) as u64;
+    push_chunk(&mut body, b"JUNK", &ix_full[..ix_payload.len()]);
+
+    let mut file = Vec::new();
+    push_chunk(&mut file, b"RIFF", &body);
+    assert_eq!(qw_offset + u64::from(sub_riff_size), file.len() as u64);
+    file.extend_from_slice(&ix_full[ix_payload.len()..]);
+
+    let mut super_idx = build_opendml_header(4, 0, 0, 1, b"00dc", 0);
+    super_idx.extend_from_slice(&qw_offset.to_le_bytes());
+    super_idx.extend_from_slice(&sub_riff_size.to_le_bytes());
+    super_idx.extend_from_slice(&1u32.to_le_bytes());
+    let indx_pos = file.windows(4).position(|w| w == b"indx").expect("indx");
+    file[indx_pos + 8..indx_pos + 8 + super_idx.len()].copy_from_slice(&super_idx);
+
+    assert!(probe(&mut Cursor::new(&file)).is_err(), "sonde doit refuser ix00 a cheval sur la fin du RIFF");
+    assert!(
+        AviDemuxer::open(Cursor::new(&file)).is_err(),
+        "demux video doit refuser ix00 a cheval sur la fin du RIFF sans repli sur idx1"
+    );
+}

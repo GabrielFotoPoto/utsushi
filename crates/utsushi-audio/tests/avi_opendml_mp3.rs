@@ -823,3 +823,85 @@ fn c1_short_audio_with_over_8192_video_chunks_uses_strh_length() {
     let unindexed_avi = build_short_audio(2, Some(10));
     assert_eq!(AudioDecoderSession::open_bytes(unindexed_avi, Some("avi")).err(), Some(ErrorCode::CorruptMedia));
 }
+
+/// Retouche finale 1 (TDD, MP3) : AVI mono-segment avec `idx1` valide et `ix00` final a cheval
+/// sur la fin du RIFF (`dwSize` = charge seule sans 8 o, 8 octets derriere le RIFF) ->
+/// refuse par le lecteur MP3 sans repli sur `idx1`.
+#[test]
+fn c5_mp3_rejects_ix_straddling_riff_end_with_valid_idx1() {
+    let f0 = make_mp3_frame_48k_stereo(9);
+
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+
+    let mut a_strh = [0u8; 56];
+    a_strh[0..4].copy_from_slice(b"auds");
+    a_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+    a_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    a_strh[32..36].copy_from_slice(&1u32.to_le_bytes());
+
+    let mut a_strf = [0u8; 30];
+    a_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    a_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    a_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    a_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+
+    let mut a_strl = Vec::new();
+    push_chunk(&mut a_strl, b"strh", &a_strh);
+    push_chunk(&mut a_strl, b"strf", &a_strf);
+    push_chunk(&mut a_strl, b"indx", &[0u8; 24 + 16]);
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &a_strl));
+    let hdrl = make_list(b"hdrl", &hdrl_body);
+
+    let mut body = b"AVI ".to_vec();
+    body.extend_from_slice(&hdrl);
+    let movi_list_pos = (8 + body.len()) as u64;
+    let mut movi_body = Vec::new();
+    let r0 = movi_body.len() as u64;
+    push_chunk(&mut movi_body, b"00wb", &f0);
+    body.extend_from_slice(&make_list(b"movi", &movi_body));
+
+    // `idx1` valide pointant vers la trame MP3 `00wb`.
+    let mut idx1 = Vec::new();
+    idx1.extend_from_slice(b"00wb");
+    idx1.extend_from_slice(&0x10u32.to_le_bytes());
+    idx1.extend_from_slice(&((4 + r0) as u32).to_le_bytes());
+    idx1.extend_from_slice(&(f0.len() as u32).to_le_bytes());
+    push_chunk(&mut body, b"idx1", &idx1);
+
+    // `ix00` a cheval sur la fin du RIFF : `qwOffset + dwSize == riff_end`, 8 octets derriere le RIFF.
+    let mut ix_payload = build_opendml_header(2, 0, 1, 1, b"00wb", movi_list_pos + 8);
+    ix_payload.extend_from_slice(&((4 + r0 + 8) as u32).to_le_bytes());
+    ix_payload.extend_from_slice(&(f0.len() as u32).to_le_bytes());
+    let sub_riff_size = ix_payload.len() as u32;
+    let mut ix_full = Vec::with_capacity(8 + ix_payload.len());
+    ix_full.extend_from_slice(b"ix00");
+    ix_full.extend_from_slice(&sub_riff_size.to_le_bytes());
+    ix_full.extend_from_slice(&ix_payload);
+
+    let qw_offset = (8 + body.len() + 8) as u64;
+    push_chunk(&mut body, b"JUNK", &ix_full[..ix_payload.len()]);
+
+    let mut file = Vec::new();
+    push_chunk(&mut file, b"RIFF", &body);
+    assert_eq!(qw_offset + u64::from(sub_riff_size), file.len() as u64);
+    file.extend_from_slice(&ix_full[ix_payload.len()..]);
+
+    let mut super_idx = build_opendml_header(4, 0, 0, 1, b"00wb", 0);
+    super_idx.extend_from_slice(&qw_offset.to_le_bytes());
+    super_idx.extend_from_slice(&sub_riff_size.to_le_bytes());
+    super_idx.extend_from_slice(&1u32.to_le_bytes());
+    let indx_pos = file.windows(4).position(|w| w == b"indx").expect("indx");
+    file[indx_pos + 8..indx_pos + 8 + super_idx.len()].copy_from_slice(&super_idx);
+
+    assert_eq!(
+        AudioDecoderSession::open_bytes(file, Some("avi")).err(),
+        Some(ErrorCode::CorruptMedia),
+        "lecteur MP3 doit refuser ix00 a cheval sur la fin du RIFF sans repli sur idx1"
+    );
+}
