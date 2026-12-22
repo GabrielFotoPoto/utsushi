@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use commun::proc_tree::{Proc, direct_children_of, open_for_query, processes, tree, tree_of};
 use commun::{Harness, Scratch, WAIT, failure_kind, is_failed, is_started, positions};
 use utsushi_app::audio::{AUDIO_RING_CAPACITY_BYTES, audio_child_spec};
 use utsushi_app::engine::Event;
@@ -35,11 +36,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::GetProcessTimes;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
@@ -65,82 +63,6 @@ const WINDOW_MAX_MS: f64 = 300.0;
 const FIRST_VIDEO_MAX_MS: f64 = 800.0;
 
 // --- Processus, sockets, consommation ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct Proc {
-    pid: u32,
-    parent: u32,
-    exe: String,
-    /// Date de création (FILETIME, unités de 100 ns) ; `None` si elle est illisible (accès refusé).
-    created: Option<u64>,
-}
-
-fn processes() -> Vec<Proc> {
-    let mut all = Vec::new();
-    // SAFETY : instantané système, entrée de taille déclarée, poignée refermée.
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return all };
-        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-        while more {
-            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            all.push(Proc {
-                pid: entry.th32ProcessID,
-                parent: entry.th32ParentProcessID,
-                exe: String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase(),
-                created: creation_time(entry.th32ProcessID),
-            });
-            more = Process32NextW(snapshot, &mut entry).is_ok();
-        }
-        let _ = CloseHandle(snapshot);
-    }
-    all
-}
-
-/// Date de création d'un processus (FILETIME, unités de 100 ns) ; `None` si elle est illisible (accès refusé).
-fn creation_time(pid: u32) -> Option<u64> {
-    let handle = open_for_query(pid)?;
-    let (mut created, mut exited, mut kernel, mut user) =
-        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-    // SAFETY : poignée valide, structures locales.
-    let result = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
-    // SAFETY : poignée ouverte ci-dessus.
-    let _ = unsafe { CloseHandle(handle) };
-    result.ok()?;
-    Some(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
-}
-
-/// Le processus `root` et tous ses descendants (le principal et ses deux fils), d'après une liste déjà lue.
-fn tree_of(all: &[Proc], root: u32) -> Vec<Proc> {
-    let top = all.iter().find(|p| p.pid == root).cloned();
-    // `root` peut avoir quitté l'instantané (le principal est mort) : on cherche alors ses fils présumés avec une date
-    // inconnue, comme pour une date illisible, pour ne jamais cacher un socket (C18).
-    let mut found: Vec<Proc> = top.iter().cloned().collect();
-    let mut frontier = vec![top.unwrap_or(Proc { pid: root, parent: 0, exe: String::new(), created: None })];
-    while let Some(parent) = frontier.pop() {
-        for child in all.iter().filter(|p| p.parent == parent.pid && p.pid != root) {
-            if found.iter().any(|p| p.pid == child.pid) {
-                continue;
-            }
-            // Un processus créé avant son parent présumé n'est pas son fils : Windows réutilise les PID. Une date
-            // illisible ne prouve rien, donc le processus est gardé (C18 ne doit jamais cacher un socket).
-            let born_after_parent = match (child.created, parent.created) {
-                (Some(child_at), Some(parent_at)) => child_at >= parent_at,
-                _ => true,
-            };
-            if born_after_parent {
-                found.push(child.clone());
-                frontier.push(child.clone());
-            }
-        }
-    }
-    found
-}
-
-/// L'arbre de `root` lu sur le système.
-fn tree(root: u32) -> Vec<Proc> {
-    tree_of(&processes(), root)
-}
 
 /// Une ligne d'une table de sockets : propriétaire et description sans adresse (le port suffit à se repérer).
 #[derive(Debug, PartialEq, Eq)]
@@ -208,11 +130,6 @@ fn all_sockets() -> Vec<SocketRow> {
 
 fn sockets_of(pids: &[u32]) -> Vec<SocketRow> {
     all_sockets().into_iter().filter(|row| pids.contains(&row.pid)).collect()
-}
-
-fn open_for_query(pid: u32) -> Option<windows::Win32::Foundation::HANDLE> {
-    // SAFETY : ouverture en lecture seule d'un processus ; la poignée est refermée par l'appelant.
-    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok() }
 }
 
 /// Temps processeur cumulé (noyau + utilisateur), en secondes.
@@ -594,6 +511,44 @@ fn given_a_root_absent_from_the_list_when_the_tree_is_computed_then_its_presumed
     let mut family: Vec<u32> = tree_of(&all, 1000).iter().map(|p| p.pid).collect();
     family.sort_unstable();
     assert_eq!(family, vec![2001, 2002], "un principal absent de la liste ne doit pas faire perdre ses fils");
+}
+
+#[test]
+fn given_un_processus_plus_ancien_que_son_parent_apparent_when_les_fils_directs_sont_calcules_then_exclus() {
+    let all = [
+        fake(1000, 0, "principal.exe", Some(2_000)),
+        fake(4242, 1000, "etranger.exe", Some(1_000)),
+        fake(4243, 4242, "descendant-etranger.exe", Some(1_500)),
+        fake(2001, 1000, "fils.exe", Some(2_100)),
+    ];
+    let mut family: Vec<u32> = direct_children_of(&all, 1000).iter().map(|p| p.pid).collect();
+    family.sort_unstable();
+    assert_eq!(family, vec![2001], "un processus créé avant le parent n'est pas son fils direct");
+}
+
+#[test]
+fn given_un_vrai_fils_direct_when_les_fils_directs_sont_calcules_then_il_est_present() {
+    let all = [
+        fake(1000, 0, "principal.exe", Some(2_000)),
+        fake(2001, 1000, "fils.exe", Some(2_000)),
+        fake(2002, 2001, "petit-fils.exe", Some(2_500)),
+        fake(3000, 0, "etranger.exe", Some(2_600)),
+    ];
+    let mut family: Vec<u32> = direct_children_of(&all, 1000).iter().map(|p| p.pid).collect();
+    family.sort_unstable();
+    assert_eq!(family, vec![2001], "un vrai fils direct doit rester, le petit-fils n'est pas direct");
+}
+
+#[test]
+fn given_un_parent_absent_when_les_fils_directs_sont_calcules_then_ils_restent() {
+    let all = [
+        fake(2001, 1000, "fils.exe", Some(2_100)),
+        fake(2002, 2001, "petit-fils.exe", Some(2_500)),
+        fake(3000, 0, "etranger.exe", Some(2_600)),
+    ];
+    let mut family: Vec<u32> = direct_children_of(&all, 1000).iter().map(|p| p.pid).collect();
+    family.sort_unstable();
+    assert_eq!(family, vec![2001], "un parent absent ne doit pas faire perdre ses fils présumés");
 }
 
 #[test]

@@ -2,6 +2,9 @@
 //! générées par l'encodeur de Media Foundation (aucun fichier personnel), mesure des événements du moteur.
 #![allow(dead_code)]
 
+#[cfg(windows)]
+pub mod proc_tree;
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};

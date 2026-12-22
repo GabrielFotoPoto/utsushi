@@ -6,7 +6,6 @@
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,9 +20,6 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::Security::{
     GetTokenInformation, TOKEN_GROUPS, TOKEN_QUERY, TokenCapabilities, TokenIsAppContainer,
-};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessHandleCount, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -425,24 +421,7 @@ pub fn check_handle_leak_snapshot(
 }
 
 pub fn direct_children() -> Vec<(u32, String)> {
-    let me = std::process::id();
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.expect("Toolhelp snapshot");
-    let _guard = unsafe { OwnedHandle::from_raw_handle(snap.0) };
-    let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-    let mut out = Vec::new();
-    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
-        loop {
-            if entry.th32ParentProcessID == me {
-                let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
-                out.push((entry.th32ProcessID, name));
-            }
-            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
-                break;
-            }
-        }
-    }
-    out
+    crate::commun::proc_tree::direct_children()
 }
 
 pub fn wait_for_zero_children(timeout: Duration) -> bool {
