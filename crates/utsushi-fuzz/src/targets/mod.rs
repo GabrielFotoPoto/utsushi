@@ -61,6 +61,7 @@ pub const ALL: &[Target] = &[
     RECENT,
     SPS,
     HVCC,
+    MPEG4_VOL,
     srt::SRT,
     webvtt::WEBVTT,
     ass::ASS,
@@ -83,6 +84,7 @@ const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, ch
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check, skeleton: false };
 const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check, skeleton: false };
 const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check, skeleton: false };
+const MPEG4_VOL: Target = Target { name: "mpeg4_vol", seeds: mpeg4_vol_seeds, check: mpeg4_vol_check, skeleton: false };
 
 // --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
 
@@ -115,6 +117,98 @@ pub fn sps_check(bytes: &[u8]) -> Result<(), String> {
         && !in_range(format)
     {
         return Err("format de SPS accepté hors norme (unité NAL)".to_owned());
+    }
+    Ok(())
+}
+
+// --- VOL MPEG-4 Part 2 (lot F.6b, partagé par utsushi-analyze et utsushi-media) ---------------------
+
+fn mpeg4_vol_seeds() -> Vec<Vec<u8>> {
+    vec![
+        // VOL valide minimal 512x272 progressif 4:2:0 8 bits sans QPel ni GMC.
+        vec![0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63],
+        // VOS + VO + UserData + VOL + VOP-I.
+        vec![
+            0x00, 0x00, 0x01, 0xB0, 0xF5, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0xB2, b'X', b'v', b'i', b'D', 0x00,
+            0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63, 0x00, 0x00, 0x01, 0xB6,
+            0x00,
+        ],
+        // VOP seul (P-frame).
+        vec![0x00, 0x00, 0x01, 0xB6, 0x40, 0x01, 0x02],
+        // Trame vide et tronquee.
+        vec![0x00, 0x00, 0x01, 0x20],
+        // Codes de debut qui se chevauchent : VO (00) partage le 00 initial du VOL (20).
+        vec![
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63,
+        ],
+        // Suite de codes de debut chevauchants sans panique.
+        vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01],
+        // B5(verid=2) suivi d'un VOL sans is_object_layer_identifier (reinterpretation verid/QPel).
+        vec![
+            0x00, 0x00, 0x01, 0xB5, 0x91, 0x13, 0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44,
+            0x11, 0x14, 0x63,
+        ],
+        // VOL(verid=1) suivi d'un B5(verid=2) dans codec_private (refuse des l'ouverture).
+        vec![
+            0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63, 0x00, 0x00, 0x01,
+            0xB5, 0x91, 0x13,
+        ],
+    ]
+}
+
+/// Aucune panique sur VOL ni VOP ; invariants :
+/// - un VOL accepte par `validate_supported()` respecte toutes les bornes F.6b (dimensions, 4:2:0, 8 bits, ni QPel ni GMC ni entrelace) ;
+/// - un paquet contenant uniquement ce VOL valide ne peut pas echouer a `validate_packet_vols` ;
+/// - une image cle (`VopHeader::is_keyframe()`) implique toujours type `I` ET `coded == true`.
+pub fn mpeg4_vol_check(bytes: &[u8]) -> Result<(), String> {
+    if let Ok(vol) = utsushi_ipc::mpeg4::find_and_parse_vol(bytes) {
+        if let Some(vop) = utsushi_ipc::mpeg4::parse_vop_header(&vol, bytes)
+            && vop.is_keyframe()
+            && !(vop.coding_type == utsushi_ipc::mpeg4::VopType::I && vop.coded)
+        {
+            return Err("is_keyframe sans type I code".to_owned());
+        }
+        if vol.validate_supported().is_ok() {
+            if vol.shape != 0
+                || vol.width == 0
+                || vol.height == 0
+                || vol.width > utsushi_ipc::limits::MAX_DIMENSION
+                || vol.height > utsushi_ipc::limits::MAX_DIMENSION
+                || !vol.width.is_multiple_of(2)
+                || !vol.height.is_multiple_of(2)
+                || vol.chroma_format_idc != 1
+                || vol.bits_per_pixel != 8
+                || vol.interlaced
+                || vol.quarter_sample
+                || vol.gmc
+                || vol.sprite_enable != 0
+            {
+                return Err("VOL accepte hors bornes F.6b".to_owned());
+            }
+            let prefix = &bytes[..bytes.len().min(utsushi_ipc::mpeg4::MAX_VOL_SCAN_BYTES)];
+            // `find_and_parse_vol` et `validate_packet_vols` appliquent la meme regle sur tout B5
+            // apres le premier VOL (`b5_verid != vol.visual_object_verid`). Le seul cas justifie ou
+            // `validate_packet_vols(&vol, prefix)` peut renvoyer `Changed` est la presence de >= 2 B5
+            // de `verid` differents AVANT le premier VOL (seul le dernier fixe `visual_object_verid`
+            // a l'ouverture ; la revalidation stricte rejette le B5 anterieur). Dans ce cas, la tranche
+            // a partir du premier VOL doit tout de meme passer `validate_packet_vols` sans erreur.
+            if let Err(e) = utsushi_ipc::mpeg4::validate_packet_vols(&vol, prefix) {
+                let first_vol = prefix
+                    .windows(4)
+                    .position(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && (0x20..=0x2F).contains(&w[3]));
+                let b5_before_vol = first_vol
+                    .map(|pos| prefix[..pos].windows(4).filter(|w| *w == [0, 0, 1, 0xB5]).count())
+                    .unwrap_or(0);
+                let justified = e == utsushi_ipc::mpeg4::VolError::Changed
+                    && b5_before_vol >= 2
+                    && first_vol
+                        .is_some_and(|pos| utsushi_ipc::mpeg4::validate_packet_vols(&vol, &prefix[pos..]).is_ok());
+                if !justified {
+                    return Err(format!("validate_packet_vols a echoue sur son propre VOL valide : {e:?}"));
+                }
+            }
+            let _ = utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes);
+        }
     }
     Ok(())
 }
@@ -697,6 +791,32 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
         duration_ms: 120_000,
         video: None,
         tracks: vec![piste(TrackKind::Subtitle, 3, true, true), piste(TrackKind::Audio, 2, false, true)],
+        chapters: vec![],
+    }));
+    // Sonde AVI MPEG-4 Part 2 (protocole v9, lot F.6b).
+    messages.push(Message::Probe(ProbeInfo {
+        container: Container::Avi,
+        duration_ms: 3_000,
+        video: Some(utsushi_ipc::VideoInfo {
+            width: 512,
+            height: 272,
+            codec: Codec::Mpeg4Part2,
+            pixel_format: PixelFormat::Unknown,
+            sar: None,
+            rotation: Rotation::Deg0,
+        }),
+        tracks: vec![TrackInfo {
+            kind: TrackKind::Video,
+            language: None,
+            title: Title::sanitized("ZZ-TEST"),
+            codec: Codec::Mpeg4Part2,
+            channels: 0,
+            sample_rate: 0,
+            default: true,
+            track_id: 1,
+            forced: false,
+            hearing_impaired: false,
+        }],
         chapters: vec![],
     }));
     messages

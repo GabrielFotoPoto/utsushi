@@ -22,8 +22,8 @@ fn refuse_a_l_encodage(msg: &Message) {
 
 #[test]
 fn given_a_v7_hello_when_decoded_then_unsupported_version_and_two_v8_peers_shake_hands() {
-    assert_eq!(PROTOCOL_VERSION, 8);
-    for bad in [0u16, 6, 7, 9, u16::MAX] {
+    const { assert!(PROTOCOL_VERSION >= 8) };
+    for bad in [0u16, 6, 7, 8, PROTOCOL_VERSION + 1, u16::MAX] {
         let mut frame = vec![1];
         frame.extend_from_slice(b"UTSU");
         frame.extend_from_slice(&bad.to_le_bytes());
