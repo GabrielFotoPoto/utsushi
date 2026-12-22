@@ -48,6 +48,7 @@ use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PWSTR};
 
 use crate::error::Fail;
 use crate::gpu::{Gpu, Pool, Region};
+use crate::mft_mpeg4s::{ALLOWED_MPEG4S_MFT_NAME, CpuNv12Frame, Mpeg4sMft};
 
 /// Nombre d'emplacements dans le pool de textures partagées (cohérent avec `decoder.rs`).
 const POOL_SLOTS: usize = 5;
@@ -654,20 +655,29 @@ pub struct DecodedFrame {
 /// la MFT DXVA (`IMFTrackedSample`) de réutiliser la surface avant `CopySubresourceRegion`, et
 /// maintient le module DLL chargé (`_module`) déclaré APRÈS `texture` et `_sample` afin que le
 /// dernier `Release` COM ait toujours lieu avant `FreeLibrary`.
+enum RawFrameSource {
+    Gpu {
+        texture: ID3D11Texture2D,
+        _sample: IMFSample,
+        subresource: u32,
+        _module: Option<Arc<LoadedMftLibrary>>,
+    },
+    /// Sortie logicielle CPU `NV12` produite exclusivement par `Mpeg4s Decoder MFT` (`Codec::Mpeg4Part2`).
+    CpuNv12(CpuNv12Frame),
+}
+
 pub struct RawGpuFrame {
-    texture: ID3D11Texture2D,
-    _sample: IMFSample,
-    subresource: u32,
+    source: RawFrameSource,
     width: u32,
     height: u32,
     pub pts_us: i64,
-    _module: Option<Arc<LoadedMftLibrary>>,
 }
 
 impl RawGpuFrame {
     /// Copie sur le GPU la zone `region` de la texture NV12 vers l'emplacement `slot` du pool
     /// partage puis signale `fence_value`, apres verification des bornes contre la texture
     /// (aucune lecture hors texture, aucune exposition de `ID3D11Texture2D` ni de `IMFSample`).
+    /// Pour `Codec::Mpeg4Part2` uniquement (`CpuNv12`), charge le tampon CPU NV12 verifie vers la texture D3D11.
     pub(crate) fn copy_to(
         &self,
         gpu: &Gpu,
@@ -676,24 +686,33 @@ impl RawGpuFrame {
         region: Region,
         fence_value: u64,
     ) -> Result<(), Fail> {
-        let mut desc = Default::default();
-        // SAFETY : COM ; `desc` est local et `self.texture` est une texture D3D11 valide.
-        unsafe { self.texture.GetDesc(&mut desc) };
-        let inside = u64::from(region.x) + u64::from(region.width) <= u64::from(desc.Width)
-            && u64::from(region.y) + u64::from(region.height) <= u64::from(desc.Height);
-        let subresource_ok = crate::source::subresource_in_bounds(self.subresource, desc.ArraySize, desc.MipLevels);
-        let expected_dxgi = match pool.pixel_format {
-            PixelFormat::Nv12 => DXGI_FORMAT_NV12,
-            PixelFormat::P010 => DXGI_FORMAT_P010,
-            PixelFormat::Unknown => return Err(Fail::new(ErrorCode::UnsupportedProfile, "unknown pool format")),
-        };
-        if desc.Format != expected_dxgi || !inside {
-            return Err(Fail::new(ErrorCode::CorruptMedia, "sample outside its texture"));
+        match &self.source {
+            RawFrameSource::Gpu { texture, subresource, .. } => {
+                let mut desc = Default::default();
+                // SAFETY : COM ; `desc` est local et `texture` est une texture D3D11 valide.
+                unsafe { texture.GetDesc(&mut desc) };
+                let inside = u64::from(region.x) + u64::from(region.width) <= u64::from(desc.Width)
+                    && u64::from(region.y) + u64::from(region.height) <= u64::from(desc.Height);
+                let subresource_ok = crate::source::subresource_in_bounds(*subresource, desc.ArraySize, desc.MipLevels);
+                let expected_dxgi = match pool.pixel_format {
+                    PixelFormat::Nv12 => DXGI_FORMAT_NV12,
+                    PixelFormat::P010 => DXGI_FORMAT_P010,
+                    PixelFormat::Unknown => {
+                        return Err(Fail::new(ErrorCode::UnsupportedProfile, "unknown pool format"));
+                    }
+                };
+                if desc.Format != expected_dxgi || !inside {
+                    return Err(Fail::new(ErrorCode::CorruptMedia, "sample outside its texture"));
+                }
+                if !subresource_ok {
+                    return Err(Fail::new(ErrorCode::CorruptMedia, "subresource outside its texture"));
+                }
+                gpu.copy_and_signal(pool, slot, texture, *subresource, region, fence_value)
+            }
+            RawFrameSource::CpuNv12(cpu) => {
+                gpu.upload_nv12_and_signal(pool, slot, &cpu.data, cpu.row_pitch, fence_value)
+            }
         }
-        if !subresource_ok {
-            return Err(Fail::new(ErrorCode::CorruptMedia, "subresource outside its texture"));
-        }
-        gpu.copy_and_signal(pool, slot, &self.texture, self.subresource, region, fence_value)
     }
 }
 
@@ -800,6 +819,7 @@ impl Drop for MftInstance {
 pub struct MftDecoder {
     codec: Codec,
     instance: Option<MftInstance>,
+    mpeg4s: Option<Mpeg4sMft>,
     friendly_name: String,
     width: u32,
     height: u32,
@@ -839,6 +859,25 @@ impl MftDecoder {
         hevc_store_dir: Option<&Path>,
         expected_format: PixelFormat,
     ) -> Result<MftDecoder, Fail> {
+        if codec == Codec::Mpeg4Part2 {
+            // CF6b-3 : validation dimensions + ouverture System32\mp4sdecd.dll AVANT creation du pool GPU.
+            let mpeg4s = Mpeg4sMft::open(width, height)?;
+            let pool = gpu.create_pool_with_format(width, height, POOL_SLOTS, PixelFormat::Nv12)?;
+            return Ok(MftDecoder {
+                codec,
+                instance: None,
+                mpeg4s: Some(mpeg4s),
+                friendly_name: ALLOWED_MPEG4S_MFT_NAME.to_owned(),
+                width,
+                height,
+                pixel_format: PixelFormat::Nv12,
+                expected_format: PixelFormat::Nv12,
+                pool,
+                fence_val: 0,
+                slot: 0,
+                hevc_store_dir: None,
+            });
+        }
         let (instance, out_w, out_h, negotiated) =
             open_mft_instance(gpu, codec, width, height, hevc_store_dir, expected_format)?;
         let friendly_name = instance.friendly_name.clone();
@@ -853,6 +892,7 @@ impl MftDecoder {
         Ok(MftDecoder {
             codec,
             instance: Some(instance),
+            mpeg4s: None,
             friendly_name,
             width: out_w,
             height: out_h,
@@ -943,6 +983,20 @@ impl MftDecoder {
         &self.pool
     }
 
+    /// Fixe ou reverifie le VOL de reference MPEG-4 Part 2 sur la MFT (defense en profondeur, F.6b.3).
+    pub fn set_mpeg4_vol(&mut self, vol: &utsushi_ipc::mpeg4::VolInfo) -> Result<(), Fail> {
+        if let Some(mpeg4s) = self.mpeg4s.as_mut() {
+            mpeg4s.set_reference_vol(vol)?;
+        }
+        Ok(())
+    }
+
+    /// Compteur des appels reels a `IMFTransform::ProcessInput` de `Mpeg4sMft` (tests / `test-hooks` uniquement).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn mpeg4s_process_input_calls(&self) -> u64 {
+        self.mpeg4s.as_ref().map_or(0, Mpeg4sMft::process_input_calls)
+    }
+
     /// Réinitialise la MFT pour un seek sans recréer le pool (mode pont `utsushi-ipc` v3, F.2d.2).
     pub fn reset_for_seek_fixed_pool(&mut self, gpu: &Gpu) -> Result<(), Fail> {
         self.reset_for_seek_inner(gpu, false)
@@ -1020,23 +1074,31 @@ impl MftDecoder {
                 }
                 Ok(())
             }
+            Codec::Mpeg4Part2 => {
+                let mpeg4s =
+                    self.mpeg4s.as_mut().ok_or_else(|| Fail::new(ErrorCode::DecoderFailed, "mpeg4s missing"))?;
+                mpeg4s.flush()
+            }
             _ => Err(Fail::new(ErrorCode::UnsupportedFormat, "mft unsupported codec")),
         }
     }
 
-    /// Copie une [`RawGpuFrame`] dans l'emplacement `slot` du pool partagé et signale `fence_val` (100 % GPU, D2).
+    /// Copie une [`RawGpuFrame`] dans l'emplacement `slot` du pool partagé et signale `fence_val`.
     pub fn copy_raw_frame(&mut self, gpu: &Gpu, frame: &RawGpuFrame, slot: usize, fence_val: u64) -> Result<(), Fail> {
         let region = Region { x: 0, y: 0, width: frame.width, height: frame.height };
-        gpu.copy_and_signal(&self.pool, slot, &frame.texture, frame.subresource, region, fence_val)?;
+        frame.copy_to(gpu, &self.pool, slot, region, fence_val)?;
         self.fence_val = fence_val;
         Ok(())
     }
 
-    /// Tente d'injecter un paquet Annex B dans la MFT sans collecter les sorties (F.2d.2).
+    /// Tente d'injecter un paquet Annex B (ou brut MPEG-4 Part 2) dans la MFT sans collecter les sorties (F.2d.2).
     /// Retourne `Ok(true)` si le paquet est accepté, `Ok(false)` sur `MF_E_NOTACCEPTING`
     /// (l'appelant doit alors extraire, copier et libérer une sortie via [`Self::pull_one_output_raw`]
     /// avant de réessayer ce paquet).
     pub fn try_push_input(&mut self, annexb: &[u8], pts_us: i64) -> Result<bool, Fail> {
+        if let Some(mpeg4s) = self.mpeg4s.as_mut() {
+            return mpeg4s.try_push_input(annexb, pts_us);
+        }
         let len_u32 = u32::try_from(annexb.len()).map_err(|_| Fail::new(ErrorCode::LimitExceeded, "packet > u32"))?;
 
         // SAFETY : COM / Media Foundation ; la mémoire est copiée dans l'IMFMediaBuffer puis libérée avec IMFSample.
@@ -1092,6 +1154,9 @@ impl MftDecoder {
     /// Signale la fin du flux et demande le drainage à la MFT (F.2d.2) ; les images restantes
     /// s'extraient une par une via [`Self::pull_one_output_raw`].
     pub fn begin_drain(&mut self) -> Result<(), Fail> {
+        if let Some(mpeg4s) = self.mpeg4s.as_mut() {
+            return mpeg4s.begin_drain();
+        }
         // SAFETY : COM / Media Foundation sur instance active.
         unsafe {
             let mft =
@@ -1111,6 +1176,17 @@ impl MftDecoder {
     /// L'appelant doit copier et libérer la `RawGpuFrame` (et son `IMFSample`) avant tout nouvel appel
     /// à `ProcessOutput` ou `ProcessInput` pour ne jamais bloquer le pool DXVA (`IMFTrackedSample`).
     pub fn pull_one_output_raw(&mut self, gpu: &Gpu, allow_resize: bool) -> Result<Option<RawGpuFrame>, Fail> {
+        if let Some(mpeg4s) = self.mpeg4s.as_mut() {
+            return match mpeg4s.pull_one_output()? {
+                Some(cpu) => Ok(Some(RawGpuFrame {
+                    width: cpu.width,
+                    height: cpu.height,
+                    pts_us: cpu.pts_us,
+                    source: RawFrameSource::CpuNv12(cpu),
+                })),
+                None => Ok(None),
+            };
+        }
         // SAFETY : COM / Media Foundation sur instance active.
         unsafe { self.pull_one_output_inner(gpu, allow_resize) }
     }
@@ -1274,7 +1350,12 @@ unsafe fn verify_gpu_sample_dims(
 
     let copy_w = max_w.min(desc.Width);
     let copy_h = max_h.min(desc.Height);
-    Ok(RawGpuFrame { texture, _sample: sample, subresource, width: copy_w, height: copy_h, pts_us, _module: module })
+    Ok(RawGpuFrame {
+        source: RawFrameSource::Gpu { texture, _sample: sample, subresource, _module: module },
+        width: copy_w,
+        height: copy_h,
+        pts_us,
+    })
 }
 
 fn wide_null_terminated(path: &Path) -> Vec<u16> {
