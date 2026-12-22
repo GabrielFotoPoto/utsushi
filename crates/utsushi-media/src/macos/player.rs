@@ -378,17 +378,21 @@ impl<D: Decoder, W: Write, P: Write> Player<'_, D, W, P> {
         }
         self.playback.awaits_init = false;
         let configured = self.decoder.configure(&parameters, init.full_range, false);
-        if configured == Err(ErrorCode::DecoderFailed) && self.stream.is_some() {
-            // Pas encore redevenu libre après un arrêt : la première image clé réessaiera.
-            self.playback.has_lost_decoder = true;
-            return Ok(());
-        }
-        let size = configured?;
         if let Some(stream) = &mut self.stream {
             stream.images.grow(parameters.reorder_depth());
             stream.parameters = parameters;
-            return if stream.size == size { Ok(()) } else { Err(ErrorCode::UnsupportedFormat.into()) };
+            return match configured {
+                Ok(size) if size == stream.size => Ok(()),
+                Ok(_) => Err(ErrorCode::UnsupportedFormat.into()),
+                // Pas encore redevenu libre après un arrêt : la première image clé réessaiera.
+                Err(ErrorCode::DecoderFailed) => {
+                    self.playback.has_lost_decoder = true;
+                    Ok(())
+                }
+                Err(code) => Err(code.into()),
+            };
         }
+        let size = configured?;
         let pool = Message::PoolInit(PoolInit {
             epoch: self.playback.epoch,
             luid: 0,
@@ -471,11 +475,13 @@ impl<D: Decoder, W: Write, P: Write> Player<'_, D, W, P> {
         let (Some(stream), playback) = (&mut self.stream, &mut self.playback) else { return Ok(()) };
         let (Some(slot), Some((pts_us, image))) = (stream.free_slot(), stream.images.pop()) else { return Ok(()) };
         if pts_us < playback.last_shown_us {
-            // Le flux réordonne plus qu'il ne l'annonce : cette image arrive trop tard, les suivantes non. Au-delà, les
-            // heures du fichier sont fausses, et l'écran resterait figé.
+            // Le flux réordonne plus qu'il ne l'annonce, ou une heure était trop avancée : la lecture reprend d'elle-même.
+            // Sauf si l'écart est tel que l'écran resterait figé.
             stream.images.deepen();
             playback.late_images += 1;
-            return if playback.late_images > MAX_REORDER { Err(ErrorCode::CorruptMedia.into()) } else { Ok(()) };
+            let is_frozen = playback.last_shown_us.saturating_sub(pts_us) > MAX_FROZEN_US;
+            let is_wrong = playback.late_images > MAX_REORDER && is_frozen;
+            return if is_wrong { Err(ErrorCode::CorruptMedia.into()) } else { Ok(()) };
         }
         (playback.last_shown_us, playback.late_images) = (pts_us, 0);
         if pts_us < playback.show_from_us {
@@ -837,10 +843,18 @@ mod tests {
     #[test]
     fn one_wrong_time_does_not_freeze_the_film_silently() {
         let mut bench = Bench::new(0);
-        bench.feed([picture(1, IDR, 3_600_000)]);
+        bench.feed([picture(1, IDR, 3_600_000_000)]);
         bench.feed((0..=MAX_REORDER as i64).map(|pts| picture(1, IDR, pts)));
-        assert_eq!(bench.shown(1), [3_600_000]);
+        assert_eq!(bench.shown(1), [3_600_000_000]);
         assert_eq!(bench.failure(), ErrorCode::CorruptMedia);
+
+        // Une seconde d'avance : la lecture reprend dès que les heures la rattrapent.
+        let mut bench = Bench::new(0);
+        bench.feed([picture(1, IDR, 1_000_000)]);
+        bench.feed((0..=25).map(|n| picture(1, IDR, n * 40_000)));
+        bench.feed([PacketMessage::Eos { epoch: 1 }]);
+        assert_eq!(bench.shown(2), [1_000_000, 1_000_000]);
+        assert_eq!(bench.hear(), Message::Eos { epoch: 1 });
     }
 
     #[test]
@@ -852,6 +866,17 @@ mod tests {
         bench.say(Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 0 });
         bench.feed([init(2), picture(2, IDR, 5), PacketMessage::Eos { epoch: 2 }]);
         assert_eq!(bench.shown(1), [5]);
+
+        // Ce sont les paramètres du nouvel en-tête qui servent alors, pas ceux d'avant le saut.
+        let mut bench = Bench::new(0);
+        bench.feed([picture(1, IDR, 0), picture(1, IDR, 1), picture(1, BUSY, 2)]);
+        assert_eq!(bench.shown(1), [0]);
+        (0..3).for_each(|_| drop(bench.answer()));
+        bench.say(Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 0 });
+        let PacketMessage::StreamInit(header) = init(2) else { unreachable!() };
+        bench.feed([PacketMessage::StreamInit(StreamInit { codec_private: codec_private(40), ..header })]);
+        bench.feed([picture(2, IDR, 5), PacketMessage::Eos { epoch: 2 }]);
+        assert_eq!(bench.hear(), Message::Eos { epoch: 2 }, "image d'une autre taille montrée");
     }
 
     #[test]

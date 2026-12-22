@@ -39,6 +39,8 @@ objc2-video-toolbox = { version = "0.3.2", default-features = false, features = 
 utsushi-media = { path = ".", version = "0.3.0-rc.1", features = ["synth"] }
 utsushi-analyze = { path = "../utsushi-analyze", version = "0.3.0-rc.1", features = ["corpus"] }
 utsushi-process = { version = "0.3.0-rc.1", path = "../utsushi-process", features = ["test-faults"] }
+# Affiche les images du vrai fils (M.6) : seul essai qui réunit les deux processus et le GPU.
+utsushi-render = { version = "0.3.0-rc.1", path = "../utsushi-render" }
 
 [target.'cfg(windows)'.dependencies]
 utsushi-ipc = { version = "0.3.0-rc.1", path = "../utsushi-ipc" }
