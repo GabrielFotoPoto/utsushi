@@ -19,7 +19,7 @@ de la release.
 RECAPITULATIF DES LICENCES
 -----------------------------------------------------------------
 {{#each overview}}
-- {{name}} ({{id}}) : {{count}} crate(s)
+- {{{name}}} ({{id}}) : {{count}} crate(s)
 {{/each}}
 
 -----------------------------------------------------------------
@@ -27,16 +27,16 @@ TEXTES DES LICENCES ET DEPENDANCES ASSOCIEES
 -----------------------------------------------------------------
 {{#each licenses}}
 =================================================================
-{{name}} ({{id}})
+{{{name}}} ({{id}})
 =================================================================
 
 Utilisee par :
 {{#each used_by}}
-- {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
 {{/each}}
 
 Texte de la licence :
 
-{{text}}
+{{{text}}}
 
 {{/each}}
