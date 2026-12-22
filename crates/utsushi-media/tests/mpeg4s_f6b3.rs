@@ -1097,6 +1097,75 @@ fn given_split_vol_start_code_across_two_packets_when_pushed_to_mft_then_refused
     }
 }
 
+/// CF6b-4 (DLL `mp4sdecd.dll` absente, Windows N) sur le chemin complet `packet_bridge` :
+/// `run_bridge_with_channel` renvoie immediatement `Message::Error { code: ErrorCode::DecoderFailed }`
+/// sur le tube de controle, sans blocage ni boucle de relance.
+#[test]
+#[ignore = "exige un GPU D3D11 (scripts/verify.ps1)"]
+fn cf6b4_given_missing_mp4sdecd_dll_in_packet_bridge_then_reports_decoder_failed_immediately() {
+    use std::io::Cursor;
+    use utsushi_ipc::{read_message, write_message};
+    use utsushi_media::mft_mpeg4s::Mpeg4sDllOverrideGuard;
+    use utsushi_media::packet_bridge::{BridgeConfig, run_bridge_with_channel};
+
+    let _rt = Runtime::start().expect("MF runtime");
+    let luid = default_adapter_luid();
+
+    // Flux de controle via tube OS (reste ouvert pendant l'init du decodeur).
+    let (ctrl_rx, mut ctrl_tx) = std::io::pipe().expect("ctrl pipe");
+    write_message(&mut ctrl_tx, &Message::Hello { role: Role::Main }).expect("write Hello");
+    write_message(&mut ctrl_tx, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).expect("write Open");
+
+    // Flux de paquets : Hello + StreamInit Mpeg4Part2 avec VOL valide.
+    let vol = synth_vol(512, 272, 1, 8, false, false, false);
+    let (pkt_rx, mut pkt_tx) = std::io::pipe().expect("pkt pipe");
+    write_packet_message(&mut pkt_tx, &PacketMessage::Hello { role: Role::Analyze }).expect("write pkt Hello");
+    write_packet_message(
+        &mut pkt_tx,
+        &PacketMessage::StreamInit(StreamInit {
+            epoch: 1,
+            codec: Codec::Mpeg4Part2,
+            width: 512,
+            height: 272,
+            matrix: ColorMatrix::Bt601,
+            full_range: false,
+            sar: Sar::new(1, 1),
+            rotation: Rotation::Deg0,
+            codec_private: vol,
+        }),
+    )
+    .expect("write StreamInit");
+
+    let mut ctrl_out = Vec::new();
+    let t0 = Instant::now();
+    let outcome = {
+        let _guard = Mpeg4sDllOverrideGuard::set("zz_test_missing_mp4sdecd.dll");
+        run_bridge_with_channel(
+            BridgeConfig { luid, hevc_store_dir: None },
+            None,
+            ctrl_rx,
+            &mut ctrl_out,
+            pkt_rx,
+            Some(Vec::<u8>::new()),
+        )
+    };
+    drop(ctrl_tx);
+    drop(pkt_tx);
+    assert!(t0.elapsed() < Duration::from_secs(5), "aucun blocage attendu : {:?}", t0.elapsed());
+    assert!(outcome.is_err(), "le pont doit echouer quand mp4sdecd.dll est absente");
+
+    // Lire les messages emis sur le tube de controle : Hello(Decode) puis Error(DecoderFailed).
+    let mut reader = Cursor::new(ctrl_out);
+    let mut messages = Vec::new();
+    while let Ok(Some(msg)) = read_message(&mut reader) {
+        messages.push(msg);
+    }
+    assert!(
+        messages.iter().any(|m| matches!(m, Message::Error { code: ErrorCode::DecoderFailed })),
+        "ErrorCode::DecoderFailed attendu sur le tube de controle, recu : {messages:?}"
+    );
+}
+
 /// Point 1 + Point 5 : sans VOL de reference pose par `set_reference_vol`, aucun `ProcessInput` ne doit
 /// jamais etre appele (meme si le paquet ne contient pas de VOL, `NotFound` n'est jamais ignore).
 #[test]
@@ -1174,5 +1243,102 @@ fn given_process_input_failure_then_flush_and_trailing_zero_padding_then_stream_
             decoded += 1;
         }
         assert!(decoded >= 10, "flux Xvid avec bourrage 00 en fin de paquet doit decoder (recu {decoded})");
+    }
+}
+
+/// F.6b.4 : dimensions Xvid non multiples de 16 (`640x358`, `636x476`) et multiple de 16 (`624x352`).
+/// Verifie que `System32\mp4sdecd.dll` annonce la taille exacte (sans arrondi au multiple de 16)
+/// et que `PacketDecoder` (upload NV12 -> D3D11) decode toutes les images avec PTS monotones.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_non_mod16_and_mod16_xvid_dimensions_when_decoded_then_exact_nv12_and_monotonic_pts() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
+
+    for (w, h) in [(624u32, 352u32), (640, 358), (636, 476)] {
+        let dir = std::env::temp_dir().join(format!("utsushi-f6b4-dim-{w}x{h}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("ZZ-TEST-xvid-{w}x{h}.avi"));
+        let Ok(status) = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size={w}x{h}:rate=25:duration=1"),
+                "-c:v",
+                "libxvid",
+                "-vtag",
+                "XVID",
+                "-bf",
+                "2",
+                "-g",
+                "25",
+                "-b:v",
+                "500k",
+                "-an",
+            ])
+            .arg(&path)
+            .status()
+        else {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("ffmpeg/libxvid absent : test dimensions non-mod16 ignore");
+            return;
+        };
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("ffmpeg/libxvid indisponible pour {w}x{h} : test ignore");
+            return;
+        }
+        let avi = std::fs::read(&path).expect("read synth avi");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let packets = parse_synth_avi_video_packets(&avi);
+        assert!(packets.len() >= 20, "{w}x{h} : trop peu de paquets ({})", packets.len());
+        let vol = utsushi_ipc::mpeg4::find_and_parse_vol(&packets[0].data).expect("VOL valide");
+        assert_eq!((vol.width, vol.height), (w, h), "dimensions VOL exactes attendues");
+
+        let mut decoder = PacketDecoder::new(&gpu);
+        decoder.handle_message(&PacketMessage::Hello { role: Role::Analyze }).expect("Hello");
+        decoder
+            .handle_message(&PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::Mpeg4Part2,
+                width: w,
+                height: h,
+                matrix: ColorMatrix::Bt601,
+                full_range: false,
+                sar: Sar::new(1, 1),
+                rotation: Rotation::Deg0,
+                codec_private: packets[0].data[..packets[0].data.len().min(64)].to_vec(),
+            }))
+            .expect("StreamInit dimensions exactes");
+
+        let mut frames = Vec::new();
+        for pkt in &packets {
+            let out = decoder
+                .handle_message(&PacketMessage::VideoPacket(VideoPacket {
+                    epoch: 1,
+                    pts_us: (pkt.index as i64) * 40_000,
+                    dts_us: None,
+                    is_keyframe: pkt.is_keyframe,
+                    discontinuity: false,
+                    data: pkt.data.clone(),
+                }))
+                .expect("VideoPacket");
+            frames.extend(out);
+        }
+        frames.extend(decoder.handle_message(&PacketMessage::Eos { epoch: 1 }).expect("Eos"));
+        assert!(frames.len() >= 20, "{w}x{h} : trop peu d'images decodees ({})", frames.len());
+        for pair in frames.windows(2) {
+            assert!(
+                pair[1].pts_us >= pair[0].pts_us,
+                "{w}x{h} : inversion PTS ({} -> {})",
+                pair[0].pts_us,
+                pair[1].pts_us,
+            );
+        }
     }
 }
