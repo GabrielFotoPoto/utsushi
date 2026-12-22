@@ -3294,7 +3294,7 @@ mod tests {
     #[test]
     fn given_the_remembered_subtitles_when_read_then_they_are_committed_on_leave_and_restored_on_open() {
         let source = include_str!("app.rs");
-        let source = &source[..source.find("#[cfg(test)]\nmod tests").unwrap_or(source.len())];
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
         let from = |needle: &str| &source[source.find(needle).expect(needle)..];
         let leave = from("fn leave_current(&self) {");
         assert!(leave.find("commit_subtitle_choice").unwrap() < leave.find("current.borrow_mut().take()").unwrap());

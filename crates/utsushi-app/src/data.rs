@@ -1392,7 +1392,7 @@ mod tests {
         let mut data = dir.data(NOW);
         assert_eq!(data.replace_faulty_file(NOW), Saved::Written);
         assert_eq!(fault_code(data.fault()), 0);
-        assert!(contains(&dir.read("preferences.toml"), "version = 3"));
+        assert!(contains(&dir.read("preferences.toml"), "version = 4"));
         let _ = data.on_started(&film(), DURATION, NOW);
         assert!(dir.names().contains(&"recent.dat".to_owned()));
     }
