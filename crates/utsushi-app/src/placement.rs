@@ -2,17 +2,20 @@
 //! dernière fermeture et les écrans présents, et ce qu'il faut retenir à la fermeture.
 //!
 //! Les préférences ne gardent **aucun identifiant d'écran** : le contrôle se fait sur la géométrie des écrans présents.
-//! Une position retenue est reprise telle quelle seulement si la fenêtre entière tient sur les écrans ; sinon (écran
-//! débranché, disposition changée, valeur éditée à la main) la fenêtre s'ouvre sur l'écran principal, entièrement
-//! visible, à une taille dans les bornes. Le zoom n'est jamais retenu (C105) : l'image s'ouvre ajustée à la fenêtre.
+//! Une position retenue est reprise telle quelle si la fenêtre tient sur les écrans, à la bordure invisible de Windows
+//! près. Si elle dépasse, elle est ramenée entière sur l'écran qui en porte le plus ; si elle n'est plus sur aucun écran
+//! (débranché, disposition changée, valeur éditée à la main), elle s'ouvre sur l'écran principal, entièrement visible, à
+//! une taille dans les bornes. Le zoom n'est jamais retenu (C105) : l'image s'ouvre ajustée à la fenêtre.
 #![allow(unsafe_code)]
 
 use std::mem::size_of;
 
 use utsushi_store::WindowPlacement;
 use utsushi_store::prefs::MAX_WINDOW_COORD;
-use windows::Win32::Foundation::{LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::core::BOOL;
 
 use crate::factory::Rect;
@@ -23,6 +26,10 @@ pub const MIN_SIZE: (u32, u32) = (640, 420);
 /// Ce que le cadre et la barre de titre ajoutent à la zone intérieure : une fenêtre ouverte de force sur l'écran
 /// principal est réduite de cette marge pour que son cadre tienne aussi à l'écran (200 % de mise à l'échelle compris).
 const FRAME_ALLOWANCE: (u32, u32) = (32, 96);
+
+/// Bordure invisible de redimensionnement de Windows, à gauche et à droite (environ 7 pixels à 100 %, 14 à 200 %) :
+/// une fenêtre collée à un bord latéral dépasse d'autant de l'écran sans que rien de visible n'en sorte.
+const INVISIBLE_BORDER: u32 = 16;
 
 /// Windows range une fenêtre réduite à cette position : ce n'est pas un emplacement à retenir.
 const MINIMIZED_SENTINEL: i32 = -32_000;
@@ -41,10 +48,50 @@ pub fn resolve(saved: Option<WindowPlacement>, monitors: &[Monitor]) -> Option<R
     let primary = monitors.iter().find(|monitor| monitor.primary).or_else(|| monitors.first())?;
     let (width, height) = (saved.width.max(MIN_SIZE.0), saved.height.max(MIN_SIZE.1));
     let kept = (saved.x, saved.y, width, height);
-    if is_fully_visible(kept, monitors) {
+    let visible_part = (
+        kept.0.saturating_add(INVISIBLE_BORDER.cast_signed()),
+        kept.1,
+        kept.2.saturating_sub(2 * INVISIBLE_BORDER),
+        kept.3,
+    );
+    if is_fully_visible(visible_part, monitors) {
         return Some(kept);
     }
-    Some(centered_on(primary.work, (saved.width, saved.height)))
+    let holding = monitors
+        .iter()
+        .filter_map(|monitor| intersection(kept, monitor.bounds).map(|common| (area(common), monitor)))
+        .max_by_key(|(common, _)| *common);
+    match holding {
+        Some((_, monitor)) => Some(pulled_into(monitor.work, kept)),
+        None => Some(centered_on(primary.work, (saved.width, saved.height))),
+    }
+}
+
+/// `rect` ramené dans `work` par le plus petit déplacement, la taille réduite s'il le faut (cadre compris).
+fn pulled_into(work: Rect, rect: Rect) -> Rect {
+    let (left, top, width, height) = centered_on(work, (rect.2, rect.3));
+    let last = |start: i32, size: u32, used: u32, frame: u32, centered: i32| {
+        clamp_i32(i64::from(start) + i64::from(size) - i64::from(used) - i64::from(frame)).max(centered.min(start))
+    };
+    let x = rect.0.min(last(work.0, work.2, width, FRAME_ALLOWANCE.0, left)).max(work.0.min(left));
+    let y = rect.1.min(last(work.1, work.3, height, FRAME_ALLOWANCE.1, top)).max(work.1.min(top));
+    (x, y, width, height)
+}
+
+/// Fermeture en plein écran, agrandie ou réduite : la dernière place normale connue est gardée si elle est sur l'écran
+/// où la fenêtre se trouve ; sinon sa taille est centrée sur cet écran, pour que la relance s'y fasse.
+pub fn on_screen(normal: WindowPlacement, screen: Monitor) -> WindowPlacement {
+    let center = (
+        clamp_i32(i64::from(normal.x) + i64::from(normal.width / 2)),
+        clamp_i32(i64::from(normal.y) + i64::from(normal.height / 2)),
+        1,
+        1,
+    );
+    if intersection(center, screen.bounds).is_some() {
+        return normal;
+    }
+    let (x, y, width, height) = centered_on(screen.work, (normal.width, normal.height));
+    WindowPlacement { x, y, width, height }
 }
 
 /// Au centre de `work`, à `size` bornée : au moins le minimum, au plus la zone de travail moins le cadre.
@@ -64,9 +111,12 @@ fn clamp_i32(value: i64) -> i32 {
 /// Chaque pixel du rectangle est sur un écran : la somme des surfaces communes avec les écrans (qui ne se
 /// recouvrent pas sur le bureau Windows) égale la surface du rectangle.
 fn is_fully_visible(rect: Rect, monitors: &[Monitor]) -> bool {
-    let area = |(_, _, width, height): Rect| u128::from(width) * u128::from(height);
     let covered: u128 = monitors.iter().map(|monitor| intersection(rect, monitor.bounds).map_or(0, area)).sum();
     covered == area(rect)
+}
+
+fn area((_, _, width, height): Rect) -> u128 {
+    u128::from(width) * u128::from(height)
 }
 
 fn intersection(a: Rect, b: Rect) -> Option<Rect> {
@@ -101,22 +151,29 @@ pub fn capture(position: (i32, i32), size: (u32, u32), state: WindowState) -> Op
     (placement.in_bounds() && size.0 <= MAX_WINDOW_COORD && size.1 <= MAX_WINDOW_COORD).then_some(placement)
 }
 
+/// L'écran qui porte `window` (le plus proche si elle est réduite ou hors de tout écran).
+pub fn monitor_of(window: HWND) -> Option<Monitor> {
+    // SAFETY : `MonitorFromWindow` accepte toute poignée et rend ici toujours un écran.
+    monitor(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn monitor(handle: HMONITOR) -> Option<Monitor> {
+    let mut info = MONITORINFO { cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(0), ..Default::default() };
+    // SAFETY : écran donné par le système, `info` est locale et sa taille annoncée.
+    unsafe { GetMonitorInfoW(handle, &mut info) }.as_bool().then(|| Monitor {
+        bounds: rect_of(info.rcMonitor),
+        work: rect_of(info.rcWork),
+        primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+    })
+}
+
 /// Les écrans du bureau, en pixels physiques ; vide si Windows ne les énumère pas (la fenêtre est alors placée par
 /// le système).
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn each(handle: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
         // SAFETY : `list` pointe sur le `Vec` de `monitors`, vivant pendant l'énumération.
         let list = unsafe { &mut *(list.0 as *mut Vec<Monitor>) };
-        let mut info =
-            MONITORINFO { cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(0), ..Default::default() };
-        // SAFETY : écran donné par le système, `info` est locale et sa taille annoncée.
-        if unsafe { GetMonitorInfoW(handle, &mut info) }.as_bool() {
-            list.push(Monitor {
-                bounds: rect_of(info.rcMonitor),
-                work: rect_of(info.rcWork),
-                primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
-            });
-        }
+        list.extend(monitor(handle));
         BOOL(1)
     }
     let mut list: Vec<Monitor> = Vec::new();
@@ -234,6 +291,55 @@ mod tests {
         assert!(inside_primary_work(rect, &monitors), "{rect:?}");
         let rect = resolve(at(-300, 100, 1000, 600), &monitors).expect("placée");
         assert!(inside_primary_work(rect, &monitors), "{rect:?}");
+    }
+
+    // ----- D18 : fenêtre collée à un bord, écran 2 -----
+
+    /// Un second écran au-dessus du principal, décalé à gauche : coordonnées négatives.
+    fn second_above() -> Vec<Monitor> {
+        vec![monitor((0, 0, 2880, 1800), true), monitor((-447, -2160, 3840, 2160), false)]
+    }
+
+    #[test]
+    fn given_a_window_snapped_to_an_edge_when_the_player_starts_then_the_invisible_border_does_not_move_it() {
+        // Bordure de 7 pixels à 100 %, 11 à 150 %, 14 à 200 % : à gauche, à droite (collée aussi en bas).
+        for border in [7, 11, 14] {
+            for saved in [
+                at(-447 - border, -2160, 1000, 700),
+                at(3393 - 1000 + border, -1500, 1000, 700),
+                at(-border, 1800 - 752, 1000, 752),
+            ] {
+                let expected = saved.map(|p| (p.x, p.y, p.width, p.height));
+                assert_eq!(resolve(saved, &second_above()), expected, "bordure {border}");
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_window_a_little_outside_the_second_screen_when_the_player_starts_then_it_stays_on_that_screen() {
+        for saved in [at(-200, -2220, 1000, 700), at(-500, -1500, 1000, 700), at(2600, -2100, 1000, 700)] {
+            let rect = resolve(saved, &second_above()).expect("placée");
+            assert_eq!((rect.2, rect.3), (1000, 700));
+            assert!(rect.0 >= -447 && rect.0 + 1000 <= 3393, "{saved:?} -> {rect:?}");
+            assert!(rect.1 >= -2160 && rect.1 + 700 <= 0, "{saved:?} -> {rect:?}");
+        }
+    }
+
+    #[test]
+    fn given_the_second_screen_unplugged_when_the_player_starts_then_the_snapped_window_comes_to_the_main_screen() {
+        let monitors = single();
+        let rect = resolve(at(-454, -2160, 1000, 700), &monitors).expect("placée");
+        assert!(inside_primary_work(rect, &monitors), "{rect:?}");
+    }
+
+    #[test]
+    fn given_a_close_while_maximized_on_another_screen_when_remembered_then_the_size_moves_to_that_screen() {
+        let screens = second_above();
+        let normal = WindowPlacement { x: 701, y: 422, width: 1477, height: 908 };
+        let moved = on_screen(normal, screens[1]);
+        assert_eq!((moved.width, moved.height), (1477, 908));
+        assert_eq!((moved.x, moved.y), (-447 + (3840 - 1477) / 2, -2160 + (2120 - 908) / 2));
+        assert_eq!(on_screen(normal, screens[0]), normal, "même écran : la place normale est gardée");
     }
 
     // ----- Bornes de taille -----

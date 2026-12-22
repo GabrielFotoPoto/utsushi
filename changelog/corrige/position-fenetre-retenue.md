@@ -1,0 +1,1 @@
+- Position de la fenêtre : une fenêtre collée à un bord (second écran compris) n'est plus recentrée sur l'écran principal au lancement suivant, et une fermeture en plein écran, agrandie ou réduite rouvre sur le même écran.
