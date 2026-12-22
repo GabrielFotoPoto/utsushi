@@ -454,3 +454,562 @@ fn t2_c6_large_opendml_over_1gib_probe_and_video_demux() {
         demux.video_config().duration_us / 1000
     );
 }
+
+/// Construit un AVI MPEG-4 Part 2 mono-segment avec `indx` ET `idx1` optionnels.
+fn build_mono_mpeg4_avi_with_indx_and_idx1(frames: &[(Vec<u8>, bool)], with_indx: bool, with_idx1: bool) -> Vec<u8> {
+    let total_frames = frames.len() as u32;
+    let vol = build_vol_320x240();
+
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&total_frames.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"XVID");
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    strh[32..36].copy_from_slice(&total_frames.to_le_bytes());
+
+    let mut strf = vec![0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+    strf[16..20].copy_from_slice(b"XVID");
+    strf.extend_from_slice(&vol);
+
+    let mut strl_body = Vec::new();
+    push_chunk(&mut strl_body, b"strh", &strh);
+    push_chunk(&mut strl_body, b"strf", &strf);
+    if with_indx {
+        push_chunk(&mut strl_body, b"indx", &[0u8; 24 + 16]);
+    }
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &strl_body));
+    let hdrl = make_list(b"hdrl", &hdrl_body);
+
+    let mut body = b"AVI ".to_vec();
+    body.extend_from_slice(&hdrl);
+    let movi_list_pos = (8 + body.len()) as u64;
+    let movi_body_start = movi_list_pos + 12;
+
+    let mut movi_body = Vec::new();
+    let mut std_entries = Vec::new();
+    let mut idx1_entries = Vec::new();
+    for (frame, is_key) in frames {
+        let chunk_rel = movi_body.len() as u64;
+        push_chunk(&mut movi_body, b"00dc", frame);
+        let from_movi = (4 + chunk_rel) as u32;
+        let data_rel = from_movi + 8;
+        let dw_size = (frame.len() as u32) | if *is_key { 0 } else { 0x8000_0000 };
+        std_entries.extend_from_slice(&data_rel.to_le_bytes());
+        std_entries.extend_from_slice(&dw_size.to_le_bytes());
+
+        idx1_entries.extend_from_slice(b"00dc");
+        idx1_entries.extend_from_slice(&(if *is_key { 0x10u32 } else { 0u32 }).to_le_bytes());
+        idx1_entries.extend_from_slice(&from_movi.to_le_bytes());
+        idx1_entries.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    }
+
+    let ix_abs_pos = movi_body_start + movi_body.len() as u64;
+    let mut ix_payload = build_opendml_header(2, 0, 1, total_frames, b"00dc", movi_list_pos + 8);
+    ix_payload.extend_from_slice(&std_entries);
+    if with_indx {
+        push_chunk(&mut movi_body, b"ix00", &ix_payload);
+    }
+    body.extend_from_slice(&make_list(b"movi", &movi_body));
+    if with_idx1 {
+        push_chunk(&mut body, b"idx1", &idx1_entries);
+    }
+
+    let mut file = Vec::new();
+    push_chunk(&mut file, b"RIFF", &body);
+    if with_indx {
+        let mut super_idx = build_opendml_header(4, 0, 0, 1, b"00dc", 0);
+        super_idx.extend_from_slice(&ix_abs_pos.to_le_bytes());
+        super_idx.extend_from_slice(&((ix_payload.len() + 8) as u32).to_le_bytes());
+        super_idx.extend_from_slice(&total_frames.to_le_bytes());
+        let indx_pos = file.windows(4).position(|w| w == b"indx").expect("indx");
+        file[indx_pos + 8..indx_pos + 8 + super_idx.len()].copy_from_slice(&super_idx);
+    }
+    file
+}
+
+/// Point 1 : MPEG-4 Part 2 mono-segment avec `indx` depassant 500 000 entrees ET `idx1` valide ->
+/// refus `LimitExceeded` (ne jamais ignorer `IndexTooLarge` avant repli `idx1`).
+/// + Mono-segment avec `indx` ET `idx1` valides -> accepte.
+#[test]
+fn p1_mpeg4_mono_segment_with_indx_and_idx1_never_swallows_budget_error() {
+    let frames = vec![(build_vop(true, b"ZZ-TEST-m0"), true), (build_vop(false, b"ZZ-TEST-m1"), false)];
+    let avi = build_mono_mpeg4_avi_with_indx_and_idx1(&frames, true, true);
+
+    // Cas nominal : mono-segment avec `indx` ET `idx1` -> accepte par sonde et demux.
+    let info = probe(&mut Cursor::new(&avi)).expect("sonde mono indx+idx1");
+    assert_eq!(info.duration_ms, 80);
+    let mut demux = AviDemuxer::open(Cursor::new(&avi)).expect("demux mono indx+idx1");
+    let mut count = 0usize;
+    while demux.next_packet().expect("ok").is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 2);
+
+    // Falsifie `nEntriesInUse = 500 001` dans `ix00` tout en gardant `idx1` valide :
+    // le budget depasse doit etre refuse dans tous les cas (pas de repli silencieux sur `idx1`).
+    let mut over = avi;
+    let indx_pos = over.windows(4).position(|w| w == b"indx").expect("indx");
+    let e0 = indx_pos + 8 + 24;
+    let qw0 = u64::from_le_bytes(over[e0..e0 + 8].try_into().unwrap()) as usize;
+    over[qw0 + 8 + 4..qw0 + 8 + 8].copy_from_slice(&500_001u32.to_le_bytes());
+    assert_eq!(probe(&mut Cursor::new(&over)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
+    assert_eq!(AviDemuxer::open(Cursor::new(&over)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
+}
+
+/// Point 2 : Controle borne de fin de segment :
+/// - son qui continue apres la derniere image (chunks `01wb` en fin de movi) -> accepte ;
+/// - chunk video `00dc` non indexe en fin de segment -> refuse (`CorruptMedia`) ;
+/// - plus de `MAX_TAIL_SCAN_CHUNKS` (8 193) chunks non-video apres la derniere image -> refuse (`LimitExceeded`).
+#[test]
+fn p2_tail_scan_accepts_audio_tail_and_rejects_unindexed_video_or_excessive_tail() {
+    let build_with_tail = |tail_chunks: &[(&[u8; 4], &[u8])]| -> Vec<u8> {
+        let vol = build_vol_320x240();
+        let mut avih = [0u8; 56];
+        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+        avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+        avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+        let mut strh = [0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"XVID");
+        strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+        strh[32..36].copy_from_slice(&2u32.to_le_bytes());
+        let mut strf = vec![0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+        strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+        strf[16..20].copy_from_slice(b"XVID");
+        strf.extend_from_slice(&vol);
+        let mut strl = Vec::new();
+        push_chunk(&mut strl, b"strh", &strh);
+        push_chunk(&mut strl, b"strf", &strf);
+        push_chunk(&mut strl, b"indx", &[0u8; 24 + 32]);
+        let mut hdrl_body = Vec::new();
+        push_chunk(&mut hdrl_body, b"avih", &avih);
+        hdrl_body.extend_from_slice(&make_list(b"strl", &strl));
+        let hdrl = make_list(b"hdrl", &hdrl_body);
+
+        let mut file = Vec::new();
+        let mut super_entries = Vec::new();
+        for seg in 0..2usize {
+            let mut body = if seg == 0 { b"AVI ".to_vec() } else { b"AVIX".to_vec() };
+            if seg == 0 {
+                body.extend_from_slice(&hdrl);
+            }
+            let movi_list_pos = (file.len() + 8 + body.len()) as u64;
+            let movi_body_start = movi_list_pos + 12;
+            let mut movi_body = Vec::new();
+            let frame = build_vop(true, b"ZZ-TEST-tail-v");
+            let chunk_rel = movi_body.len() as u64;
+            push_chunk(&mut movi_body, b"00dc", &frame);
+            let mut std_entries = Vec::new();
+            std_entries.extend_from_slice(&((4 + chunk_rel + 8) as u32).to_le_bytes());
+            std_entries.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            if seg == 1 {
+                for &(id, payload) in tail_chunks {
+                    push_chunk(&mut movi_body, id, payload);
+                }
+            }
+            let ix_abs = movi_body_start + movi_body.len() as u64;
+            let mut ix_payload = build_opendml_header(2, 0, 1, 1, b"00dc", movi_list_pos + 8);
+            ix_payload.extend_from_slice(&std_entries);
+            push_chunk(&mut movi_body, b"ix00", &ix_payload);
+            super_entries.extend_from_slice(&ix_abs.to_le_bytes());
+            super_entries.extend_from_slice(&((ix_payload.len() + 8) as u32).to_le_bytes());
+            super_entries.extend_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&make_list(b"movi", &movi_body));
+            push_chunk(&mut file, b"RIFF", &body);
+        }
+        let mut super_idx = build_opendml_header(4, 0, 0, 2, b"00dc", 0);
+        super_idx.extend_from_slice(&super_entries);
+        let indx_pos = file.windows(4).position(|w| w == b"indx").expect("indx");
+        file[indx_pos + 8..indx_pos + 8 + super_idx.len()].copy_from_slice(&super_idx);
+        file
+    };
+
+    // 1. 100 chunks audio apres la derniere image -> accepte.
+    let audio_tail: Vec<(&[u8; 4], &[u8])> = vec![(b"01wb", b"ZZ"); 100];
+    let ok_avi = build_with_tail(&audio_tail);
+    assert_eq!(probe(&mut Cursor::new(&ok_avi)).expect("sonde OK").duration_ms, 80);
+    assert!(AviDemuxer::open(Cursor::new(&ok_avi)).is_ok());
+
+    // 2. Chunk video non indexe en fin de segment -> CorruptMedia.
+    let unindexed_vid = build_with_tail(&[(b"01wb", b"ZZ"), (b"00dc", b"ZZ-unindexed")]);
+    assert_eq!(probe(&mut Cursor::new(&unindexed_vid)).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
+    assert_eq!(AviDemuxer::open(Cursor::new(&unindexed_vid)).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
+
+    // 3. > MAX_TAIL_SCAN_CHUNKS (8 193 chunks non-video) -> LimitExceeded.
+    let huge_tail: Vec<(&[u8; 4], &[u8])> = vec![(b"01wb", b"ZZ"); 8_193];
+    let over_tail = build_with_tail(&huge_tail);
+    assert_eq!(probe(&mut Cursor::new(&over_tail)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
+    assert_eq!(AviDemuxer::open(Cursor::new(&over_tail)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
+}
+
+/// Point 3 : La couverture video dans la sonde ne doit jamais etre prouvee par le son seul.
+#[test]
+fn p3_probe_video_coverage_never_proven_by_audio_index_alone() {
+    let vol = build_vol_320x240();
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&2u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+    let mut v_strh = [0u8; 56];
+    v_strh[0..4].copy_from_slice(b"vids");
+    v_strh[4..8].copy_from_slice(b"XVID");
+    v_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    v_strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    let mut v_strf = vec![0u8; 40];
+    v_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    v_strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    v_strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    v_strf[16..20].copy_from_slice(b"XVID");
+    v_strf.extend_from_slice(&vol);
+    // Piste video SANS `indx`.
+    let mut v_strl = Vec::new();
+    push_chunk(&mut v_strl, b"strh", &v_strh);
+    push_chunk(&mut v_strl, b"strf", &v_strf);
+
+    // Piste audio AVEC `indx` couvrant les 2 segments.
+    let mut a_strh = [0u8; 56];
+    a_strh[0..4].copy_from_slice(b"auds");
+    a_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+    a_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    let mut a_strf = [0u8; 30];
+    a_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    a_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    a_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    a_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+    let mut a_strl = Vec::new();
+    push_chunk(&mut a_strl, b"strh", &a_strh);
+    push_chunk(&mut a_strl, b"strf", &a_strf);
+    push_chunk(&mut a_strl, b"indx", &[0u8; 24 + 32]);
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &v_strl));
+    hdrl_body.extend_from_slice(&make_list(b"strl", &a_strl));
+    let hdrl = make_list(b"hdrl", &hdrl_body);
+
+    let mut file = Vec::new();
+    let mut super_entries = Vec::new();
+    for seg in 0..2usize {
+        let mut body = if seg == 0 { b"AVI ".to_vec() } else { b"AVIX".to_vec() };
+        if seg == 0 {
+            body.extend_from_slice(&hdrl);
+        }
+        let movi_list_pos = (file.len() + 8 + body.len()) as u64;
+        let movi_body_start = movi_list_pos + 12;
+        let mut movi_body = Vec::new();
+        push_chunk(&mut movi_body, b"00dc", &build_vop(true, b"ZZ-TEST-v"));
+        let a_rel = movi_body.len() as u64;
+        push_chunk(&mut movi_body, b"01wb", b"ZZ-TEST-a");
+        let ix_abs = movi_body_start + movi_body.len() as u64;
+        let mut ix_payload = build_opendml_header(2, 0, 1, 1, b"01wb", movi_list_pos + 8);
+        ix_payload.extend_from_slice(&((4 + a_rel + 8) as u32).to_le_bytes());
+        ix_payload.extend_from_slice(&9u32.to_le_bytes());
+        push_chunk(&mut movi_body, b"ix01", &ix_payload);
+        super_entries.extend_from_slice(&ix_abs.to_le_bytes());
+        super_entries.extend_from_slice(&((ix_payload.len() + 8) as u32).to_le_bytes());
+        super_entries.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&make_list(b"movi", &movi_body));
+        push_chunk(&mut file, b"RIFF", &body);
+    }
+    let mut super_idx = build_opendml_header(4, 0, 0, 2, b"01wb", 0);
+    super_idx.extend_from_slice(&super_entries);
+    let indx_pos = file.windows(4).position(|w| w == b"indx").expect("indx");
+    file[indx_pos + 8..indx_pos + 8 + super_idx.len()].copy_from_slice(&super_idx);
+
+    assert_eq!(probe(&mut Cursor::new(&file)).err().map(|e| e.code()), Some(ErrorCode::UnsupportedFormat));
+}
+
+/// Point 4 (Option A) : Si le nombre de sous-index `ix00` fait depasser `MAX_BYTES_READ = 64 Kio`,
+/// la sonde renvoie `ReadBudgetExceeded` (`LimitExceeded`), jamais une duree partielle.
+#[test]
+fn p4_probe_option_a_exceeding_64k_read_budget_returns_limit_exceeded() {
+    // 1 500 sous-index `ix00` : 1 500 * (16 + 32 + 8) = 84 000 octets > 65 536 octets.
+    let n_sub = 1_500usize;
+    let vol = build_vol_320x240();
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"XVID");
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    let mut strf = vec![0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    strf[16..20].copy_from_slice(b"XVID");
+    strf.extend_from_slice(&vol);
+    let mut strl = Vec::new();
+    push_chunk(&mut strl, b"strh", &strh);
+    push_chunk(&mut strl, b"strf", &strf);
+    push_chunk(&mut strl, b"indx", &vec![0u8; 24 + n_sub * 16]);
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &strl));
+    let hdrl = make_list(b"hdrl", &hdrl_body);
+
+    let mut body0 = b"AVI ".to_vec();
+    body0.extend_from_slice(&hdrl);
+    let movi_list_pos = (8 + body0.len()) as u64;
+    let movi_body_start = movi_list_pos + 12;
+    let mut movi_body = Vec::new();
+    let mut super_entries = Vec::new();
+    let frame = build_vop(true, b"ZZ");
+    for _ in 0..n_sub {
+        let chunk_rel = movi_body.len() as u64;
+        push_chunk(&mut movi_body, b"00dc", &frame);
+        let ix_abs = movi_body_start + movi_body.len() as u64;
+        let mut ix_payload = build_opendml_header(2, 0, 1, 1, b"00dc", movi_list_pos + 8);
+        ix_payload.extend_from_slice(&((4 + chunk_rel + 8) as u32).to_le_bytes());
+        ix_payload.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        push_chunk(&mut movi_body, b"ix00", &ix_payload);
+        super_entries.extend_from_slice(&ix_abs.to_le_bytes());
+        super_entries.extend_from_slice(&((ix_payload.len() + 8) as u32).to_le_bytes());
+        super_entries.extend_from_slice(&1u32.to_le_bytes());
+    }
+    body0.extend_from_slice(&make_list(b"movi", &movi_body));
+    let mut file = Vec::new();
+    push_chunk(&mut file, b"RIFF", &body0);
+    let mut super_idx = build_opendml_header(4, 0, 0, n_sub as u32, b"00dc", 0);
+    super_idx.extend_from_slice(&super_entries);
+    let indx_pos = file.windows(4).position(|w| w == b"indx").expect("indx");
+    file[indx_pos + 8..indx_pos + 8 + super_idx.len()].copy_from_slice(&super_idx);
+
+    assert_eq!(probe(&mut Cursor::new(&file)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
+}
+
+/// Point 5 + non-regression : octets residuels en fin de fichier (etiquette ID3, remplissage) ignores
+/// en mono-segment et multi-segment, mais `RIFF AVIX` tronque toujours refuse.
+#[test]
+fn p5_trailing_bytes_ignored_and_truncated_avix_rejected() {
+    let seg0 = vec![(build_vop(true, b"ZZ-TEST-tr0"), true)];
+    let seg1 = vec![(build_vop(true, b"ZZ-TEST-tr1"), true)];
+    let multi = build_opendml_mpeg4_avi(&[seg0.clone(), seg1], true);
+    let mono = build_mono_mpeg4_avi_with_indx_and_idx1(&seg0, false, true);
+
+    for (label, base, expected_ms) in [("mono", &mono, 40u64), ("multi", &multi, 80u64)] {
+        // ID3 en fin de fichier -> accepte.
+        let mut with_id3 = base.clone();
+        with_id3.extend_from_slice(b"TAGZZ-TEST-id3-fin-de-fichier-padding");
+        assert_eq!(probe(&mut Cursor::new(&with_id3)).expect(label).duration_ms, expected_ms);
+        assert!(AviDemuxer::open(Cursor::new(&with_id3)).is_ok(), "{label} demux ID3");
+
+        // Remplissage nul < 4 octets -> accepte.
+        let mut with_pad = base.clone();
+        with_pad.extend_from_slice(&[0u8; 3]);
+        assert_eq!(probe(&mut Cursor::new(&with_pad)).expect(label).duration_ms, expected_ms);
+        assert!(AviDemuxer::open(Cursor::new(&with_pad)).is_ok(), "{label} demux pad");
+
+        // `RIFF AVIX` tronque -> refuse explicitement.
+        let mut trunc_avix = base.clone();
+        trunc_avix.extend_from_slice(b"RIFF\x40\0\0\0AVIXLIST");
+        assert_eq!(probe(&mut Cursor::new(&trunc_avix)).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
+        assert_eq!(AviDemuxer::open(Cursor::new(&trunc_avix)).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
+    }
+}
+
+/// Point 8 : Duree et cadence :
+/// - `strh` (`dwScale`/`dwRate`) en priorite sur `avih` (`dwMicroSecPerFrame`) -> 60 images a 60 i/s = 1000 ms
+///   exactement dans la sonde et le demux (meme si `avih` dit 16 666 us, sans ecart de 1 ms).
+/// - Index video OpenDML vide (0 entree) : pas de duree tiree du seul `dmlh`.
+#[test]
+fn p8_duration_prefers_strh_at_60fps_and_empty_video_index_ignores_dmlh() {
+    // 1. 60 images a 60 i/s (`strh`: scale=1, rate=60 ; `avih`: 16_666 us -> donnerait 999 ms si prioritaire).
+    let frames: Vec<(Vec<u8>, bool)> = (0..60).map(|i| (build_vop(i == 0, b"ZZ-60"), i == 0)).collect();
+    let mut avi = build_opendml_mpeg4_avi(&[frames[..30].to_vec(), frames[30..].to_vec()], true);
+    let avih_pos = avi.windows(4).position(|w| w == b"avih").expect("avih");
+    avi[avih_pos + 8..avih_pos + 12].copy_from_slice(&16_666u32.to_le_bytes());
+    let strh_pos = avi.windows(4).position(|w| w == b"strh").expect("strh");
+    avi[strh_pos + 8 + 20..strh_pos + 8 + 24].copy_from_slice(&1u32.to_le_bytes());
+    avi[strh_pos + 8 + 24..strh_pos + 8 + 28].copy_from_slice(&60u32.to_le_bytes());
+
+    let info = probe(&mut Cursor::new(&avi)).expect("sonde 60 fps");
+    let demux = AviDemuxer::open(Cursor::new(&avi)).expect("demux 60 fps");
+    assert_eq!(info.duration_ms, 1_000, "strh 1/60 doit donner 1000 ms exact (pas 999 ms de avih)");
+    assert_eq!(demux.video_config().duration_us / 1_000, 1_000);
+
+    // 2. Index video OpenDML vide (0 entree) + `dmlh = 500` -> `duration_ms == 0` (jamais tiree du seul `dmlh`).
+    let empty_avi = build_opendml_mpeg4_avi(&[Vec::new(), Vec::new()], true);
+    let dmlh_pos = empty_avi.windows(4).position(|w| w == b"dmlh").expect("dmlh");
+    let mut empty_with_dmlh = empty_avi;
+    empty_with_dmlh[dmlh_pos + 8..dmlh_pos + 12].copy_from_slice(&500u32.to_le_bytes());
+    let info_empty = probe(&mut Cursor::new(&empty_with_dmlh)).expect("sonde index vide");
+    assert_eq!(info_empty.duration_ms, 0, "index video vide (0 entree) ne doit pas tirer sa duree de dmlh");
+}
+
+/// Point 4 (film de 3 h) : 270 000 images video (25 i/s = 3 h) + deux pistes MP3 de 450 000 entrees chacune,
+/// reparti sur 2 segments OpenDML -> accepte par la sonde (Option A) et le demux video, avec mesure du temps.
+#[test]
+fn p4_three_hour_film_270k_video_and_two_450k_audio_tracks_accepted_and_measured() {
+    let vid_per_seg = 135_000usize; // 2 * 135 000 = 270 000 images video (3 h a 25 i/s)
+    let aud_per_seg = 225_000usize; // 2 * 225 000 = 450 000 entrees par piste audio (2 pistes)
+    let vol = build_vol_320x240();
+    let vop_i = build_vop(true, b"ZZ");
+    let vop_p = build_vop(false, b"ZZ");
+
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&(vid_per_seg as u32).to_le_bytes());
+    avih[24..28].copy_from_slice(&3u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+
+    let mut v_strh = [0u8; 56];
+    v_strh[0..4].copy_from_slice(b"vids");
+    v_strh[4..8].copy_from_slice(b"XVID");
+    v_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    v_strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    v_strh[32..36].copy_from_slice(&((vid_per_seg * 2) as u32).to_le_bytes());
+    let mut v_strf = vec![0u8; 40];
+    v_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    v_strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    v_strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    v_strf[16..20].copy_from_slice(b"XVID");
+    v_strf.extend_from_slice(&vol);
+    let mut v_strl = Vec::new();
+    push_chunk(&mut v_strl, b"strh", &v_strh);
+    push_chunk(&mut v_strl, b"strf", &v_strf);
+    push_chunk(&mut v_strl, b"indx", &[0u8; 24 + 32]);
+
+    let make_audio_strl = || {
+        let mut a_strh = [0u8; 56];
+        a_strh[0..4].copy_from_slice(b"auds");
+        a_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+        a_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        a_strh[32..36].copy_from_slice(&((aud_per_seg * 2) as u32).to_le_bytes());
+        let mut a_strf = [0u8; 30];
+        a_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+        a_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+        a_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        a_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+        let mut strl = Vec::new();
+        push_chunk(&mut strl, b"strh", &a_strh);
+        push_chunk(&mut strl, b"strf", &a_strf);
+        push_chunk(&mut strl, b"indx", &[0u8; 24 + 32]);
+        strl
+    };
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &v_strl));
+    hdrl_body.extend_from_slice(&make_list(b"strl", &make_audio_strl()));
+    hdrl_body.extend_from_slice(&make_list(b"strl", &make_audio_strl()));
+    let hdrl = make_list(b"hdrl", &hdrl_body);
+
+    let mut file = Vec::with_capacity(28 * 1024 * 1024);
+    let mut v_super = Vec::new();
+    let mut a1_super = Vec::new();
+    let mut a2_super = Vec::new();
+
+    for seg in 0..2usize {
+        let mut body = if seg == 0 { b"AVI ".to_vec() } else { b"AVIX".to_vec() };
+        if seg == 0 {
+            body.extend_from_slice(&hdrl);
+        }
+        let movi_list_pos = (file.len() + 8 + body.len()) as u64;
+        let movi_body_start = movi_list_pos + 12;
+        let mut movi_body = Vec::with_capacity(12 * 1024 * 1024);
+        let mut v_entries = Vec::with_capacity(vid_per_seg * 8);
+        let mut a1_entries = Vec::with_capacity(aud_per_seg * 8);
+        let mut a2_entries = Vec::with_capacity(aud_per_seg * 8);
+
+        // Chunks audio puis video pour que la derniere image video soit en fin de segment.
+        for _ in 0..aud_per_seg {
+            let rel1 = movi_body.len() as u64;
+            push_chunk(&mut movi_body, b"01wb", b"ZZ");
+            a1_entries.extend_from_slice(&((4 + rel1 + 8) as u32).to_le_bytes());
+            a1_entries.extend_from_slice(&2u32.to_le_bytes());
+
+            let rel2 = movi_body.len() as u64;
+            push_chunk(&mut movi_body, b"02wb", b"ZZ");
+            a2_entries.extend_from_slice(&((4 + rel2 + 8) as u32).to_le_bytes());
+            a2_entries.extend_from_slice(&2u32.to_le_bytes());
+        }
+        for i in 0..vid_per_seg {
+            let rel = movi_body.len() as u64;
+            let frame = if i == 0 { &vop_i } else { &vop_p };
+            push_chunk(&mut movi_body, b"00dc", frame);
+            let dw_size = (frame.len() as u32) | if i == 0 { 0 } else { 0x8000_0000 };
+            v_entries.extend_from_slice(&((4 + rel + 8) as u32).to_le_bytes());
+            v_entries.extend_from_slice(&dw_size.to_le_bytes());
+        }
+
+        let ix0_abs = movi_body_start + movi_body.len() as u64;
+        let mut ix0 = build_opendml_header(2, 0, 1, vid_per_seg as u32, b"00dc", movi_list_pos + 8);
+        ix0.extend_from_slice(&v_entries);
+        push_chunk(&mut movi_body, b"ix00", &ix0);
+        v_super.extend_from_slice(&ix0_abs.to_le_bytes());
+        v_super.extend_from_slice(&((ix0.len() + 8) as u32).to_le_bytes());
+        v_super.extend_from_slice(&(vid_per_seg as u32).to_le_bytes());
+
+        let ix1_abs = movi_body_start + movi_body.len() as u64;
+        let mut ix1 = build_opendml_header(2, 0, 1, aud_per_seg as u32, b"01wb", movi_list_pos + 8);
+        ix1.extend_from_slice(&a1_entries);
+        push_chunk(&mut movi_body, b"ix01", &ix1);
+        a1_super.extend_from_slice(&ix1_abs.to_le_bytes());
+        a1_super.extend_from_slice(&((ix1.len() + 8) as u32).to_le_bytes());
+        a1_super.extend_from_slice(&(aud_per_seg as u32).to_le_bytes());
+
+        let ix2_abs = movi_body_start + movi_body.len() as u64;
+        let mut ix2 = build_opendml_header(2, 0, 1, aud_per_seg as u32, b"02wb", movi_list_pos + 8);
+        ix2.extend_from_slice(&a2_entries);
+        push_chunk(&mut movi_body, b"ix02", &ix2);
+        a2_super.extend_from_slice(&ix2_abs.to_le_bytes());
+        a2_super.extend_from_slice(&((ix2.len() + 8) as u32).to_le_bytes());
+        a2_super.extend_from_slice(&(aud_per_seg as u32).to_le_bytes());
+
+        body.extend_from_slice(&make_list(b"movi", &movi_body));
+        push_chunk(&mut file, b"RIFF", &body);
+    }
+
+    let indx_positions: Vec<usize> =
+        file.windows(4).enumerate().filter(|&(_, w)| w == b"indx").map(|(i, _)| i).collect();
+    assert_eq!(indx_positions.len(), 3);
+    for (pos, (cid, entries)) in
+        indx_positions.into_iter().zip([(b"00dc", &v_super), (b"01wb", &a1_super), (b"02wb", &a2_super)])
+    {
+        let mut s = build_opendml_header(4, 0, 0, 2, cid, 0);
+        s.extend_from_slice(entries);
+        file[pos + 8..pos + 8 + s.len()].copy_from_slice(&s);
+    }
+
+    let t0 = std::time::Instant::now();
+    let info = probe(&mut Cursor::new(&file)).expect("sonde film 3h (270k video + 2x450k audio)");
+    let probe_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(info.duration_ms, 10_800_000); // 3 h exactes
+
+    let t1 = std::time::Instant::now();
+    let demux = AviDemuxer::open(Cursor::new(&file)).expect("demux film 3h (270k video)");
+    let demux_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(demux.video_config().duration_us, 10_800_000_000);
+
+    eprintln!(
+        "MEASURE_3H_ANALYZE file_bytes={} video_entries=270000 audio_entries_per_track=450000 probe_ms={probe_ms:.2} video_demux_open_ms={demux_ms:.2}",
+        file.len()
+    );
+}

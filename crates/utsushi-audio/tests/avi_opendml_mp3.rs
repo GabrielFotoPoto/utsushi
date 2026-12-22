@@ -1,7 +1,12 @@
 //! Tests d'integration AVI OpenDML audio MP3 (`RIFF AVI ` + `RIFF AVIX`, `indx` + `ix01`).
 //! Couvre les criteres 1, 2, 4 et 5 pour `utsushi-audio` (donnees fictives generees uniquement).
 
+use std::io::Cursor;
+
+use symphonia::core::formats::{FormatReader, SeekMode, SeekTo};
+use symphonia::core::units::{Time, Timestamp};
 use utsushi_audio::AudioDecoderSession;
+use utsushi_audio::avi::AviAudioReader;
 use utsushi_ipc::ErrorCode;
 
 fn push_chunk(dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
@@ -140,48 +145,89 @@ fn build_opendml_avi_mp3(segments: &[Vec<Vec<u8>>]) -> Vec<u8> {
     file
 }
 
-/// Critere 1 & 2 audio : lecture continue sur 2 segments (5 + 5 trames = 10 trames = 11 520 echantillons)
-/// puis seek dans le 2e segment (144 ms -> trame 6) et retour dans le 1er segment (24 ms -> trame 1).
+/// Critere 1 & 2 audio : lecture continue sur 2 segments avec trames MP3 distinctes (bitrates distincts
+/// par trame, verifies a l'octet pres) puis seek dans le 2e segment et retour dans le 1er avec PTS exacts.
 #[test]
 fn t2_c1_c2_opendml_audio_mp3_reads_across_segments_and_seeks_both_ways() {
-    let seg0: Vec<Vec<u8>> = (0..5).map(|_| make_mp3_frame_48k_stereo(9)).collect();
-    let seg1: Vec<Vec<u8>> = (0..5).map(|_| make_mp3_frame_48k_stereo(9)).collect();
+    // Bitrates distincts pour chaque trame (indices 5..14 -> 64..320 kbps) :
+    // permet de prouver que le seek lit la bonne trame dans le bon segment et non une trame identique.
+    let seg0_rates: [u8; 5] = [5, 6, 7, 8, 9];
+    let seg1_rates: [u8; 5] = [10, 11, 12, 13, 14];
+    let seg0: Vec<Vec<u8>> = seg0_rates.iter().map(|&r| make_mp3_frame_48k_stereo(r)).collect();
+    let seg1: Vec<Vec<u8>> = seg1_rates.iter().map(|&r| make_mp3_frame_48k_stereo(r)).collect();
+    let all_frames: Vec<Vec<u8>> = seg0.iter().chain(seg1.iter()).cloned().collect();
     let avi = build_opendml_avi_mp3(&[seg0, seg1]);
 
+    // 1. Verification directe au niveau paquet (trames distinctes + PTS exacts en echantillons).
+    let mut reader = AviAudioReader::open(Box::new(Cursor::new(avi.clone())), None).expect("ouverture AviAudioReader");
+    for (i, expected) in all_frames.iter().enumerate() {
+        let pkt = reader.next_packet().expect("paquet continu").expect("paquet present");
+        assert_eq!(pkt.pts, Timestamp::from((i as i64) * 1152), "PTS continu trame {i}");
+        assert_eq!(pkt.data.as_ref(), expected.as_slice(), "payload/bitrate trame {i}");
+    }
+
+    // Seek dans le 2e segment a 144 ms (trame 6 -> 6 * 1152 = 6 912 echantillons, bitrate_idx 11).
+    // `AviAudioReader::seek` applique un pre-roll pour le reservoir de bits MP3 (<= target), puis les paquets
+    // lus atteignent exactement la trame 6..9 avec leurs payloads/bitrates distincts et PTS exacts.
+    let seek1 = reader
+        .seek(SeekMode::Accurate, SeekTo::Time { time: Time::from_ss(0, 144_000_000).unwrap(), track_id: None })
+        .expect("seek 2e segment");
+    assert!(seek1.actual_ts <= Timestamp::from(6 * 1152), "pre-roll <= cible (actual={:?})", seek1.actual_ts);
+    let mut seen_seg1 = Vec::new();
+    while let Some(pkt) = reader.next_packet().expect("paquet apres seek 2e segment") {
+        let idx = (pkt.pts.get() / 1152) as usize;
+        assert_eq!(pkt.pts, Timestamp::from((idx as i64) * 1152), "PTS exact trame {idx}");
+        assert_eq!(pkt.data.as_ref(), all_frames[idx].as_slice(), "payload/bitrate distinct trame {idx}");
+        seen_seg1.push(idx);
+    }
+    assert!(seen_seg1.contains(&6) && seen_seg1.ends_with(&[6, 7, 8, 9]), "seen_seg1={seen_seg1:?}");
+
+    // Retour dans le 1er segment a 24 ms (trame 1 -> 1 * 1152 = 1 152 echantillons, bitrate_idx 6).
+    let seek0 = reader
+        .seek(SeekMode::Accurate, SeekTo::Time { time: Time::from_ss(0, 24_000_000).unwrap(), track_id: None })
+        .expect("seek retour 1er segment");
+    assert!(seek0.actual_ts <= Timestamp::from(1152), "pre-roll <= cible (actual={:?})", seek0.actual_ts);
+    let mut seen_seg0 = Vec::new();
+    while let Some(pkt) = reader.next_packet().expect("paquet apres seek retour 1er segment") {
+        let idx = (pkt.pts.get() / 1152) as usize;
+        assert_eq!(pkt.pts, Timestamp::from((idx as i64) * 1152), "PTS exact trame {idx}");
+        assert_eq!(pkt.data.as_ref(), all_frames[idx].as_slice(), "payload/bitrate distinct trame {idx}");
+        seen_seg0.push(idx);
+    }
+    assert!(seen_seg0.contains(&1) && seen_seg0.ends_with(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), "seen_seg0={seen_seg0:?}");
+
+    // 2. Verification bout en bout via `AudioDecoderSession` (10 trames = 11 520 echantillons).
     let mut session = AudioDecoderSession::open_bytes(avi, Some("avi")).expect("ouverture OpenDML audio MP3");
     let mut buf = Vec::new();
     let mut total_frames = 0u64;
     while let Some((frames, _pts_us)) = session.next_block(&mut buf).expect("decodage continu") {
         total_frames += u64::from(frames);
     }
-    // 10 trames * 1152 = 11 520 echantillons (240 ms a 48 kHz).
     assert_eq!(total_frames, 10 * 1152);
 
-    // Seek dans le 2e segment (144 ms = 6 * 24 ms).
-    session.seek(144_000).expect("seek dans 2e segment");
-    let mut rem_seg1 = 0u64;
+    session.seek(144_000).expect("seek session 2e segment");
     let mut first_pts_seg1 = None;
+    let mut rem_seg1 = 0u64;
     while let Some((frames, pts_us)) = session.next_block(&mut buf).expect("lecture apres seek seg1") {
         if first_pts_seg1.is_none() {
             first_pts_seg1 = Some(pts_us);
         }
         rem_seg1 += u64::from(frames);
     }
-    assert!(first_pts_seg1.is_some_and(|p| (120_000..=168_000).contains(&p)), "first_pts_seg1={first_pts_seg1:?}");
-    assert!(rem_seg1 >= 3 * 1152, "doit lire les trames restantes du 2e segment: {rem_seg1}");
+    assert_eq!(first_pts_seg1, Some(144_000), "PTS exact au demarrage du 2e segment");
+    assert!(rem_seg1 >= 3 * 1152, "rem_seg1={rem_seg1}");
 
-    // Retour dans le 1er segment (24 ms = 1 * 24 ms).
-    session.seek(24_000).expect("seek retour 1er segment");
-    let mut rem_seg0 = 0u64;
+    session.seek(24_000).expect("seek session retour 1er segment");
     let mut first_pts_seg0 = None;
+    let mut rem_seg0 = 0u64;
     while let Some((frames, pts_us)) = session.next_block(&mut buf).expect("lecture apres seek seg0") {
         if first_pts_seg0.is_none() {
             first_pts_seg0 = Some(pts_us);
         }
         rem_seg0 += u64::from(frames);
     }
-    assert!(first_pts_seg0.is_some_and(|p| p <= 48_000), "first_pts_seg0={first_pts_seg0:?}");
-    assert!(rem_seg0 >= 8 * 1152, "doit relire seg0 + seg1: {rem_seg0}");
+    assert_eq!(first_pts_seg0, Some(24_000), "PTS exact au retour dans le 1er segment");
+    assert!(rem_seg0 >= 8 * 1152, "rem_seg0={rem_seg0}");
 }
 
 /// Critere 5 audio : fichier tronque dans le 2e segment ou AVIX non couvert par `indx` -> refus explicite.
@@ -258,4 +304,300 @@ fn t2_c6_large_opendml_over_1gib_audio_mp3() {
     assert!(early.is_some_and(|(_, pts)| pts <= 2_000_000), "early={early:?}");
 
     eprintln!("C6_AUDIO size_bytes={file_len} audio_open_ms={audio_open_ms:.2}");
+}
+
+/// Point 1 (MP3) : mono-segment avec `indx` ET `idx1` :
+/// - lit `indx` en priorite (si `indx` depasse 500 000 entrees, refuse `LimitExceeded` meme si `idx1` est valide) ;
+/// - si `indx` et `idx1` sont valides, accepte ;
+/// + Point 5 : octets residuels en fin de fichier (ID3 / remplissage) acceptes en mono et multi-segment.
+#[test]
+fn p1_p5_mp3_mono_indx_and_idx1_and_trailing_bytes() {
+    let frames = vec![make_mp3_frame_48k_stereo(9), make_mp3_frame_48k_stereo(10)];
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    let mut a_strh = [0u8; 56];
+    a_strh[0..4].copy_from_slice(b"auds");
+    a_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+    a_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    a_strh[32..36].copy_from_slice(&2u32.to_le_bytes());
+    let mut a_strf = [0u8; 30];
+    a_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    a_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    a_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    a_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+    let mut a_strl = Vec::new();
+    push_chunk(&mut a_strl, b"strh", &a_strh);
+    push_chunk(&mut a_strl, b"strf", &a_strf);
+    push_chunk(&mut a_strl, b"indx", &[0u8; 24 + 16]);
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &a_strl));
+    let hdrl = make_list(b"hdrl", &hdrl_body);
+
+    let mut body = b"AVI ".to_vec();
+    body.extend_from_slice(&hdrl);
+    let movi_list_pos = (8 + body.len()) as u64;
+    let movi_body_start = movi_list_pos + 12;
+    let mut movi_body = Vec::new();
+    let mut std_entries = Vec::new();
+    let mut idx1_entries = Vec::new();
+    for f in &frames {
+        let rel = movi_body.len() as u64;
+        push_chunk(&mut movi_body, b"00wb", f);
+        std_entries.extend_from_slice(&((4 + rel + 8) as u32).to_le_bytes());
+        std_entries.extend_from_slice(&(f.len() as u32).to_le_bytes());
+        idx1_entries.extend_from_slice(b"00wb");
+        idx1_entries.extend_from_slice(&0x10u32.to_le_bytes());
+        idx1_entries.extend_from_slice(&((4 + rel) as u32).to_le_bytes());
+        idx1_entries.extend_from_slice(&(f.len() as u32).to_le_bytes());
+    }
+    let ix_abs = movi_body_start + movi_body.len() as u64;
+    let mut ix = build_opendml_header(2, 0, 1, 2, b"00wb", movi_list_pos + 8);
+    ix.extend_from_slice(&std_entries);
+    push_chunk(&mut movi_body, b"ix00", &ix);
+    body.extend_from_slice(&make_list(b"movi", &movi_body));
+    push_chunk(&mut body, b"idx1", &idx1_entries);
+    let mut mono = Vec::new();
+    push_chunk(&mut mono, b"RIFF", &body);
+    let mut super_idx = build_opendml_header(4, 0, 0, 1, b"00wb", 0);
+    super_idx.extend_from_slice(&ix_abs.to_le_bytes());
+    super_idx.extend_from_slice(&((ix.len() + 8) as u32).to_le_bytes());
+    super_idx.extend_from_slice(&2u32.to_le_bytes());
+    let indx_pos = mono.windows(4).position(|w| w == b"indx").expect("indx");
+    mono[indx_pos + 8..indx_pos + 8 + super_idx.len()].copy_from_slice(&super_idx);
+
+    // 1. Mono-segment valide avec `indx` ET `idx1` + octets ID3 en fin de fichier -> accepte.
+    let mut mono_id3 = mono.clone();
+    mono_id3.extend_from_slice(b"TAGZZ-TEST-mp3-id3");
+    assert!(AudioDecoderSession::open_bytes(mono_id3, Some("avi")).is_ok());
+
+    // 2. `indx` depassant 500 000 entrees malgre un `idx1` valide -> LimitExceeded (ne saute pas `indx`).
+    let mut over = mono;
+    let qw0 = u64::from_le_bytes(over[indx_pos + 8 + 24..indx_pos + 8 + 32].try_into().unwrap()) as usize;
+    over[qw0 + 8 + 4..qw0 + 8 + 8].copy_from_slice(&500_001u32.to_le_bytes());
+    assert_eq!(AudioDecoderSession::open_bytes(over, Some("avi")).err(), Some(ErrorCode::LimitExceeded));
+
+    // 3. Multi-segment avec octets ID3 en fin de fichier -> accepte ; `RIFF AVIX` tronque -> CorruptMedia.
+    let multi = build_opendml_avi_mp3(&[vec![make_mp3_frame_48k_stereo(9)], vec![make_mp3_frame_48k_stereo(10)]]);
+    let mut multi_id3 = multi.clone();
+    multi_id3.extend_from_slice(b"TAGZZ-TEST-multi-id3");
+    assert!(AudioDecoderSession::open_bytes(multi_id3, Some("avi")).is_ok());
+
+    let mut multi_trunc = multi;
+    multi_trunc.extend_from_slice(b"RIFF\x30\0\0\0AVIX");
+    assert_eq!(AudioDecoderSession::open_bytes(multi_trunc, Some("avi")).err(), Some(ErrorCode::CorruptMedia));
+}
+
+/// Point 3 : Cote son, un son qui finit avant le dernier `AVIX` (segment `AVIX` sans chunk audio)
+/// ou une autre piste incomplete ne doit PAS faire refuser le fichier.
+#[test]
+fn p3_audio_ending_before_last_avix_and_incomplete_other_track_are_accepted() {
+    // Seg 0 : 2 trames `01wb`. Seg 1 (`AVIX`) : 0 trame `01wb` (seulement de la video `00dc`).
+    let avi = build_opendml_avi_mp3(&[vec![make_mp3_frame_48k_stereo(9), make_mp3_frame_48k_stereo(10)], Vec::new()]);
+    let mut session = AudioDecoderSession::open_bytes(avi, Some("avi"))
+        .expect("son qui finit avant le dernier AVIX doit etre accepte");
+    let mut buf = Vec::new();
+    let mut total = 0u64;
+    while let Some((frames, _)) = session.next_block(&mut buf).expect("decodage") {
+        total += u64::from(frames);
+    }
+    assert_eq!(total, 2 * 1152);
+}
+
+/// Point 7 : Une entree audio de taille 0 (omise) ne prouve jamais la couverture d'un segment :
+/// si elle est suivie d'un chunk audio non-vide non indexe dans le meme segment -> CorruptMedia.
+#[test]
+fn p7_zero_size_audio_entry_never_proves_segment_coverage() {
+    let f0 = make_mp3_frame_48k_stereo(9);
+    let mut avi = build_opendml_avi_mp3(&[vec![f0.clone()], vec![Vec::new()]]);
+    // Ajoute un chunk `01wb` non-vide NON INDEXE dans le 2e segment `AVIX` juste avant `ix01`.
+    let ix1_positions: Vec<usize> = avi.windows(4).enumerate().filter(|&(_, w)| w == b"ix01").map(|(i, _)| i).collect();
+    assert_eq!(ix1_positions.len(), 2);
+    // Reconstruit proprement un fichier 2 segments ou seg1 a : `01wb` (taille 0, indexe) puis `01wb` (non-vide, NON indexe).
+    let _ = &mut avi;
+
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    let mut a_strh = [0u8; 56];
+    a_strh[0..4].copy_from_slice(b"auds");
+    a_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+    a_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    let mut a_strf = [0u8; 30];
+    a_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    a_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    a_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    a_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+    let mut a_strl = Vec::new();
+    push_chunk(&mut a_strl, b"strh", &a_strh);
+    push_chunk(&mut a_strl, b"strf", &a_strf);
+    push_chunk(&mut a_strl, b"indx", &[0u8; 24 + 32]);
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &a_strl));
+    let hdrl = make_list(b"hdrl", &hdrl_body);
+
+    let mut file = Vec::new();
+    let mut super_entries = Vec::new();
+    for seg in 0..2usize {
+        let mut body = if seg == 0 { b"AVI ".to_vec() } else { b"AVIX".to_vec() };
+        if seg == 0 {
+            body.extend_from_slice(&hdrl);
+        }
+        let movi_list_pos = (file.len() + 8 + body.len()) as u64;
+        let movi_body_start = movi_list_pos + 12;
+        let mut movi_body = Vec::new();
+        let rel = movi_body.len() as u64;
+        let payload: &[u8] = if seg == 0 { &f0 } else { &[] };
+        push_chunk(&mut movi_body, b"00wb", payload);
+        if seg == 1 {
+            // Chunk audio non-vide NON INDEXE apres l'entree vide de taille 0.
+            push_chunk(&mut movi_body, b"00wb", &f0);
+        }
+        let ix_abs = movi_body_start + movi_body.len() as u64;
+        let mut ix = build_opendml_header(2, 0, 1, 1, b"00wb", movi_list_pos + 8);
+        ix.extend_from_slice(&((4 + rel + 8) as u32).to_le_bytes());
+        ix.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        push_chunk(&mut movi_body, b"ix00", &ix);
+        super_entries.extend_from_slice(&ix_abs.to_le_bytes());
+        super_entries.extend_from_slice(&((ix.len() + 8) as u32).to_le_bytes());
+        super_entries.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&make_list(b"movi", &movi_body));
+        push_chunk(&mut file, b"RIFF", &body);
+    }
+    let mut super_idx = build_opendml_header(4, 0, 0, 2, b"00wb", 0);
+    super_idx.extend_from_slice(&super_entries);
+    let indx_pos = file.windows(4).position(|w| w == b"indx").expect("indx");
+    file[indx_pos + 8..indx_pos + 8 + super_idx.len()].copy_from_slice(&super_idx);
+
+    assert_eq!(AudioDecoderSession::open_bytes(file, Some("avi")).err(), Some(ErrorCode::CorruptMedia));
+}
+
+/// Construit un AVI OpenDML 2 segments avec 2 pistes MP3 (`00wb` et `01wb`) contenant chacune
+/// `entries_per_track` entrees (reparties moitie/moitie sur les 2 segments).
+fn build_two_track_large_mp3_avi(entries_per_track: usize) -> Vec<u8> {
+    let per_seg = entries_per_track / 2;
+    let first_frame = make_mp3_frame_48k_stereo(1); // 32 kbps = 96 octets (1re trame MP3 valide)
+
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&2u32.to_le_bytes());
+
+    let make_strl = || {
+        let mut a_strh = [0u8; 56];
+        a_strh[0..4].copy_from_slice(b"auds");
+        a_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+        a_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        a_strh[32..36].copy_from_slice(&(entries_per_track as u32).to_le_bytes());
+        let mut a_strf = [0u8; 30];
+        a_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+        a_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+        a_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        a_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+        let mut strl = Vec::new();
+        push_chunk(&mut strl, b"strh", &a_strh);
+        push_chunk(&mut strl, b"strf", &a_strf);
+        push_chunk(&mut strl, b"indx", &[0u8; 24 + 32]);
+        strl
+    };
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &make_strl()));
+    hdrl_body.extend_from_slice(&make_list(b"strl", &make_strl()));
+    let hdrl = make_list(b"hdrl", &hdrl_body);
+
+    let mut file = Vec::with_capacity(entries_per_track * 28);
+    let mut super0 = Vec::new();
+    let mut super1 = Vec::new();
+
+    for seg in 0..2usize {
+        let mut body = if seg == 0 { b"AVI ".to_vec() } else { b"AVIX".to_vec() };
+        if seg == 0 {
+            body.extend_from_slice(&hdrl);
+        }
+        let movi_list_pos = (file.len() + 8 + body.len()) as u64;
+        let movi_body_start = movi_list_pos + 12;
+        let mut movi_body = Vec::with_capacity(per_seg * 28);
+        let mut e0 = Vec::with_capacity(per_seg * 8);
+        let mut e1 = Vec::with_capacity(per_seg * 8);
+
+        for i in 0..per_seg {
+            let p: &[u8] = if seg == 0 && i == 0 { &first_frame } else { b"ZZ" };
+            let r0 = movi_body.len() as u64;
+            push_chunk(&mut movi_body, b"00wb", p);
+            e0.extend_from_slice(&((4 + r0 + 8) as u32).to_le_bytes());
+            e0.extend_from_slice(&(p.len() as u32).to_le_bytes());
+
+            let r1 = movi_body.len() as u64;
+            push_chunk(&mut movi_body, b"01wb", p);
+            e1.extend_from_slice(&((4 + r1 + 8) as u32).to_le_bytes());
+            e1.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+
+        let ix0_abs = movi_body_start + movi_body.len() as u64;
+        let mut ix0 = build_opendml_header(2, 0, 1, per_seg as u32, b"00wb", movi_list_pos + 8);
+        ix0.extend_from_slice(&e0);
+        push_chunk(&mut movi_body, b"ix00", &ix0);
+        super0.extend_from_slice(&ix0_abs.to_le_bytes());
+        super0.extend_from_slice(&((ix0.len() + 8) as u32).to_le_bytes());
+        super0.extend_from_slice(&(per_seg as u32).to_le_bytes());
+
+        let ix1_abs = movi_body_start + movi_body.len() as u64;
+        let mut ix1 = build_opendml_header(2, 0, 1, per_seg as u32, b"01wb", movi_list_pos + 8);
+        ix1.extend_from_slice(&e1);
+        push_chunk(&mut movi_body, b"ix01", &ix1);
+        super1.extend_from_slice(&ix1_abs.to_le_bytes());
+        super1.extend_from_slice(&((ix1.len() + 8) as u32).to_le_bytes());
+        super1.extend_from_slice(&(per_seg as u32).to_le_bytes());
+
+        body.extend_from_slice(&make_list(b"movi", &movi_body));
+        push_chunk(&mut file, b"RIFF", &body);
+    }
+
+    let indx_positions: Vec<usize> =
+        file.windows(4).enumerate().filter(|&(_, w)| w == b"indx").map(|(i, _)| i).collect();
+    assert_eq!(indx_positions.len(), 2);
+    for (pos, (cid, entries)) in indx_positions.into_iter().zip([(b"00wb", &super0), (b"01wb", &super1)]) {
+        let mut s = build_opendml_header(4, 0, 0, 2, cid, 0);
+        s.extend_from_slice(entries);
+        file[pos + 8..pos + 8 + s.len()].copy_from_slice(&s);
+    }
+    file
+}
+
+/// Point 4 : Deux pistes de 300 000 entrees chacune -> accepte, avec UNE SEULE table en memoire
+/// (verifie explicitement avant et apres changement de piste).
+#[test]
+fn p4_two_tracks_300k_entries_keeps_single_table_in_memory() {
+    let avi = build_two_track_large_mp3_avi(300_000);
+    let reader1 = AviAudioReader::open(Box::new(Cursor::new(avi.clone())), Some(1)).expect("piste 1 (300k)");
+    let idx = reader1.index();
+    assert_eq!(idx.cached_table_count(), 1, "une seule table en memoire");
+    assert_eq!(idx.cached_track_id(), 1);
+    assert_eq!(idx.cached_chunk_count(), 300_000);
+    drop(reader1);
+
+    // Changement vers la piste 2 : remplace la table sans conserver celle de la piste 1.
+    let reader2 = AviAudioReader::open_with_index(Box::new(Cursor::new(avi)), std::sync::Arc::clone(&idx), Some(2))
+        .expect("piste 2 (300k)");
+    assert_eq!(idx.cached_table_count(), 1, "toujours une seule table en memoire apres changement de piste");
+    assert_eq!(idx.cached_track_id(), 2);
+    assert_eq!(idx.cached_chunk_count(), 300_000);
+    drop(reader2);
+}
+
+/// Point 4 (film de 3 h cote audio MP3) : deux pistes MP3 de 450 000 entrees chacune ->
+/// accepte par `AviAudioReader` avec mesure exacte du temps d'ouverture.
+#[test]
+fn p4_three_hour_film_450k_mp3_entries_accepted_and_measured() {
+    let avi = build_two_track_large_mp3_avi(450_000);
+    let t0 = std::time::Instant::now();
+    let reader = AviAudioReader::open(Box::new(Cursor::new(avi)), Some(1)).expect("piste MP3 450k entrees");
+    let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let idx = reader.index();
+    assert_eq!(idx.cached_table_count(), 1);
+    assert_eq!(idx.cached_chunk_count(), 450_000);
+    eprintln!("MEASURE_3H_AUDIO audio_entries_per_track=450000 audio_open_ms={open_ms:.2}");
 }
