@@ -190,11 +190,7 @@ pub fn analyse_tracks(
     let mut delivered = false;
     let outcome = std::thread::scope(|scope| {
         let (sender, tracks) = std::sync::mpsc::channel::<(Option<u32>, Vec<SubtitleCue>)>();
-        scope.spawn(move || {
-            for (id, cues) in tracks {
-                deliver(id, revalidate_cues(cues));
-            }
-        });
+        scope.spawn(move || deliver_queued(tracks, cancel, |id, cues| deliver(id, revalidate_cues(cues))));
         run_session(config, file, track, cancel, |id, cues| {
             delivered = true;
             // Le récepteur vit aussi longtemps que l'émetteur : l'envoi ne peut échouer que si `deliver` a paniqué.
@@ -204,6 +200,20 @@ pub fn analyse_tracks(
     match outcome {
         Err(_) if delivered && !cancel.load(Ordering::Acquire) => Ok(()),
         outcome => outcome,
+    }
+}
+
+/// Traite les pistes en file tant que le travail n'est pas annulé : après une annulation, plus aucune n'est convertie.
+fn deliver_queued(
+    queue: impl IntoIterator<Item = (Option<u32>, Vec<SubtitleCue>)>,
+    cancel: &AtomicBool,
+    mut deliver: impl FnMut(Option<u32>, Vec<SubtitleCue>),
+) {
+    for (id, cues) in queue {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        deliver(id, cues);
     }
 }
 
@@ -305,6 +315,19 @@ fn error_of(failure: &Failure) -> SubtitleError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Une annulation arrivée pendant le traitement d'une piste arrête la file avant la suivante.
+    #[test]
+    fn given_a_cancellation_between_two_queued_tracks_when_delivered_then_the_next_one_is_dropped() {
+        let cancel = AtomicBool::new(false);
+        let queue: Vec<(Option<u32>, Vec<SubtitleCue>)> = vec![(None, Vec::new()), (Some(2), Vec::new())];
+        let mut seen = Vec::new();
+        deliver_queued(queue, &cancel, |id, _| {
+            seen.push(id);
+            cancel.store(true, Ordering::Release);
+        });
+        assert_eq!(seen, [None]);
+    }
 
     #[test]
     fn given_every_child_failure_when_mapped_then_a_notice_without_detail_comes_out() {
