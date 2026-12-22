@@ -13,7 +13,7 @@ use std::io::{Read, Seek, SeekFrom};
 use utsushi_ipc::Codec;
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_TRACKS};
 use utsushi_ipc::mpeg4::{MAX_VOL_SCAN_BYTES, VolError, VolReject, find_and_parse_vol};
-use utsushi_riff::{IndexedChunk, RiffError};
+use utsushi_riff::{AVIIF_KEYFRAME, IndexedChunk, MAX_RIFF_SEGMENTS, OpenDmlIndex, RiffError};
 
 use super::nal::{NAL_IDR, NAL_PPS, NAL_SPS, NalFormat, annexb_nals, is_parameter_set, nal_type};
 use super::{DemuxError, FILLER_BYTES, Result};
@@ -28,12 +28,6 @@ const INDEX_ENTRY_BYTES: usize = 16;
 /// Images où chercher les paramètres absents de l'en-tête, et octets lus dans chacune.
 const PARAMETER_SEARCH: u32 = 300;
 const PARAMETER_BYTES: usize = 64 * 1024;
-/// En-tête des index OpenDML.
-const DML_HEADER_BYTES: u32 = 24;
-const DML_ENTRY_BYTES: usize = 8;
-const AVIIF_KEYFRAME: u32 = 0x10;
-/// Bit de la taille d'une image dans un index OpenDML.
-const NOT_KEYFRAME: u32 = 1 << 31;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Chunk {
@@ -159,51 +153,102 @@ impl<R: Read + Seek> Source<R> {
     }
 
     pub(super) fn layout(&mut self) -> Result<Layout> {
-        let mut layout = Layout::default();
-        let mut pos = 0;
-        loop {
-            let riff = match self.chunk(pos, self.len) {
-                Ok(Some(riff)) => riff,
-                Ok(None) => break,
-                // Données ajoutées après l'AVI, sauf si c'est la suite du film, coupée.
-                Err(DemuxError::Truncated) if layout.segments > 0 => {
-                    if let Ok([b'R', b'I', b'F', b'F', _, _, _, _, b'A', b'V', b'I', b'X']) = self.read_at::<12>(pos) {
+        match utsushi_riff::parse_riff_segments(&mut self.reader, self.len, MAX_RIFF_SEGMENTS) {
+            Ok(segments) => {
+                let mut layout = Layout {
+                    video: None,
+                    data: Vec::with_capacity(segments.len()),
+                    index: None,
+                    segments: segments.len(),
+                    has_avix: segments.len() > 1,
+                };
+                if let Some(seg0) = segments.first() {
+                    let seg0_chunk = Chunk {
+                        id: *b"RIFF",
+                        start: seg0.riff_start.saturating_add(8),
+                        size: u32::try_from(seg0.riff_end.saturating_sub(seg0.riff_start.saturating_add(8)))
+                            .map_err(|_| DemuxError::MalformedData)?,
+                        next: seg0.riff_end,
+                    };
+                    self.segment_header_and_idx1(&seg0_chunk, &mut layout)?;
+                }
+                for seg in &segments {
+                    if let Some(movi) = seg.movi {
+                        layout.data.push(movi);
+                    } else if layout.has_avix {
                         return Err(DemuxError::Truncated);
                     }
-                    break;
                 }
-                Err(error) => return Err(error),
-            };
-            let expected = if layout.segments == 0 { b"AVI " } else { b"AVIX" };
-            if riff.id != *b"RIFF" || self.list(&riff)?.0 != *expected {
-                if layout.segments == 0 {
+                Ok(layout)
+            }
+            Err(RiffError::LimitExceeded) => Err(DemuxError::LimitExceeded),
+            Err(err) => {
+                // Repli compatible M.5a uniquement pour un AVI mono-segment H.264 suivi d'octets hors RIFF (ex. TAG)
+                // ou d'octets incoherents apres `movi` ; jamais pour `AVIX` ni MPEG-4 Part 2.
+                if let Ok(legacy) = self.layout_legacy_mono_h264()
+                    && !legacy.has_avix
+                    && legacy.segments == 1
+                    && legacy.video.as_ref().is_some_and(|v| v.codec == Codec::H264)
+                {
+                    return Ok(legacy);
+                }
+                if err == RiffError::Truncated && self.len < 12 {
                     return Err(DemuxError::UnsupportedContainer);
                 }
-                break;
+                if err == RiffError::MalformedData && self.len >= 12 {
+                    let head = self.read_at::<12>(0).unwrap_or([0; 12]);
+                    if head.get(0..4) != Some(b"RIFF".as_slice()) || head.get(8..12) != Some(b"AVI ".as_slice()) {
+                        return Err(DemuxError::UnsupportedContainer);
+                    }
+                }
+                Err(map_riff_error(err))
             }
-            if layout.segments > 0 {
-                layout.has_avix = true;
-            }
-            layout.segments = layout.segments.saturating_add(1);
-            self.segment(&riff, &mut layout)?;
-            pos = riff.next;
         }
-        if layout.segments == 0 {
-            return Err(DemuxError::UnsupportedContainer);
-        }
-        Ok(layout)
     }
 
-    fn segment(&mut self, riff: &Chunk, layout: &mut Layout) -> Result<()> {
+    /// Parcourt les chunks de niveau 1 du premier segment `RIFF AVI ` pour relever `hdrl` et `idx1`
+    /// (la plage `movi` est deja connue via `utsushi_riff::parse_riff_segments`).
+    fn segment_header_and_idx1(&mut self, riff: &Chunk, layout: &mut Layout) -> Result<()> {
         let end = riff.end()?;
         let mut pos = riff.start.saturating_add(4);
-        let known = layout.data.len();
+        while let Some(chunk) = self.chunk(pos, end)? {
+            if chunk.id == [0, 0, 0, 0] && chunk.size == 0 {
+                break;
+            }
+            if chunk.id == *b"LIST" {
+                let (kind, start) = self.list(&chunk)?;
+                if kind == *b"hdrl" && layout.video.is_none() {
+                    layout.video = self.header(start, chunk.end()?)?;
+                }
+            } else if chunk.id == *b"idx1" {
+                layout.index = Some(chunk);
+            }
+            pos = chunk.next;
+        }
+        Ok(())
+    }
+
+    /// Lecture tolerante M.5a pour AVI mono-segment H.264 avec octets parasites apres `RIFF AVI ` ou `movi`.
+    fn layout_legacy_mono_h264(&mut self) -> Result<Layout> {
+        let mut layout = Layout::default();
+        let Some(riff) = self.chunk(0, self.len)? else {
+            return Err(DemuxError::UnsupportedContainer);
+        };
+        if riff.id != *b"RIFF" || self.list(&riff)?.0 != *b"AVI " {
+            return Err(DemuxError::UnsupportedContainer);
+        }
+        // Si ce qui suit commence par `RIFF....AVIX`, c'est un OpenDML tronque : refuser.
+        if let Ok([b'R', b'I', b'F', b'F', _, _, _, _, b'A', b'V', b'I', b'X']) = self.read_at::<12>(riff.next) {
+            return Err(DemuxError::Truncated);
+        }
+        layout.segments = 1;
+        let end = riff.end()?;
+        let mut pos = riff.start.saturating_add(4);
         loop {
             let chunk = match self.chunk(pos, end) {
                 Ok(Some(chunk)) => chunk,
-                Ok(None) => return Ok(()),
-                // Les images de ce segment sont connues : ce qui suit n'est qu'un index, que le parcours remplace.
-                Err(DemuxError::Truncated) if layout.video.is_some() && layout.data.len() > known => return Ok(()),
+                Ok(None) => break,
+                Err(DemuxError::Truncated) if layout.video.is_some() && !layout.data.is_empty() => break,
                 Err(error) => return Err(error),
             };
             if chunk.id == *b"LIST" {
@@ -219,6 +264,7 @@ impl<R: Read + Seek> Source<R> {
             }
             pos = chunk.next;
         }
+        Ok(layout)
     }
 
     /// La première piste vidéo de `hdrl`, la même que celle de la sonde.
@@ -362,46 +408,19 @@ impl<R: Read + Seek> Source<R> {
         Ok((!samples.is_empty()).then_some(samples))
     }
 
-    /// Les images d'après l'index OpenDML : une liste d'index, un par segment. `None` si sa forme n'est pas celle-là.
-    fn open_dml(&mut self, index: &Chunk) -> Result<Option<Vec<Sample>>> {
-        let Some((count, _)) = self.dml_header(index, [4, 0, 0, 0], INDEX_ENTRY_BYTES)? else { return Ok(None) };
-        let mut samples = Vec::new();
-        let mut entry = index.start.saturating_add(DML_HEADER_BYTES.into());
-        for _ in 0..count {
-            let at = u64::from_le_bytes(self.read_at::<8>(entry)?);
-            entry = entry.saturating_add(16);
-            let Some(part) = self.chunk(at, self.len)? else { return Ok(None) };
-            let Some((count, base)) = self.dml_header(&part, [2, 0, 0, 1], DML_ENTRY_BYTES)? else { return Ok(None) };
-            if count > MAX_LONG_INDEX_ENTRIES as usize {
-                return Err(DemuxError::IndexTooLarge);
-            }
-            let len = count.saturating_mul(DML_ENTRY_BYTES);
-            let entries = self.read_vec(part.start.saturating_add(DML_HEADER_BYTES.into()), len)?;
-            for [o0, o1, o2, o3, s0, s1, s2, s3] in entries.as_chunks::<DML_ENTRY_BYTES>().0 {
-                let size = u32::from_le_bytes([*s0, *s1, *s2, *s3]);
-                let sample = Sample {
-                    chunk_id: [0; 4],
-                    offset: base.saturating_add(u32::from_le_bytes([*o0, *o1, *o2, *o3]).into()),
-                    size: size & !NOT_KEYFRAME,
-                    keyframe: size & NOT_KEYFRAME == 0,
-                    keyframe_verified: false,
-                };
-                push_sample(&mut samples, sample)?;
-            }
-        }
-        Ok(Some(samples))
-    }
-
-    /// Nombre d'entrées de `entry` octets et position de base d'un index OpenDML de type `kind`.
-    fn dml_header(&mut self, index: &Chunk, kind: [u8; 4], entry: usize) -> Result<Option<(usize, u64)>> {
-        if index.size < DML_HEADER_BYTES || self.read_at::<4>(index.start)? != kind {
-            return Ok(None);
-        }
-        let count = u32::from_le_bytes(self.read_at::<4>(index.start.saturating_add(4))?);
-        let base = u64::from_le_bytes(self.read_at::<8>(index.start.saturating_add(12))?);
-        let count = usize::try_from(count).unwrap_or(usize::MAX);
-        let room = usize::try_from(index.size.saturating_sub(DML_HEADER_BYTES)).unwrap_or(0);
-        Ok((count.saturating_mul(entry) <= room).then_some((count, base)))
+    /// Analyse l'index OpenDML (`indx` + `ix##`) via `utsushi_riff::parse_opendml_index`.
+    fn open_dml(&mut self, index: &Chunk, data: &[(u64, u64)], stream: usize) -> Result<OpenDmlIndex> {
+        utsushi_riff::parse_opendml_index(
+            &mut self.reader,
+            self.len,
+            index.start,
+            u64::from(index.size),
+            data,
+            |id| is_video_chunk(id, stream),
+            MAX_LONG_INDEX_ENTRIES as usize,
+            u32::try_from(MAX_VIDEO_PACKET_BYTES).unwrap_or(u32::MAX),
+        )
+        .map_err(map_riff_error)
     }
 
     /// Un index est bon s'il ne désigne que des données, commence sur un bloc vidéo, marque une image clé et n'oublie
@@ -533,11 +552,17 @@ impl<R: Read + Seek> Source<R> {
 
     pub(super) fn samples(&mut self, layout: &Layout, stream: &Stream, format: NalFormat) -> Result<Vec<Sample>> {
         let data = layout.data.as_slice();
-        let dml = stream.index.as_ref().map(|index| self.open_dml(index));
-        if let Some(samples) = usable(dml)?
-            && self.covers(&samples, data, stream.number)?
-        {
-            return Ok(samples);
+        if let Some(index) = &stream.index {
+            match self.open_dml(index, data, stream.number) {
+                Ok(dml) if !dml.chunks.is_empty() && dml.covers_all_avix() => {
+                    let samples = convert_riff_entries(dml.chunks)?;
+                    if self.covers(&samples, data, stream.number)? {
+                        return Ok(samples);
+                    }
+                }
+                Ok(_) | Err(DemuxError::Truncated | DemuxError::MalformedData | DemuxError::PacketTooLarge) => {}
+                Err(err) => return Err(err),
+            }
         }
         if let (Some(index), [part]) = (&layout.index, data) {
             let indexed = self.indexed(index, *part, stream.number);
@@ -584,17 +609,34 @@ impl<R: Read + Seek> Source<R> {
         .map_err(map_riff_error)
     }
 
-    /// Extrait les echantillons video MPEG-4 Part 2 via `utsushi_riff::parse_idx1` (1 seek+read pour `base`
-    /// puis validation par calcul en lecture sequentielle 64 Kio, `verify_movi_gap` sur trous reels uniquement),
-    /// avec repli borne sur `utsushi_riff::scan_movi` a l'ouverture uniquement.
+    /// Extrait les echantillons video MPEG-4 Part 2 :
+    /// - En multi-segments OpenDML (`has_avix`), exige un index `indx` valide couvrant tous les segments `AVIX`
+    ///   (jamais de repli silencieux sur `idx1` du 1er segment).
+    /// - En mono-segment, utilise `utsushi_riff::parse_idx1` (avec repli borne `scan_movi` a l'ouverture).
+    ///
     /// Renvoie `(samples, used_movi_scan)`.
     pub(super) fn mpeg4_samples(&mut self, layout: &Layout, stream: &Stream) -> Result<(Vec<Sample>, bool)> {
         if layout.has_avix || layout.data.len() > 1 {
-            return Err(DemuxError::UnsupportedContainer);
+            let Some(index) = &stream.index else {
+                return Err(DemuxError::UnsupportedContainer);
+            };
+            let dml = self.open_dml(index, &layout.data, stream.number)?;
+            if dml.chunks.is_empty() || !dml.covers_all_avix() {
+                return Err(DemuxError::Truncated);
+            }
+            let samples = convert_riff_entries(dml.chunks)?;
+            return Ok((samples, false));
         }
         let Some(&part) = layout.data.first() else {
             return Err(DemuxError::MalformedData);
         };
+        if let Some(index) = &stream.index
+            && let Ok(dml) = self.open_dml(index, &layout.data, stream.number)
+            && !dml.chunks.is_empty()
+        {
+            let samples = convert_riff_entries(dml.chunks)?;
+            return Ok((samples, false));
+        }
         if let Some(index) = &layout.index {
             let indexed = utsushi_riff::parse_idx1(
                 &mut self.reader,

@@ -18,16 +18,73 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::collections::BTreeSet;
 use std::io::{self, Read, Seek, SeekFrom};
 
-/// Taille des blocs de lecture sequentielle de `idx1` (64 Kio = 4 096 entrees de 16 octets).
+/// Taille des blocs de lecture sequentielle de `idx1` / `ix##` (64 Kio = 4 096 entrees de 16 octets).
 pub const IDX1_READ_BLOCK_BYTES: usize = 64 * 1024;
 
 /// Taille d'une entree d'index `idx1` (FourCC + flags + offset + size).
 pub const IDX1_ENTRY_BYTES: usize = 16;
 
+/// Nombre maximal de segments RIFF top-level (`RIFF AVI ` + `RIFF AVIX`).
+pub const MAX_RIFF_SEGMENTS: usize = 64;
+
+/// Nombre maximal d'entrees dans un super-index OpenDML (`indx`, `AVI_INDEX_OF_INDEXES`).
+pub const MAX_SUPER_INDEX_ENTRIES: usize = 4_096;
+
+/// Taille maximale acceptee pour un sous-index standard OpenDML (`ix##`, 16 Mio).
+pub const MAX_STD_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Drapeau `AVIIF_KEYFRAME` dans `IndexedChunk::flags`.
+pub const AVIIF_KEYFRAME: u32 = 0x0000_0010;
+
 /// Drapeau `AVIIF_LIST` dans `idx1` (entree de conteneur `LIST rec `).
 const AVIIF_LIST: u32 = 0x0000_0001;
+
+/// Nombre maximal de chunks de niveau 1 inspectes dans un segment RIFF lors de `parse_riff_segments`.
+const MAX_SEGMENT_TOP_CHUNKS: u32 = 4_096;
+
+/// Taille de l'en-tete commun d'un index OpenDML (`indx` / `ix##`).
+const OPENDML_HEADER_BYTES: u64 = 24;
+
+/// Taille d'une entree de super-index OpenDML (`qwOffset`, `dwSize`, `dwDuration`).
+const OPENDML_SUPER_ENTRY_BYTES: usize = 16;
+
+/// Taille d'une entree d'index standard OpenDML (`dwOffset`, `dwSize`).
+const OPENDML_STD_ENTRY_BYTES: usize = 8;
+
+/// Bit 31 de `dwSize` dans un index standard OpenDML : 1 = non-keyframe, 0 = keyframe.
+const OPENDML_NOT_KEYFRAME_BIT: u32 = 0x8000_0000;
+
+/// Segment RIFF top-level (`RIFF AVI ` ou `RIFF AVIX`) et sa plage `movi` de niveau 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RiffSegment {
+    /// Position absolue du mot `RIFF` (0 pour `AVI `, fin alignee du segment precedent pour `AVIX`).
+    pub riff_start: u64,
+    /// Position absolue de fin du contenu RIFF (`riff_start + 8 + riff_size`).
+    pub riff_end: u64,
+    /// `true` pour `RIFF AVIX`, `false` pour le segment initial `RIFF AVI `.
+    pub is_avix: bool,
+    /// Plage `(movi_body_start, movi_end)` de la liste `LIST movi` de niveau 1, si presente.
+    pub movi: Option<(u64, u64)>,
+}
+
+/// Resultat valide d'un index OpenDML (`indx` super-index ou index standard direct).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenDmlIndex {
+    /// Entrees d'echantillons validees dans l'ordre strictement croissant des positions.
+    pub chunks: Vec<IndexedChunk>,
+    /// Masque de couverture par segment `movi` (meme longueur et meme ordre que `movi_segments`).
+    pub covered_segments: Vec<bool>,
+}
+
+impl OpenDmlIndex {
+    /// Renvoie `true` si tous les segments `AVIX` (indices `1..`) possedent au moins une entree indexee.
+    pub fn covers_all_avix(&self) -> bool {
+        self.covered_segments.iter().skip(1).all(|&covered| covered)
+    }
+}
 
 /// Entree d'index retenue apres validation de `idx1` ou parcours de `movi`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -505,6 +562,442 @@ fn u32_le_at(buf: &[u8], offset: usize) -> Result<u32, RiffError> {
     Ok(u32::from_le_bytes(four_bytes_at(buf, offset)?))
 }
 
+fn u16_le_at(buf: &[u8], offset: usize) -> Result<u16, RiffError> {
+    let end = offset.checked_add(2).ok_or(RiffError::MalformedData)?;
+    let slice = buf.get(offset..end).ok_or(RiffError::MalformedData)?;
+    let arr: [u8; 2] = slice.try_into().map_err(|_| RiffError::MalformedData)?;
+    Ok(u16::from_le_bytes(arr))
+}
+
+fn u64_le_at(buf: &[u8], offset: usize) -> Result<u64, RiffError> {
+    let end = offset.checked_add(8).ok_or(RiffError::MalformedData)?;
+    let slice = buf.get(offset..end).ok_or(RiffError::MalformedData)?;
+    let arr: [u8; 8] = slice.try_into().map_err(|_| RiffError::MalformedData)?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+/// Parcourt la chaine top-level `RIFF AVI ` puis zero ou plusieurs `RIFF AVIX` en O(nb segments),
+/// sans jamais descendre dans `LIST movi`.
+///
+/// Rejette : taille RIFF < 4, troncature (`riff_end > file_len`), debordement 64 bits,
+/// segment suivant non-`RIFF AVIX` ou tronque, et depassement de `max_segments` (`LimitExceeded`).
+pub fn parse_riff_segments<R: Read + Seek>(
+    source: &mut R,
+    file_len: u64,
+    max_segments: usize,
+) -> Result<Vec<RiffSegment>, RiffError> {
+    if max_segments == 0 {
+        return Err(RiffError::LimitExceeded);
+    }
+    if file_len < 12 {
+        return Err(RiffError::Truncated);
+    }
+
+    let mut segments = Vec::new();
+    let mut pos = 0u64;
+
+    while pos < file_len {
+        if segments.len() >= max_segments {
+            return Err(RiffError::LimitExceeded);
+        }
+        let header_end = pos.checked_add(12).ok_or(RiffError::MalformedData)?;
+        if header_end > file_len {
+            return Err(RiffError::Truncated);
+        }
+        let head = read_fixed_at::<_, 12>(source, pos)?;
+        let magic = four_bytes_at(&head, 0)?;
+        let riff_size = u64::from(u32_le_at(&head, 4)?);
+        let form = four_bytes_at(&head, 8)?;
+
+        let is_avix = !segments.is_empty();
+        let expected_form = if is_avix { *b"AVIX" } else { *b"AVI " };
+        if magic != *b"RIFF" || form != expected_form {
+            return Err(RiffError::MalformedData);
+        }
+        if riff_size < 4 {
+            return Err(RiffError::MalformedData);
+        }
+        let riff_end = pos.checked_add(8).and_then(|v| v.checked_add(riff_size)).ok_or(RiffError::MalformedData)?;
+        if riff_end > file_len {
+            return Err(RiffError::Truncated);
+        }
+
+        let movi = find_segment_movi(source, header_end, riff_end, is_avix)?;
+        segments.push(RiffSegment { riff_start: pos, riff_end, is_avix, movi });
+
+        pos = if !riff_size.is_multiple_of(2) && riff_end < file_len {
+            riff_end.checked_add(1).ok_or(RiffError::MalformedData)?
+        } else {
+            riff_end
+        };
+    }
+
+    if segments.is_empty() {
+        return Err(RiffError::Truncated);
+    }
+    Ok(segments)
+}
+
+/// Releve la plage `(movi_body_start, movi_end)` de la liste `LIST movi` de niveau 1 d'un segment RIFF,
+/// sans descendre dans `movi` (O(nb chunks de niveau 1)).
+fn find_segment_movi<R: Read + Seek>(
+    source: &mut R,
+    mut pos: u64,
+    riff_end: u64,
+    is_avix: bool,
+) -> Result<Option<(u64, u64)>, RiffError> {
+    let mut movi = None;
+    let mut chunks = 0u32;
+
+    while pos < riff_end {
+        let header_end = pos.checked_add(8).ok_or(RiffError::MalformedData)?;
+        if header_end > riff_end {
+            return Err(RiffError::Truncated);
+        }
+        chunks = chunks.saturating_add(1);
+        if chunks > MAX_SEGMENT_TOP_CHUNKS {
+            return Err(RiffError::LimitExceeded);
+        }
+        let head = read_fixed_at::<_, 8>(source, pos)?;
+        let id = four_bytes_at(&head, 0)?;
+        let size = u64::from(u32_le_at(&head, 4)?);
+        // Fichier minimal de signature seule (ex. F.1 `RIFF\x24\0\0\0AVI ` suivi de zeros).
+        if !is_avix && id == [0, 0, 0, 0] && size == 0 {
+            break;
+        }
+        let payload_end = header_end.checked_add(size).ok_or(RiffError::MalformedData)?;
+        if payload_end > riff_end {
+            return Err(RiffError::Truncated);
+        }
+        if id == *b"LIST" {
+            if size < 4 {
+                return Err(RiffError::MalformedData);
+            }
+            let list_type = read_fixed_at::<_, 4>(source, header_end)?;
+            if list_type == *b"movi" {
+                if movi.is_some() {
+                    return Err(RiffError::MalformedData);
+                }
+                let movi_body_start = header_end.checked_add(4).ok_or(RiffError::MalformedData)?;
+                movi = Some((movi_body_start, payload_end));
+            }
+        }
+        pos = if !size.is_multiple_of(2) && payload_end < riff_end {
+            payload_end.checked_add(1).ok_or(RiffError::MalformedData)?
+        } else {
+            payload_end
+        };
+    }
+
+    Ok(movi)
+}
+
+fn is_opendml_subindex_id(id: [u8; 4]) -> bool {
+    let prefix_ix = id[0] == b'i' && id[1] == b'x' && id[2].is_ascii_hexdigit() && id[3].is_ascii_hexdigit();
+    let suffix_ix = id[2] == b'i' && id[3] == b'x' && id[0].is_ascii_hexdigit() && id[1].is_ascii_hexdigit();
+    prefix_ix || suffix_ix
+}
+
+/// Analyse un index OpenDML `indx` (super-index `bIndexType == 0x00` avec sous-index `ix##`,
+/// ou index standard direct `bIndexType == 0x01`) en lecture sequentielle bornee (blocs 64 Kio).
+///
+/// Controle pour chaque entree :
+/// - absence de debordement 64 bits et bornes strictes dans `file_len` ;
+/// - absence de doublon ou de boucle sur les `qwOffset` des sous-index `ix##` ;
+/// - taille `size <= max_chunk_bytes` et `[chunk_pos, data_offset + size]` strictement a l'interieur
+///   d'une des plages `movi_segments` (triees, disjointes) ;
+/// - ordre strictement croissant (`chunk_pos >= prev_end`, interdisant tout chevauchement ou retour arriere) ;
+/// - total d'entrees `<= max_entries`.
+///
+/// Renvoie les entrees validees et le masque `covered_segments` indiquant quels segments `movi`
+/// possedent au moins une entree indexee (permet aux appelants d'exiger la couverture de chaque `AVIX`).
+#[allow(clippy::too_many_arguments)]
+pub fn parse_opendml_index<R, F>(
+    source: &mut R,
+    file_len: u64,
+    indx_start: u64,
+    indx_len: u64,
+    movi_segments: &[(u64, u64)],
+    mut expected_stream_id_fn: F,
+    max_entries: usize,
+    max_chunk_bytes: u32,
+) -> Result<OpenDmlIndex, RiffError>
+where
+    R: Read + Seek,
+    F: FnMut([u8; 4]) -> bool,
+{
+    if movi_segments.is_empty() {
+        return Err(RiffError::MalformedData);
+    }
+    // Verifie que `movi_segments` est valide, trie et disjoint.
+    let mut prev_seg_end = 0u64;
+    for &(seg_start, seg_end) in movi_segments {
+        if seg_start > seg_end || seg_end > file_len || seg_start < prev_seg_end {
+            return Err(RiffError::MalformedData);
+        }
+        prev_seg_end = seg_end;
+    }
+
+    if indx_len < OPENDML_HEADER_BYTES {
+        return Err(RiffError::MalformedData);
+    }
+    let indx_end = indx_start.checked_add(indx_len).ok_or(RiffError::MalformedData)?;
+    if indx_end > file_len {
+        return Err(RiffError::Truncated);
+    }
+
+    let hdr = read_fixed_at::<_, 24>(source, indx_start)?;
+    let longs_per_entry = u16_le_at(&hdr, 0)?;
+    let index_sub_type = *hdr.get(2).ok_or(RiffError::MalformedData)?;
+    let index_type = *hdr.get(3).ok_or(RiffError::MalformedData)?;
+    let entries_in_use = u32_le_at(&hdr, 4)?;
+    let chunk_id = four_bytes_at(&hdr, 8)?;
+
+    if index_sub_type != 0 || !expected_stream_id_fn(chunk_id) {
+        return Err(RiffError::MalformedData);
+    }
+
+    let mut chunks = Vec::new();
+    let mut covered_segments = vec![false; movi_segments.len()];
+    let mut last_end: Option<u64> = None;
+    let mut read_block = vec![0u8; IDX1_READ_BLOCK_BYTES];
+
+    match index_type {
+        // Super-index `AVI_INDEX_OF_INDEXES`
+        0x00 => {
+            if longs_per_entry != 4 {
+                return Err(RiffError::MalformedData);
+            }
+            let super_count = usize::try_from(entries_in_use).map_err(|_| RiffError::IndexTooLarge)?;
+            if super_count > MAX_SUPER_INDEX_ENTRIES {
+                return Err(RiffError::IndexTooLarge);
+            }
+            let needed = u64::from(entries_in_use)
+                .checked_mul(OPENDML_SUPER_ENTRY_BYTES as u64)
+                .and_then(|v| v.checked_add(OPENDML_HEADER_BYTES))
+                .ok_or(RiffError::MalformedData)?;
+            if needed > indx_len {
+                return Err(RiffError::Truncated);
+            }
+
+            // Lit toutes les entrees du super-index en une fois (<= 4 096 * 16 = 64 Kio).
+            let super_bytes_len = super_count.checked_mul(OPENDML_SUPER_ENTRY_BYTES).ok_or(RiffError::IndexTooLarge)?;
+            let mut super_buf = vec![0u8; super_bytes_len];
+            let entries_pos = indx_start.checked_add(OPENDML_HEADER_BYTES).ok_or(RiffError::MalformedData)?;
+            source.seek(SeekFrom::Start(entries_pos))?;
+            source.read_exact(&mut super_buf)?;
+
+            let mut visited_subindexes = BTreeSet::new();
+            let self_chunk_pos = indx_start.saturating_sub(8);
+            visited_subindexes.insert(self_chunk_pos);
+
+            let mut idx = 0usize;
+            while idx < super_count {
+                let off = idx.checked_mul(OPENDML_SUPER_ENTRY_BYTES).ok_or(RiffError::MalformedData)?;
+                let qw_offset = u64_le_at(&super_buf, off)?;
+                let dw_size = u32_le_at(&super_buf, off.checked_add(8).ok_or(RiffError::MalformedData)?)?;
+
+                if u64::from(dw_size) > MAX_STD_INDEX_BYTES {
+                    return Err(RiffError::IndexTooLarge);
+                }
+                if u64::from(dw_size) < OPENDML_HEADER_BYTES {
+                    return Err(RiffError::MalformedData);
+                }
+                let declared_end = qw_offset.checked_add(u64::from(dw_size)).ok_or(RiffError::MalformedData)?;
+                if declared_end > file_len {
+                    return Err(RiffError::Truncated);
+                }
+                // Detecte toute boucle ou doublon de sous-index.
+                if !visited_subindexes.insert(qw_offset) {
+                    return Err(RiffError::MalformedData);
+                }
+
+                // Verifie l'en-tete RIFF du sous-index `ix##` / `##ix`.
+                let sub_hdr_end = qw_offset.checked_add(8).ok_or(RiffError::MalformedData)?;
+                if sub_hdr_end > file_len {
+                    return Err(RiffError::Truncated);
+                }
+                let sub_riff_hdr = read_fixed_at::<_, 8>(source, qw_offset)?;
+                let sub_id = four_bytes_at(&sub_riff_hdr, 0)?;
+                let sub_riff_size = u32_le_at(&sub_riff_hdr, 4)?;
+                if !is_opendml_subindex_id(sub_id) {
+                    return Err(RiffError::MalformedData);
+                }
+                if u64::from(sub_riff_size) > MAX_STD_INDEX_BYTES {
+                    return Err(RiffError::IndexTooLarge);
+                }
+                // Coherence entre `dwSize` du super-index (taille totale incluant 8 o selon OpenDML/ffmpeg,
+                // ou taille payload seule selon certains multiplexeurs) et `sub_riff_size`.
+                let sub_total = u64::from(sub_riff_size).checked_add(8).ok_or(RiffError::MalformedData)?;
+                if u64::from(dw_size) != sub_total && dw_size != sub_riff_size {
+                    return Err(RiffError::MalformedData);
+                }
+                let sub_payload_end =
+                    sub_hdr_end.checked_add(u64::from(sub_riff_size)).ok_or(RiffError::MalformedData)?;
+                if sub_payload_end > file_len {
+                    return Err(RiffError::Truncated);
+                }
+
+                read_std_index_payload(
+                    source,
+                    file_len,
+                    sub_hdr_end,
+                    u64::from(sub_riff_size),
+                    movi_segments,
+                    &mut expected_stream_id_fn,
+                    max_entries,
+                    max_chunk_bytes,
+                    &mut read_block,
+                    &mut last_end,
+                    &mut covered_segments,
+                    &mut chunks,
+                )?;
+                idx = idx.saturating_add(1);
+            }
+        }
+        // Index standard direct `AVI_INDEX_OF_CHUNKS`
+        0x01 => {
+            if indx_len > MAX_STD_INDEX_BYTES {
+                return Err(RiffError::IndexTooLarge);
+            }
+            read_std_index_payload(
+                source,
+                file_len,
+                indx_start,
+                indx_len,
+                movi_segments,
+                &mut expected_stream_id_fn,
+                max_entries,
+                max_chunk_bytes,
+                &mut read_block,
+                &mut last_end,
+                &mut covered_segments,
+                &mut chunks,
+            )?;
+        }
+        _ => return Err(RiffError::MalformedData),
+    }
+
+    Ok(OpenDmlIndex { chunks, covered_segments })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_std_index_payload<R, F>(
+    source: &mut R,
+    file_len: u64,
+    payload_start: u64,
+    payload_len: u64,
+    movi_segments: &[(u64, u64)],
+    expected_stream_id_fn: &mut F,
+    max_entries: usize,
+    max_chunk_bytes: u32,
+    read_block: &mut [u8],
+    last_end: &mut Option<u64>,
+    covered_segments: &mut [bool],
+    out: &mut Vec<IndexedChunk>,
+) -> Result<(), RiffError>
+where
+    R: Read + Seek,
+    F: FnMut([u8; 4]) -> bool,
+{
+    if payload_len < OPENDML_HEADER_BYTES {
+        return Err(RiffError::MalformedData);
+    }
+    let hdr = read_fixed_at::<_, 24>(source, payload_start)?;
+    let longs_per_entry = u16_le_at(&hdr, 0)?;
+    let index_sub_type = *hdr.get(2).ok_or(RiffError::MalformedData)?;
+    let index_type = *hdr.get(3).ok_or(RiffError::MalformedData)?;
+    let entries_in_use = u32_le_at(&hdr, 4)?;
+    let chunk_id = four_bytes_at(&hdr, 8)?;
+    let base_offset = u64_le_at(&hdr, 12)?;
+
+    if longs_per_entry != 2 || index_sub_type != 0 || index_type != 0x01 {
+        return Err(RiffError::MalformedData);
+    }
+    if !expected_stream_id_fn(chunk_id) {
+        return Err(RiffError::MalformedData);
+    }
+
+    let entries_bytes =
+        u64::from(entries_in_use).checked_mul(OPENDML_STD_ENTRY_BYTES as u64).ok_or(RiffError::MalformedData)?;
+    let needed = OPENDML_HEADER_BYTES.checked_add(entries_bytes).ok_or(RiffError::MalformedData)?;
+    if needed > payload_len {
+        return Err(RiffError::Truncated);
+    }
+
+    let count = usize::try_from(entries_in_use).map_err(|_| RiffError::IndexTooLarge)?;
+    if out.len().checked_add(count).is_none_or(|total| total > max_entries) {
+        return Err(RiffError::IndexTooLarge);
+    }
+
+    let entries_start = payload_start.checked_add(OPENDML_HEADER_BYTES).ok_or(RiffError::MalformedData)?;
+    source.seek(SeekFrom::Start(entries_start))?;
+
+    let mut remaining_bytes = entries_bytes;
+    let block_cap = u64::try_from(read_block.len()).unwrap_or(IDX1_READ_BLOCK_BYTES as u64);
+    // Assure que `block_cap` est un multiple de 8.
+    let aligned_cap = block_cap.saturating_sub(block_cap.checked_rem(OPENDML_STD_ENTRY_BYTES as u64).unwrap_or(0));
+    if aligned_cap < OPENDML_STD_ENTRY_BYTES as u64 {
+        return Err(RiffError::MalformedData);
+    }
+
+    while remaining_bytes > 0 {
+        let to_read_u64 = remaining_bytes.min(aligned_cap);
+        let to_read = usize::try_from(to_read_u64).map_err(|_| RiffError::MalformedData)?;
+        let slice = read_block.get_mut(..to_read).ok_or(RiffError::MalformedData)?;
+        source.read_exact(slice)?;
+
+        let mut i = 0usize;
+        while i.saturating_add(OPENDML_STD_ENTRY_BYTES) <= to_read {
+            let dw_offset = u32_le_at(slice, i)?;
+            let dw_size = u32_le_at(slice, i.checked_add(4).ok_or(RiffError::MalformedData)?)?;
+
+            let data_offset = base_offset.checked_add(u64::from(dw_offset)).ok_or(RiffError::MalformedData)?;
+            let chunk_pos = data_offset.checked_sub(8).ok_or(RiffError::MalformedData)?;
+            let size = dw_size & !OPENDML_NOT_KEYFRAME_BIT;
+            let keyframe = (dw_size & OPENDML_NOT_KEYFRAME_BIT) == 0;
+
+            if size > max_chunk_bytes {
+                return Err(RiffError::LimitExceeded);
+            }
+            let data_end = data_offset.checked_add(u64::from(size)).ok_or(RiffError::MalformedData)?;
+            if data_end > file_len {
+                return Err(RiffError::Truncated);
+            }
+
+            // Verifie que `[chunk_pos, data_end]` est strictement contenu dans un segment `movi`.
+            let seg_idx = movi_segments
+                .partition_point(|&(seg_start, _)| seg_start <= chunk_pos)
+                .checked_sub(1)
+                .ok_or(RiffError::MalformedData)?;
+            let &(seg_start, seg_end) = movi_segments.get(seg_idx).ok_or(RiffError::MalformedData)?;
+            if chunk_pos < seg_start || data_end > seg_end {
+                return Err(RiffError::MalformedData);
+            }
+
+            // Ordre strictement croissant sans chevauchement ni retour arriere.
+            if let Some(prev_end) = *last_end
+                && chunk_pos < prev_end
+            {
+                return Err(RiffError::MalformedData);
+            }
+            *last_end = Some(data_end);
+
+            if let Some(slot) = covered_segments.get_mut(seg_idx) {
+                *slot = true;
+            }
+
+            let flags = if keyframe { AVIIF_KEYFRAME } else { 0 };
+            out.push(IndexedChunk { id: chunk_id, chunk_pos, data_offset, size, flags });
+            i = i.saturating_add(OPENDML_STD_ENTRY_BYTES);
+        }
+
+        remaining_bytes = remaining_bytes.saturating_sub(to_read_u64);
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 mod tests {
@@ -806,6 +1299,346 @@ mod tests {
         assert_eq!(
             read_verified_chunk_head(&mut Cursor::new(&buf), pos, *b"00dc", 0, 8),
             Err(RiffError::HeaderMismatch)
+        );
+    }
+
+    fn build_opendml_header(longs: u16, sub_type: u8, idx_type: u8, count: u32, id: &[u8; 4], base: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24);
+        out.extend_from_slice(&longs.to_le_bytes());
+        out.push(sub_type);
+        out.push(idx_type);
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(id);
+        out.extend_from_slice(&base.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    /// Construit un AVI OpenDML minimal a `num_segments` segments (`RIFF AVI ` + `RIFF AVIX`...),
+    /// avec 2 chunks `00dc` par segment et un super-index `indx` + sous-index `ix00`.
+    /// Renvoie `(bytes, indx_payload_start, indx_payload_len, movi_segments)`.
+    fn build_valid_opendml_multi_segment(num_segments: usize) -> (Vec<u8>, u64, u64, Vec<(u64, u64)>) {
+        let mut file = Vec::new();
+        let super_len = 24 + num_segments * 16;
+        let mut indx_placeholder = vec![0u8; super_len];
+        let mut super_entries = Vec::new();
+        let mut movi_segments = Vec::new();
+        let mut indx_payload_start = 0u64;
+
+        for seg in 0..num_segments {
+            let form = if seg == 0 { b"AVI " } else { b"AVIX" };
+            let mut body = form.to_vec();
+            if seg == 0 {
+                // Place `indx` dans un chunk `LIST hdrl` factice pour connaitre son offset absolu.
+                let hdrl_start_in_file = (file.len() + 8 + body.len()) as u64;
+                // LIST (4) + size (4) + hdrl (4) + indx (4) + size (4) = 20 octets avant payload indx
+                indx_payload_start = hdrl_start_in_file + 20;
+                let mut hdrl_body = Vec::new();
+                push_chunk(&mut hdrl_body, b"indx", &indx_placeholder);
+                body.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+            }
+            let movi_list_pos = (file.len() + 8 + body.len()) as u64;
+            let movi_body_start = movi_list_pos + 12;
+            let mut movi_body = Vec::new();
+            let mut std_entries = Vec::new();
+            for frame_i in 0..2u32 {
+                let chunk_rel = movi_body.len() as u64;
+                let payload = format!("ZZ-TEST-s{seg}-f{frame_i}");
+                push_chunk(&mut movi_body, b"00dc", payload.as_bytes());
+                let data_rel = (4 + chunk_rel + 8) as u32;
+                let dw_size = (payload.len() as u32) | if frame_i == 0 { 0 } else { 0x8000_0000 };
+                std_entries.extend_from_slice(&data_rel.to_le_bytes());
+                std_entries.extend_from_slice(&dw_size.to_le_bytes());
+            }
+            let ix_abs_pos = movi_body_start + movi_body.len() as u64;
+            let mut ix_payload = build_opendml_header(2, 0, 1, 2, b"00dc", movi_list_pos + 8);
+            ix_payload.extend_from_slice(&std_entries);
+            push_chunk(&mut movi_body, b"ix00", &ix_payload);
+            let movi_end = movi_body_start + movi_body.len() as u64;
+            movi_segments.push((movi_body_start, movi_end));
+
+            super_entries.extend_from_slice(&ix_abs_pos.to_le_bytes());
+            super_entries.extend_from_slice(&((ix_payload.len() + 8) as u32).to_le_bytes());
+            super_entries.extend_from_slice(&2u32.to_le_bytes());
+
+            body.extend_from_slice(&make_list(b"movi", &movi_body));
+            push_chunk(&mut file, b"RIFF", &body);
+        }
+
+        indx_placeholder = build_opendml_header(4, 0, 0, num_segments as u32, b"00dc", 0);
+        indx_placeholder.extend_from_slice(&super_entries);
+        let start = indx_payload_start as usize;
+        file[start..start + indx_placeholder.len()].copy_from_slice(&indx_placeholder);
+
+        (file, indx_payload_start, indx_placeholder.len() as u64, movi_segments)
+    }
+
+    #[test]
+    fn riff_parse_riff_segments_handles_multi_avix_and_rejects_hostile() {
+        let (file, _, _, expected_movis) = build_valid_opendml_multi_segment(3);
+        let segs = parse_riff_segments(&mut Cursor::new(&file), file.len() as u64, MAX_RIFF_SEGMENTS)
+            .expect("3 segments valides");
+        assert_eq!(segs.len(), 3);
+        assert!(!segs[0].is_avix && segs[1].is_avix && segs[2].is_avix);
+        assert_eq!(segs.iter().map(|s| s.movi.unwrap()).collect::<Vec<_>>(), expected_movis);
+
+        // Depassement max_segments -> LimitExceeded
+        assert_eq!(parse_riff_segments(&mut Cursor::new(&file), file.len() as u64, 2), Err(RiffError::LimitExceeded));
+
+        // Troncature du dernier segment AVIX -> Truncated
+        assert_eq!(
+            parse_riff_segments(&mut Cursor::new(&file[..file.len() - 4]), (file.len() - 4) as u64, MAX_RIFF_SEGMENTS),
+            Err(RiffError::Truncated)
+        );
+
+        // Segment suivant non-AVIX -> MalformedData
+        let mut bad_next = file.clone();
+        bad_next.extend_from_slice(b"RIFF\x04\0\0\0WAVE");
+        assert_eq!(
+            parse_riff_segments(&mut Cursor::new(&bad_next), bad_next.len() as u64, MAX_RIFF_SEGMENTS),
+            Err(RiffError::MalformedData)
+        );
+
+        // En-tete suivant tronque (6 octets en fin de fichier) -> Truncated
+        let mut trunc_next = file.clone();
+        trunc_next.extend_from_slice(b"RIFF\x10\0");
+        assert_eq!(
+            parse_riff_segments(&mut Cursor::new(&trunc_next), trunc_next.len() as u64, MAX_RIFF_SEGMENTS),
+            Err(RiffError::Truncated)
+        );
+
+        // Taille RIFF < 4 -> MalformedData
+        let bad_size = b"RIFF\x02\0\0\0AVI ".to_vec();
+        assert_eq!(
+            parse_riff_segments(&mut Cursor::new(&bad_size), bad_size.len() as u64, MAX_RIFF_SEGMENTS),
+            Err(RiffError::MalformedData)
+        );
+
+        // Fichier signature seule F.1 (`RIFF\x24\0\0\0AVI ` + zeros) accepte
+        let mut sig_only = vec![0u8; 44];
+        sig_only[0..4].copy_from_slice(b"RIFF");
+        sig_only[4..8].copy_from_slice(&36u32.to_le_bytes());
+        sig_only[8..12].copy_from_slice(b"AVI ");
+        let sig_segs = parse_riff_segments(&mut Cursor::new(&sig_only), sig_only.len() as u64, MAX_RIFF_SEGMENTS)
+            .expect("signature seule acceptee");
+        assert_eq!(sig_segs.len(), 1);
+        assert_eq!(sig_segs[0].movi, None);
+    }
+
+    #[test]
+    fn riff_parse_opendml_index_valid_multi_segment_and_direct_std_index() {
+        let (file, indx_start, indx_len, movis) = build_valid_opendml_multi_segment(2);
+        let parsed = parse_opendml_index(
+            &mut Cursor::new(&file),
+            file.len() as u64,
+            indx_start,
+            indx_len,
+            &movis,
+            |id| id == *b"00dc",
+            100,
+            1024,
+        )
+        .expect("super-index 2 segments valide");
+        assert_eq!(parsed.chunks.len(), 4);
+        assert!(parsed.covers_all_avix());
+        assert_eq!(parsed.covered_segments, vec![true, true]);
+        assert_eq!(parsed.chunks[0].flags, AVIIF_KEYFRAME);
+        assert_eq!(parsed.chunks[1].flags, 0);
+        assert_eq!(parsed.chunks[2].flags, AVIIF_KEYFRAME);
+        assert_eq!(parsed.chunks[3].flags, 0);
+
+        // Verifie la lecture reelle de chaque chunk (y compris dans le 2e segment)
+        for (i, c) in parsed.chunks.iter().enumerate() {
+            let data = read_verified_chunk(&mut Cursor::new(&file), c.chunk_pos, c.id, c.size, 1024)
+                .expect("lecture verifiee");
+            let expected = format!("ZZ-TEST-s{}-f{}", i / 2, i % 2);
+            assert_eq!(data, expected.as_bytes());
+        }
+
+        // Index standard direct (`bIndexType == 0x01`) dans un `indx`
+        let mut direct_movi = Vec::new();
+        push_chunk(&mut direct_movi, b"01wb", b"ZZ-TEST-audio");
+        let (mut buf, m_start, m_end, _, _) = build_movi_and_idx1(&direct_movi, &[]);
+        let mut std_idx = build_opendml_header(2, 0, 1, 1, b"01wb", m_start - 4);
+        std_idx.extend_from_slice(&12u32.to_le_bytes()); // 4 ('movi') + 8 (hdr)
+        std_idx.extend_from_slice(&(13u32).to_le_bytes());
+        let idx_pos = push_chunk(&mut buf, b"indx", &std_idx);
+        let direct = parse_opendml_index(
+            &mut Cursor::new(&buf),
+            buf.len() as u64,
+            idx_pos + 8,
+            std_idx.len() as u64,
+            &[(m_start, m_end)],
+            |id| id == *b"01wb",
+            100,
+            1024,
+        )
+        .expect("index standard direct valide");
+        assert_eq!(direct.chunks.len(), 1);
+        assert_eq!(direct.chunks[0].size, 13);
+    }
+
+    #[test]
+    fn riff_parse_opendml_index_rejects_hostile_cases() {
+        let (base_file, indx_start, indx_len, movis) = build_valid_opendml_multi_segment(2);
+        let entry0_off = (indx_start + 24) as usize;
+        let entry1_off = (indx_start + 24 + 16) as usize;
+
+        // 1. Boucle / doublon de sous-index (entree 1 pointe vers le meme `qwOffset` que entree 0)
+        let mut dup = base_file.clone();
+        let qw0 = u64::from_le_bytes(dup[entry0_off..entry0_off + 8].try_into().unwrap());
+        let sz0 = u32::from_le_bytes(dup[entry0_off + 8..entry0_off + 12].try_into().unwrap());
+        dup[entry1_off..entry1_off + 8].copy_from_slice(&qw0.to_le_bytes());
+        dup[entry1_off + 8..entry1_off + 12].copy_from_slice(&sz0.to_le_bytes());
+        assert_eq!(
+            parse_opendml_index(
+                &mut Cursor::new(&dup),
+                dup.len() as u64,
+                indx_start,
+                indx_len,
+                &movis,
+                |_| true,
+                100,
+                1024
+            ),
+            Err(RiffError::MalformedData)
+        );
+
+        // 2. Debordement 64 bits sur `qwOffset + dwSize`
+        let mut ovf = base_file.clone();
+        ovf[entry0_off..entry0_off + 8].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
+        assert_eq!(
+            parse_opendml_index(
+                &mut Cursor::new(&ovf),
+                ovf.len() as u64,
+                indx_start,
+                indx_len,
+                &movis,
+                |_| true,
+                100,
+                1024
+            ),
+            Err(RiffError::MalformedData)
+        );
+
+        // 3. `qwOffset` hors fichier -> Truncated
+        let mut oob = base_file.clone();
+        let oob_off = (oob.len() as u64) + 100;
+        oob[entry0_off..entry0_off + 8].copy_from_slice(&oob_off.to_le_bytes());
+        assert_eq!(
+            parse_opendml_index(
+                &mut Cursor::new(&oob),
+                oob.len() as u64,
+                indx_start,
+                indx_len,
+                &movis,
+                |_| true,
+                100,
+                1024
+            ),
+            Err(RiffError::Truncated)
+        );
+
+        // 4. `dwSize` menteur (ne correspond pas au chunk `ix00`) -> MalformedData
+        let mut bad_sz = base_file.clone();
+        bad_sz[entry0_off + 8..entry0_off + 12].copy_from_slice(&(sz0 + 4).to_le_bytes());
+        assert_eq!(
+            parse_opendml_index(
+                &mut Cursor::new(&bad_sz),
+                bad_sz.len() as u64,
+                indx_start,
+                indx_len,
+                &movis,
+                |_| true,
+                100,
+                1024
+            ),
+            Err(RiffError::MalformedData)
+        );
+
+        // 5. Chevauchement entre deux entrees dans `ix00` -> MalformedData
+        let mut overlap = base_file.clone();
+        let ix0_entries_off = (qw0 + 8 + 24) as usize;
+        let first_dw_off = u32::from_le_bytes(overlap[ix0_entries_off..ix0_entries_off + 4].try_into().unwrap());
+        overlap[ix0_entries_off + 8..ix0_entries_off + 12].copy_from_slice(&first_dw_off.to_le_bytes());
+        assert_eq!(
+            parse_opendml_index(
+                &mut Cursor::new(&overlap),
+                overlap.len() as u64,
+                indx_start,
+                indx_len,
+                &movis,
+                |_| true,
+                100,
+                1024
+            ),
+            Err(RiffError::MalformedData)
+        );
+
+        // 6. Taille d'entree depassant `max_chunk_bytes` -> LimitExceeded
+        assert_eq!(
+            parse_opendml_index(
+                &mut Cursor::new(&base_file),
+                base_file.len() as u64,
+                indx_start,
+                indx_len,
+                &movis,
+                |_| true,
+                100,
+                4
+            ),
+            Err(RiffError::LimitExceeded)
+        );
+
+        // 7. Total d'entrees depassant `max_entries` -> IndexTooLarge
+        assert_eq!(
+            parse_opendml_index(
+                &mut Cursor::new(&base_file),
+                base_file.len() as u64,
+                indx_start,
+                indx_len,
+                &movis,
+                |_| true,
+                3,
+                1024
+            ),
+            Err(RiffError::IndexTooLarge)
+        );
+
+        // 8. Segment AVIX non couvert par l'index (`nEntriesInUse = 1` sur 2 segments) -> covers_all_avix() == false
+        let mut partial = base_file.clone();
+        let n_entries_off = (indx_start + 4) as usize;
+        partial[n_entries_off..n_entries_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        let res = parse_opendml_index(
+            &mut Cursor::new(&partial),
+            partial.len() as u64,
+            indx_start,
+            indx_len,
+            &movis,
+            |_| true,
+            100,
+            1024,
+        )
+        .expect("parse reussi mais segment AVIX non couvert");
+        assert_eq!(res.covered_segments, vec![true, false]);
+        assert!(!res.covers_all_avix());
+
+        // 9. Nombre d'entrees super-index > MAX_SUPER_INDEX_ENTRIES -> IndexTooLarge
+        let mut huge_super = base_file.clone();
+        huge_super[n_entries_off..n_entries_off + 4]
+            .copy_from_slice(&((MAX_SUPER_INDEX_ENTRIES as u32) + 1).to_le_bytes());
+        assert_eq!(
+            parse_opendml_index(
+                &mut Cursor::new(&huge_super),
+                huge_super.len() as u64,
+                indx_start,
+                indx_len,
+                &movis,
+                |_| true,
+                100,
+                1024
+            ),
+            Err(RiffError::IndexTooLarge)
         );
     }
 }

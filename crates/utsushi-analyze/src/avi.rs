@@ -20,9 +20,10 @@ use utsushi_ipc::limits::{
 use utsushi_ipc::{
     Codec, Container, Message, PixelFormat, ProbeInfo, Rotation, Title, TrackInfo, TrackKind, VideoInfo,
 };
+use utsushi_riff::{MAX_RIFF_SEGMENTS, RiffError, parse_opendml_index, parse_riff_segments};
 
 use crate::error::ProbeError;
-use crate::limits::{MAX_BOX_DEPTH, MAX_BOXES, MAX_BYTES_READ};
+use crate::limits::{MAX_BOX_DEPTH, MAX_BOXES, MAX_BYTES_READ, MAX_LONG_INDEX_ENTRIES, MAX_VIDEO_PACKET_BYTES};
 
 /// Taille maximale acceptee pour un chunk `strf` audio (`WAVEFORMATEX`, 64 Kio).
 const MAX_AUDIO_STRF_BYTES: u64 = 64 * 1024;
@@ -125,39 +126,74 @@ impl<R: Read + Seek> AviReader<'_, R> {
 }
 
 struct ParsedHdrl {
+    avih_us_per_frame: u32,
     avih_width: u32,
     avih_height: u32,
+    dmlh_total_frames: Option<u32>,
     duration_ms: u64,
     video: Option<VideoInfo>,
+    video_stream_index: Option<usize>,
+    video_scale_rate: Option<(u32, u32)>,
     tracks: Vec<TrackInfo>,
     stream_count: usize,
+    stream_indexes: Vec<(usize, u64, u64)>,
+}
+
+fn map_riff_error(err: RiffError) -> ProbeError {
+    match err {
+        RiffError::Io(kind) => ProbeError::Io(kind),
+        RiffError::Truncated => ProbeError::Truncated,
+        RiffError::MalformedData | RiffError::HeaderMismatch => ProbeError::InvalidBoxSize,
+        RiffError::IndexTooLarge => ProbeError::IndexTooLarge,
+        RiffError::LimitExceeded => ProbeError::TooManyBoxes,
+        RiffError::NestingTooDeep => ProbeError::NestingTooDeep,
+    }
+}
+
+fn is_stream_chunk_id(id: [u8; 4], stream_index: usize) -> bool {
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    let Some((high, low)) = digit(id[0]).zip(digit(id[1])) else {
+        return false;
+    };
+    let num = high.saturating_mul(16).saturating_add(low);
+    usize::try_from(num).ok() == Some(stream_index)
+}
+
+fn duration_from_frames(frames: u64, us_per_frame: u32, scale_rate: Option<(u32, u32)>) -> Result<Option<u64>> {
+    if frames == 0 {
+        return Ok(None);
+    }
+    let ms_u128 = if us_per_frame > 0 {
+        let total_us =
+            u128::from(frames).checked_mul(u128::from(us_per_frame)).ok_or(ProbeError::DurationOutOfRange)?;
+        total_us.checked_div(1000).ok_or(ProbeError::DurationOutOfRange)?
+    } else if let Some((scale, rate)) = scale_rate
+        && scale > 0
+        && rate > 0
+    {
+        let num = u128::from(frames)
+            .checked_mul(u128::from(scale))
+            .and_then(|v| v.checked_mul(1000))
+            .ok_or(ProbeError::DurationOutOfRange)?;
+        num.checked_div(u128::from(rate)).ok_or(ProbeError::DurationOutOfRange)?
+    } else {
+        return Ok(None);
+    };
+    let ms = u64::try_from(ms_u128).map_err(|_| ProbeError::DurationOutOfRange)?;
+    if ms > MAX_DURATION_MS {
+        return Err(ProbeError::DurationOutOfRange);
+    }
+    Ok(Some(ms))
 }
 
 /// Sonde un conteneur RIFF dont l'en-tete `RIFF....AVI ` (12 octets) a deja ete verifie.
 pub(crate) fn probe_avi<R: Read + Seek>(reader: &mut R, len: u64, bytes_read: &mut u64) -> Result<ProbeInfo> {
-    let mut avi = AviReader { reader, len, bytes_read, chunks: 0 };
-    let riff_size_bytes = avi.read_at::<4>(4)?;
-    let riff_size = u64::from(u32::from_le_bytes(riff_size_bytes));
-    if riff_size < 4 {
-        return Err(ProbeError::InvalidBoxSize);
-    }
-    let riff_end = 8u64.checked_add(riff_size).ok_or(ProbeError::BoxOverflow)?;
-    if riff_end > len {
-        return Err(ProbeError::Truncated);
-    }
-    // Detecte un second segment RIFF `AVIX` (OpenDML) et refuse proprement sans ignorer la suite.
-    let next_riff_pos = if !riff_size.is_multiple_of(2) && riff_end < len {
-        riff_end.checked_add(1).ok_or(ProbeError::BoxOverflow)?
-    } else {
-        riff_end
-    };
-    if next_riff_pos.checked_add(12).is_some_and(|e| e <= len) {
-        let next_head = avi.read_at::<12>(next_riff_pos)?;
-        if next_head.get(0..4) == Some(b"RIFF".as_slice()) && next_head.get(8..12) == Some(b"AVIX".as_slice()) {
-            return Err(ProbeError::UnsupportedContainer);
-        }
-    }
+    let segments = parse_riff_segments(reader, len, MAX_RIFF_SEGMENTS).map_err(map_riff_error)?;
+    let has_avix = segments.len() > 1;
+    let seg0 = segments.first().ok_or(ProbeError::Truncated)?;
+    let riff_end = seg0.riff_end;
 
+    let mut avi = AviReader { reader, len, bytes_read, chunks: 0 };
     let mut pos = 12u64;
     while let Some(RiffChunk { id, payload_start, payload_len, next_pos }) = avi.next_chunk(pos, riff_end)? {
         // Fichier minimal de signature seule (ex. F.1 `RIFF\x24\0\0\0AVI ` suivi de zeros).
@@ -172,11 +208,71 @@ pub(crate) fn probe_avi<R: Read + Seek>(reader: &mut R, len: u64, bytes_read: &m
             if list_type == *b"hdrl" {
                 let list_start = payload_start.checked_add(4).ok_or(ProbeError::BoxOverflow)?;
                 let list_end = payload_start.checked_add(payload_len).ok_or(ProbeError::BoxOverflow)?;
-                let parsed = parse_hdrl(&mut avi, list_start, list_end)?;
+                let mut parsed = parse_hdrl(&mut avi, list_start, list_end)?;
+                let mut video_indexed_frames: Option<u64> = None;
+
+                if has_avix {
+                    let mut movi_segments = Vec::with_capacity(segments.len());
+                    for seg in &segments {
+                        let Some(movi) = seg.movi else {
+                            return Err(ProbeError::Truncated);
+                        };
+                        movi_segments.push(movi);
+                    }
+                    if parsed.stream_indexes.is_empty() {
+                        return Err(ProbeError::UnsupportedContainer);
+                    }
+                    let mut union_covered = vec![false; movi_segments.len()];
+                    let max_chunk_bytes = u32::try_from(MAX_VIDEO_PACKET_BYTES).unwrap_or(u32::MAX);
+                    for &(stream_index, indx_start, indx_len) in &parsed.stream_indexes {
+                        let dml = parse_opendml_index(
+                            avi.reader,
+                            len,
+                            indx_start,
+                            indx_len,
+                            &movi_segments,
+                            |cid| is_stream_chunk_id(cid, stream_index),
+                            MAX_LONG_INDEX_ENTRIES as usize,
+                            max_chunk_bytes,
+                        )
+                        .map_err(map_riff_error)?;
+                        for (slot, &covered) in union_covered.iter_mut().zip(dml.covered_segments.iter()) {
+                            *slot |= covered;
+                        }
+                        if Some(stream_index) == parsed.video_stream_index {
+                            video_indexed_frames = u64::try_from(dml.chunks.len()).ok();
+                        }
+                    }
+                    // L'union des index OpenDML des pistes doit couvrir chaque segment `AVIX`.
+                    if !union_covered.iter().skip(1).all(|&c| c) {
+                        return Err(ProbeError::Truncated);
+                    }
+                }
+
+                // Duree totale OpenDML : en multi-segments avec index video `indx`, le nombre exact
+                // d'images video indexees prime (ffmpeg comptabilise parfois les paquets audio dans `dmlh`) ;
+                // sinon priorite a `dmlh.dwTotalFrames` puis repli sur `avih`/`strh`.
+                if has_avix
+                    && let Some(idx_frames) = video_indexed_frames
+                    && let Some(ms) =
+                        duration_from_frames(idx_frames, parsed.avih_us_per_frame, parsed.video_scale_rate)?
+                {
+                    parsed.duration_ms = ms;
+                } else if let Some(dmlh_frames) = parsed.dmlh_total_frames
+                    && let Some(ms) =
+                        duration_from_frames(u64::from(dmlh_frames), parsed.avih_us_per_frame, parsed.video_scale_rate)?
+                {
+                    parsed.duration_ms = ms;
+                }
+
                 return build_probe_info(parsed);
             }
         }
         pos = next_pos;
+    }
+
+    if has_avix {
+        return Err(ProbeError::UnsupportedContainer);
     }
 
     let info =
@@ -186,10 +282,44 @@ pub(crate) fn probe_avi<R: Read + Seek>(reader: &mut R, len: u64, bytes_read: &m
 }
 
 fn parse_hdrl<R: Read + Seek>(avi: &mut AviReader<'_, R>, start: u64, end: u64) -> Result<ParsedHdrl> {
-    let mut parsed =
-        ParsedHdrl { avih_width: 0, avih_height: 0, duration_ms: 0, video: None, tracks: Vec::new(), stream_count: 0 };
+    let mut parsed = ParsedHdrl {
+        avih_us_per_frame: 0,
+        avih_width: 0,
+        avih_height: 0,
+        dmlh_total_frames: None,
+        duration_ms: 0,
+        video: None,
+        video_stream_index: None,
+        video_scale_rate: None,
+        tracks: Vec::new(),
+        stream_count: 0,
+        stream_indexes: Vec::new(),
+    };
     walk_hdrl(avi, start, end, 1, &mut parsed)?;
     Ok(parsed)
+}
+
+fn parse_odml<R: Read + Seek>(
+    avi: &mut AviReader<'_, R>,
+    mut pos: u64,
+    end: u64,
+    depth: usize,
+    out: &mut ParsedHdrl,
+) -> Result<()> {
+    if depth > MAX_BOX_DEPTH {
+        return Err(ProbeError::NestingTooDeep);
+    }
+    while let Some(RiffChunk { id, payload_start, payload_len, next_pos }) = avi.next_chunk(pos, end)? {
+        if id == *b"dmlh" {
+            if payload_len < 4 {
+                return Err(ProbeError::BoxTooShort);
+            }
+            let buf = avi.read_at::<4>(payload_start)?;
+            out.dmlh_total_frames = Some(u32_le_at(&buf, 0)?);
+        }
+        pos = next_pos;
+    }
+    Ok(())
 }
 
 fn walk_hdrl<R: Read + Seek>(
@@ -210,6 +340,7 @@ fn walk_hdrl<R: Read + Seek>(
             let buf = avi.read_at::<56>(payload_start)?;
             let us_per_frame = u32_le_at(&buf, 0)?;
             let total_frames = u32_le_at(&buf, 16)?;
+            out.avih_us_per_frame = us_per_frame;
             out.avih_width = u32_le_at(&buf, 32)?;
             out.avih_height = u32_le_at(&buf, 36)?;
             if us_per_frame > 0 && total_frames > 0 {
@@ -233,6 +364,8 @@ fn walk_hdrl<R: Read + Seek>(
             let next_depth = depth.saturating_add(1);
             if list_type == *b"strl" {
                 parse_strl(avi, sub_start, sub_end, next_depth, out)?;
+            } else if list_type == *b"odml" {
+                parse_odml(avi, sub_start, sub_end, next_depth, out)?;
             } else {
                 // Sous-liste imbriquee dans `hdrl` : verifie la profondeur bornee (CF6-3).
                 walk_hdrl(avi, sub_start, sub_end, next_depth, out)?;
@@ -331,6 +464,8 @@ fn parse_strl<R: Read + Seek>(
             audio_sample_rate = sr;
             audio_block_align = block_align;
             audio_is_mp3_0055 = is_mp3_0055;
+        } else if id == *b"indx" {
+            out.stream_indexes.push((stream_index, payload_start, payload_len));
         }
         pos = next_pos;
     }
@@ -364,6 +499,8 @@ fn parse_strl<R: Read + Seek>(
     }
 
     if track_kind == TrackKind::Video && out.video.is_none() {
+        out.video_stream_index = Some(stream_index);
+        out.video_scale_rate = Some((strh_scale, strh_rate));
         let w = if width > 0 { width } else { out.avih_width };
         let h = if height > 0 { height } else { out.avih_height };
         if w > MAX_DIMENSION || h > MAX_DIMENSION {

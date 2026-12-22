@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, SeekFrom};
 use std::sync::Arc;
 
-use utsushi_riff::RiffError;
+use utsushi_riff::{MAX_RIFF_SEGMENTS, RiffError, parse_opendml_index, parse_riff_segments};
 
 use symphonia::core::audio::Channels;
 use symphonia::core::codecs::CodecParameters;
@@ -102,6 +102,8 @@ struct AviAudioStream {
     strh_scale: u32,
     strh_rate: u32,
     strh_sample_size: u32,
+    /// Plage `(payload_start, payload_len)` du chunk `indx` OpenDML dans `strl`, si present.
+    indx: Option<(u64, u64)>,
     /// `None` si la piste audio est lisible (MP3 `0x0055` valide), sinon erreur limitee a cette piste.
     rejection: Option<ErrorCode>,
 }
@@ -179,32 +181,15 @@ impl AviAudioReader {
         if !is_avi_header(&head) {
             return Err(ErrorCode::CorruptMedia);
         }
-        let riff_size = u64::from(u32_le_at(&head, 4)?);
-        if riff_size < 4 {
-            return Err(ErrorCode::CorruptMedia);
-        }
-        let riff_end = 8u64.checked_add(riff_size).ok_or(ErrorCode::CorruptMedia)?;
-        if riff_end > file_len {
-            return Err(ErrorCode::CorruptMedia);
-        }
-        // Detecte un second segment RIFF `AVIX` (OpenDML) et refuse proprement sans ignorer la suite.
-        let next_riff_pos = if !riff_size.is_multiple_of(2) && riff_end < file_len {
-            riff_end.checked_add(1).ok_or(ErrorCode::CorruptMedia)?
-        } else {
-            riff_end
-        };
-        if next_riff_pos.checked_add(12).is_some_and(|e| e <= file_len) {
-            let next_head = read_exact_at(&mut *source, next_riff_pos, file_len, 12)?;
-            if next_head.get(0..4) == Some(b"RIFF".as_slice()) && next_head.get(8..12) == Some(b"AVIX".as_slice()) {
-                return Err(ErrorCode::UnsupportedFormat);
-            }
-        }
+
+        let segments = parse_riff_segments(&mut source, file_len, MAX_RIFF_SEGMENTS).map_err(map_riff_error)?;
+        let has_avix = segments.len() > 1;
+        let seg0 = segments.first().ok_or(ErrorCode::CorruptMedia)?;
+        let riff_end = seg0.riff_end;
 
         let mut header_chunks = 0u32;
         let mut streams: Vec<AviAudioStream> = Vec::new();
         let mut total_streams = 0usize;
-        let mut movi_type_offset: Option<u64> = None;
-        let mut movi_end: u64 = 0;
         let mut idx1_span: Option<(u64, u64)> = None;
 
         let mut pos = 12u64;
@@ -232,9 +217,6 @@ impl AviAudioReader {
                         &mut total_streams,
                         &mut streams,
                     )?;
-                } else if list_type == *b"movi" && movi_type_offset.is_none() {
-                    movi_type_offset = Some(chunk.payload_start);
-                    movi_end = body_end;
                 }
             } else if chunk.id == *b"idx1" && idx1_span.is_none() {
                 if !chunk.payload_len.is_multiple_of(16) {
@@ -248,37 +230,96 @@ impl AviAudioReader {
             pos = chunk.next_pos;
         }
 
-        let Some(movi_base) = movi_type_offset else {
-            return Err(ErrorCode::CorruptMedia);
-        };
+        // Collecte les plages `movi` de tous les segments ; en OpenDML multi-segments, chaque `AVIX` doit avoir `movi`.
+        let mut movi_segments = Vec::with_capacity(segments.len());
+        for seg in &segments {
+            let Some(movi) = seg.movi else {
+                return Err(ErrorCode::CorruptMedia);
+            };
+            movi_segments.push(movi);
+        }
 
-        // Valide la piste demandee avant de parcourir `idx1`/`movi`.
-        let _ = select_audio_stream(&streams, wanted_track)?;
+        // Valide la piste demandee avant de parcourir `indx`/`idx1`/`movi`.
+        let chosen = select_audio_stream(&streams, wanted_track)?;
 
-        let readable_ids: Vec<([u8; 4], u32)> =
-            streams.iter().filter(|s| s.rejection.is_none()).map(|s| (s.chunk_id, s.track_id)).collect();
-        let movi_body_start = movi_base.checked_add(4).ok_or(ErrorCode::CorruptMedia)?;
-        let movi_limit = movi_end.min(file_len);
-        let max_idx1_entries = usize::try_from(MAX_IDX1_BYTES / 16).unwrap_or(1_048_576);
-        let max_scan_entries = MAX_AUDIO_CHUNKS.saturating_mul(readable_ids.len().max(1)).min(MAX_MOVI_CHUNKS as usize);
+        let mut chunks_by_track: BTreeMap<u32, Vec<CachedAudioChunk>> = BTreeMap::new();
+        let use_opendml = has_avix || (idx1_span.is_none() && chosen.indx.is_some());
 
-        let raw_chunks = if let Some((idx_start, idx_len)) = idx1_span {
-            match utsushi_riff::parse_idx1_with_chunk_limit(
-                &mut source,
-                idx_start,
-                idx_len,
-                movi_body_start,
-                movi_limit,
-                u32::try_from(max_idx1_entries).unwrap_or(u32::MAX),
-                max_scan_entries,
-                MAX_MOVI_CHUNKS,
-                MAX_CHUNK_BYTES,
-                |id| readable_ids.iter().any(|&(cid, _)| cid == id),
-            )
-            .map_err(map_riff_error)?
-            {
-                Some(indexed) => indexed,
-                None => utsushi_riff::scan_movi(
+        if use_opendml {
+            if has_avix && chosen.indx.is_none() {
+                return Err(ErrorCode::UnsupportedFormat);
+            }
+            for stream in streams.iter().filter(|s| s.rejection.is_none()) {
+                let Some((indx_start, indx_len)) = stream.indx else {
+                    if stream.track_id == chosen.track_id {
+                        return Err(ErrorCode::UnsupportedFormat);
+                    }
+                    continue;
+                };
+                let dml = parse_opendml_index(
+                    &mut source,
+                    file_len,
+                    indx_start,
+                    indx_len,
+                    &movi_segments,
+                    |id| id == stream.chunk_id,
+                    MAX_AUDIO_CHUNKS,
+                    MAX_CHUNK_BYTES,
+                )
+                .map_err(map_riff_error)?;
+                // En multi-segments OpenDML, aucun segment `AVIX` ne peut etre ignore en silence.
+                if has_avix && !dml.covers_all_avix() {
+                    return Err(ErrorCode::CorruptMedia);
+                }
+                let entry = chunks_by_track.entry(stream.track_id).or_default();
+                for chunk in dml.chunks {
+                    if chunk.size == 0 {
+                        continue;
+                    }
+                    if entry.len() >= MAX_AUDIO_CHUNKS {
+                        return Err(ErrorCode::LimitExceeded);
+                    }
+                    entry.push(CachedAudioChunk { chunk_pos: chunk.chunk_pos, size: chunk.size });
+                }
+            }
+        } else {
+            let &(movi_body_start, movi_end) = movi_segments.first().ok_or(ErrorCode::CorruptMedia)?;
+            let readable_ids: Vec<([u8; 4], u32)> =
+                streams.iter().filter(|s| s.rejection.is_none()).map(|s| (s.chunk_id, s.track_id)).collect();
+            let movi_limit = movi_end.min(file_len);
+            let max_idx1_entries = usize::try_from(MAX_IDX1_BYTES / 16).unwrap_or(1_048_576);
+            let max_scan_entries =
+                MAX_AUDIO_CHUNKS.saturating_mul(readable_ids.len().max(1)).min(MAX_MOVI_CHUNKS as usize);
+
+            let raw_chunks = if let Some((idx_start, idx_len)) = idx1_span {
+                match utsushi_riff::parse_idx1_with_chunk_limit(
+                    &mut source,
+                    idx_start,
+                    idx_len,
+                    movi_body_start,
+                    movi_limit,
+                    u32::try_from(max_idx1_entries).unwrap_or(u32::MAX),
+                    max_scan_entries,
+                    MAX_MOVI_CHUNKS,
+                    MAX_CHUNK_BYTES,
+                    |id| readable_ids.iter().any(|&(cid, _)| cid == id),
+                )
+                .map_err(map_riff_error)?
+                {
+                    Some(indexed) => indexed,
+                    None => utsushi_riff::scan_movi(
+                        &mut source,
+                        movi_body_start,
+                        movi_limit,
+                        MAX_MOVI_CHUNKS,
+                        max_scan_entries,
+                        MAX_BOX_DEPTH,
+                        |id| readable_ids.iter().any(|&(cid, _)| cid == id),
+                    )
+                    .map_err(map_riff_error)?,
+                }
+            } else {
+                utsushi_riff::scan_movi(
                     &mut source,
                     movi_body_start,
                     movi_limit,
@@ -287,35 +328,23 @@ impl AviAudioReader {
                     MAX_BOX_DEPTH,
                     |id| readable_ids.iter().any(|&(cid, _)| cid == id),
                 )
-                .map_err(map_riff_error)?,
-            }
-        } else {
-            utsushi_riff::scan_movi(
-                &mut source,
-                movi_body_start,
-                movi_limit,
-                MAX_MOVI_CHUNKS,
-                max_scan_entries,
-                MAX_BOX_DEPTH,
-                |id| readable_ids.iter().any(|&(cid, _)| cid == id),
-            )
-            .map_err(map_riff_error)?
-        };
+                .map_err(map_riff_error)?
+            };
 
-        let mut chunks_by_track: BTreeMap<u32, Vec<CachedAudioChunk>> = BTreeMap::new();
-        for chunk in raw_chunks {
-            if chunk.size > MAX_CHUNK_BYTES {
-                return Err(ErrorCode::LimitExceeded);
-            }
-            if chunk.size == 0 {
-                continue;
-            }
-            if let Some(&(_, tid)) = readable_ids.iter().find(|&&(cid, _)| cid == chunk.id) {
-                let entry = chunks_by_track.entry(tid).or_default();
-                if entry.len() >= MAX_AUDIO_CHUNKS {
+            for chunk in raw_chunks {
+                if chunk.size > MAX_CHUNK_BYTES {
                     return Err(ErrorCode::LimitExceeded);
                 }
-                entry.push(CachedAudioChunk { chunk_pos: chunk.chunk_pos, size: chunk.size });
+                if chunk.size == 0 {
+                    continue;
+                }
+                if let Some(&(_, tid)) = readable_ids.iter().find(|&&(cid, _)| cid == chunk.id) {
+                    let entry = chunks_by_track.entry(tid).or_default();
+                    if entry.len() >= MAX_AUDIO_CHUNKS {
+                        return Err(ErrorCode::LimitExceeded);
+                    }
+                    entry.push(CachedAudioChunk { chunk_pos: chunk.chunk_pos, size: chunk.size });
+                }
             }
         }
 
@@ -953,6 +982,7 @@ fn parse_audio_strl(
     let mut strh_rate = 0u32;
     let mut strh_sample_size = 0u32;
     let mut parsed_strf: Option<(u16, u8, u32, u16)> = None;
+    let mut indx: Option<(u64, u64)> = None;
     let mut track_rejection: Option<ErrorCode> = None;
 
     while let Some(chunk) = next_chunk(source, pos, end, file_len, chunk_count, MAX_HEADER_CHUNKS)? {
@@ -1024,6 +1054,8 @@ fn parse_audio_strl(
                 }
                 parsed_strf = Some((format_tag, u8::try_from(n_channels).unwrap_or(0), sample_rate, n_block_align));
             }
+        } else if chunk.id == *b"indx" && is_audio {
+            indx = Some((chunk.payload_start, chunk.payload_len));
         }
         pos = chunk.next_pos;
     }
@@ -1051,6 +1083,7 @@ fn parse_audio_strl(
         strh_scale,
         strh_rate,
         strh_sample_size,
+        indx,
         rejection: track_rejection,
     }))
 }
