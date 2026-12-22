@@ -36,6 +36,10 @@ pub const MAX_SUPER_INDEX_ENTRIES: usize = 4_096;
 /// Taille maximale acceptee pour un sous-index standard OpenDML (`ix##`, 16 Mio).
 pub const MAX_STD_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Nombre maximal d'entrees retenues dans un index OpenDML par piste (500 000 entrees :
+/// ~5h33 a 25 i/s ou ~2h18 a 60 i/s en video ; ~3h37 a 44,1 kHz ou ~3h20 a 48 kHz en MP3 a 1 trame/chunk).
+pub const MAX_OPENDML_INDEX_ENTRIES: usize = 500_000;
+
 /// Drapeau `AVIIF_KEYFRAME` dans `IndexedChunk::flags`.
 pub const AVIIF_KEYFRAME: u32 = 0x0000_0010;
 
@@ -918,16 +922,16 @@ where
         return Err(RiffError::MalformedData);
     }
 
+    let count = usize::try_from(entries_in_use).map_err(|_| RiffError::IndexTooLarge)?;
+    if out.len().checked_add(count).is_none_or(|total| total > max_entries) {
+        return Err(RiffError::IndexTooLarge);
+    }
+
     let entries_bytes =
         u64::from(entries_in_use).checked_mul(OPENDML_STD_ENTRY_BYTES as u64).ok_or(RiffError::MalformedData)?;
     let needed = OPENDML_HEADER_BYTES.checked_add(entries_bytes).ok_or(RiffError::MalformedData)?;
     if needed > payload_len {
         return Err(RiffError::Truncated);
-    }
-
-    let count = usize::try_from(entries_in_use).map_err(|_| RiffError::IndexTooLarge)?;
-    if out.len().checked_add(count).is_none_or(|total| total > max_entries) {
-        return Err(RiffError::IndexTooLarge);
     }
 
     let entries_start = payload_start.checked_add(OPENDML_HEADER_BYTES).ok_or(RiffError::MalformedData)?;
@@ -1640,5 +1644,98 @@ mod tests {
             ),
             Err(RiffError::IndexTooLarge)
         );
+
+        // 10. Depassement du budget MAX_OPENDML_INDEX_ENTRIES (500 001 entrees) -> IndexTooLarge immediat
+        let mut over_500k = base_file;
+        let ix0_n_entries_off = (qw0 + 8 + 4) as usize;
+        over_500k[ix0_n_entries_off..ix0_n_entries_off + 4]
+            .copy_from_slice(&((MAX_OPENDML_INDEX_ENTRIES as u32) + 1).to_le_bytes());
+        assert_eq!(
+            parse_opendml_index(
+                &mut Cursor::new(&over_500k),
+                over_500k.len() as u64,
+                indx_start,
+                indx_len,
+                &movis,
+                |_| true,
+                MAX_OPENDML_INDEX_ENTRIES,
+                1024
+            ),
+            Err(RiffError::IndexTooLarge)
+        );
+    }
+
+    #[test]
+    fn riff_parse_opendml_index_accepts_consecutive_zero_size_entries() {
+        // Entrees de taille nulle (`size == 0`, images repetees) consecutives dans 2 segments.
+        let mut file = Vec::new();
+        let super_len = 24 + 2 * 16;
+        let mut indx_payload_start = 0u64;
+        let mut super_entries = Vec::new();
+        let mut movis = Vec::new();
+
+        for seg in 0..2usize {
+            let mut body = if seg == 0 { b"AVI ".to_vec() } else { b"AVIX".to_vec() };
+            if seg == 0 {
+                indx_payload_start = (file.len() + 8 + body.len() + 20) as u64;
+                let mut hdrl_body = Vec::new();
+                push_chunk(&mut hdrl_body, b"indx", &vec![0u8; super_len]);
+                body.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+            }
+            let movi_list_pos = (file.len() + 8 + body.len()) as u64;
+            let movi_body_start = movi_list_pos + 12;
+            let mut movi_body = Vec::new();
+            let mut std_entries = Vec::new();
+
+            // 1 chunk normal + 2 chunks consecutifs de taille 0 (non-keyframe bit 31 = 1)
+            let payloads: [&[u8]; 3] = [b"ZZ-TEST-key", b"", b""];
+            for (i, payload) in payloads.iter().enumerate() {
+                let chunk_rel = movi_body.len() as u64;
+                push_chunk(&mut movi_body, b"00dc", payload);
+                let data_rel = (4 + chunk_rel + 8) as u32;
+                let dw_size = (payload.len() as u32) | if i == 0 { 0 } else { OPENDML_NOT_KEYFRAME_BIT };
+                std_entries.extend_from_slice(&data_rel.to_le_bytes());
+                std_entries.extend_from_slice(&dw_size.to_le_bytes());
+            }
+
+            let ix_abs_pos = movi_body_start + movi_body.len() as u64;
+            let mut ix_payload = build_opendml_header(2, 0, 1, 3, b"00dc", movi_list_pos + 8);
+            ix_payload.extend_from_slice(&std_entries);
+            push_chunk(&mut movi_body, b"ix00", &ix_payload);
+            let movi_end = movi_body_start + movi_body.len() as u64;
+            movis.push((movi_body_start, movi_end));
+
+            super_entries.extend_from_slice(&ix_abs_pos.to_le_bytes());
+            super_entries.extend_from_slice(&((ix_payload.len() + 8) as u32).to_le_bytes());
+            super_entries.extend_from_slice(&3u32.to_le_bytes());
+
+            body.extend_from_slice(&make_list(b"movi", &movi_body));
+            push_chunk(&mut file, b"RIFF", &body);
+        }
+
+        let mut super_idx = build_opendml_header(4, 0, 0, 2, b"00dc", 0);
+        super_idx.extend_from_slice(&super_entries);
+        let start = indx_payload_start as usize;
+        file[start..start + super_idx.len()].copy_from_slice(&super_idx);
+
+        let parsed = parse_opendml_index(
+            &mut Cursor::new(&file),
+            file.len() as u64,
+            indx_payload_start,
+            super_idx.len() as u64,
+            &movis,
+            |id| id == *b"00dc",
+            MAX_OPENDML_INDEX_ENTRIES,
+            1024,
+        )
+        .expect("entrees OpenDML de taille 0 consecutives doivent etre acceptees");
+        assert_eq!(parsed.chunks.len(), 6);
+        assert!(parsed.covers_all_avix());
+        assert_eq!(parsed.chunks[0].size, 11);
+        assert_eq!(parsed.chunks[1].size, 0);
+        assert_eq!(parsed.chunks[2].size, 0);
+        assert_eq!(parsed.chunks[3].size, 11);
+        assert_eq!(parsed.chunks[4].size, 0);
+        assert_eq!(parsed.chunks[5].size, 0);
     }
 }

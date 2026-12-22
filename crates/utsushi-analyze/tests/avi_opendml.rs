@@ -336,6 +336,77 @@ fn t2_c4_opendml_hostile_indexes_and_too_many_segments_fail_cleanly() {
     assert_eq!(AviDemuxer::open(Cursor::new(&too_many)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
 }
 
+/// Precision 1 : si `dmlh.dwTotalFrames` contredit l'index OpenDML, l'index fait foi pour la duree
+/// dans la sonde comme dans le demux (et `dmlh` ne dimensionne jamais d'allocation).
+#[test]
+fn t2_p1_contradictory_dmlh_yields_to_opendml_index_duration() {
+    let seg0 = vec![
+        (build_vop(true, b"ZZ-TEST-dmlh-0"), true),
+        (build_vop(false, b"ZZ-TEST-dmlh-1"), false),
+        (build_vop(false, b"ZZ-TEST-dmlh-2"), false),
+    ];
+    let seg1 = vec![(build_vop(true, b"ZZ-TEST-dmlh-3"), true), (build_vop(false, b"ZZ-TEST-dmlh-4"), false)];
+    let base = build_opendml_mpeg4_avi(&[seg0, seg1], true);
+    let dmlh_pos = base.windows(4).position(|w| w == b"dmlh").expect("dmlh");
+
+    // Teste deux falsifications : `dmlh` largement surestime (999 999) et sous-estime (1).
+    for bogus_total in [999_999u32, 1u32] {
+        let mut avi = base.clone();
+        avi[dmlh_pos + 8..dmlh_pos + 12].copy_from_slice(&bogus_total.to_le_bytes());
+
+        let info = probe(&mut Cursor::new(&avi)).expect("sonde doit primer sur indx");
+        assert_eq!(info.duration_ms, 200, "bogus dmlh={bogus_total} ne doit pas ecraser 200 ms");
+
+        let demux = AviDemuxer::open(Cursor::new(&avi)).expect("demux doit primer sur indx");
+        assert_eq!(demux.video_config().duration_us, 200_000, "bogus dmlh={bogus_total}");
+    }
+}
+
+/// Precision 2 : depassement du budget de 500 000 entrees OpenDML -> refus explicite `LimitExceeded`,
+/// jamais une fin coupee en silence.
+#[test]
+fn t2_p2_exceeding_500k_opendml_entries_returns_limit_exceeded() {
+    let seg0 = vec![(build_vop(true, b"ZZ-TEST-500k-0"), true)];
+    let seg1 = vec![(build_vop(true, b"ZZ-TEST-500k-1"), true)];
+    let mut avi = build_opendml_mpeg4_avi(&[seg0, seg1], true);
+
+    let indx_pos = avi.windows(4).position(|w| w == b"indx").expect("indx");
+    let e0 = indx_pos + 8 + 24;
+    let qw0 = u64::from_le_bytes(avi[e0..e0 + 8].try_into().unwrap()) as usize;
+    // Declare 500 001 entrees dans le sous-index `ix00`.
+    let over_limit = (utsushi_riff::MAX_OPENDML_INDEX_ENTRIES as u32) + 1;
+    avi[qw0 + 8 + 4..qw0 + 8 + 8].copy_from_slice(&over_limit.to_le_bytes());
+
+    assert_eq!(probe(&mut Cursor::new(&avi)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
+    assert_eq!(AviDemuxer::open(Cursor::new(&avi)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
+}
+
+/// Precision 3 : entrees OpenDML de taille nulle (`size == 0`, images repetees) consecutives dans les
+/// deux segments : comptees dans la duree et les horodatages, jamais refusees.
+#[test]
+fn t2_p3_opendml_zero_size_repeated_frames_count_in_duration_and_pts() {
+    // 25 fps (40 ms/image) :
+    // seg0 : [0: I-VOP, 1: vide, 2: vide]
+    // seg1 : [3: I-VOP, 4: vide, 5: P-VOP]
+    // Total = 6 images = 240 ms ; 3 paquets emis aux PTS 0 ms, 120 ms, 200 ms.
+    let seg0 = vec![(build_vop(true, b"ZZ-TEST-z0"), true), (Vec::new(), false), (Vec::new(), false)];
+    let seg1 =
+        vec![(build_vop(true, b"ZZ-TEST-z3"), true), (Vec::new(), false), (build_vop(false, b"ZZ-TEST-z5"), false)];
+    let avi = build_opendml_mpeg4_avi(&[seg0, seg1], true);
+
+    let info = probe(&mut Cursor::new(&avi)).expect("sonde OpenDML avec entrees de taille 0");
+    assert_eq!(info.duration_ms, 240);
+
+    let mut demux = AviDemuxer::open(Cursor::new(&avi)).expect("demux OpenDML avec entrees de taille 0");
+    assert_eq!(demux.video_config().duration_us, 240_000);
+
+    let mut pts_ms = Vec::new();
+    while let Some(pkt) = demux.next_packet().expect("lecture valide") {
+        pts_ms.push(pkt.pts_us / 1000);
+    }
+    assert_eq!(pts_ms, vec![0, 120, 200]);
+}
+
 /// Critere 6 (manuel `--ignored`) : mesure d'ouverture sur un AVI OpenDML fictif > 1 Gio
 /// indique par `UTSUSHI_TEST_LARGE_AVI` (verifie `RIFF AVI ` + `RIFF AVIX`, temps d'ouverture
 /// de la sonde et du demux video, et seek dans le 2e segment puis retour dans le 1er).

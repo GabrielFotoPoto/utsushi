@@ -20,10 +20,10 @@ use utsushi_ipc::limits::{
 use utsushi_ipc::{
     Codec, Container, Message, PixelFormat, ProbeInfo, Rotation, Title, TrackInfo, TrackKind, VideoInfo,
 };
-use utsushi_riff::{MAX_RIFF_SEGMENTS, RiffError, parse_opendml_index, parse_riff_segments};
+use utsushi_riff::{MAX_OPENDML_INDEX_ENTRIES, MAX_RIFF_SEGMENTS, RiffError, parse_opendml_index, parse_riff_segments};
 
 use crate::error::ProbeError;
-use crate::limits::{MAX_BOX_DEPTH, MAX_BOXES, MAX_BYTES_READ, MAX_LONG_INDEX_ENTRIES, MAX_VIDEO_PACKET_BYTES};
+use crate::limits::{MAX_BOX_DEPTH, MAX_BOXES, MAX_BYTES_READ, MAX_VIDEO_PACKET_BYTES};
 
 /// Taille maximale acceptee pour un chunk `strf` audio (`WAVEFORMATEX`, 64 Kio).
 const MAX_AUDIO_STRF_BYTES: u64 = 64 * 1024;
@@ -232,7 +232,7 @@ pub(crate) fn probe_avi<R: Read + Seek>(reader: &mut R, len: u64, bytes_read: &m
                             indx_len,
                             &movi_segments,
                             |cid| is_stream_chunk_id(cid, stream_index),
-                            MAX_LONG_INDEX_ENTRIES as usize,
+                            MAX_OPENDML_INDEX_ENTRIES,
                             max_chunk_bytes,
                         )
                         .map_err(map_riff_error)?;
@@ -247,13 +247,32 @@ pub(crate) fn probe_avi<R: Read + Seek>(reader: &mut R, len: u64, bytes_read: &m
                     if !union_covered.iter().skip(1).all(|&c| c) {
                         return Err(ProbeError::Truncated);
                     }
+                } else if parsed.dmlh_total_frames.is_some()
+                    && let Some(video_idx) = parsed.video_stream_index
+                    && let Some(movi0) = seg0.movi
+                    && let Some(&(_, indx_start, indx_len)) =
+                        parsed.stream_indexes.iter().find(|&&(si, _, _)| si == video_idx)
+                {
+                    // Meme en mono-segment, si `dmlh` et `indx` sont tous deux presents,
+                    // l'index OpenDML fait foi pour la duree (jamais `dmlh` seul s'ils se contredisent).
+                    let max_chunk_bytes = u32::try_from(MAX_VIDEO_PACKET_BYTES).unwrap_or(u32::MAX);
+                    let dml = parse_opendml_index(
+                        avi.reader,
+                        len,
+                        indx_start,
+                        indx_len,
+                        &[movi0],
+                        |cid| is_stream_chunk_id(cid, video_idx),
+                        MAX_OPENDML_INDEX_ENTRIES,
+                        max_chunk_bytes,
+                    )
+                    .map_err(map_riff_error)?;
+                    video_indexed_frames = u64::try_from(dml.chunks.len()).ok();
                 }
 
-                // Duree totale OpenDML : en multi-segments avec index video `indx`, le nombre exact
-                // d'images video indexees prime (ffmpeg comptabilise parfois les paquets audio dans `dmlh`) ;
-                // sinon priorite a `dmlh.dwTotalFrames` puis repli sur `avih`/`strh`.
-                if has_avix
-                    && let Some(idx_frames) = video_indexed_frames
+                // Duree totale OpenDML : `dmlh` vient du fichier et ne dimensionne jamais d'allocation ;
+                // des qu'un index OpenDML video `indx` est present, il fait foi sur `dmlh`.
+                if let Some(idx_frames) = video_indexed_frames
                     && let Some(ms) =
                         duration_from_frames(idx_frames, parsed.avih_us_per_frame, parsed.video_scale_rate)?
                 {

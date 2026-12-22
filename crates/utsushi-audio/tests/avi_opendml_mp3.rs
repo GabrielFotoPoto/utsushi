@@ -213,6 +213,12 @@ fn t2_c5_opendml_audio_truncated_or_uncovered_avix_is_rejected() {
     ovf[e0..e0 + 8].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
     assert_eq!(AudioDecoderSession::open_bytes(ovf, Some("avi")).err(), Some(ErrorCode::CorruptMedia));
 
+    // Precision 2 : depassement du budget de 500 000 entrees dans `ix01` -> LimitExceeded explicite.
+    let mut over_500k = avi.clone();
+    let qw0 = u64::from_le_bytes(over_500k[e0..e0 + 8].try_into().unwrap()) as usize;
+    over_500k[qw0 + 8 + 4..qw0 + 8 + 8].copy_from_slice(&500_001u32.to_le_bytes());
+    assert_eq!(AudioDecoderSession::open_bytes(over_500k, Some("avi")).err(), Some(ErrorCode::LimitExceeded));
+
     let mut too_many = avi;
     let mut avix_body = b"AVIX".to_vec();
     avix_body.extend_from_slice(&make_list(b"movi", &[]));

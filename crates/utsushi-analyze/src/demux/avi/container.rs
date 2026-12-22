@@ -13,7 +13,9 @@ use std::io::{Read, Seek, SeekFrom};
 use utsushi_ipc::Codec;
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_TRACKS};
 use utsushi_ipc::mpeg4::{MAX_VOL_SCAN_BYTES, VolError, VolReject, find_and_parse_vol};
-use utsushi_riff::{AVIIF_KEYFRAME, IndexedChunk, MAX_RIFF_SEGMENTS, OpenDmlIndex, RiffError};
+use utsushi_riff::{
+    AVIIF_KEYFRAME, IndexedChunk, MAX_OPENDML_INDEX_ENTRIES, MAX_RIFF_SEGMENTS, OpenDmlIndex, RiffError,
+};
 
 use super::nal::{NAL_IDR, NAL_PPS, NAL_SPS, NalFormat, annexb_nals, is_parameter_set, nal_type};
 use super::{DemuxError, FILLER_BYTES, Result};
@@ -408,7 +410,8 @@ impl<R: Read + Seek> Source<R> {
         Ok((!samples.is_empty()).then_some(samples))
     }
 
-    /// Analyse l'index OpenDML (`indx` + `ix##`) via `utsushi_riff::parse_opendml_index`.
+    /// Analyse l'index OpenDML (`indx` + `ix##`) via `utsushi_riff::parse_opendml_index`
+    /// (budget strict de 500 000 entrees : depassement -> `IndexTooLarge` explicite).
     fn open_dml(&mut self, index: &Chunk, data: &[(u64, u64)], stream: usize) -> Result<OpenDmlIndex> {
         utsushi_riff::parse_opendml_index(
             &mut self.reader,
@@ -417,7 +420,7 @@ impl<R: Read + Seek> Source<R> {
             u64::from(index.size),
             data,
             |id| is_video_chunk(id, stream),
-            MAX_LONG_INDEX_ENTRIES as usize,
+            MAX_OPENDML_INDEX_ENTRIES,
             u32::try_from(MAX_VIDEO_PACKET_BYTES).unwrap_or(u32::MAX),
         )
         .map_err(map_riff_error)
