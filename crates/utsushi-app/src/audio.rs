@@ -21,10 +21,17 @@ use utsushi_audio::{
     AudioOutputError, MAX_OUTPUT_LATENCY_US, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate,
     ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
 };
-use utsushi_ipc::{AudioRingInit, ErrorCode, Message, Peer, SeekMode};
+#[cfg(windows)]
+use utsushi_ipc::Peer;
+use utsushi_ipc::{AudioRingInit, ErrorCode, Message, SeekMode};
+#[cfg(windows)]
 use utsushi_process::{
     AppContainerProfile, Child, ChildSpec, Confinement, Event as ChildEvent, Failure, Policies, SendError, SpawnError,
     Supervisor, Timeouts,
+};
+#[cfg(target_os = "macos")]
+use utsushi_process::{
+    Child, ChildRole, ChildSpec, Event as ChildEvent, Failure, Launcher as Supervisor, SendError, SpawnError, Timeouts,
 };
 use utsushi_ui::ErrorKind;
 use utsushi_ui::seek::SeekGate;
@@ -99,6 +106,9 @@ const MAX_AUDIO_EVENTS_PER_POLL: usize = 8;
 
 /// Cadence d'attente du fil audio dédié quand aucune commande n'arrive.
 const AUDIO_THREAD_POLL: Duration = Duration::from_millis(5);
+/// Attente du bloc suivant, au plus et par tour, une fois le précédent rendu : le fils n'en envoie qu'un à la fois. Sans
+/// elle, un tour ne prend qu'un bloc de 20 ms, et la sortie se vide si [`AUDIO_THREAD_POLL`] dure plus longtemps.
+const REFILL_WAIT: Duration = Duration::from_millis(5);
 /// Délai entre deux tentatives de réouverture du périphérique après une perte.
 const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// Au-delà, une perte de périphérique qui ne se récupère pas devient une panne audio signalée.
@@ -140,6 +150,7 @@ fn audio_track_refusal_kind(code: ErrorCode) -> ErrorKind {
 
 /// Descripteur de lancement du fils audio : profil AppContainer dédié `utsushi.audio`, `Policies::STRICT`,
 /// sans capacité ni élargissement de droits (D10, CS3).
+#[cfg(windows)]
 pub fn audio_child_spec(exe: PathBuf) -> ChildSpec {
     ChildSpec {
         exe,
@@ -148,6 +159,12 @@ pub fn audio_child_spec(exe: PathBuf) -> ChildSpec {
         policies: Policies::STRICT,
         confinement: Confinement::AppContainer(AppContainerProfile::AUDIO),
     }
+}
+
+/// Descripteur de lancement du fils audio : le profil Seatbelt de son rôle, sous 32 Mio.
+#[cfg(target_os = "macos")]
+pub fn audio_child_spec(exe: PathBuf) -> ChildSpec {
+    ChildSpec { exe, args: Vec::new(), role: ChildRole::Audio }
 }
 
 /// Attribue une défaillance du fils audio au son (jamais une erreur vidéo générique).
@@ -170,6 +187,7 @@ pub fn audio_send_error_kind(error: &SendError) -> ErrorKind {
 
 pub fn audio_spawn_error_kind(error: &SpawnError) -> ErrorKind {
     match error {
+        #[cfg(windows)]
         SpawnError::ExecutableUnreadableByAppContainer => ErrorKind::SandboxFolderUnreadable,
         _ => ErrorKind::AudioStopped,
     }
@@ -258,6 +276,7 @@ pub trait AudioPeer {
     fn stop(&mut self);
 }
 
+#[cfg(windows)]
 impl AudioPeer for Child {
     fn next_event(&mut self, wait: Duration) -> Option<ChildEvent> {
         Child::next_event(self, wait)
@@ -277,6 +296,34 @@ impl AudioPeer for Child {
 
     fn send(&mut self, message: Message) -> Result<(), SendError> {
         Child::send_nowait(self, message)
+    }
+
+    fn stop(&mut self) {
+        Child::stop(self);
+    }
+}
+
+/// Les envois vont dans un tube local vidé par le fils ; seul le fil pilote du son peut y attendre, jamais la vidéo.
+#[cfg(target_os = "macos")]
+impl AudioPeer for Child {
+    fn next_event(&mut self, wait: Duration) -> Option<ChildEvent> {
+        Child::next_event(self, wait)
+    }
+
+    fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
+        Child::open(self, file, epoch, start_us)
+    }
+
+    fn open_audio(&mut self, file: &File, epoch: u32, start_us: i64, track_id: u32) -> Result<(), SendError> {
+        Child::open_audio(self, file, epoch, start_us, track_id)
+    }
+
+    fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
+        Child::seek(self, epoch, mode, target_us)
+    }
+
+    fn send(&mut self, message: Message) -> Result<(), SendError> {
+        Child::send(self, message)
     }
 
     fn stop(&mut self) {
@@ -510,6 +557,27 @@ fn sanitize_output_latency_us(latency_us: u64) -> u64 {
     if latency_us <= MAX_OUTPUT_LATENCY_US { latency_us } else { 0 }
 }
 
+/// Lance le fils audio confiné et lui remet le tampon PCM ; rend aussi la valeur que le fils doit annoncer.
+#[cfg(windows)]
+fn spawn_audio_child(
+    supervisor: &Supervisor,
+    spec: &ChildSpec,
+    ring: &PcmRingReader,
+    timeouts: Timeouts,
+) -> Result<(Child, u64), SpawnError> {
+    supervisor.spawn_with_section(spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), timeouts)
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_audio_child(
+    launcher: &Supervisor,
+    spec: &ChildSpec,
+    ring: &PcmRingReader,
+    timeouts: Timeouts,
+) -> Result<(Child, u64), SpawnError> {
+    launcher.supervise_audio(spec, ring.section_handle(), timeouts)
+}
+
 impl AudioPipeline<Child, PcmRingReader, WasapiOutput> {
     /// Crée la section PCM anonyme et lance `utsushi-audio.exe` confiné en AppContainer `utsushi.audio`.
     pub fn spawn(
@@ -521,9 +589,8 @@ impl AudioPipeline<Child, PcmRingReader, WasapiOutput> {
     ) -> Result<Self, ErrorKind> {
         let ring = PcmRingReader::create(AUDIO_RING_CAPACITY_BYTES).map_err(|_| ErrorKind::AudioStopped)?;
         let spec = audio_child_spec(audio_exe);
-        let (child, expected_handle) = supervisor
-            .spawn_with_section(&spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), timeouts)
-            .map_err(|e| audio_spawn_error_kind(&e))?;
+        let (child, expected_handle) =
+            spawn_audio_child(supervisor, &spec, &ring, timeouts).map_err(|e| audio_spawn_error_kind(&e))?;
         Ok(Self::from_parts(child, ring, expected_handle, WasapiOutput::open_default, start_us, paused))
     }
 }
@@ -784,7 +851,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         Ok(())
     }
 
-    /// Fait avancer le dialogue avec le fils audio et l'alimentation de la sortie WASAPI sans jamais bloquer.
+    /// Fait avancer le dialogue avec le fils audio et l'alimentation de la sortie, sans bloquer plus de [`REFILL_WAIT`].
     pub fn poll(&mut self, file: &File) -> Result<(), ErrorKind> {
         if self.stop_gate.is_stopped() {
             return Ok(());
@@ -880,11 +947,13 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             self.flush_pending()?;
         }
 
+        let refill_until = Instant::now() + REFILL_WAIT;
+        let mut wait = Duration::ZERO;
         for _ in 0..MAX_AUDIO_EVENTS_PER_POLL {
             if self.stop_gate.is_stopped() {
                 return Ok(());
             }
-            let Some(event) = self.child.next_event(Duration::ZERO) else {
+            let Some(event) = self.child.next_event(std::mem::take(&mut wait)) else {
                 break;
             };
             match event {
@@ -915,6 +984,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                         continue;
                     }
                     self.on_block_ready(offset_bytes, frames, pts_us)?;
+                    if self.pending_release.is_none() {
+                        wait = refill_until.saturating_duration_since(Instant::now());
+                    }
                 }
                 ChildEvent::Message(Message::Eos { epoch }) => {
                     if epoch == self.epoch {
@@ -1384,9 +1456,8 @@ impl AudioThread {
     ) -> Result<(Child, PcmRingReader, u64), ErrorKind> {
         let ring = PcmRingReader::create(AUDIO_RING_CAPACITY_BYTES).map_err(|_| ErrorKind::AudioStopped)?;
         let spec = audio_child_spec(audio_exe);
-        let (child, expected_handle) = supervisor
-            .spawn_with_section(&spec, Peer::Audio, ring.section_handle(), ring.capacity_bytes(), timeouts)
-            .map_err(|e| audio_spawn_error_kind(&e))?;
+        let (child, expected_handle) =
+            spawn_audio_child(supervisor, &spec, &ring, timeouts).map_err(|e| audio_spawn_error_kind(&e))?;
         Ok((child, ring, expected_handle))
     }
 
@@ -2083,6 +2154,56 @@ mod tests {
         pipeline.child.events.push_back(track_reply(1, 3, None, 48_000, 3));
         assert_eq!(pipeline.poll(&file), Ok(()));
         assert_eq!(pipeline.take_track_result(), Some(Err(ErrorKind::UnsupportedAudio)));
+    }
+
+    /// Un fils réel : il ne décode le bloc suivant qu'une fois le précédent rendu, donc il n'est jamais prêt tout de suite.
+    struct OneBlockAtATimePeer {
+        inner: MockAudioPeer,
+        is_block_due: bool,
+    }
+
+    impl AudioPeer for OneBlockAtATimePeer {
+        fn next_event(&mut self, wait: Duration) -> Option<ChildEvent> {
+            if let Some(event) = self.inner.next_event(wait) {
+                return Some(event);
+            }
+            if !std::mem::take(&mut self.is_block_due) || wait.is_zero() {
+                return None;
+            }
+            Some(ChildEvent::Message(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }))
+        }
+
+        fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
+            self.inner.open(file, epoch, start_us)
+        }
+
+        fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
+            self.inner.seek(epoch, mode, target_us)
+        }
+
+        fn send(&mut self, message: Message) -> Result<(), SendError> {
+            self.is_block_due = matches!(message, Message::AudioBlockRelease { .. });
+            self.inner.send(message)
+        }
+
+        fn stop(&mut self) {
+            self.inner.stop();
+        }
+    }
+
+    /// GIVEN un fils qui répond aussitôt le bloc rendu WHEN le fil audio passe une fois THEN il prend plusieurs blocs : un
+    /// seul par passage viderait la sortie dès que son attente de 5 ms en dure plus de 20 (machine lente, PR #311).
+    #[test]
+    fn given_a_child_sending_one_block_at_a_time_when_polled_once_then_several_blocks_are_taken() {
+        MOCK_SATURATED.with(|c| c.set(false));
+        MOCK_PUSHED.with(|c| *c.borrow_mut() = Arc::new(Mutex::new(0)));
+        let block = Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 };
+        let start =
+            [ChildEvent::Message(Message::Hello { role: Role::Audio }), ring_init(1), ChildEvent::Message(block)];
+        let peer = OneBlockAtATimePeer { inner: MockAudioPeer::new(start), is_block_due: false };
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, false);
+        pipeline.poll(&dummy_file()).expect("poll");
+        assert!(pipeline.blocks_received() >= 4, "{} bloc(s) en un passage", pipeline.blocks_received());
     }
 
     /// GIVEN la pause et un bloc retenu WHEN la piste 1 est jouée THEN seul le format entrant change ici (`MockRing` n'a

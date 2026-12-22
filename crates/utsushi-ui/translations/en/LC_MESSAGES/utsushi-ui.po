@@ -1241,6 +1241,12 @@ msgstr "Normal Speed"
 msgid "Choisir l'action de fin..."
 msgstr "Choose End Action..."
 
+msgid "Son"
+msgstr "Sound"
+
+msgid "Baisser le volume"
+msgstr "Decrease Volume"
+
 msgid "Présentation"
 msgstr "View"
 

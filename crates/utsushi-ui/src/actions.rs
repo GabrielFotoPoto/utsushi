@@ -641,9 +641,9 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 78] = [
     ("F1", Context::ShortcutsShown, "close-shortcuts"),
 ];
 
-/// Liaisons de macOS (maquette M.7). « Ctrl » y est la touche ⌘ : Slint la livre ainsi. Le volume et la piste audio viendront
-/// avec le son (M.10) ; le plein écran, ⌃⌘F, n'est que dans la barre des menus ([`MacShortcut::of`]).
-pub const MACOS_BINDINGS: [Entry<'static>; 60] = [
+/// Liaisons de macOS (maquette M.7). « Ctrl » y est la touche ⌘ : Slint la livre ainsi. Le plein
+/// écran, ⌃⌘F, n'est que dans la barre des menus ([`MacShortcut::of`]).
+pub const MACOS_BINDINGS: [Entry<'static>; 66] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+Alt+Right", Context::Always, "next-file"),
@@ -673,6 +673,12 @@ pub const MACOS_BINDINGS: [Entry<'static>; 60] = [
     ("Ctrl+B", Context::Always, "set-marker-a"),
     ("Ctrl+Shift+B", Context::Always, "set-marker-b"),
     ("Ctrl+Alt+B", Context::Always, "clear-markers"),
+    ("Up", Context::NoControlFocus, "volume-up"),
+    ("Down", Context::NoControlFocus, "volume-down"),
+    ("WheelForward", Context::Always, "volume-up"),
+    ("WheelBackward", Context::Always, "volume-down"),
+    ("M", Context::Always, "toggle-mute"),
+    ("Ctrl+Shift+U", Context::Always, "next-audio-track"),
     ("Ctrl+L", Context::Always, "toggle-file-loop"),
     ("Ctrl+Shift+L", Context::Always, "cycle-end-action"),
     ("Ctrl+Shift+F", Context::Always, "open-end-choice"),
@@ -798,8 +804,9 @@ impl MacShortcut {
         if action == ActionId::ToggleFullscreen {
             return Some(MacShortcut::FULLSCREEN);
         }
-        let bound =
-            table.bindings.iter().filter(|((_, context), bound)| *context == Context::Always && **bound == action);
+        // ↑ et ↓ règlent le volume, sauf dans un champ ou une liste : leur ligne de menu les montre quand même.
+        let is_general = |context| matches!(context, Context::Always | Context::NoControlFocus);
+        let bound = table.bindings.iter().filter(|((_, context), bound)| is_general(*context) && **bound == action);
         bound.filter_map(|((input, _), _)| MacShortcut::from_input(*input)).min_by_key(ToString::to_string)
     }
 
@@ -1025,6 +1032,10 @@ mod tests {
             (ActionId::ToggleFileLoop, "⌘L"),
             (ActionId::CycleEndAction, "⇧⌘L"),
             (ActionId::OpenEndChoice, "⇧⌘F"),
+            (ActionId::VolumeUp, "↑"),
+            (ActionId::VolumeDown, "↓"),
+            (ActionId::ToggleMute, "M"),
+            (ActionId::NextAudioTrack, "⇧⌘U"),
             (ActionId::ToggleFullscreen, "⌃⌘F"),
             (ActionId::ToggleMinimal, "⇧⌘V"),
             (ActionId::TogglePlaylist, "⇧⌘P"),
@@ -1036,10 +1047,6 @@ mod tests {
         ];
         for (action, key) in mockup {
             assert_eq!(MacShortcut::of(&table, action).map(|key| key.to_string()).as_deref(), Some(key), "{action:?}");
-        }
-        // Le son vient en M.10 : aucune commande sans effet avant.
-        for action in [ActionId::VolumeUp, ActionId::VolumeDown, ActionId::ToggleMute, ActionId::NextAudioTrack] {
-            assert!(table.inputs_of(action).is_empty(), "{action:?}");
         }
     }
 

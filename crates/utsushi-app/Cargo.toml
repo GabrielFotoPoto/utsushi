@@ -73,6 +73,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+utsushi-audio = { path = "../utsushi-audio", version = "0.3.0-rc.1" }
 utsushi-ipc = { path = "../utsushi-ipc", version = "0.3.0-rc.1" }
 utsushi-process = { path = "../utsushi-process", version = "0.3.0-rc.1" }
 utsushi-render = { path = "../utsushi-render", version = "0.3.0-rc.1" }

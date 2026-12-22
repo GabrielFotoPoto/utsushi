@@ -91,6 +91,13 @@ const PLAYBACK: &[Item] = &[
     Action(ActionId::CycleEndAction),
     Action(ActionId::OpenEndChoice),
 ];
+const SOUND: &[Item] = &[
+    Action(ActionId::VolumeUp),
+    Action(ActionId::VolumeDown),
+    Action(ActionId::ToggleMute),
+    Separator,
+    Action(ActionId::NextAudioTrack),
+];
 const VIEW: &[Item] = &[
     Action(ActionId::ToggleFullscreen),
     Action(ActionId::ToggleMinimal),
@@ -105,10 +112,18 @@ const WINDOW: &[Item] = &[Item::Minimize, Action(ActionId::ToggleAlwaysOnTop)];
 const HELP: &[Item] = &[Action(ActionId::Shortcuts)];
 
 /// Les menus de la barre : le nom de chacun dans `Texts.mac-menu` et ses lignes.
-const BAR: [(&str, &[Item]); 6] =
-    [("app", APPLICATION), ("file", FILE), ("playback", PLAYBACK), ("view", VIEW), ("window", WINDOW), ("help", HELP)];
+const BAR: [(&str, &[Item]); 7] = [
+    ("app", APPLICATION),
+    ("file", FILE),
+    ("playback", PLAYBACK),
+    ("sound", SOUND),
+    ("view", VIEW),
+    ("window", WINDOW),
+    ("help", HELP),
+];
 
-/// Menu contextuel : les mêmes lignes que sous Windows, sauf les sous-titres et le son, absents de cette version.
+/// Menu contextuel : les mêmes lignes que sous Windows, sauf les sous-titres, absents de cette version, et les pistes
+/// audio, qui sont dans le menu « Son ».
 const CONTEXT: &[Item] = &[
     Action(ActionId::Open),
     Action(ActionId::OpenFolder),
@@ -248,7 +263,7 @@ fn tag_of(action: ActionId) -> isize {
 fn may_repeat(action: ActionId) -> bool {
     use ActionId::{
         Back, BackLong, BackMedium, Faster, Forward, ForwardLong, ForwardMedium, NextChapter, PreviousChapter, Slower,
-        StepFrame,
+        StepFrame, VolumeDown, VolumeUp,
     };
     matches!(
         action,
@@ -263,6 +278,8 @@ fn may_repeat(action: ActionId) -> bool {
             | Slower
             | NextChapter
             | PreviousChapter
+            | VolumeUp
+            | VolumeDown
     )
 }
 
@@ -410,7 +427,7 @@ fn modifiers_of(shortcut: MacShortcut) -> NSEventModifierFlags {
 mod tests {
     use super::*;
 
-    /// Un son ou des sous-titres dans un menu seraient des commandes sans effet avant leur sous-lot.
+    /// Des sous-titres dans un menu seraient des commandes sans effet avant leur sous-lot.
     #[test]
     fn chaque_action_des_menus_existe_une_fois_et_a_une_touche() {
         let table = ActionTable::macos().unwrap();
@@ -422,9 +439,7 @@ mod tests {
             seen.push(*action);
         }
         assert!(CONTEXT.iter().all(|item| matches!(item, Action(action) if seen.contains(action))));
-        for absent in [ActionId::VolumeUp, ActionId::ToggleMute, ActionId::NextAudioTrack, ActionId::OpenSubtitles] {
-            assert!(!seen.contains(&absent), "{absent:?}");
-        }
+        assert!(!seen.contains(&ActionId::OpenSubtitles));
     }
 
     #[test]
@@ -444,8 +459,16 @@ mod tests {
 
     #[test]
     fn une_touche_tenue_fait_defiler_mais_ne_bascule_rien() {
-        assert!([ActionId::StepFrame, ActionId::BackLong, ActionId::Faster].into_iter().all(may_repeat));
-        let once = [ActionId::Open, ActionId::ToggleFileLoop, ActionId::ToggleFullscreen, ActionId::CloseFile];
+        assert!(
+            [ActionId::StepFrame, ActionId::BackLong, ActionId::Faster, ActionId::VolumeUp].into_iter().all(may_repeat)
+        );
+        let once = [
+            ActionId::ToggleMute,
+            ActionId::Open,
+            ActionId::ToggleFileLoop,
+            ActionId::ToggleFullscreen,
+            ActionId::CloseFile,
+        ];
         assert!(!once.into_iter().any(may_repeat));
     }
 

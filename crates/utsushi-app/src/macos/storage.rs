@@ -82,6 +82,15 @@ impl Storage {
         self.data.borrow().is_private()
     }
 
+    /// De 0 à 100.
+    pub fn volume(&self) -> i32 {
+        self.data.borrow().preferences().volume.into()
+    }
+
+    pub fn remember_volume(&self, percent: i32) {
+        self.data.borrow_mut().remember_volume(percent);
+    }
+
     pub fn starts_fullscreen(&self, is_asked: bool) -> bool {
         crate::data::starts_fullscreen(is_asked, &self.data.borrow().preferences())
     }

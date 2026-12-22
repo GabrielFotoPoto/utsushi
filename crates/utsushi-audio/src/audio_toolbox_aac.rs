@@ -327,6 +327,9 @@ mod tests {
             (8, &[0x11, 0xB8]),
             (2, &[0x11]),
             (2, &[0xF8, 0x00]),
+            // 7 350 Hz et 500 kHz, que le reste du lecteur refuse.
+            (2, &[0x16, 0x10]),
+            (2, &[0x17, 0x83, 0xD0, 0x90, 0x10]),
         ] {
             let refused = AudioToolboxAacDecoder::new(48_000, channels, config).err();
             assert_eq!(refused, Some(ErrorCode::UnsupportedAudio), "{channels} {config:?}");
