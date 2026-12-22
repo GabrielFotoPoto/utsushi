@@ -45,6 +45,9 @@ pub fn main() {
     if action == "meurt" {
         exit(0);
     }
+    if action == "attend" {
+        wait_for_eof(channel);
+    }
     if action == "fds" {
         println!("AVANT {:?}", open_fds());
     }
@@ -245,6 +248,20 @@ fn stubborn() -> ! {
     println!("OBSTINE");
     loop {
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Reste vivant sans temporisation jusqu'a la fermeture de l'entree standard (EOF) ou l'arret impose par le principal.
+fn wait_for_eof(_channel: FileChannel) -> ! {
+    let mut stdin = std::io::stdin().lock();
+    let mut buf = [0u8; 16];
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) => exit(0),
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => exit(0),
+        }
     }
 }
 
