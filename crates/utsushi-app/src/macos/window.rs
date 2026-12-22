@@ -2,14 +2,22 @@
 //! propriétés), qui suivent la fenêtre du lecteur et passent au-dessus de la vidéo, plein écran compris.
 #![allow(unsafe_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::time::Duration;
 
-use objc2::MainThreadMarker;
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDidEnterFullScreenNotification,
+    NSWindowDidExitFullScreenNotification, NSWindowOrderingMode,
+};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSNotificationName, NSObjectProtocol, NSPoint, NSRect, NSSize,
+};
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, PlatformError, Timer};
@@ -45,6 +53,8 @@ pub struct ChildWindow<C: ComponentHandle> {
     wanted: Rc<Cell<Wanted>>,
     /// Elle prend le clavier quand elle apparaît.
     takes_focus: bool,
+    /// La fenêtre qui avait le clavier avant sa création.
+    had_focus: Rc<RefCell<Option<Retained<NSWindow>>>>,
 }
 
 impl<C: ComponentHandle + 'static> ChildWindow<C> {
@@ -58,12 +68,14 @@ impl<C: ComponentHandle + 'static> ChildWindow<C> {
         let missing = || PlatformError::Other("fenêtre du lecteur introuvable".into());
         let view = view_of(parent).ok_or_else(missing)?;
         let window = view.window().ok_or_else(missing)?;
+        let had_focus = NSApplication::sharedApplication(window.mtm()).keyWindow();
         let component = build()?;
         component.window().set_size(LogicalSize::new(frame.size.width as f32, frame.size.height as f32));
         component.window().set_position(from_top_left(frame, MainThreadMarker::from(&*window)));
         component.show()?;
         let wanted = Rc::new(Cell::new(Wanted { frame, is_visible: true, wants_focus: takes_focus }));
-        let child = ChildWindow { component, parent: window, wanted, takes_focus };
+        let had_focus = Rc::new(RefCell::new(had_focus));
+        let child = ChildWindow { component, parent: window, wanted, takes_focus, had_focus };
         child.settle();
         Ok(child)
     }
@@ -118,7 +130,7 @@ impl<C: ComponentHandle + 'static> ChildWindow<C> {
 
     fn settle(&self) {
         let (component, parent) = (self.component.as_weak(), self.parent.clone());
-        settle(component, parent, self.wanted.clone(), 0);
+        settle(component, parent, self.wanted.clone(), self.had_focus.clone(), 0);
     }
 }
 
@@ -133,12 +145,13 @@ fn settle<C: ComponentHandle + 'static>(
     component: slint::Weak<C>,
     parent: Retained<NSWindow>,
     wanted: Rc<Cell<Wanted>>,
+    had_focus: Rc<RefCell<Option<Retained<NSWindow>>>>,
     tries: u32,
 ) {
     let Some(handle) = component.upgrade() else { return };
     let Some(window) = view_of(handle.window()).and_then(|view| view.window()) else {
         if tries < MAX_TRIES {
-            Timer::single_shot(RETRY, move || settle(component, parent, wanted, tries + 1));
+            Timer::single_shot(RETRY, move || settle(component, parent, wanted, had_focus, tries + 1));
         }
         return;
     };
@@ -151,14 +164,60 @@ fn settle<C: ComponentHandle + 'static>(
             // SAFETY : deux fenêtres vivantes, sans autre lien de parenté.
             unsafe { parent.addChildWindow_ordered(&window, NSWindowOrderingMode::Above) };
         }
-        // winit donne le clavier à toute fenêtre qu'il montre.
-        if wants_focus { window.makeKeyWindow() } else { parent.makeKeyWindow() }
+        if wants_focus {
+            window.makeKeyWindow();
+        } else if let Some(previous) = had_focus.take()
+            && window.isKeyWindow()
+        {
+            // winit donne le clavier à toute fenêtre qu'il crée : il revient à celle qui l'avait, panneau compris.
+            previous.makeKeyWindow();
+        }
     } else {
         let had_focus = window.isKeyWindow();
         parent.removeChildWindow(&window);
         window.orderOut(None);
         if had_focus {
             parent.makeKeyWindow();
+        }
+    }
+}
+
+/// Prévient quand macOS a fini d'entrer en plein écran (`true`) ou d'en sortir, quelle qu'en soit l'origine.
+pub struct FullscreenWatch(Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>);
+
+impl FullscreenWatch {
+    pub fn new(window: &NSWindow, on_settled: impl Fn(bool) + 'static) -> FullscreenWatch {
+        let on_settled = Rc::new(on_settled);
+        // SAFETY : constantes d'AppKit, toujours présentes.
+        let names =
+            unsafe { [(NSWindowDidEnterFullScreenNotification, true), (NSWindowDidExitFullScreenNotification, false)] };
+        let observe = |(name, is_full): (&NSNotificationName, bool)| {
+            let on_settled = on_settled.clone();
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                // winit reçoit la même annonce : il finit d'abord.
+                let on_settled = on_settled.clone();
+                Timer::single_shot(Duration::ZERO, move || on_settled(is_full));
+            });
+            // SAFETY : AppKit publie ces annonces sur le fil principal, où vit tout ce que le bloc retient.
+            unsafe {
+                NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    Some(window),
+                    None,
+                    &block,
+                )
+            }
+        };
+        FullscreenWatch(names.into_iter().map(observe).collect())
+    }
+}
+
+impl Drop for FullscreenWatch {
+    fn drop(&mut self) {
+        for observer in &self.0 {
+            let observer: &AnyObject = observer.as_ref();
+            // SAFETY : observateur rendu par `addObserverForName:...`, retiré une seule fois.
+            unsafe { NSNotificationCenter::defaultCenter().removeObserver(observer) };
         }
     }
 }

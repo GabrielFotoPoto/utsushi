@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplication, NSEventPhase, NSWindow, NSWindowStyleMask};
+use objc2_app_kit::{NSApplication, NSEventPhase, NSModalResponseCancel, NSWindow, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
 use slint::winit_030::winit::event_loop::EventLoop;
@@ -43,7 +43,7 @@ use super::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Start
 use super::menu::{Commands, ItemState, Menus};
 use super::osd::Overlay;
 use super::system::{self, Activity, Pick};
-use super::window::{self, ChildWindow, bottom_strip, centered};
+use super::window::{self, ChildWindow, FullscreenWatch, bottom_strip, centered};
 use crate::folder::{self, Direction};
 use crate::panels;
 
@@ -51,6 +51,8 @@ use crate::panels;
 const BAR_HEIGHT: f64 = 72.0;
 const BAR_MARGIN: f64 = 24.0;
 const SHORTCUTS_SIZE: NSSize = NSSize::new(600.0, 520.0);
+/// Au-delà, une transition de plein écran demandée n'arrivera plus (écran verrouillé).
+const FULLSCREEN_LIMIT: Duration = Duration::from_secs(3);
 /// Rythme du débit affiché (C74).
 const BITRATE_POLL: Duration = Duration::from_secs(1);
 /// Pas de la vérification d'inactivité en plein écran.
@@ -119,8 +121,19 @@ fn with_app(run: impl FnOnce(&Rc<App>)) {
 /// Lance le lecteur ; revient quand sa fenêtre se ferme.
 pub fn run(command: Command) -> Result<(), StartError> {
     let exe = std::env::current_exe().map_err(|error| StartError::Engine(error.kind().to_string()))?;
-    let children = exe.parent().map(Path::to_owned).unwrap_or_default();
-    launch(Launch { command, children, is_background: false, on_ready: None })
+    // Lancé par un lien symbolique, macOS donne le chemin du lien.
+    let exe = exe.canonicalize().unwrap_or(exe);
+    launch(Launch { command, children: children_of(&exe), is_background: false, on_ready: None })
+}
+
+/// Où sont les fils du lecteur `exe` : à côté de lui, ou dans `Contents/Helpers` du paquet. Dans `Contents/MacOS`, macOS
+/// prend un fils pour l'application entière et veut lire tout le paquet, ce que leur confinement refuse.
+fn children_of(exe: &Path) -> PathBuf {
+    let folder = exe.parent().unwrap_or(Path::new(""));
+    match folder.parent() {
+        Some(contents) if folder.ends_with("Contents/MacOS") => contents.join("Helpers"),
+        _ => folder.to_owned(),
+    }
 }
 
 pub fn launch(launch: Launch) -> Result<(), StartError> {
@@ -222,8 +235,12 @@ pub struct App {
     wheel: RefCell<[WheelAccumulator; 3]>,
     was_covered: Cell<bool>,
     is_control_held: Cell<bool>,
+    is_control_click: Cell<bool>,
     last_drop: Cell<Option<Instant>>,
     wants_fullscreen: Cell<bool>,
+    /// Dernier plein écran demandé ici, tant que macOS ne l'a pas atteint.
+    asked_fullscreen: Cell<Option<(bool, Instant)>>,
+    fullscreen_watch: RefCell<Option<FullscreenWatch>>,
     origin: Instant,
 }
 
@@ -290,11 +307,16 @@ impl App {
             wheel: RefCell::new([WheelAccumulator::new(), WheelAccumulator::new(), WheelAccumulator::new()]),
             was_covered: Cell::default(),
             is_control_held: Cell::default(),
+            is_control_click: Cell::default(),
             last_drop: Cell::default(),
             wants_fullscreen: Cell::new(launch.command.fullscreen),
+            asked_fullscreen: Cell::default(),
+            fullscreen_watch: RefCell::default(),
             origin: Instant::now(),
         });
         app.wire();
+        let on_settled = app.callback(|app, is_full| app.on_fullscreen_settled(is_full));
+        *app.fullscreen_watch.borrow_mut() = Some(FullscreenWatch::new(&app.window, on_settled));
         let menus = Menus::install(mtm, app.model.borrow().table(), &app.menu_labels(), MenuCommands(app.weak.clone()));
         *app.menus.borrow_mut() = Some(menus);
         APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
@@ -389,13 +411,21 @@ impl App {
             WindowEvent::DroppedFile(path) => self.on_drop(path.clone()),
             WindowEvent::ModifiersChanged(modifiers) => self.is_control_held.set(modifiers.state().control_key()),
             WindowEvent::MouseInput { state, button, .. } => {
-                // ⌃ clic vaut un clic droit : il ne met pas aussi la vidéo en pause.
-                let is_control_click = *button == MouseButton::Left && self.is_control_held.get();
-                if *state == ElementState::Released && (is_control_click || *button == MouseButton::Right) {
-                    self.on_input(Input::gesture(Gesture::RightClick));
+                let is_press = *state == ElementState::Pressed;
+                // ⌃ clic vaut un clic droit, décidé à l'appui : Slint ne voit ni l'appui ni son relâchement.
+                if *button == MouseButton::Left {
+                    if is_press {
+                        self.is_control_click.set(self.is_control_held.get());
+                    }
+                    if self.is_control_click.get() {
+                        if is_press {
+                            self.on_input(Input::gesture(Gesture::RightClick));
+                        }
+                        return EventResult::PreventDefault;
+                    }
                 }
-                if is_control_click {
-                    return EventResult::PreventDefault;
+                if *button == MouseButton::Right && !is_press {
+                    self.on_input(Input::gesture(Gesture::RightClick));
                 }
             }
             // L'élan du pavé tactile, après le geste, ne règle rien.
@@ -406,7 +436,9 @@ impl App {
                 Timer::single_shot(Duration::ZERO, move || {
                     if let Some(app) = weak.upgrade() {
                         app.place_video(app.video_rect.get());
-                        app.follow_fullscreen();
+                        if app.is_bar_visible() {
+                            app.show_bar();
+                        }
                     }
                 });
             }
@@ -473,7 +505,15 @@ impl App {
         if action != ActionId::CloseFile {
             return self.change(|model| model.perform(action));
         }
-        let has_key_window = NSApplication::sharedApplication(self.mtm).keyWindow().is_some();
+        if let Some(sheet) = self.window.attachedSheet() {
+            return self.window.endSheet_returnCode(&sheet, NSModalResponseCancel);
+        }
+        let key_window = NSApplication::sharedApplication(self.mtm).keyWindow();
+        if let Some(other) = key_window.as_ref().filter(|window| !self.owns(window)) {
+            // « À propos », par exemple.
+            return other.performClose(None);
+        }
+        let has_key_window = key_window.is_some();
         if self.properties.borrow().as_ref().is_some_and(|panel| panel.is_in_front(has_key_window)) {
             return self.close_properties();
         }
@@ -495,6 +535,14 @@ impl App {
             Some(action) => self.change(|model| model.perform(action)),
             None => self.quit(),
         }
+    }
+
+    /// La fenêtre du lecteur ou une de ses fenêtres filles.
+    fn owns(&self, window: &NSWindow) -> bool {
+        std::ptr::eq(window, &*self.window)
+            || self.bar.borrow().as_ref().is_some_and(ChildWindow::is_key)
+            || self.shortcuts.borrow().as_ref().is_some_and(ChildWindow::is_key)
+            || self.properties.borrow().as_ref().is_some_and(ChildWindow::is_key)
     }
 
     fn on_wheel(&self, x: f32, y: f32, shift: bool) {
@@ -604,6 +652,8 @@ impl App {
 
     /// Fichier ou dossier : ligne de commande, dialogue et glisser-déposer suivent ce seul chemin.
     pub fn open_path(&self, path: PathBuf) {
+        // Donné relatif par un terminal, il n'aurait pas de dossier où chercher le fichier suivant.
+        let path = std::path::absolute(&path).unwrap_or(path);
         if path.is_dir() {
             return self.open_folder(&path);
         }
@@ -792,7 +842,7 @@ impl App {
         if self.wants_fullscreen.replace(false) && !is_fullscreen {
             self.change(|model| model.perform(ActionId::ToggleFullscreen));
         }
-        self.follow_fullscreen();
+        self.follow_fullscreen(self.is_window_fullscreen());
     }
 
     /// Une demande refusée avant d'atteindre le moteur : le fichier qu'il ouvrait encore ne doit pas la recouvrir.
@@ -853,6 +903,11 @@ impl App {
         }
     }
 
+    fn is_video_shown(&self) -> bool {
+        let model = self.model.borrow();
+        model.has_video() && !model.preferences_open() && !model.notice_shown()
+    }
+
     fn shown_name(&self) -> Option<String> {
         let path = self.shown_path()?;
         Some(sanitize_display_name(&path.file_name()?.to_string_lossy()))
@@ -875,6 +930,10 @@ impl App {
     }
 
     fn show_osd(&self, message: OsdMessage) {
+        // Jamais par-dessus les préférences ou une erreur.
+        if !self.is_video_shown() {
+            return;
+        }
         let texts = self.main.global::<Texts>();
         let text = match message.kind() {
             "limited" => texts.invoke_limited(message.amount(), message.requested()),
@@ -917,6 +976,9 @@ impl App {
 
     /// Le plein écran de macOS : la fenêtre a son propre bureau.
     fn set_fullscreen(&self, on: bool) {
+        if self.is_window_fullscreen() != on || self.asked_fullscreen.get().is_some() {
+            self.asked_fullscreen.set(Some((on, Instant::now())));
+        }
         self.main.window().set_fullscreen(on);
         if on {
             let now = self.now();
@@ -931,26 +993,45 @@ impl App {
         }
     }
 
-    /// Le bouton vert, Mission Control ou l'ouverture d'un fichier ont pu changer l'état sans passer par le modèle.
-    fn follow_fullscreen(&self) {
-        let is_full = self.main.window().with_winit_window(|window| window.fullscreen().is_some()) == Some(true);
-        let model = self.model.borrow();
-        let (is_known, has_video) = (model.is_fullscreen(), model.has_video());
-        drop(model);
+    /// Le bouton vert ou Mission Control ont pu changer l'état sans passer par le modèle. `is_full` : ce que macOS a
+    /// atteint, sa transition finie. Pendant qu'elle dure, seule compte la dernière demande faite ici.
+    fn follow_fullscreen(&self, is_full: bool) {
+        if let Some((asked, at)) = self.asked_fullscreen.get()
+            && at.elapsed() < FULLSCREEN_LIMIT
+        {
+            if asked == is_full {
+                self.asked_fullscreen.set(None);
+            }
+            return;
+        }
+        self.asked_fullscreen.set(None);
+        let (is_known, has_video) = {
+            let model = self.model.borrow();
+            (model.is_fullscreen(), model.has_video())
+        };
         if is_full && !is_known && has_video {
             self.change(|model| model.perform(ActionId::ToggleFullscreen));
         } else if !is_full && is_known {
             self.change(|model| model.perform(ActionId::ExitFullscreen));
         }
-        if is_known && self.bar.borrow().as_ref().is_some_and(ChildWindow::is_visible) {
-            self.show_bar();
+    }
+
+    /// Fin d'une transition. winit a remis la fenêtre au niveau normal.
+    fn on_fullscreen_settled(&self, is_full: bool) {
+        self.follow_fullscreen(is_full);
+        if !is_full {
+            self.apply_window_level();
         }
+    }
+
+    fn is_window_fullscreen(&self) -> bool {
+        self.window.styleMask().contains(NSWindowStyleMask::FullScreen)
     }
 
     /// La transition vers le plein écran dure environ une seconde : une fenêtre fille montrée avant resterait sur l'autre
     /// bureau.
     fn is_settled_in_fullscreen(&self) -> bool {
-        self.model.borrow().is_fullscreen() && self.window.styleMask().contains(NSWindowStyleMask::FullScreen)
+        self.model.borrow().is_fullscreen() && self.is_window_fullscreen()
     }
 
     fn poll_idle(&self) {
@@ -1159,10 +1240,15 @@ impl App {
             self.send(EngineCommand::SetColor(preferences.color));
         }
         if before.is_always_on_top != preferences.is_always_on_top {
-            let level = if preferences.is_always_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
-            self.main.window().with_winit_window(|window| window.set_window_level(level));
+            self.apply_window_level();
         }
         self.show_preferences();
+    }
+
+    fn apply_window_level(&self) {
+        let is_on_top = self.preferences.get().is_always_on_top;
+        let level = if is_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
+        self.main.window().with_winit_window(|window| window.set_window_level(level));
     }
 
     fn show_preferences(&self) {
@@ -1263,6 +1349,7 @@ impl App {
         self.osd_timer.stop();
         self.bitrate_timer.stop();
         drop(self.engine.take());
+        *self.fullscreen_watch.borrow_mut() = None;
         *self.bar.borrow_mut() = None;
         *self.shortcuts.borrow_mut() = None;
         *self.properties.borrow_mut() = None;
@@ -1313,6 +1400,10 @@ impl Commands for MenuCommands {
         self.0.upgrade().map(|app| app.menu_state(action)).unwrap_or_default()
     }
 
+    fn is_typing(&self) -> bool {
+        self.0.upgrade().is_some_and(|app| app.model.borrow().goto_open())
+    }
+
     fn quit(&self) {
         if let Some(app) = self.0.upgrade() {
             app.quit();
@@ -1332,4 +1423,16 @@ fn is_scroll_natural(mtm: MainThreadMarker) -> bool {
 
 fn is_scroll(event: &objc2_app_kit::NSEvent) -> bool {
     event.r#type() == objc2_app_kit::NSEventType::ScrollWheel
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn les_fils_sont_a_cote_du_lecteur_ou_dans_le_paquet() {
+        assert_eq!(children_of(Path::new("/DEMO/debug/utsushi")), Path::new("/DEMO/debug"));
+        let packaged = Path::new("/DEMO/Utsushi.app/Contents/MacOS/utsushi");
+        assert_eq!(children_of(packaged), Path::new("/DEMO/Utsushi.app/Contents/Helpers"));
+    }
 }

@@ -1,4 +1,5 @@
 //! Outils communs aux essais du lecteur sur macOS : exécutables des fils, vidéo de synthèse, fichiers temporaires.
+#![allow(dead_code)] // Chaque essai n'en prend qu'une partie.
 
 use std::path::PathBuf;
 use std::sync::{Once, OnceLock};
@@ -7,7 +8,6 @@ use utsushi_analyze::corpus_mov::{SynthMovSpec, build_synth_mov};
 use utsushi_ipc::{Codec, PixelFormat};
 use utsushi_media::macos::synth::Recipe;
 
-#[allow(dead_code)]
 pub const FRAME_US: i64 = 40_000;
 
 /// Un exécutable livré, à côté des tests. Cargo ne donne pas à un test ceux d'une autre crate : ils sont construits ici.
@@ -51,11 +51,9 @@ pub fn film() -> &'static [u8] {
 }
 
 /// Un fichier temporaire, effacé à la fin du test.
-#[allow(dead_code)]
 pub struct Scratch(pub PathBuf);
 
 impl Scratch {
-    #[allow(dead_code)]
     pub fn new(name: &str, bytes: &[u8]) -> Scratch {
         let path = std::env::temp_dir().join(format!("DEMO-utsushi-{}-{name}", std::process::id()));
         std::fs::write(&path, bytes).expect("écriture");
