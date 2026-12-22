@@ -4,10 +4,16 @@
 
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
-/// Mesuré cache froid : 8 Kio doublait la durée d'avant le tampon (lectures trop petites pour l'anticipation du
-/// système) ; 1 Mio est plus rapide mais lit presque tout un gros film, au risque de l'échéance du balayage. 64 Kio ne
-/// ralentit pas à froid et borne ce qui est lu pour chaque bloc sauté.
-const BUFFER_BYTES: usize = 64 * 1024;
+/// Mesuré cache froid sur des MKV fictifs de 1 et 2,6 Gio : de 4 à 64 Kio, le tampon ralentissait la première lecture
+/// (jusqu'à deux fois) ; 256 Kio l'accélère.
+const BUFFER_BYTES: usize = 256 * 1024;
+/// Un grand tampon relit presque tout le fichier, vidéo comprise : au-delà de cette taille, l'échéance du balayage serait
+/// en jeu sur un disque lent. Les plus gros fichiers gardent donc l'accès sans tampon.
+const MAX_BUFFERED_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+fn buffer_bytes(file_len: u64) -> usize {
+    if file_len <= MAX_BUFFERED_FILE_BYTES { BUFFER_BYTES } else { 0 }
+}
 
 pub(crate) struct SeekBuffered<R> {
     inner: BufReader<R>,
@@ -16,9 +22,10 @@ pub(crate) struct SeekBuffered<R> {
 }
 
 impl<R: Read + Seek> SeekBuffered<R> {
-    /// `reader` doit être au début.
-    pub(crate) fn new(reader: R) -> Self {
-        Self { inner: BufReader::with_capacity(BUFFER_BYTES, reader), position: Some(0) }
+    pub(crate) fn new(mut reader: R) -> io::Result<Self> {
+        let len = reader.seek(SeekFrom::End(0))?;
+        reader.rewind()?;
+        Ok(Self { inner: BufReader::with_capacity(buffer_bytes(len), reader), position: Some(0) })
     }
 }
 
@@ -55,9 +62,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn given_a_huge_file_when_the_buffer_is_sized_then_it_is_read_without_one() {
+        assert_eq!(buffer_bytes(1 << 30), BUFFER_BYTES);
+        assert_eq!(buffer_bytes(MAX_BUFFERED_FILE_BYTES), BUFFER_BYTES);
+        assert_eq!(buffer_bytes(MAX_BUFFERED_FILE_BYTES + 1), 0);
+    }
+
+    #[test]
     fn given_jumps_back_and_forth_when_read_then_the_bytes_match_the_file() {
         let file: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
-        let mut reader = SeekBuffered::new(Cursor::new(file.clone()));
+        let mut reader = SeekBuffered::new(Cursor::new(file.clone())).unwrap();
         for target in [0u64, 10, 5, 9_000, 8_999, 99_990, 20_000] {
             assert_eq!(reader.seek(SeekFrom::Start(target)).unwrap(), target);
             let mut bytes = [0; 8];
