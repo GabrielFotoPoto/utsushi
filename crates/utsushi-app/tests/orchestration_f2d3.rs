@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use commun::proc_tree::direct_children;
 use commun::*;
 use utsushi_analyze::MovDemuxer;
 use utsushi_app::engine::{Command, DECODE_HANDLE_RECYCLE_THRESHOLD, Engine, EngineConfig, Event};
@@ -22,9 +23,6 @@ use utsushi_render::ColorSetting;
 use utsushi_ui::ErrorKind;
 
 use windows::Win32::Foundation::{DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetProcessHandleCount, OpenProcess, PROCESS_DUP_HANDLE,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
@@ -183,28 +181,6 @@ fn process_handle_count(pid: u32) -> Option<u32> {
     let mut count = 0u32;
     unsafe { GetProcessHandleCount(HANDLE(owned.as_raw_handle()), &mut count) }.ok()?;
     Some(count)
-}
-
-/// Retourne tous les processus fils directs du processus courant `(pid, nom_exe_lowercase)`.
-fn direct_children() -> Vec<(u32, String)> {
-    let me = std::process::id();
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.expect("Toolhelp snapshot");
-    let _guard = unsafe { OwnedHandle::from_raw_handle(snap.0) };
-    let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-    let mut out = Vec::new();
-    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
-        loop {
-            if entry.th32ParentProcessID == me {
-                let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
-                out.push((entry.th32ProcessID, name));
-            }
-            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
-                break;
-            }
-        }
-    }
-    out
 }
 
 fn kill_pid(pid: u32) {
