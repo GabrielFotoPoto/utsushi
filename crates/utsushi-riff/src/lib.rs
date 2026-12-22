@@ -120,6 +120,8 @@ pub enum RiffError {
     MalformedData,
     /// Ecart entre l'en-tete RIFF reel (FourCC ou taille) et l'entree indexee au moment de la lecture.
     HeaderMismatch,
+    /// L'index `indx` vise au-dela du dernier segment RIFF reconnu (segment `AVIX` perdu ou tronque).
+    OutOfSegments,
     IndexTooLarge,
     LimitExceeded,
     ReadBudgetExceeded,
@@ -656,35 +658,50 @@ pub fn parse_riff_segments_budgeted<R: Read + Seek>(
 
     while pos < file_len {
         let is_avix = !segments.is_empty();
-        if is_avix {
-            let Some(magic_end) = pos.checked_add(4) else {
-                return Err(RiffError::MalformedData);
-            };
-            if magic_end > file_len {
-                // Moins de 4 octets residuels apres le dernier segment RIFF valide : ignores.
+        let remaining = file_len.saturating_sub(pos);
+        let head = if is_avix {
+            if remaining < 4 {
+                let rem_len = usize::try_from(remaining).map_err(|_| RiffError::MalformedData)?;
+                let mut prefix = [0u8; 4];
+                let slice = prefix.get_mut(..rem_len).ok_or(RiffError::MalformedData)?;
+                read_exact_budgeted(source, pos, slice, bytes_read, max_bytes_read)?;
+                if b"RIFF".starts_with(slice) {
+                    return Err(RiffError::Truncated);
+                }
+                // Moins de 4 octets residuels ne commencant pas par `RIFF` (ex. remplissage) : ignores.
                 break;
             }
-            let magic = read_fixed_budgeted::<_, 4>(source, pos, bytes_read, max_bytes_read)?;
-            if magic != *b"RIFF" {
+            if remaining < 12 {
+                let magic = read_fixed_budgeted::<_, 4>(source, pos, bytes_read, max_bytes_read)?;
+                if magic == *b"RIFF" {
+                    return Err(RiffError::Truncated);
+                }
+                // Octets residuels < 12 o ne commencant pas par `RIFF` (ex. TAG/remplissage) : ignores.
+                break;
+            }
+            let head = read_fixed_budgeted::<_, 12>(source, pos, bytes_read, max_bytes_read)?;
+            if four_bytes_at(&head, 0)? != *b"RIFF" {
+                if four_bytes_at(&head, 8)? == *b"AVIX" {
+                    // Segment `AVIX` present avec en-tete `RIFF` abime : refuser pour ne pas perdre le segment.
+                    return Err(RiffError::MalformedData);
+                }
                 // Octets residuels apres le dernier segment RIFF valide (ex. etiquette ID3, remplissage).
                 break;
             }
-        }
+            head
+        } else {
+            if remaining < 12 {
+                return Err(RiffError::Truncated);
+            }
+            read_fixed_budgeted::<_, 12>(source, pos, bytes_read, max_bytes_read)?
+        };
 
         if segments.len() >= max_segments {
             return Err(RiffError::LimitExceeded);
         }
         let header_end = pos.checked_add(12).ok_or(RiffError::MalformedData)?;
-        if header_end > file_len {
-            return Err(RiffError::Truncated);
-        }
-        let (magic, riff_size, form) = if is_avix {
-            let tail = read_fixed_budgeted::<_, 8>(source, pos.saturating_add(4), bytes_read, max_bytes_read)?;
-            (*b"RIFF", u64::from(u32_le_at(&tail, 0)?), four_bytes_at(&tail, 4)?)
-        } else {
-            let head = read_fixed_budgeted::<_, 12>(source, pos, bytes_read, max_bytes_read)?;
-            (four_bytes_at(&head, 0)?, u64::from(u32_le_at(&head, 4)?), four_bytes_at(&head, 8)?)
-        };
+        let (magic, riff_size, form) =
+            (four_bytes_at(&head, 0)?, u64::from(u32_le_at(&head, 4)?), four_bytes_at(&head, 8)?);
 
         let expected_form = if is_avix { *b"AVIX" } else { *b"AVI " };
         if magic != *b"RIFF" || form != expected_form {
@@ -964,6 +981,10 @@ where
                 if declared_end > file_len {
                     return Err(RiffError::Truncated);
                 }
+                let max_seg_end = segments.last().map_or(0, |s| s.riff_end);
+                if qw_offset >= max_seg_end || declared_end > max_seg_end {
+                    return Err(RiffError::OutOfSegments);
+                }
 
                 // Verifie l'en-tete RIFF du sous-index `ix##` / `##ix`.
                 let sub_hdr_end = qw_offset.checked_add(8).ok_or(RiffError::MalformedData)?;
@@ -1132,6 +1153,9 @@ where
             }
 
             // Verifie que `[chunk_pos, data_end]` est strictement contenu dans un segment `movi`.
+            if movi_segments.last().is_none_or(|&(_, last_end)| chunk_pos >= last_end || data_end > last_end) {
+                return Err(RiffError::OutOfSegments);
+            }
             let seg_idx = movi_segments
                 .partition_point(|&(seg_start, _)| seg_start <= chunk_pos)
                 .checked_sub(1)
@@ -1266,6 +1290,10 @@ where
                 let declared_end = qw_offset.checked_add(u64::from(dw_size)).ok_or(RiffError::MalformedData)?;
                 if declared_end > file_len {
                     return Err(RiffError::Truncated);
+                }
+                let max_seg_end = segments.last().map_or(0, |s| s.riff_end);
+                if qw_offset >= max_seg_end || declared_end > max_seg_end {
+                    return Err(RiffError::OutOfSegments);
                 }
 
                 // Lit l'en-tete RIFF (8 o) + l'en-tete OpenDML (24 o) du sous-index en une lecture de 32 octets.
@@ -1404,16 +1432,72 @@ where
         return Ok(());
     }
 
-    // Lit uniquement la derniere entree (8 octets) du sous-index `ix##`.
+    // Lit d'abord la derniere entree (8 octets) du sous-index `ix##`.
+    let entries_base = payload_start.checked_add(OPENDML_HEADER_BYTES).ok_or(RiffError::MalformedData)?;
     let last_idx = u64::from(entries_in_use).saturating_sub(1);
-    let last_entry_off = payload_start
-        .checked_add(OPENDML_HEADER_BYTES)
-        .and_then(|v| v.checked_add(last_idx.checked_mul(OPENDML_STD_ENTRY_BYTES as u64)?))
+    let last_entry_off = entries_base
+        .checked_add(last_idx.checked_mul(OPENDML_STD_ENTRY_BYTES as u64).ok_or(RiffError::MalformedData)?)
         .ok_or(RiffError::MalformedData)?;
     let entry_buf = read_fixed_budgeted::<_, 8>(source, last_entry_off, bytes_read, max_bytes_read)?;
-    let dw_offset = u32_le_at(&entry_buf, 0)?;
-    let dw_size = u32_le_at(&entry_buf, 4)?;
+    let (seg_idx, seg_end, chunk_pos, data_end, size) =
+        validate_std_index_entry(&entry_buf, base_offset, file_len, movi_segments, max_chunk_bytes)?;
 
+    if let Some(prev_end) = *last_global_end
+        && chunk_pos < prev_end
+    {
+        return Err(RiffError::MalformedData);
+    }
+    *last_global_end = Some(data_end);
+
+    if !(ignore_zero_size && size == 0) {
+        update_last_end_per_segment(last_end_per_segment, seg_idx, data_end, size, seg_end)?;
+        return Ok(());
+    }
+
+    // Si `ignore_zero_size` (son) et derniere entree vide : remonte l'`ix##` dans le budget
+    // `max_bytes_read` pour trouver la derniere entree non vide, a l'identique du lecteur audio.
+    const REV_BATCH_ENTRIES: usize = 64;
+    let mut rev_buf = [0u8; REV_BATCH_ENTRIES * OPENDML_STD_ENTRY_BYTES];
+    let mut remaining = last_idx;
+    while remaining > 0 {
+        let batch_u64 = remaining.min(REV_BATCH_ENTRIES as u64);
+        let batch = usize::try_from(batch_u64).map_err(|_| RiffError::MalformedData)?;
+        let start_idx = remaining.saturating_sub(batch_u64);
+        let byte_len = batch.checked_mul(OPENDML_STD_ENTRY_BYTES).ok_or(RiffError::MalformedData)?;
+        let read_off = entries_base
+            .checked_add(start_idx.checked_mul(OPENDML_STD_ENTRY_BYTES as u64).ok_or(RiffError::MalformedData)?)
+            .ok_or(RiffError::MalformedData)?;
+        let slice = rev_buf.get_mut(..byte_len).ok_or(RiffError::MalformedData)?;
+        read_exact_budgeted(source, read_off, slice, bytes_read, max_bytes_read)?;
+
+        let mut i = batch;
+        while i > 0 {
+            i = i.saturating_sub(1);
+            let off = i.checked_mul(OPENDML_STD_ENTRY_BYTES).ok_or(RiffError::MalformedData)?;
+            let end_off = off.checked_add(OPENDML_STD_ENTRY_BYTES).ok_or(RiffError::MalformedData)?;
+            let e = slice.get(off..end_off).ok_or(RiffError::MalformedData)?;
+            let (e_seg_idx, e_seg_end, _e_pos, e_data_end, e_size) =
+                validate_std_index_entry(e, base_offset, file_len, movi_segments, max_chunk_bytes)?;
+            if e_size > 0 {
+                update_last_end_per_segment(last_end_per_segment, e_seg_idx, e_data_end, e_size, e_seg_end)?;
+                return Ok(());
+            }
+        }
+        remaining = start_idx;
+    }
+
+    Ok(())
+}
+
+fn validate_std_index_entry(
+    entry_buf: &[u8],
+    base_offset: u64,
+    file_len: u64,
+    movi_segments: &[(u64, u64)],
+    max_chunk_bytes: u32,
+) -> Result<(usize, u64, u64, u64, u32), RiffError> {
+    let dw_offset = u32_le_at(entry_buf, 0)?;
+    let dw_size = u32_le_at(entry_buf, 4)?;
     let data_offset = base_offset.checked_add(u64::from(dw_offset)).ok_or(RiffError::MalformedData)?;
     let chunk_pos = data_offset.checked_sub(8).ok_or(RiffError::MalformedData)?;
     let size = dw_size & !OPENDML_NOT_KEYFRAME_BIT;
@@ -1425,7 +1509,9 @@ where
     if data_end > file_len {
         return Err(RiffError::Truncated);
     }
-
+    if movi_segments.last().is_none_or(|&(_, last_end)| chunk_pos >= last_end || data_end > last_end) {
+        return Err(RiffError::OutOfSegments);
+    }
     let seg_idx = movi_segments
         .partition_point(|&(seg_start, _)| seg_start <= chunk_pos)
         .checked_sub(1)
@@ -1434,39 +1520,64 @@ where
     if chunk_pos < seg_start || data_end > seg_end {
         return Err(RiffError::MalformedData);
     }
+    Ok((seg_idx, seg_end, chunk_pos, data_end, size))
+}
 
-    if let Some(prev_end) = *last_global_end
-        && chunk_pos < prev_end
+fn update_last_end_per_segment(
+    last_end_per_segment: &mut [Option<u64>],
+    seg_idx: usize,
+    data_end: u64,
+    size: u32,
+    seg_end: u64,
+) -> Result<(), RiffError> {
+    let padded_end = if !u64::from(size).is_multiple_of(2) && data_end < seg_end {
+        data_end.checked_add(1).ok_or(RiffError::MalformedData)?
+    } else {
+        data_end
+    };
+    if let Some(slot) = last_end_per_segment.get_mut(seg_idx)
+        && slot.is_none_or(|prev| padded_end > prev)
     {
-        return Err(RiffError::MalformedData);
+        *slot = Some(padded_end);
     }
-    *last_global_end = Some(data_end);
-
-    if !(ignore_zero_size && size == 0) {
-        let padded_end = if !u64::from(size).is_multiple_of(2) && data_end < seg_end {
-            data_end.checked_add(1).ok_or(RiffError::MalformedData)?
-        } else {
-            data_end
-        };
-        if let Some(slot) = last_end_per_segment.get_mut(seg_idx) {
-            *slot = Some(padded_end);
-        }
-    }
-
     Ok(())
+}
+
+/// Indique si l'index d'une piste couvre deja `strh.dwLength` :
+/// - `strh_length == 0` : longueur inconnue -> `false` ;
+/// - `strh_sample_size == 0` (video, MP3 VBR et MP3 CBR produit par ffmpeg) : `indexed_chunks >= strh_length` ;
+/// - `strh_sample_size > 0` (flux a taille d'echantillon fixe) : `indexed_bytes >= strh_length * strh_sample_size`.
+pub fn index_covers_strh_length(
+    indexed_chunks: u64,
+    indexed_bytes: Option<u64>,
+    strh_length: u32,
+    strh_sample_size: u32,
+) -> bool {
+    if strh_length == 0 {
+        return false;
+    }
+    if strh_sample_size == 0 {
+        return indexed_chunks >= u64::from(strh_length);
+    }
+    let required_bytes = u128::from(strh_length).saturating_mul(u128::from(strh_sample_size));
+    indexed_bytes.is_some_and(|bytes| u128::from(bytes) >= required_bytes)
 }
 
 /// Controle borne de fin de chaque segment `movi` apres la derniere entree indexee de la piste choisie
 /// (ou depuis le debut du `movi` pour les segments sans entree indexee de cette piste).
 ///
 /// Renvoie `Err(RiffError::MalformedData)` si un chunk non indexe correspondant a `is_unindexed_target`
-/// est trouve, ou `Err(RiffError::LimitExceeded)` si plus de `max_tail_chunks` chunks sont parcourus.
+/// est trouve avant la borne. Si plus de `max_tail_chunks` chunks sont parcourus sans trouver de chunk
+/// cible, accepte (`Ok(())`) uniquement lorsque `accept_on_limit` est vrai (l'index couvre deja
+/// `strh.dwLength`), sinon renvoie `Err(RiffError::LimitExceeded)`.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_movi_tails<R, F>(
     source: &mut R,
     movi_segments: &[(u64, u64)],
     last_end_per_segment: &[Option<u64>],
     max_tail_chunks: u32,
     max_depth: usize,
+    accept_on_limit: bool,
     is_unindexed_target: F,
 ) -> Result<(), RiffError>
 where
@@ -1480,6 +1591,7 @@ where
         last_end_per_segment,
         max_tail_chunks,
         max_depth,
+        accept_on_limit,
         &mut bytes_read,
         u64::MAX,
         is_unindexed_target,
@@ -1495,6 +1607,7 @@ pub fn verify_movi_tails_budgeted<R, F>(
     last_end_per_segment: &[Option<u64>],
     max_tail_chunks: u32,
     max_depth: usize,
+    accept_on_limit: bool,
     bytes_read: &mut u64,
     max_bytes_read: u64,
     mut is_unindexed_target: F,
@@ -1518,10 +1631,14 @@ where
                 &mut skipped_chunks,
                 max_tail_chunks,
                 max_depth,
+                accept_on_limit,
                 bytes_read,
                 max_bytes_read,
                 &mut is_unindexed_target,
             )?;
+            if skipped_chunks > max_tail_chunks {
+                return Ok(());
+            }
         }
     }
     Ok(())
@@ -1536,6 +1653,7 @@ fn walk_movi_tail<R, F>(
     skipped_chunks: &mut u32,
     max_tail_chunks: u32,
     max_depth: usize,
+    accept_on_limit: bool,
     bytes_read: &mut u64,
     max_bytes_read: u64,
     is_unindexed_target: &mut F,
@@ -1554,7 +1672,11 @@ where
         }
         *skipped_chunks = skipped_chunks.saturating_add(1);
         if *skipped_chunks > max_tail_chunks {
-            return Err(RiffError::LimitExceeded);
+            return if accept_on_limit { Ok(()) } else { Err(RiffError::LimitExceeded) };
+        }
+        if accept_on_limit && bytes_read.saturating_add(8) > max_bytes_read {
+            *skipped_chunks = max_tail_chunks.saturating_add(1);
+            return Ok(());
         }
         let head = read_fixed_budgeted::<_, 8>(source, pos, bytes_read, max_bytes_read)?;
         let id = four_bytes_at(&head, 0)?;
@@ -1583,10 +1705,14 @@ where
                     skipped_chunks,
                     max_tail_chunks,
                     max_depth,
+                    accept_on_limit,
                     bytes_read,
                     max_bytes_read,
                     is_unindexed_target,
                 )?;
+                if *skipped_chunks > max_tail_chunks {
+                    return Ok(());
+                }
             }
         } else if is_unindexed_target(id, size) {
             return Err(RiffError::MalformedData);
@@ -2068,6 +2194,7 @@ mod tests {
             &parsed.last_end_per_segment,
             MAX_TAIL_SCAN_CHUNKS,
             32,
+            false,
             |id, _| id == *b"00dc",
         )
         .expect("fin de segment propre");
@@ -2291,6 +2418,7 @@ mod tests {
                 &res.last_end_per_segment,
                 MAX_TAIL_SCAN_CHUNKS,
                 32,
+                false,
                 |id, _| id == *b"00dc"
             ),
             Err(RiffError::MalformedData)
@@ -2354,7 +2482,7 @@ mod tests {
                 1024,
                 false
             ),
-            Err(RiffError::MalformedData)
+            Err(RiffError::OutOfSegments)
         );
 
         // 12. Point 6 : deux sous-index `ix##` dont les plages se chevauchent partiellement -> MalformedData.
@@ -2397,26 +2525,49 @@ mod tests {
         }
         let movis = [(0u64, movi.len() as u64)];
         // Aucun chunk `00dc` -> OK si la borne suffit.
-        assert_eq!(verify_movi_tails(&mut Cursor::new(&movi), &movis, &[None], 10, 32, |id, _| id == *b"00dc"), Ok(()));
-        // Borne depassee (9 < 10 chunks sautes) -> LimitExceeded.
         assert_eq!(
-            verify_movi_tails(&mut Cursor::new(&movi), &movis, &[None], 9, 32, |id, _| id == *b"00dc"),
+            verify_movi_tails(&mut Cursor::new(&movi), &movis, &[None], 10, 32, false, |id, _| id == *b"00dc"),
+            Ok(())
+        );
+        // Borne depassee (9 < 10 chunks sautes) : refuse si accept_on_limit == false, accepte si true.
+        assert_eq!(
+            verify_movi_tails(&mut Cursor::new(&movi), &movis, &[None], 9, 32, false, |id, _| id == *b"00dc"),
             Err(RiffError::LimitExceeded)
         );
-        // Chunk `00dc` non indexe en fin de segment -> MalformedData.
+        assert_eq!(
+            verify_movi_tails(&mut Cursor::new(&movi), &movis, &[None], 9, 32, true, |id, _| id == *b"00dc"),
+            Ok(())
+        );
+        // Chunk `00dc` non indexe en fin de segment -> MalformedData meme si accept_on_limit == true.
         push_chunk(&mut movi, b"00dc", b"ZZ-unindexed");
         let movis2 = [(0u64, movi.len() as u64)];
         assert_eq!(
-            verify_movi_tails(&mut Cursor::new(&movi), &movis2, &[None], 20, 32, |id, _| id == *b"00dc"),
+            verify_movi_tails(&mut Cursor::new(&movi), &movis2, &[None], 20, 32, true, |id, _| id == *b"00dc"),
             Err(RiffError::MalformedData)
         );
         // Budget d'octets depasse en mode budgeted -> ReadBudgetExceeded.
         let mut br = 0u64;
         assert_eq!(
-            verify_movi_tails_budgeted(&mut Cursor::new(&movi), &movis2, &[None], 20, 32, &mut br, 16, |id, _| id
-                == *b"00dc"),
+            verify_movi_tails_budgeted(
+                &mut Cursor::new(&movi),
+                &movis2,
+                &[None],
+                20,
+                32,
+                false,
+                &mut br,
+                16,
+                |id, _| id == *b"00dc"
+            ),
             Err(RiffError::ReadBudgetExceeded)
         );
+        // Formule index_covers_strh_length : 0 -> false ; sample_size == 0 -> chunks ; sample_size > 0 -> octets.
+        assert!(!index_covers_strh_length(10, Some(1000), 0, 0));
+        assert!(index_covers_strh_length(116, None, 116, 0));
+        assert!(!index_covers_strh_length(115, None, 116, 0));
+        assert!(index_covers_strh_length(10, Some(48_483), 48_483, 1));
+        assert!(!index_covers_strh_length(10, Some(48_482), 48_483, 1));
+        assert!(!index_covers_strh_length(10, None, 10, 1));
     }
 
     #[test]
@@ -2491,5 +2642,50 @@ mod tests {
         assert_eq!(parsed.chunks[3].size, 11);
         assert_eq!(parsed.chunks[4].size, 0);
         assert_eq!(parsed.chunks[5].size, 0);
+    }
+
+    #[test]
+    fn riff_rejects_lost_segment_avix_damaged_or_truncated_riff_prefix_and_keeps_id3_padding() {
+        let mut base = Vec::new();
+        let mut body0 = b"AVI ".to_vec();
+        let mut movi0 = Vec::new();
+        push_chunk(&mut movi0, b"00dc", b"ZZ-TEST");
+        body0.extend_from_slice(&make_list(b"movi", &movi0));
+        push_chunk(&mut base, b"RIFF", &body0);
+
+        // 1. Debut de `RIFF` de moins de 12 octets en fin de fichier -> Truncated.
+        for prefix in [
+            b"R".as_slice(),
+            b"RI".as_slice(),
+            b"RIF".as_slice(),
+            b"RIFF".as_slice(),
+            b"RIFF\x20\0\0\0".as_slice(),
+            b"RIFF\x20\0\0\0AVI".as_slice(),
+        ] {
+            let mut f = base.clone();
+            f.extend_from_slice(prefix);
+            assert_eq!(
+                parse_riff_segments(&mut Cursor::new(&f), f.len() as u64, MAX_RIFF_SEGMENTS),
+                Err(RiffError::Truncated),
+                "prefix={prefix:?} doit etre refuse"
+            );
+        }
+
+        // 2. Octets restants portant `AVIX` a l'offset +8..+12 meme si `RIFF` est abime -> MalformedData.
+        let mut damaged_avix = base.clone();
+        damaged_avix.extend_from_slice(b"XIFF\x10\0\0\0AVIX123456789012");
+        assert_eq!(
+            parse_riff_segments(&mut Cursor::new(&damaged_avix), damaged_avix.len() as u64, MAX_RIFF_SEGMENTS),
+            Err(RiffError::MalformedData)
+        );
+
+        // 3. ID3 et remplissage restent ignores.
+        for tail in [b"TAG".as_slice(), b"ID3\x03\0\0\0\0\0\0\0\0\0\0".as_slice(), &[0u8; 3], &[0u8; 16]] {
+            let mut f = base.clone();
+            f.extend_from_slice(tail);
+            let segs = parse_riff_segments(&mut Cursor::new(&f), f.len() as u64, MAX_RIFF_SEGMENTS)
+                .expect("ID3/remplissage doit etre ignore");
+            assert_eq!(segs.len(), 1);
+        }
     }
 }

@@ -574,10 +574,11 @@ fn p1_mpeg4_mono_segment_with_indx_and_idx1_never_swallows_budget_error() {
 /// Point 2 : Controle borne de fin de segment :
 /// - son qui continue apres la derniere image (chunks `01wb` en fin de movi) -> accepte ;
 /// - chunk video `00dc` non indexe en fin de segment -> refuse (`CorruptMedia`) ;
-/// - plus de `MAX_TAIL_SCAN_CHUNKS` (8 193) chunks non-video apres la derniere image -> refuse (`LimitExceeded`).
+/// - plus de `MAX_TAIL_SCAN_CHUNKS` (8 193) chunks non-video apres la derniere image :
+///   accepte si `strh.dwLength` est couvert par l'index (`dwLength == 2`), refuse (`LimitExceeded`) sinon (`dwLength == 3`).
 #[test]
 fn p2_tail_scan_accepts_audio_tail_and_rejects_unindexed_video_or_excessive_tail() {
-    let build_with_tail = |tail_chunks: &[(&[u8; 4], &[u8])]| -> Vec<u8> {
+    let build_with_tail = |dw_length: u32, tail_chunks: &[(&[u8; 4], &[u8])]| -> Vec<u8> {
         let vol = build_vol_320x240();
         let mut avih = [0u8; 56];
         avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
@@ -590,7 +591,7 @@ fn p2_tail_scan_accepts_audio_tail_and_rejects_unindexed_video_or_excessive_tail
         strh[4..8].copy_from_slice(b"XVID");
         strh[20..24].copy_from_slice(&1u32.to_le_bytes());
         strh[24..28].copy_from_slice(&25u32.to_le_bytes());
-        strh[32..36].copy_from_slice(&2u32.to_le_bytes());
+        strh[32..36].copy_from_slice(&dw_length.to_le_bytes());
         let mut strf = vec![0u8; 40];
         strf[0..4].copy_from_slice(&40u32.to_le_bytes());
         strf[4..8].copy_from_slice(&320i32.to_le_bytes());
@@ -646,20 +647,28 @@ fn p2_tail_scan_accepts_audio_tail_and_rejects_unindexed_video_or_excessive_tail
 
     // 1. 100 chunks audio apres la derniere image -> accepte.
     let audio_tail: Vec<(&[u8; 4], &[u8])> = vec![(b"01wb", b"ZZ"); 100];
-    let ok_avi = build_with_tail(&audio_tail);
+    let ok_avi = build_with_tail(2, &audio_tail);
     assert_eq!(probe(&mut Cursor::new(&ok_avi)).expect("sonde OK").duration_ms, 80);
     assert!(AviDemuxer::open(Cursor::new(&ok_avi)).is_ok());
 
     // 2. Chunk video non indexe en fin de segment -> CorruptMedia.
-    let unindexed_vid = build_with_tail(&[(b"01wb", b"ZZ"), (b"00dc", b"ZZ-unindexed")]);
+    let unindexed_vid = build_with_tail(2, &[(b"01wb", b"ZZ"), (b"00dc", b"ZZ-unindexed")]);
     assert_eq!(probe(&mut Cursor::new(&unindexed_vid)).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
     assert_eq!(AviDemuxer::open(Cursor::new(&unindexed_vid)).err().map(|e| e.code()), Some(ErrorCode::CorruptMedia));
 
-    // 3. > MAX_TAIL_SCAN_CHUNKS (8 193 chunks non-video) -> LimitExceeded.
+    // 3. > MAX_TAIL_SCAN_CHUNKS (8 193 chunks non-video) avec dwLength == 2 couvert par l'index -> accepte.
     let huge_tail: Vec<(&[u8; 4], &[u8])> = vec![(b"01wb", b"ZZ"); 8_193];
-    let over_tail = build_with_tail(&huge_tail);
-    assert_eq!(probe(&mut Cursor::new(&over_tail)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
-    assert_eq!(AviDemuxer::open(Cursor::new(&over_tail)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
+    let ok_over_tail = build_with_tail(2, &huge_tail);
+    assert_eq!(probe(&mut Cursor::new(&ok_over_tail)).expect("sonde OK sur dwLength couvert").duration_ms, 80);
+    assert!(AviDemuxer::open(Cursor::new(&ok_over_tail)).is_ok());
+
+    // 4. Meme fichier avec dwLength == 3 (> 2 images indexees) -> LimitExceeded.
+    let reject_over_tail = build_with_tail(3, &huge_tail);
+    assert_eq!(probe(&mut Cursor::new(&reject_over_tail)).err().map(|e| e.code()), Some(ErrorCode::LimitExceeded));
+    assert_eq!(
+        AviDemuxer::open(Cursor::new(&reject_over_tail)).err().map(|e| e.code()),
+        Some(ErrorCode::LimitExceeded)
+    );
 }
 
 /// Point 3 : La couverture video dans la sonde ne doit jamais etre prouvee par le son seul.
@@ -1012,4 +1021,242 @@ fn p4_three_hour_film_270k_video_and_two_450k_audio_tracks_accepted_and_measured
         "MEASURE_3H_ANALYZE file_bytes={} video_entries=270000 audio_entries_per_track=450000 probe_ms={probe_ms:.2} video_demux_open_ms={demux_ms:.2}",
         file.len()
     );
+}
+
+/// Correction 2 (TDD) : segment perdu en silence :
+/// - H.264 mono-segment (repli legacy `container.rs`) suivi d'un debut de `RIFF` < 12 o ou d'un `....AVIX` abime -> refuse ;
+/// - H.264 mono-segment suivi d'ID3 ou de remplissage -> accepte ;
+/// - `indx` visant au-dela du dernier segment reconnu (sans repli silencieux vers `idx1`/`movi`) -> refuse.
+#[test]
+fn c2_rejects_lost_segment_damaged_avix_truncated_riff_and_indx_beyond_segments() {
+    let build_mono_h264 = |with_out_of_seg_indx: bool| -> Vec<u8> {
+        let sps: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1E, 0xDA, 0x05, 0x82, 0x59];
+        let pps: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80];
+        let idr: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x33, 0xFF];
+        let mut frame = Vec::new();
+        frame.extend_from_slice(sps);
+        frame.extend_from_slice(pps);
+        frame.extend_from_slice(idr);
+
+        let mut avih = [0u8; 56];
+        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+        avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+        avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+
+        let mut strh = [0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"H264");
+        strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+        strh[32..36].copy_from_slice(&1u32.to_le_bytes());
+
+        let mut strf = vec![0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+        strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+        strf[16..20].copy_from_slice(b"H264");
+
+        let mut strl = Vec::new();
+        push_chunk(&mut strl, b"strh", &strh);
+        push_chunk(&mut strl, b"strf", &strf);
+        if with_out_of_seg_indx {
+            push_chunk(&mut strl, b"indx", &[0u8; 24 + 16]);
+        }
+
+        let mut hdrl_body = Vec::new();
+        push_chunk(&mut hdrl_body, b"avih", &avih);
+        hdrl_body.extend_from_slice(&make_list(b"strl", &strl));
+        let hdrl = make_list(b"hdrl", &hdrl_body);
+
+        let mut body0 = b"AVI ".to_vec();
+        body0.extend_from_slice(&hdrl);
+        let mut movi_body = Vec::new();
+        push_chunk(&mut movi_body, b"00dc", &frame);
+        body0.extend_from_slice(&make_list(b"movi", &movi_body));
+
+        let mut file = Vec::new();
+        push_chunk(&mut file, b"RIFF", &body0);
+
+        if with_out_of_seg_indx {
+            // Octets hors RIFF (non-RIFF, non-AVIX) contenant un `ix00` au-dela du segment 0.
+            let out_pos = file.len() as u64;
+            let ix_payload = build_opendml_header(2, 0, 1, 0, b"00dc", 0);
+            push_chunk(&mut file, b"ix00", &ix_payload);
+            let mut super_idx = build_opendml_header(4, 0, 0, 1, b"00dc", 0);
+            super_idx.extend_from_slice(&out_pos.to_le_bytes());
+            super_idx.extend_from_slice(&((ix_payload.len() + 8) as u32).to_le_bytes());
+            super_idx.extend_from_slice(&0u32.to_le_bytes());
+            let indx_pos = file.windows(4).position(|w| w == b"indx").expect("indx");
+            file[indx_pos + 8..indx_pos + 8 + super_idx.len()].copy_from_slice(&super_idx);
+        }
+        file
+    };
+
+    let h264 = build_mono_h264(false);
+
+    // 1. Debut de RIFF < 12 octets -> refuse par sonde ET demux H.264 (pas de repli silencieux).
+    for prefix in [b"R".as_slice(), b"RI".as_slice(), b"RIF".as_slice(), b"RIFF\x20\0\0\0AV".as_slice()] {
+        let mut f = h264.clone();
+        f.extend_from_slice(prefix);
+        assert!(probe(&mut Cursor::new(&f)).is_err(), "sonde doit refuser prefix={prefix:?}");
+        assert!(AviDemuxer::open(Cursor::new(&f)).is_err(), "demux H.264 doit refuser prefix={prefix:?}");
+    }
+
+    // 2. `....AVIX` avec `RIFF` abime -> refuse par sonde ET demux H.264.
+    let mut damaged_avix = h264.clone();
+    damaged_avix.extend_from_slice(b"XIFF\x10\0\0\0AVIX123456789012");
+    assert!(probe(&mut Cursor::new(&damaged_avix)).is_err());
+    assert!(AviDemuxer::open(Cursor::new(&damaged_avix)).is_err());
+
+    // 3. ID3 et remplissage -> acceptes par sonde ET demux H.264.
+    for tail in [b"TAG-ID3-FAKE-DATA".as_slice(), &[0u8; 3], &[0u8; 16]] {
+        let mut f = h264.clone();
+        f.extend_from_slice(tail);
+        assert!(probe(&mut Cursor::new(&f)).is_ok(), "sonde doit ignorer tail={tail:?}");
+        assert!(AviDemuxer::open(Cursor::new(&f)).is_ok(), "demux H.264 doit ignorer tail={tail:?}");
+    }
+
+    // 4. `indx` visant au-dela du dernier segment reconnu -> refuse par sonde ET demux H.264 (sans repli movi).
+    let out_of_seg = build_mono_h264(true);
+    assert!(probe(&mut Cursor::new(&out_of_seg)).is_err());
+    assert!(AviDemuxer::open(Cursor::new(&out_of_seg)).is_err());
+}
+
+/// Correction 3 (TDD) : AVI OpenDML audio seul dont la derniere entree d'un `ix##` est vide (taille 0)
+/// apres une trame indexee :
+/// - sans chunk audio non indexe apres -> sonde accepte (comme le lecteur audio) ;
+/// - avec un chunk audio non indexe apres -> sonde refuse (`CorruptMedia`).
+#[test]
+fn c3_probe_audio_opendml_trailing_zero_size_entry_matches_audio_reader() {
+    let build = |with_unindexed_after: bool| -> Vec<u8> {
+        let mut avih = [0u8; 56];
+        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+        avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+
+        let mut a_strh = [0u8; 56];
+        a_strh[0..4].copy_from_slice(b"auds");
+        a_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+        a_strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        a_strh[32..36].copy_from_slice(&3u32.to_le_bytes());
+
+        let mut a_strf = [0u8; 30];
+        a_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+        a_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+        a_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        a_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+
+        let mut a_strl = Vec::new();
+        push_chunk(&mut a_strl, b"strh", &a_strh);
+        push_chunk(&mut a_strl, b"strf", &a_strf);
+        push_chunk(&mut a_strl, b"indx", &[0u8; 24 + 32]);
+
+        let mut hdrl_body = Vec::new();
+        push_chunk(&mut hdrl_body, b"avih", &avih);
+        hdrl_body.extend_from_slice(&make_list(b"strl", &a_strl));
+        let hdrl = make_list(b"hdrl", &hdrl_body);
+
+        let mut file = Vec::new();
+        let mut super_entries = Vec::new();
+        for seg in 0..2usize {
+            let mut body = if seg == 0 { b"AVI ".to_vec() } else { b"AVIX".to_vec() };
+            if seg == 0 {
+                body.extend_from_slice(&hdrl);
+            }
+            let movi_list_pos = (file.len() + 8 + body.len()) as u64;
+            let movi_body_start = movi_list_pos + 12;
+            let mut movi_body = Vec::new();
+            let mut entries = Vec::new();
+            let r0 = movi_body.len() as u64;
+            push_chunk(&mut movi_body, b"00wb", b"ZZ-TEST-AUDIO-FRAME");
+            entries.extend_from_slice(&((4 + r0 + 8) as u32).to_le_bytes());
+            entries.extend_from_slice(&(19u32).to_le_bytes());
+            let mut n_entries = 1u32;
+            if seg == 1 {
+                // Entree vide de taille 0 en dernier dans `ix00`, apres la trame indexee.
+                let r1 = movi_body.len() as u64;
+                push_chunk(&mut movi_body, b"00wb", &[]);
+                entries.extend_from_slice(&((4 + r1 + 8) as u32).to_le_bytes());
+                entries.extend_from_slice(&0u32.to_le_bytes());
+                n_entries = 2;
+                if with_unindexed_after {
+                    push_chunk(&mut movi_body, b"00wb", b"ZZ-UNINDEXED");
+                }
+            }
+            let ix_abs = movi_body_start + movi_body.len() as u64;
+            let mut ix = build_opendml_header(2, 0, 1, n_entries, b"00wb", movi_list_pos + 8);
+            ix.extend_from_slice(&entries);
+            push_chunk(&mut movi_body, b"ix00", &ix);
+            super_entries.extend_from_slice(&ix_abs.to_le_bytes());
+            super_entries.extend_from_slice(&((ix.len() + 8) as u32).to_le_bytes());
+            super_entries.extend_from_slice(&n_entries.to_le_bytes());
+            body.extend_from_slice(&make_list(b"movi", &movi_body));
+            push_chunk(&mut file, b"RIFF", &body);
+        }
+        let mut super_idx = build_opendml_header(4, 0, 0, 2, b"00wb", 0);
+        super_idx.extend_from_slice(&super_entries);
+        let indx_pos = file.windows(4).position(|w| w == b"indx").expect("indx");
+        file[indx_pos + 8..indx_pos + 8 + super_idx.len()].copy_from_slice(&super_idx);
+        file
+    };
+
+    assert!(
+        probe(&mut Cursor::new(&build(false))).is_ok(),
+        "sonde doit accepter une entree vide en dernier dans ix## apres une trame indexee"
+    );
+    assert_eq!(
+        probe(&mut Cursor::new(&build(true))).err().map(|e| e.code()),
+        Some(ErrorCode::CorruptMedia),
+        "sonde doit refuser un chunk audio non indexe apres l'entree vide"
+    );
+}
+
+/// Correction 4 (TDD) : `avih` hors borne / absurde mais `strh` valide -> accepte avec la duree `strh`.
+/// Si `strh` est absent/nul, le repli `avih` hors borne reste refuse.
+#[test]
+fn c4_probe_defers_avih_duration_when_strh_is_valid() {
+    let build = |strh_scale: u32, strh_rate: u32, strh_length: u32| -> Vec<u8> {
+        let mut avih = [0u8; 56];
+        avih[0..4].copy_from_slice(&u32::MAX.to_le_bytes()); // us_per_frame absurde
+        avih[16..20].copy_from_slice(&u32::MAX.to_le_bytes()); // total_frames absurde -> DurationOutOfRange
+        avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+
+        let mut strh = [0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"H264");
+        strh[20..24].copy_from_slice(&strh_scale.to_le_bytes());
+        strh[24..28].copy_from_slice(&strh_rate.to_le_bytes());
+        strh[32..36].copy_from_slice(&strh_length.to_le_bytes());
+
+        let mut strf = [0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+        strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+        strf[16..20].copy_from_slice(b"H264");
+
+        let mut strl = Vec::new();
+        push_chunk(&mut strl, b"strh", &strh);
+        push_chunk(&mut strl, b"strf", &strf);
+
+        let mut hdrl_body = Vec::new();
+        push_chunk(&mut hdrl_body, b"avih", &avih);
+        hdrl_body.extend_from_slice(&make_list(b"strl", &strl));
+        let hdrl = make_list(b"hdrl", &hdrl_body);
+
+        let mut body = b"AVI ".to_vec();
+        body.extend_from_slice(&hdrl);
+        let mut file = Vec::new();
+        push_chunk(&mut file, b"RIFF", &body);
+        file
+    };
+
+    // strh valide (100 images a 25 fps = 4 000 ms) malgre avih absurde -> accepte avec duree strh.
+    let info = probe(&mut Cursor::new(&build(1, 25, 100))).expect("strh valide doit primer sur avih hors borne");
+    assert_eq!(info.duration_ms, 4_000);
+
+    // strh nul -> repli avih hors borne -> refuse.
+    assert!(probe(&mut Cursor::new(&build(0, 0, 0))).is_err());
 }

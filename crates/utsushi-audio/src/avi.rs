@@ -17,8 +17,8 @@ use std::io::{self, SeekFrom};
 use std::sync::{Arc, Mutex};
 
 use utsushi_riff::{
-    MAX_RIFF_SEGMENTS, MAX_TAIL_SCAN_CHUNKS, RiffError, RiffSegment, parse_opendml_index_with_budget,
-    parse_riff_segments, verify_movi_tails,
+    MAX_RIFF_SEGMENTS, MAX_TAIL_SCAN_CHUNKS, RiffError, RiffSegment, index_covers_strh_length,
+    parse_opendml_index_with_budget, parse_riff_segments, verify_movi_tails,
 };
 
 use symphonia::core::audio::Channels;
@@ -113,11 +113,6 @@ impl AviAudioIndex {
     pub fn cached_chunk_count(&self) -> usize {
         self.active_track.lock().map_or(0, |guard| guard.1.len())
     }
-
-    /// Nombre de tables de pistes stockees simultanement en memoire (toujours 1).
-    pub fn cached_table_count(&self) -> usize {
-        1
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -128,6 +123,7 @@ struct AviAudioStream {
     sample_rate: u32,
     strh_scale: u32,
     strh_rate: u32,
+    strh_length: u32,
     strh_sample_size: u32,
     /// Plage `(payload_start, payload_len)` du chunk `indx` OpenDML dans `strl`, si present.
     indx: Option<(u64, u64)>,
@@ -950,6 +946,7 @@ fn parse_audio_strl(
     let mut is_audio = false;
     let mut strh_scale = 0u32;
     let mut strh_rate = 0u32;
+    let mut strh_length = 0u32;
     let mut strh_sample_size = 0u32;
     let mut parsed_strf: Option<(u16, u8, u32, u16)> = None;
     let mut indx: Option<(u64, u64)> = None;
@@ -967,6 +964,7 @@ fn parse_audio_strl(
                 strh_scale = u32_le_at(&buf, 20)?;
                 strh_rate = u32_le_at(&buf, 24)?;
                 let dw_start = u32_le_at(&buf, 28)?;
+                strh_length = u32_le_at(&buf, 32)?;
                 strh_sample_size = u32_le_at(&buf, 44)?;
                 if strh_scale == 0 || strh_rate == 0 {
                     set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
@@ -1052,6 +1050,7 @@ fn parse_audio_strl(
         sample_rate,
         strh_scale,
         strh_rate,
+        strh_length,
         strh_sample_size,
         indx,
         rejection: track_rejection,
@@ -1073,9 +1072,11 @@ fn map_riff_error(err: RiffError) -> ErrorCode {
         | RiffError::LimitExceeded
         | RiffError::ReadBudgetExceeded
         | RiffError::NestingTooDeep => ErrorCode::LimitExceeded,
-        RiffError::Io(_) | RiffError::Truncated | RiffError::MalformedData | RiffError::HeaderMismatch => {
-            ErrorCode::CorruptMedia
-        }
+        RiffError::Io(_)
+        | RiffError::Truncated
+        | RiffError::MalformedData
+        | RiffError::HeaderMismatch
+        | RiffError::OutOfSegments => ErrorCode::CorruptMedia,
     }
 }
 
@@ -1114,12 +1115,17 @@ fn build_track_chunks(
             true,
         )
         .map_err(map_riff_error)?;
+        let indexed_chunks = u64::try_from(dml.chunks.len()).unwrap_or(u64::MAX);
+        let indexed_bytes = dml.chunks.iter().fold(0u64, |acc, c| acc.saturating_add(u64::from(c.size)));
+        let accept_on_limit =
+            index_covers_strh_length(indexed_chunks, Some(indexed_bytes), chosen.strh_length, chosen.strh_sample_size);
         verify_movi_tails(
             source,
             movi_segments,
             &dml.last_end_per_segment,
             MAX_TAIL_SCAN_CHUNKS,
             MAX_BOX_DEPTH,
+            accept_on_limit,
             |id, sz| sz > 0 && id == chosen.chunk_id,
         )
         .map_err(map_riff_error)?;
@@ -1144,12 +1150,21 @@ fn build_track_chunks(
             true,
         ) {
             Ok(dml) if !dml.chunks.is_empty() => {
+                let indexed_chunks = u64::try_from(dml.chunks.len()).unwrap_or(u64::MAX);
+                let indexed_bytes = dml.chunks.iter().fold(0u64, |acc, c| acc.saturating_add(u64::from(c.size)));
+                let accept_on_limit = index_covers_strh_length(
+                    indexed_chunks,
+                    Some(indexed_bytes),
+                    chosen.strh_length,
+                    chosen.strh_sample_size,
+                );
                 match verify_movi_tails(
                     source,
                     movi_segments,
                     &dml.last_end_per_segment,
                     MAX_TAIL_SCAN_CHUNKS,
                     MAX_BOX_DEPTH,
+                    accept_on_limit,
                     |id, sz| sz > 0 && id == chosen.chunk_id,
                 ) {
                     Ok(()) => {
@@ -1165,7 +1180,8 @@ fn build_track_chunks(
                     Err(_) => {}
                 }
             }
-            Ok(_) | Err(RiffError::Truncated | RiffError::MalformedData | RiffError::HeaderMismatch) => {}
+            Err(RiffError::OutOfSegments | RiffError::Truncated) => return Err(ErrorCode::CorruptMedia),
+            Ok(_) | Err(RiffError::MalformedData | RiffError::HeaderMismatch) => {}
             Err(err) => return Err(map_riff_error(err)),
         }
     }

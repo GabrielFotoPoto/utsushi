@@ -1332,13 +1332,11 @@ fn audio_riff_reopen_and_track_switch_reuse_index_without_rescanning() {
             r_same.load(Ordering::SeqCst) <= 2 && s_same.load(Ordering::SeqCst) <= 2,
             "with_idx1={with_idx1}: reopen meme piste doit rester O(1)"
         );
-        assert_eq!(cached_index.cached_table_count(), 1);
         assert_eq!(cached_index.cached_track_id(), 2);
         assert_eq!(cached_index.cached_chunk_count(), 40);
         drop(reader_same);
 
-        // Changement vers la piste 3 : re-parsing borne de la nouvelle piste sans garder l'ancienne table
-        // ni re-parser `hdrl`/`RIFF`.
+        // Changement vers la piste 3 : relecture bornee de l'index de la nouvelle piste sans re-parser `hdrl`/`RIFF`.
         let r2 = Arc::new(AtomicUsize::new(0));
         let s2 = Arc::new(AtomicUsize::new(0));
         let mut reader2 = AviAudioReader::open_with_index(
@@ -1357,7 +1355,12 @@ fn audio_riff_reopen_and_track_switch_reuse_index_without_rescanning() {
             reopen_reads < open_reads && reopen_seeks < open_seeks,
             "with_idx1={with_idx1}: changement de piste ne doit pas re-parser hdrl (reads={reopen_reads}/{open_reads}, seeks={reopen_seeks}/{open_seeks})"
         );
-        assert_eq!(cached_index.cached_table_count(), 1);
+        if with_idx1 {
+            assert!(
+                reopen_reads <= 8 && reopen_seeks <= 8,
+                "with_idx1=true: relecture index nouvelle piste doit rester bornee (reads={reopen_reads}, seeks={reopen_seeks})"
+            );
+        }
         assert_eq!(cached_index.cached_track_id(), 3);
         assert_eq!(cached_index.cached_chunk_count(), 25);
 
@@ -1369,7 +1372,7 @@ fn audio_riff_reopen_and_track_switch_reuse_index_without_rescanning() {
         }
         assert_eq!(count_t2, 25, "la piste 3 doit lire exactement ses 25 trames");
 
-        // Reouverture retour sur la piste 2 avec le meme cache : remplace la table (40 trames, 1 seule table).
+        // Reouverture retour sur la piste 2 avec le meme cache : remplace la table (40 trames).
         let r3 = Arc::new(AtomicUsize::new(0));
         let s3 = Arc::new(AtomicUsize::new(0));
         let mut reader3 = AviAudioReader::open_with_index(
@@ -1378,8 +1381,15 @@ fn audio_riff_reopen_and_track_switch_reuse_index_without_rescanning() {
             Some(2),
         )
         .expect("reouverture piste 2 avec cache");
-        assert!(r3.load(Ordering::SeqCst) < open_reads && s3.load(Ordering::SeqCst) < open_seeks);
-        assert_eq!(cached_index.cached_table_count(), 1);
+        let back_reads = r3.load(Ordering::SeqCst);
+        let back_seeks = s3.load(Ordering::SeqCst);
+        assert!(back_reads < open_reads && back_seeks < open_seeks);
+        if with_idx1 {
+            assert!(
+                back_reads <= 8 && back_seeks <= 8,
+                "with_idx1=true: retour piste 2 doit rester borne (reads={back_reads}, seeks={back_seeks})"
+            );
+        }
         assert_eq!(cached_index.cached_track_id(), 2);
         assert_eq!(cached_index.cached_chunk_count(), 40);
         let mut count_t1 = 0usize;
