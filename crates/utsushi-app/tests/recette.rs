@@ -71,6 +71,8 @@ struct Proc {
     pid: u32,
     parent: u32,
     exe: String,
+    /// Date de création (FILETIME, unités de 100 ns) ; `None` si elle est illisible (accès refusé).
+    created: Option<u64>,
 }
 
 fn processes() -> Vec<Proc> {
@@ -86,6 +88,7 @@ fn processes() -> Vec<Proc> {
                 pid: entry.th32ProcessID,
                 parent: entry.th32ParentProcessID,
                 exe: String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase(),
+                created: creation_time(entry.th32ProcessID),
             });
             more = Process32NextW(snapshot, &mut entry).is_ok();
         }
@@ -94,20 +97,47 @@ fn processes() -> Vec<Proc> {
     all
 }
 
-/// Le processus `root` et tous ses descendants (le principal et ses deux fils).
-fn tree(root: u32) -> Vec<Proc> {
-    let all = processes();
-    let mut found: Vec<Proc> = all.iter().filter(|p| p.pid == root).cloned().collect();
-    let mut frontier = vec![root];
+/// Date de création d'un processus (FILETIME, unités de 100 ns) ; `None` si elle est illisible (accès refusé).
+fn creation_time(pid: u32) -> Option<u64> {
+    let handle = open_for_query(pid)?;
+    let (mut created, mut exited, mut kernel, mut user) =
+        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY : poignée valide, structures locales.
+    let result = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
+    // SAFETY : poignée ouverte ci-dessus.
+    let _ = unsafe { CloseHandle(handle) };
+    result.ok()?;
+    Some(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+}
+
+/// Le processus `root` et tous ses descendants (le principal et ses deux fils), d'après une liste déjà lue.
+fn tree_of(all: &[Proc], root: u32) -> Vec<Proc> {
+    let Some(top) = all.iter().find(|p| p.pid == root) else { return Vec::new() };
+    let mut found = vec![top.clone()];
+    let mut frontier = vec![top.clone()];
     while let Some(parent) = frontier.pop() {
-        for child in all.iter().filter(|p| p.parent == parent && p.pid != root) {
-            if !found.iter().any(|p| p.pid == child.pid) {
+        for child in all.iter().filter(|p| p.parent == parent.pid && p.pid != root) {
+            if found.iter().any(|p| p.pid == child.pid) {
+                continue;
+            }
+            // Un processus créé avant son parent présumé n'est pas son fils : Windows réutilise les PID. Une date
+            // illisible ne prouve rien, donc le processus est gardé (C18 ne doit jamais cacher un socket).
+            let born_after_parent = match (child.created, parent.created) {
+                (Some(child_at), Some(parent_at)) => child_at >= parent_at,
+                _ => true,
+            };
+            if born_after_parent {
                 found.push(child.clone());
-                frontier.push(child.pid);
+                frontier.push(child.clone());
             }
         }
     }
     found
+}
+
+/// L'arbre de `root` lu sur le système.
+fn tree(root: u32) -> Vec<Proc> {
+    tree_of(&processes(), root)
 }
 
 /// Une ligne d'une table de sockets : propriétaire et description sans adresse (le port suffit à se repérer).
@@ -499,6 +529,56 @@ fn given_a_process_with_children_when_its_tree_is_read_then_children_are_found_a
     assert!(found, "le fils de cmd.exe n'est pas dans l'arbre : {family:?}");
     assert!(family.iter().all(|p| p.pid == family[0].pid || p.parent != 0), "{family:?}");
     assert!(!family.iter().any(|p| p.pid == std::process::id()), "le test lui-même n'est pas un descendant");
+}
+
+fn fake(pid: u32, parent: u32, exe: &str, created: Option<u64>) -> Proc {
+    Proc { pid, parent, exe: exe.to_string(), created }
+}
+
+/// Windows réutilise les PID : un processus créé avant le parent qui porte ce PID n'est pas son fils.
+#[test]
+fn given_a_process_created_before_the_parent_when_the_tree_is_computed_then_it_and_its_descendants_are_excluded() {
+    let all = [
+        fake(1000, 0, "principal.exe", Some(2_000)),
+        fake(4242, 1000, "etranger.exe", Some(1_000)),
+        fake(4243, 4242, "descendant-etranger.exe", Some(1_500)),
+        fake(2001, 1000, "fils.exe", Some(2_100)),
+    ];
+    let mut family: Vec<u32> = tree_of(&all, 1000).iter().map(|p| p.pid).collect();
+    family.sort_unstable();
+    assert_eq!(family, vec![1000, 2001], "le processus créé avant le parent, et son descendant, restent dans l'arbre");
+}
+
+#[test]
+fn given_a_real_child_and_a_grandchild_when_the_tree_is_computed_then_they_are_present() {
+    let all = [
+        fake(1000, 0, "principal.exe", Some(2_000)),
+        // Créé au même instant que son parent : encore un fils.
+        fake(2001, 1000, "fils.exe", Some(2_000)),
+        fake(2002, 2001, "petit-fils.exe", Some(2_500)),
+        fake(3000, 0, "etranger.exe", Some(2_600)),
+    ];
+    let mut family: Vec<u32> = tree_of(&all, 1000).iter().map(|p| p.pid).collect();
+    family.sort_unstable();
+    assert_eq!(family, vec![1000, 2001, 2002], "un vrai fils et un vrai petit-fils doivent rester dans l'arbre");
+}
+
+/// Une date illisible ne prouve rien : le processus est gardé, pour ne jamais cacher un socket.
+#[test]
+fn given_an_unreadable_creation_date_when_the_tree_is_computed_then_the_process_is_kept() {
+    let all = [
+        fake(1000, 0, "principal.exe", Some(2_000)),
+        fake(2001, 1000, "date-illisible.exe", None),
+        fake(2002, 1000, "fils.exe", Some(2_100)),
+        fake(1001, 0, "parent-illisible.exe", None),
+        fake(2003, 1001, "fils-de-parent-illisible.exe", Some(1_000)),
+    ];
+    let mut family: Vec<u32> = tree_of(&all, 1000).iter().map(|p| p.pid).collect();
+    family.sort_unstable();
+    assert_eq!(family, vec![1000, 2001, 2002], "une date de création illisible exclurait un processus à tort");
+    let mut other: Vec<u32> = tree_of(&all, 1001).iter().map(|p| p.pid).collect();
+    other.sort_unstable();
+    assert_eq!(other, vec![1001, 2003], "un parent dont la date est illisible doit garder ses fils présumés");
 }
 
 #[test]
