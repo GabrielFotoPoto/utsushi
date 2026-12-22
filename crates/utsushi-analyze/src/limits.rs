@@ -71,3 +71,33 @@ pub const MAX_LONG_MOOV_BYTES: u64 = MAX_MOOV_SIZE;
 pub const MAX_AVI_CHUNKS: u32 = 4_000_000;
 
 // Les bornes du résultat (durée, dimensions, pistes) sont celles du contrat : `utsushi_ipc::limits`.
+
+/// Cues d'une piste de sous-titres MKV lues au plus (ST.7).
+pub const MAX_SUBTITLE_CUES: usize = 50_000;
+
+/// Bloc d'une piste de sous-titres MKV en texte, en octets (ST.7).
+pub const MAX_SUBTITLE_TEXT_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Total d'octets de blocs lus pour une piste de sous-titres MKV en texte (ST.7).
+pub const MAX_SUBTITLE_TEXT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bloc d'une piste de sous-titres MKV en images (PGS, VobSub), en octets (ST.7).
+pub const MAX_SUBTITLE_IMAGE_BLOCK_BYTES: usize = 1024 * 1024;
+
+/// Total d'octets de blocs lus pour une piste de sous-titres MKV en images (ST.7).
+pub const MAX_SUBTITLE_IMAGE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Éléments EBML parcourus au plus pour lire une piste de sous-titres MKV (ST.7 ; valeur provisoire, voir 7.5).
+pub const MAX_SUBTITLE_SCAN_ELEMENTS: u32 = 2_000_000;
+
+/// Durée de lecture d'une piste de sous-titres MKV au plus, en millisecondes (ST.7 ; valeur provisoire, voir 7.5).
+pub const MAX_SUBTITLE_SCAN_TIME_MS: u64 = 10_000;
+
+/// Echantillons d une piste de sous-titres MP4 lus au plus (ST.8).
+pub const MAX_TEXT_SAMPLES: usize = 50_000;
+
+/// Taille d un echantillon de sous-titres MP4 au plus, en octets (ST.8).
+pub const MAX_TEXT_SAMPLE_BYTES: usize = 64 * 1024;
+
+/// Total d octets d echantillons lus pour une piste de sous-titres MP4 (ST.8).
+pub const MAX_TEXT_TOTAL_BYTES: usize = 8 * 1024 * 1024;

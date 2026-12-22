@@ -1081,6 +1081,7 @@ version = "0.3.0-rc.1"
 dependencies = [
  "utsushi-ipc",
  "utsushi-process",
+ "utsushi-riff",
 ]
 
 [[package]]
@@ -1094,6 +1095,7 @@ dependencies = [
  "symphonia",
  "utsushi-ipc",
  "utsushi-process",
+ "utsushi-riff",
  "windows",
 ]
 
@@ -1145,6 +1147,10 @@ dependencies = [
  "utsushi-ipc",
  "windows",
 ]
+
+[[package]]
+name = "utsushi-riff"
+version = "0.3.0-rc.1"
 
 [[package]]
 name = "utsushi-store"

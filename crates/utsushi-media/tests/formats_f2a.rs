@@ -33,8 +33,8 @@ fn ensure_mf_runtime() {
 use commun::{default_luid, video};
 use utsushi_ipc::packet::{
     MAX_CODEC_PRIVATE_LEN, MAX_PACKET_QUEUE_BYTES, MAX_PACKET_QUEUE_ITEMS, MAX_VIDEO_PACKET_LEN, PACKET_MAGIC,
-    PacketError, PacketKind, PacketMessage, StreamInit, VideoPacket, read_packet_message, read_packet_message_bounded,
-    write_packet_message,
+    PACKET_PROTOCOL_VERSION, PacketError, PacketKind, PacketMessage, StreamInit, VideoPacket, read_packet_message,
+    read_packet_message_bounded, write_packet_message,
 };
 use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Role, Rotation, Sar};
 use utsushi_media::Runtime;
@@ -149,15 +149,16 @@ fn given_hevc_12_bit_or_non_420_or_truncated_hvcc_when_parsed_then_typed_refusal
 
 #[test]
 fn cf2a_2_given_bad_version_oversized_frames_and_queue_overflow_when_read_then_rejected_before_alloc() {
-    // Version != v1 -> Incompatible.
+    // Version != courante -> Incompatible.
+    let wrong_ver = PACKET_PROTOCOL_VERSION + 1;
     let mut bad_ver = Vec::new();
     bad_ver.extend_from_slice(&8u32.to_le_bytes());
     bad_ver.push(PacketKind::Hello as u8);
     bad_ver.extend_from_slice(&PACKET_MAGIC);
-    bad_ver.extend_from_slice(&2u16.to_le_bytes());
+    bad_ver.extend_from_slice(&wrong_ver.to_le_bytes());
     bad_ver.push(Role::Analyze as u8);
     let err = read_packet_message(&mut Cursor::new(bad_ver)).unwrap_err();
-    assert_eq!(err, PacketError::UnsupportedVersion(2));
+    assert_eq!(err, PacketError::UnsupportedVersion(wrong_ver));
     assert!(err.is_incompatible());
 
     // Paquet > 16 Mio -> LimitExceeded avant allocation.
@@ -780,12 +781,12 @@ fn cf2a_2_given_faulty_frame_over_pipe_when_child_reads_then_child_stops_zero_le
     }
     let parent_handles_before = current_process_handle_count();
 
-    // 1. Version != 1 -> Incompatible.
+    // 1. Version != courante -> Incompatible.
     let mut bad_ver = Vec::new();
     bad_ver.extend_from_slice(&8u32.to_le_bytes());
     bad_ver.push(PacketKind::Hello as u8);
     bad_ver.extend_from_slice(&PACKET_MAGIC);
-    bad_ver.extend_from_slice(&2u16.to_le_bytes());
+    bad_ver.extend_from_slice(&(PACKET_PROTOCOL_VERSION + 1).to_le_bytes());
     bad_ver.push(Role::Analyze as u8);
 
     // 2. CodecPrivate > 64 Kio -> LimitExceeded.

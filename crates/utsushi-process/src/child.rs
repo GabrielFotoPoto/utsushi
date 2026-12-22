@@ -450,14 +450,7 @@ impl DemuxChild {
 
     fn lost(&mut self) -> Failure {
         let code = launch::exit_code(&self.process, EXIT_WAIT_MS);
-        let failure = if self.state == DemuxState::AwaitHello && code != Some(2) {
-            Failure::IncompatibleHandshake(code)
-        } else {
-            match code {
-                Some(code) => Failure::Exited(code),
-                None => Failure::Lost,
-            }
-        };
+        let failure = classify_lost(self.state == DemuxState::AwaitHello, code);
         self.fail(failure)
     }
 }
@@ -950,33 +943,55 @@ impl Child {
     }
 
     /// Le tube est fermé : le fils s'est arrêté (code de sortie), ou il tourne encore (tué).
-    /// Si le fils quitte avant d'avoir répondu au `Hello` du principal (hors erreur d'usage code 2),
-    /// il s'agit typiquement d'une version antérieure du protocole qui a rejeté notre `Hello`.
+    /// Avant `Hello`, utilise le code de sortie comme simple indice pour distinguer une incompatibilité
+    /// probable (DLL/ordinal/point d'entrée manquant ou code `1` d'un ancien fils) d'une cause
+    /// indéterminée (`Failure::Exited`, dont `0`, `2`, `3`, `4` et les plantages Windows).
     fn lost(&mut self) -> Failure {
         let code = launch::exit_code(&self.process, EXIT_WAIT_MS);
-        let failure = if self.session.state() == State::AwaitPeerHello && code != Some(2) {
-            Failure::IncompatibleHandshake(code)
-        } else {
-            match code {
-                Some(code) => Failure::Exited(code),
-                None => Failure::Lost,
-            }
-        };
+        let failure = classify_lost(self.session.state() == State::AwaitPeerHello, code);
         self.fail(failure)
     }
 
     /// Variante sans attente de [`Child::lost`] : n'attend pas `EXIT_WAIT_MS` ni `KILL_WAIT_MS`.
     fn lost_nowait(&mut self) -> Failure {
         let code = launch::exit_code(&self.process, 0);
-        let failure = if self.session.state() == State::AwaitPeerHello && code != Some(2) {
-            Failure::IncompatibleHandshake(code)
-        } else {
-            match code {
-                Some(code) => Failure::Exited(code),
-                None => Failure::Lost,
-            }
-        };
+        let failure = classify_lost(self.session.state() == State::AwaitPeerHello, code);
         self.fail_nowait(failure)
+    }
+}
+
+/// NTSTATUS Windows émis par le chargeur (`ntdll`) quand une DLL, un ordinal ou un point d'entrée
+/// requis manque au démarrage du fils : indice de composant incompatible (famille défaut de liaison).
+const STATUS_DLL_NOT_FOUND: u32 = 0xC000_0135;
+const STATUS_ORDINAL_NOT_FOUND: u32 = 0xC000_0138;
+const STATUS_ENTRYPOINT_NOT_FOUND: u32 = 0xC000_0139;
+
+/// Classe la perte du tube d'un fils selon qu'il attendait encore son `Hello` et son code de sortie OS.
+///
+/// Un fils choisissant librement son code de sortie applicatif, toute déduction fondée sur ce seul
+/// code reste un indice et non un verdict. Par prudence, la classification avant `Hello` fonctionne
+/// en liste blanche stricte :
+/// - code indisponible (`None`, fils encore vivant) -> `Failure::Lost` ;
+/// - `STATUS_DLL_NOT_FOUND` (`0xC0000135`), `STATUS_ORDINAL_NOT_FOUND` (`0xC0000138`) et
+///   `STATUS_ENTRYPOINT_NOT_FOUND` (`0xC0000139`) -> indice `Failure::IncompatibleHandshake` ;
+/// - code `1` (indice historique C44 d'un ancien fils quittant après lecture du `Hello`)
+///   -> `Failure::IncompatibleHandshake` ;
+/// - tout autre code (dont `0`, `2` erreur d'usage CLI, `3` refus de confinement ou tube hérité
+///   invalide dans `utsushi-decode` / `utsushi-analyze`, `4` échec de durcissement ou de confinement
+///   AppContainer dans `utsushi-audio` / `utsushi-analyze`, plantages Windows `0xC0000005`,
+///   `0xC00000FD`, `0x40000015`, etc.) -> cause indéterminée `Failure::Exited(code)`.
+fn classify_lost(awaiting_hello: bool, code: Option<u32>) -> Failure {
+    let Some(code) = code else {
+        return Failure::Lost;
+    };
+    if !awaiting_hello {
+        return Failure::Exited(code);
+    }
+    match code {
+        STATUS_DLL_NOT_FOUND | STATUS_ORDINAL_NOT_FOUND | STATUS_ENTRYPOINT_NOT_FOUND | 1 => {
+            Failure::IncompatibleHandshake(Some(code))
+        }
+        code => Failure::Exited(code),
     }
 }
 
@@ -1513,5 +1528,400 @@ mod supervision_tests {
             elapsed >= Duration::from_millis(30) && elapsed < Duration::from_millis(250),
             "attente bornee attendue autour de 40 ms, mesure {elapsed:?}"
         );
+    }
+
+    fn exited_process_handle_with_code(code: u32) -> OwnedHandle {
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "exit", &(code as i32).to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("lancement cmd exit <code>");
+        let _ = child.wait();
+        OwnedHandle::from(child)
+    }
+
+    fn make_child_with_process(process: OwnedHandle, after_hello: bool) -> Child {
+        let (_events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, _outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        let mut child = make_child(Peer::Decode, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+        child.process = process;
+        if after_hello {
+            child.session.receive(&Message::Hello { role: Role::Decode }).expect("receive Hello");
+        }
+        child
+    }
+
+    fn make_demux_child_with_process(process: OwnedHandle, state: DemuxState) -> DemuxChild {
+        let (_events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, _outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        let mut child = make_demux_child(state, None, events_rx, outbox_tx);
+        child.process = process;
+        child
+    }
+
+    // GIVEN un fils arrete avant Hello avec STATUS_DLL_NOT_FOUND (0xC0000135)
+    // WHEN lost() / lost_nowait() / DemuxChild::lost() le classe
+    // THEN IncompatibleHandshake(Some(0xC0000135)) ("composant incompatible").
+    #[test]
+    fn given_dll_not_found_before_hello_when_lost_then_incompatible_handshake() {
+        const CODE: u32 = 0xC000_0135;
+        let mut child = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::IncompatibleHandshake(Some(CODE)));
+        assert!(failure.is_incompatible());
+        assert!(failure.user_message().contains("incompatible"));
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        assert_eq!(child_nowait.lost_nowait(), Failure::IncompatibleHandshake(Some(CODE)));
+
+        let mut demux = make_demux_child_with_process(exited_process_handle_with_code(CODE), DemuxState::AwaitHello);
+        assert_eq!(demux.lost(), Failure::IncompatibleHandshake(Some(CODE)));
+    }
+
+    // GIVEN un fils arrete avant Hello avec STATUS_ORDINAL_NOT_FOUND (0xC0000138)
+    // WHEN lost() / lost_nowait() le classe
+    // THEN IncompatibleHandshake(Some(0xC0000138)) ("composant incompatible").
+    #[test]
+    fn given_ordinal_not_found_before_hello_when_lost_then_incompatible_handshake() {
+        const CODE: u32 = 0xC000_0138;
+        let mut child = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::IncompatibleHandshake(Some(CODE)));
+        assert!(failure.is_incompatible());
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        assert_eq!(child_nowait.lost_nowait(), Failure::IncompatibleHandshake(Some(CODE)));
+    }
+
+    // GIVEN un fils arrete avant Hello avec STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139)
+    // WHEN lost() / lost_nowait() / DemuxChild::lost() le classe
+    // THEN IncompatibleHandshake(Some(0xC0000139)) ("composant incompatible").
+    #[test]
+    fn given_entrypoint_not_found_before_hello_when_lost_then_incompatible_handshake() {
+        const CODE: u32 = 0xC000_0139;
+        let mut child = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::IncompatibleHandshake(Some(CODE)));
+        assert!(failure.is_incompatible());
+        assert!(failure.user_message().contains("incompatible"));
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        assert_eq!(child_nowait.lost_nowait(), Failure::IncompatibleHandshake(Some(CODE)));
+
+        let mut demux = make_demux_child_with_process(exited_process_handle_with_code(CODE), DemuxState::AwaitHello);
+        assert_eq!(demux.lost(), Failure::IncompatibleHandshake(Some(CODE)));
+    }
+
+    // GIVEN un fils arrete avant Hello avec STATUS_ACCESS_VIOLATION (0xC0000005)
+    // WHEN lost() / lost_nowait() / DemuxChild::lost() le classe
+    // THEN Exited(0xC0000005) ("s'est arrete de facon inattendue"), jamais composant incompatible.
+    #[test]
+    fn given_access_violation_before_hello_when_lost_then_exited_crash() {
+        const CODE: u32 = 0xC000_0005;
+        let mut child = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::Exited(CODE));
+        assert!(!failure.is_incompatible());
+        assert!(failure.user_message().contains("inattendue"));
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(CODE), false);
+        assert_eq!(child_nowait.lost_nowait(), Failure::Exited(CODE));
+
+        let mut demux = make_demux_child_with_process(exited_process_handle_with_code(CODE), DemuxState::AwaitHello);
+        assert_eq!(demux.lost(), Failure::Exited(CODE));
+    }
+
+    // GIVEN un fils arrete avant Hello avec STATUS_STACK_OVERFLOW (0xC00000FD) et autres codes de plantage
+    // WHEN lost() / lost_nowait() le classe
+    // THEN Exited(code) ("s'est arrete de facon inattendue").
+    #[test]
+    fn given_stack_overflow_and_other_crashes_before_hello_when_lost_then_exited_crash() {
+        for code in [0xC000_00FDu32, 0xC000_0409, 0x8000_0003, 0x4000_0015] {
+            let mut child = make_child_with_process(exited_process_handle_with_code(code), false);
+            let failure = child.lost();
+            assert_eq!(failure, Failure::Exited(code), "code {code:#010x} attendu en Exited");
+            assert!(!failure.is_incompatible());
+            assert!(failure.user_message().contains("inattendue"));
+
+            let mut child_nowait = make_child_with_process(exited_process_handle_with_code(code), false);
+            assert_eq!(child_nowait.lost_nowait(), Failure::Exited(code), "nowait code {code:#010x}");
+        }
+    }
+
+    // GIVEN un fils arrete avant Hello avec le code 2 (erreur d'usage)
+    // WHEN lost() / lost_nowait() le classe
+    // THEN Exited(2) est conserve.
+    #[test]
+    fn given_exit_code_2_before_hello_when_lost_then_exited_2_preserved() {
+        let mut child = make_child_with_process(exited_process_handle_with_code(2), false);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::Exited(2));
+        assert!(!failure.is_incompatible());
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(2), false);
+        assert_eq!(child_nowait.lost_nowait(), Failure::Exited(2));
+
+        let mut demux = make_demux_child_with_process(exited_process_handle_with_code(2), DemuxState::AwaitHello);
+        assert_eq!(demux.lost(), Failure::Exited(2));
+    }
+
+    // GIVEN un fils arrete avant Hello avec le code 3 (refus de confinement ou tube herite invalide)
+    // WHEN lost() / lost_nowait() / DemuxChild::lost() le classe
+    // THEN Exited(3) ("s'est arrete de facon inattendue"), jamais IncompatibleHandshake.
+    #[test]
+    fn given_exit_code_3_before_hello_when_lost_then_exited_3() {
+        let mut child = make_child_with_process(exited_process_handle_with_code(3), false);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::Exited(3));
+        assert!(!failure.is_incompatible());
+        assert!(failure.user_message().contains("inattendue"));
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(3), false);
+        assert_eq!(child_nowait.lost_nowait(), Failure::Exited(3));
+
+        let mut demux = make_demux_child_with_process(exited_process_handle_with_code(3), DemuxState::AwaitHello);
+        assert_eq!(demux.lost(), Failure::Exited(3));
+    }
+
+    // GIVEN un fils encore vivant avant Hello (code de sortie indisponible)
+    // WHEN lost_nowait() / lost() le classe
+    // THEN Failure::Lost (jamais IncompatibleHandshake(None)) et le processus est tue.
+    #[test]
+    fn given_live_child_without_exit_code_before_hello_when_lost_then_returns_lost() {
+        let (process, _from_child, _to_child) = spawn_idle_os_process();
+        let mut child = make_child_with_process(process, false);
+        let failure = child.lost_nowait();
+        assert_eq!(failure, Failure::Lost);
+        assert!(!failure.is_incompatible());
+        assert!(failure.user_message().contains("inattendue"));
+        child.stop();
+    }
+
+    // GIVEN un fils arrete APRES Hello avec STATUS_DLL_NOT_FOUND (0xC0000135)
+    // WHEN lost() / lost_nowait() / DemuxChild::lost() le classe
+    // THEN Exited(0xC0000135) (apres Hello, ce n'est plus une incompatibilite de poignee de main).
+    #[test]
+    fn given_dll_not_found_after_hello_when_lost_then_exited() {
+        const CODE: u32 = 0xC000_0135;
+        let mut child = make_child_with_process(exited_process_handle_with_code(CODE), true);
+        let failure = child.lost();
+        assert_eq!(failure, Failure::Exited(CODE));
+        assert!(!failure.is_incompatible());
+
+        let mut child_nowait = make_child_with_process(exited_process_handle_with_code(CODE), true);
+        assert_eq!(child_nowait.lost_nowait(), Failure::Exited(CODE));
+
+        let mut demux = make_demux_child_with_process(exited_process_handle_with_code(CODE), DemuxState::Idle);
+        assert_eq!(demux.lost(), Failure::Exited(CODE));
+    }
+
+    // Constat 1 + 2 (API publique) : avant Hello, les codes ambigus (0, 4, 42) remontent Exited(code)
+    // via Child::next_event et DemuxChild::next_event, jamais IncompatibleHandshake.
+    #[test]
+    fn given_ambiguous_exit_codes_before_hello_when_next_event_disconnected_then_exited() {
+        for code in [0u32, 4, 42] {
+            let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+            let (outbox_tx, _outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+            drop(events_tx);
+            let mut child = make_child(Peer::Audio, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+            child.process = exited_process_handle_with_code(code);
+
+            let event = child.next_event(Duration::from_millis(50));
+            assert_eq!(
+                event,
+                Some(Event::Failed(Failure::Exited(code))),
+                "code {code} avant Hello doit rendre Exited({code}) via next_event"
+            );
+            assert!(!child.is_running());
+            assert!(!child.failure().unwrap().is_incompatible());
+            assert!(child.failure().unwrap().user_message().contains("inattendue"));
+
+            let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+            let (outbox_tx, _outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+            drop(events_tx);
+            let mut demux = make_demux_child(DemuxState::AwaitHello, None, events_rx, outbox_tx);
+            demux.process = exited_process_handle_with_code(code);
+
+            let event = demux.next_event(Duration::from_millis(50));
+            assert_eq!(
+                event,
+                Some(Event::Failed(Failure::Exited(code))),
+                "code {code} avant Hello sur DemuxChild doit rendre Exited({code})"
+            );
+            assert!(!demux.is_running());
+        }
+    }
+
+    // Constat 2 (API publique + arret effectif) : fils vivant avant Hello dont le canal se deconnecte ->
+    // Child::next_event retourne Failure::Lost et tue effectivement le processus OS.
+    #[test]
+    fn given_live_child_before_hello_when_next_event_disconnected_then_returns_lost_and_kills_process() {
+        let (process, _from_child, _to_child) = spawn_idle_os_process();
+        assert!(!launch::wait_exited(&process, 0), "le processus temoin doit etre vivant avant le test");
+        let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, _outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        drop(events_tx);
+        let mut child = make_child(Peer::Decode, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+        child.process = process;
+
+        let event = child.next_event(Duration::from_secs(2));
+        assert_eq!(event, Some(Event::Failed(Failure::Lost)));
+        assert!(!child.is_running());
+        assert!(!child.failure().unwrap().is_incompatible());
+        assert!(
+            child.wait_exited(Duration::ZERO),
+            "le processus fils vivant doit etre effectivement arrete apres lost()"
+        );
+    }
+
+    // Constat 2 (API publique send / send_nowait + arret effectif) : outbox deconnectee sur fils vivant
+    // ou arrete avec code 4.
+    #[test]
+    fn given_disconnected_outbox_when_send_and_send_nowait_called_then_classifies_and_stops_process() {
+        // 1. Fils vivant via Child::send : retourne Dead(Failure::Lost) et arrete le processus.
+        let (process, _from_child, _to_child) = spawn_idle_os_process();
+        let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        drop(events_tx);
+        drop(outbox_rx);
+        let mut child = make_child(Peer::Decode, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+        child.process = process;
+        child.session.receive(&Message::Hello { role: Role::Decode }).expect("receive Hello");
+
+        let err = child.send(Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).expect_err("outbox deconnectee");
+        assert!(matches!(err, SendError::Dead(Failure::Lost)), "Lost attendu, recu {err:?}");
+        assert!(!child.is_running());
+        assert!(child.wait_exited(Duration::ZERO), "Child::send doit avoir effectivement arrete le processus");
+
+        // 2. Fils vivant via Child::send_nowait : retourne Dead(Failure::Lost) sans bloquer et tue le processus avant stop().
+        let (process, _from_child, _to_child) = spawn_idle_os_process();
+        let (_events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        drop(outbox_rx);
+        let mut child = make_child(Peer::Decode, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+        child.process = process;
+        child.session.receive(&Message::Hello { role: Role::Decode }).expect("receive Hello");
+
+        let started = Instant::now();
+        let err =
+            child.send_nowait(Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).expect_err("outbox deconnectee");
+        let elapsed = started.elapsed();
+        assert!(matches!(err, SendError::Dead(Failure::Lost)), "Lost attendu sur send_nowait, recu {err:?}");
+        assert!(
+            elapsed < Duration::from_millis(u64::from(EXIT_WAIT_MS)),
+            "send_nowait doit retourner immediatement (< {EXIT_WAIT_MS} ms), mesure {elapsed:?}"
+        );
+        assert!(!child.is_running());
+        assert!(
+            child.wait_exited(Duration::from_secs(2)),
+            "send_nowait (lost_nowait) doit avoir tue le processus AVANT stop()"
+        );
+        child.stop();
+
+        // 3. Fils sorti avec code 4 via Child::send et Child::send_nowait : retourne Dead(Failure::Exited(4)).
+        for nowait in [false, true] {
+            let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+            let (outbox_tx, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+            drop(events_tx);
+            drop(outbox_rx);
+            let mut child = make_child(Peer::Audio, Timeouts::default(), events_rx, outbox_tx, Some(Instant::now()));
+            child.process = exited_process_handle_with_code(4);
+            child.session.receive(&Message::Hello { role: Role::Audio }).expect("receive Hello");
+
+            let msg = Message::Open { epoch: 1, file_handle: 1, start_us: 0 };
+            let err = if nowait { child.send_nowait(msg) } else { child.send(msg) }.expect_err("outbox deconnectee");
+            assert!(
+                matches!(err, SendError::Dead(Failure::Exited(4))),
+                "Exited(4) attendu (nowait={nowait}), recu {err:?}"
+            );
+        }
+    }
+
+    // Constat 2 (envoi initial de Hello, handshake_done = false) : outbox deconnectee avant Hello
+    // sur Child::send et Child::send_nowait pour un fils vivant (-> Lost + processus tue avant stop())
+    // et pour un fils sorti avec le code 4 ou 3 (-> Exited(code), jamais IncompatibleHandshake).
+    #[test]
+    fn given_disconnected_outbox_before_hello_when_send_and_send_nowait_called_then_classifies_and_stops_process() {
+        // 1. Fils vivant avant Hello via Child::send : Dead(Failure::Lost) et arret effectif avant stop().
+        let (process, _from_child, _to_child) = spawn_idle_os_process();
+        let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        drop(events_tx);
+        drop(outbox_rx);
+        let mut child = make_child(Peer::Decode, Timeouts::default(), events_rx, outbox_tx, None);
+        child.process = process;
+
+        let err = child.send(Message::Hello { role: Role::Main }).expect_err("outbox deconnectee avant Hello");
+        assert!(matches!(err, SendError::Dead(Failure::Lost)), "Lost attendu avant Hello sur send, recu {err:?}");
+        assert!(!child.is_running());
+        assert!(
+            child.wait_exited(Duration::from_secs(2)),
+            "Child::send avant Hello doit avoir tue le processus AVANT stop()"
+        );
+        child.stop();
+
+        // 2. Fils vivant avant Hello via Child::send_nowait : retourne immediatement (< EXIT_WAIT_MS),
+        // Dead(Failure::Lost) et processus effectivement tue AVANT stop().
+        let (process, _from_child, _to_child) = spawn_idle_os_process();
+        let (_events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+        let (outbox_tx, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+        drop(outbox_rx);
+        let mut child = make_child(Peer::Decode, Timeouts::default(), events_rx, outbox_tx, None);
+        child.process = process;
+
+        let started = Instant::now();
+        let err = child.send_nowait(Message::Hello { role: Role::Main }).expect_err("outbox deconnectee avant Hello");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, SendError::Dead(Failure::Lost)),
+            "Lost attendu avant Hello sur send_nowait, recu {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(u64::from(EXIT_WAIT_MS)),
+            "send_nowait avant Hello doit retourner immediatement (< {EXIT_WAIT_MS} ms), mesure {elapsed:?}"
+        );
+        assert!(!child.is_running());
+        assert!(
+            child.wait_exited(Duration::from_secs(2)),
+            "Child::send_nowait avant Hello (lost_nowait) doit avoir tue le processus AVANT stop()"
+        );
+        child.stop();
+
+        // 3. Fils sorti avec code 4 ou 3 avant Hello via Child::send et Child::send_nowait :
+        // doit retourner Dead(Failure::Exited(code)) et jamais IncompatibleHandshake.
+        for code in [4u32, 3] {
+            for nowait in [false, true] {
+                let (events_tx, events_rx) = mpsc::sync_channel(INBOX_LEN);
+                let (outbox_tx, outbox_rx) = mpsc::sync_channel(OUTBOX_LEN);
+                drop(events_tx);
+                drop(outbox_rx);
+                let mut child = make_child(Peer::Audio, Timeouts::default(), events_rx, outbox_tx, None);
+                child.process = exited_process_handle_with_code(code);
+
+                let started = Instant::now();
+                let msg = Message::Hello { role: Role::Main };
+                let err = if nowait { child.send_nowait(msg) } else { child.send(msg) }
+                    .expect_err("outbox deconnectee avant Hello");
+                let elapsed = started.elapsed();
+                assert!(
+                    matches!(err, SendError::Dead(Failure::Exited(c)) if c == code),
+                    "Exited({code}) attendu avant Hello (nowait={nowait}), recu {err:?}"
+                );
+                if nowait {
+                    assert!(
+                        elapsed < Duration::from_millis(u64::from(EXIT_WAIT_MS)),
+                        "send_nowait code {code} avant Hello doit retourner immediatement (< {EXIT_WAIT_MS} ms), mesure {elapsed:?}"
+                    );
+                }
+                assert!(!child.is_running());
+                assert!(
+                    child.wait_exited(Duration::from_secs(2)),
+                    "le processus code {code} avant Hello doit etre arrete AVANT stop()"
+                );
+                child.stop();
+            }
+        }
     }
 }

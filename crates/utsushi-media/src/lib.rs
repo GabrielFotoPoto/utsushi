@@ -35,6 +35,9 @@ pub mod macos;
 #[allow(unsafe_code)]
 pub mod mft;
 #[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod mft_mpeg4s;
+#[cfg(windows)]
 pub mod packet_bridge;
 #[cfg(windows)]
 pub mod packet_decoder;

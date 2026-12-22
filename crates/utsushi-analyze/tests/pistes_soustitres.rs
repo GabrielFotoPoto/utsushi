@@ -7,11 +7,15 @@ mod commun;
 use std::io::Cursor;
 
 use commun::assert_contract;
+use utsushi_analyze::corpus::{boxed, concat, container, ftyp, hdlr_named, mdhd_language, mvhd_v0, trak_described};
 use utsushi_analyze::corpus_mkv::{
     SynthSubtitleTrack, avcc_high_8_bit, build_reference_mkv, ebml_elem, ebml_uint, make_subtitle_track_entry,
 };
+use utsushi_analyze::corpus_subtitles::{
+    Mp4SubtitleTrack, build_mp4_subtitles, reference_mp4_clcp, reference_mp4_tx3g, reference_mp4_tx3g_duplicate_stsd,
+};
 use utsushi_analyze::probe;
-use utsushi_ipc::{ProbeInfo, TrackInfo, TrackKind};
+use utsushi_ipc::{Codec, ProbeInfo, TrackInfo, TrackKind};
 
 fn sonde_mkv(pistes: &[SynthSubtitleTrack<'_>]) -> ProbeInfo {
     let entrees: Vec<Vec<u8>> = pistes.iter().map(make_subtitle_track_entry).collect();
@@ -107,4 +111,83 @@ fn given_un_drapeau_de_9_octets_when_on_sonde_then_il_vaut_faux_sans_refuser_le_
     let pistes = pistes_sous_titres(sonde_mkv(&[SynthSubtitleTrack { raw_flags: raw, ..piste(b"fra", 2) }]));
     assert_eq!((pistes[0].forced, pistes[0].hearing_impaired), (false, false));
     assert_eq!(pistes[0].language, Some(*b"fra"));
+}
+
+// --- Pistes de sous-titres MP4 (tx3g) -----------------------------------------------------------
+
+fn sonde_mp4(bytes: Vec<u8>) -> ProbeInfo {
+    let info = probe(Cursor::new(bytes)).expect("MP4 valide");
+    assert_contract(&info);
+    info
+}
+
+fn mp4_piste_texte_stsd(handler: &[u8; 4], stsd: &[u8]) -> Vec<u8> {
+    let trak = trak_described(None, &mdhd_language(Some(b"fra")), &hdlr_named(handler, b"ZZ-TEST-texte\0"), Some(stsd));
+    let mvhd = mvhd_v0(1000, 10_000);
+    concat(&[&ftyp(), &container(b"moov", &[&mvhd, &trak])])
+}
+
+/// GIVEN un MP4 avec une piste `tx3g` WHEN on le sonde THEN la piste a `Codec::Tx3g`.
+#[test]
+fn given_un_mp4_avec_piste_tx3g_when_on_sonde_then_le_codec_est_tx3g() {
+    let pistes = pistes_sous_titres(sonde_mp4(reference_mp4_tx3g()));
+    assert_eq!(pistes.len(), 1);
+    assert_eq!(pistes[0].codec, Codec::Tx3g);
+
+    for handler in [*b"sbtl", *b"subt", *b"text"] {
+        let mut track = Mp4SubtitleTrack::tx3g(2, "fra", "ZZ-TEST-tx3g");
+        track.handler = handler;
+        let pistes = pistes_sous_titres(sonde_mp4(build_mp4_subtitles(&track)));
+        assert_eq!(pistes.len(), 1, "handler {handler:?}");
+        assert_eq!(pistes[0].codec, Codec::Tx3g, "handler {handler:?}");
+    }
+}
+
+/// GIVEN une piste texte d'un autre format (ex. `clcp`) WHEN on le sonde THEN elle reste `Codec::Unknown`.
+#[test]
+fn given_un_mp4_avec_piste_texte_autre_format_when_on_sonde_then_elle_reste_unknown() {
+    let pistes = pistes_sous_titres(sonde_mp4(reference_mp4_clcp()));
+    assert_eq!(pistes.len(), 1);
+    assert_eq!(pistes[0].codec, Codec::Unknown);
+
+    for (handler, fourcc) in [(*b"text", *b"wvtt"), (*b"sbtl", *b"stpp"), (*b"text", *b"text"), (*b"clcp", *b"tx3g")] {
+        let mut track = Mp4SubtitleTrack::tx3g(2, "eng", "ZZ-TEST-autre");
+        track.handler = handler;
+        track.sample_entry = fourcc;
+        let pistes = pistes_sous_titres(sonde_mp4(build_mp4_subtitles(&track)));
+        assert_eq!(pistes.len(), 1, "handler {handler:?}, fourcc {fourcc:?}");
+        assert_eq!(pistes[0].codec, Codec::Unknown, "handler {handler:?}, fourcc {fourcc:?}");
+    }
+}
+
+/// GIVEN une entree `stsd` tronquee WHEN on le sonde THEN erreur ou `Codec::Unknown` comme aujourd'hui, sans panique.
+#[test]
+fn given_un_mp4_avec_stsd_tronquee_when_on_sonde_then_erreur_ou_unknown_sans_panique() {
+    let stsd_vide = boxed(b"stsd", &[]);
+    let stsd_sans_compte = boxed(b"stsd", &[0, 0, 0, 0]);
+    let stsd_sans_entree = boxed(b"stsd", &[0, 0, 0, 0, 0, 0, 0, 1]);
+    let stsd_entree_4o = boxed(b"stsd", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16]);
+    let stsd_entree_deborde = boxed(b"stsd", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 64, b't', b'x', b'3', b'g']);
+    let stsd_taille_invalide = boxed(b"stsd", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4, b't', b'x', b'3', b'g']);
+    let stsd_compte_zero = boxed(b"stsd", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, b't', b'x', b'3', b'g']);
+
+    let cas: Vec<(&str, Vec<u8>)> = vec![
+        ("ZZ-TEST-stsd-vide", mp4_piste_texte_stsd(b"text", &stsd_vide)),
+        ("ZZ-TEST-stsd-sans-compte", mp4_piste_texte_stsd(b"text", &stsd_sans_compte)),
+        ("ZZ-TEST-stsd-sans-entree", mp4_piste_texte_stsd(b"text", &stsd_sans_entree)),
+        ("ZZ-TEST-stsd-entree-4o", mp4_piste_texte_stsd(b"text", &stsd_entree_4o)),
+        ("ZZ-TEST-stsd-entree-deborde", mp4_piste_texte_stsd(b"text", &stsd_entree_deborde)),
+        ("ZZ-TEST-stsd-taille-invalide", mp4_piste_texte_stsd(b"text", &stsd_taille_invalide)),
+        ("ZZ-TEST-stsd-compte-zero", mp4_piste_texte_stsd(b"text", &stsd_compte_zero)),
+        ("ZZ-TEST-stsd-double", reference_mp4_tx3g_duplicate_stsd()),
+    ];
+
+    for (nom, octets) in cas {
+        if let Ok(info) = probe(Cursor::new(octets)) {
+            assert_contract(&info);
+            let pistes = pistes_sous_titres(info);
+            assert_eq!(pistes.len(), 1, "{nom}");
+            assert_eq!(pistes[0].codec, Codec::Unknown, "{nom}");
+        }
+    }
 }

@@ -32,6 +32,7 @@ use utsushi_store::prefs::{self, Preferences, Theme, WindowPlacement};
 use utsushi_store::recent::RecentList;
 
 pub mod ass;
+pub mod ass_scene;
 pub mod pgs;
 pub mod srt;
 pub mod tx3g;
@@ -39,6 +40,7 @@ pub mod vobsub;
 pub mod webvtt;
 
 pub use ass::ass_check;
+pub use ass_scene::ass_scene_check;
 pub use pgs::pgs_check;
 pub use srt::srt_check;
 pub use tx3g::tx3g_check;
@@ -59,9 +61,11 @@ pub const ALL: &[Target] = &[
     RECENT,
     SPS,
     HVCC,
+    MPEG4_VOL,
     srt::SRT,
     webvtt::WEBVTT,
     ass::ASS,
+    ass_scene::ASS_SCENE,
     tx3g::TX3G,
     pgs::PGS,
     vobsub::VOBSUB,
@@ -80,6 +84,7 @@ const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, ch
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check, skeleton: false };
 const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check, skeleton: false };
 const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check, skeleton: false };
+const MPEG4_VOL: Target = Target { name: "mpeg4_vol", seeds: mpeg4_vol_seeds, check: mpeg4_vol_check, skeleton: false };
 
 // --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
 
@@ -112,6 +117,98 @@ pub fn sps_check(bytes: &[u8]) -> Result<(), String> {
         && !in_range(format)
     {
         return Err("format de SPS accepté hors norme (unité NAL)".to_owned());
+    }
+    Ok(())
+}
+
+// --- VOL MPEG-4 Part 2 (lot F.6b, partagé par utsushi-analyze et utsushi-media) ---------------------
+
+fn mpeg4_vol_seeds() -> Vec<Vec<u8>> {
+    vec![
+        // VOL valide minimal 512x272 progressif 4:2:0 8 bits sans QPel ni GMC.
+        vec![0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63],
+        // VOS + VO + UserData + VOL + VOP-I.
+        vec![
+            0x00, 0x00, 0x01, 0xB0, 0xF5, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0xB2, b'X', b'v', b'i', b'D', 0x00,
+            0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63, 0x00, 0x00, 0x01, 0xB6,
+            0x00,
+        ],
+        // VOP seul (P-frame).
+        vec![0x00, 0x00, 0x01, 0xB6, 0x40, 0x01, 0x02],
+        // Trame vide et tronquee.
+        vec![0x00, 0x00, 0x01, 0x20],
+        // Codes de debut qui se chevauchent : VO (00) partage le 00 initial du VOL (20).
+        vec![
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63,
+        ],
+        // Suite de codes de debut chevauchants sans panique.
+        vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01],
+        // B5(verid=2) suivi d'un VOL sans is_object_layer_identifier (reinterpretation verid/QPel).
+        vec![
+            0x00, 0x00, 0x01, 0xB5, 0x91, 0x13, 0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44,
+            0x11, 0x14, 0x63,
+        ],
+        // VOL(verid=1) suivi d'un B5(verid=2) dans codec_private (refuse des l'ouverture).
+        vec![
+            0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x88, 0x80, 0x0F, 0x50, 0x80, 0x44, 0x11, 0x14, 0x63, 0x00, 0x00, 0x01,
+            0xB5, 0x91, 0x13,
+        ],
+    ]
+}
+
+/// Aucune panique sur VOL ni VOP ; invariants :
+/// - un VOL accepte par `validate_supported()` respecte toutes les bornes F.6b (dimensions, 4:2:0, 8 bits, ni QPel ni GMC ni entrelace) ;
+/// - un paquet contenant uniquement ce VOL valide ne peut pas echouer a `validate_packet_vols` ;
+/// - une image cle (`VopHeader::is_keyframe()`) implique toujours type `I` ET `coded == true`.
+pub fn mpeg4_vol_check(bytes: &[u8]) -> Result<(), String> {
+    if let Ok(vol) = utsushi_ipc::mpeg4::find_and_parse_vol(bytes) {
+        if let Some(vop) = utsushi_ipc::mpeg4::parse_vop_header(&vol, bytes)
+            && vop.is_keyframe()
+            && !(vop.coding_type == utsushi_ipc::mpeg4::VopType::I && vop.coded)
+        {
+            return Err("is_keyframe sans type I code".to_owned());
+        }
+        if vol.validate_supported().is_ok() {
+            if vol.shape != 0
+                || vol.width == 0
+                || vol.height == 0
+                || vol.width > utsushi_ipc::limits::MAX_DIMENSION
+                || vol.height > utsushi_ipc::limits::MAX_DIMENSION
+                || !vol.width.is_multiple_of(2)
+                || !vol.height.is_multiple_of(2)
+                || vol.chroma_format_idc != 1
+                || vol.bits_per_pixel != 8
+                || vol.interlaced
+                || vol.quarter_sample
+                || vol.gmc
+                || vol.sprite_enable != 0
+            {
+                return Err("VOL accepte hors bornes F.6b".to_owned());
+            }
+            let prefix = &bytes[..bytes.len().min(utsushi_ipc::mpeg4::MAX_VOL_SCAN_BYTES)];
+            // `find_and_parse_vol` et `validate_packet_vols` appliquent la meme regle sur tout B5
+            // apres le premier VOL (`b5_verid != vol.visual_object_verid`). Le seul cas justifie ou
+            // `validate_packet_vols(&vol, prefix)` peut renvoyer `Changed` est la presence de >= 2 B5
+            // de `verid` differents AVANT le premier VOL (seul le dernier fixe `visual_object_verid`
+            // a l'ouverture ; la revalidation stricte rejette le B5 anterieur). Dans ce cas, la tranche
+            // a partir du premier VOL doit tout de meme passer `validate_packet_vols` sans erreur.
+            if let Err(e) = utsushi_ipc::mpeg4::validate_packet_vols(&vol, prefix) {
+                let first_vol = prefix
+                    .windows(4)
+                    .position(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && (0x20..=0x2F).contains(&w[3]));
+                let b5_before_vol = first_vol
+                    .map(|pos| prefix[..pos].windows(4).filter(|w| *w == [0, 0, 1, 0xB5]).count())
+                    .unwrap_or(0);
+                let justified = e == utsushi_ipc::mpeg4::VolError::Changed
+                    && b5_before_vol >= 2
+                    && first_vol
+                        .is_some_and(|pos| utsushi_ipc::mpeg4::validate_packet_vols(&vol, &prefix[pos..]).is_ok());
+                if !justified {
+                    return Err(format!("validate_packet_vols a echoue sur son propre VOL valide : {e:?}"));
+                }
+            }
+            let _ = utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes);
+        }
     }
     Ok(())
 }
@@ -251,7 +348,292 @@ fn demux_avi_seeds() -> Vec<Vec<u8>> {
             seeds.push(build_synth_avi(&SynthAviSpec { index, records, sound_first, segment, ..Default::default() }));
         }
     }
+    seeds.push(synth_avi_mpeg4_seed(true));
+    seeds.push(synth_avi_mpeg4_seed(false));
+    seeds.push(synth_avi_mpeg4_opendml_2seg_seed());
     seeds
+}
+
+/// Construit une graine AVI OpenDML 2 segments (`RIFF AVI ` + `RIFF AVIX`, `indx` + `ix00`, `dmlh`,
+/// MPEG-4 Part 2 Xvid 320x240, donnees fictives `ZZ-TEST-*`).
+fn synth_avi_mpeg4_opendml_2seg_seed() -> Vec<u8> {
+    let push_chunk = |dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]| {
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        dst.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            dst.push(0);
+        }
+    };
+    let make_list = |kind: &[u8; 4], body: &[u8]| {
+        let mut p = Vec::with_capacity(4 + body.len());
+        p.extend_from_slice(kind);
+        p.extend_from_slice(body);
+        let mut out = Vec::new();
+        push_chunk(&mut out, b"LIST", &p);
+        out
+    };
+    let pack_bits = |pairs: &[(u32, u8)]| -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut cur, mut bits) = (0u8, 0u8);
+        for &(val, count) in pairs {
+            for i in (0..count).rev() {
+                cur = (cur << 1) | (((val >> i) & 1) as u8);
+                bits += 1;
+                if bits == 8 {
+                    out.push(cur);
+                    cur = 0;
+                    bits = 0;
+                }
+            }
+        }
+        if bits > 0 {
+            out.push(cur << (8 - bits));
+        }
+        out
+    };
+    let mut vol = vec![0x00, 0x00, 0x01, 0x20];
+    vol.extend_from_slice(&pack_bits(&[
+        (0, 1),
+        (1, 8),
+        (1, 1),
+        (2, 4),
+        (1, 3),
+        (1, 4),
+        (1, 1),
+        (1, 2),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (1, 1),
+        (25, 16),
+        (1, 1),
+        (0, 1),
+        (1, 1),
+        (320, 13),
+        (1, 1),
+        (240, 13),
+        (1, 1),
+        (0, 1),
+        (1, 1),
+        (0, 2),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (1, 1),
+        (1, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+    ]));
+    let make_vop = |is_key: bool, tag: &[u8]| {
+        let mut v = vec![0x00, 0x00, 0x01, 0xB6];
+        v.extend_from_slice(&pack_bits(&[(if is_key { 0 } else { 1 }, 2), (0, 1), (1, 1), (0, 5), (1, 1), (1, 1)]));
+        v.extend_from_slice(tag);
+        v
+    };
+    let k0 = make_vop(true, b"ZZ-TEST-odml-s0-k0");
+    let k1 = make_vop(true, b"ZZ-TEST-odml-s1-k1");
+    let dml_hdr = |longs: u16, idx_type: u8, count: u32, base: u64| {
+        let mut h = Vec::with_capacity(24);
+        h.extend_from_slice(&longs.to_le_bytes());
+        h.extend_from_slice(&[0u8, idx_type]);
+        h.extend_from_slice(&count.to_le_bytes());
+        h.extend_from_slice(b"00dc");
+        h.extend_from_slice(&base.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes());
+        h
+    };
+
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"XVID");
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    strh[32..36].copy_from_slice(&2u32.to_le_bytes());
+    let mut strf = vec![0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+    strf[16..20].copy_from_slice(b"XVID");
+    strf.extend_from_slice(&vol);
+    let mut strl = Vec::new();
+    push_chunk(&mut strl, b"strh", &strh);
+    push_chunk(&mut strl, b"strf", &strf);
+    push_chunk(&mut strl, b"indx", &[0u8; 24 + 32]);
+    let mut odml = Vec::new();
+    push_chunk(&mut odml, b"dmlh", &2u32.to_le_bytes());
+    let mut hdrl = Vec::new();
+    push_chunk(&mut hdrl, b"avih", &avih);
+    hdrl.extend_from_slice(&make_list(b"strl", &strl));
+    hdrl.extend_from_slice(&make_list(b"odml", &odml));
+    let hdrl_list = make_list(b"hdrl", &hdrl);
+
+    let mut file = Vec::new();
+    let mut super_entries = Vec::new();
+    for (seg, frame) in [(&k0, 0usize), (&k1, 1usize)].iter().map(|&(f, i)| (i, f)) {
+        let mut body = if seg == 0 { b"AVI ".to_vec() } else { b"AVIX".to_vec() };
+        if seg == 0 {
+            body.extend_from_slice(&hdrl_list);
+        }
+        let movi_pos = (file.len() + 8 + body.len()) as u64;
+        let mut movi_body = Vec::new();
+        push_chunk(&mut movi_body, b"00dc", frame);
+        let ix_pos = movi_pos + 12 + movi_body.len() as u64;
+        let mut ix_payload = dml_hdr(2, 1, 1, movi_pos + 8);
+        ix_payload.extend_from_slice(&12u32.to_le_bytes());
+        ix_payload.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        push_chunk(&mut movi_body, b"ix00", &ix_payload);
+        super_entries.extend_from_slice(&ix_pos.to_le_bytes());
+        super_entries.extend_from_slice(&((ix_payload.len() + 8) as u32).to_le_bytes());
+        super_entries.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&make_list(b"movi", &movi_body));
+        push_chunk(&mut file, b"RIFF", &body);
+    }
+    let mut super_idx = dml_hdr(4, 0, 2, 0);
+    super_idx.extend_from_slice(&super_entries);
+    if let Some(at) = file.windows(4).position(|w| w == b"indx") {
+        file[at + 8..at + 8 + super_idx.len()].copy_from_slice(&super_idx);
+    }
+    file
+}
+
+/// Construit une graine AVI MPEG-4 Part 2 (Xvid, 320x240, VOL + I-VOP + N-VOP, donnees fictives `ZZ-TEST-*`).
+fn synth_avi_mpeg4_seed(with_idx1: bool) -> Vec<u8> {
+    let push_chunk = |dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]| {
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        dst.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            dst.push(0);
+        }
+    };
+    let make_list = |kind: &[u8; 4], body: &[u8]| {
+        let mut p = Vec::with_capacity(4 + body.len());
+        p.extend_from_slice(kind);
+        p.extend_from_slice(body);
+        let mut out = Vec::new();
+        push_chunk(&mut out, b"LIST", &p);
+        out
+    };
+    let pack_bits = |pairs: &[(u32, u8)]| -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut cur, mut bits) = (0u8, 0u8);
+        for &(val, count) in pairs {
+            for i in (0..count).rev() {
+                cur = (cur << 1) | (((val >> i) & 1) as u8);
+                bits += 1;
+                if bits == 8 {
+                    out.push(cur);
+                    cur = 0;
+                    bits = 0;
+                }
+            }
+        }
+        if bits > 0 {
+            out.push(cur << (8 - bits));
+        }
+        out
+    };
+    // VOL 320x240 4:2:0 8-bit progressif sans QPel ni GMC (vop_time_increment_resolution = 25).
+    let mut vol = vec![0x00, 0x00, 0x01, 0x20];
+    vol.extend_from_slice(&pack_bits(&[
+        (0, 1),
+        (1, 8),
+        (1, 1),
+        (2, 4),
+        (1, 3),
+        (1, 4),
+        (1, 1),
+        (1, 2),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (1, 1),
+        (25, 16),
+        (1, 1),
+        (0, 1),
+        (1, 1),
+        (320, 13),
+        (1, 1),
+        (240, 13),
+        (1, 1),
+        (0, 1),
+        (1, 1),
+        (0, 2),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (1, 1),
+        (1, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+    ]));
+    // I-VOP + N-VOP fictifs (vop_time_increment sur 5 bits pour res = 25).
+    let mut k0 = vol;
+    k0.extend_from_slice(&[0x00, 0x00, 0x01, 0xB6]);
+    k0.extend_from_slice(&pack_bits(&[(0, 2), (0, 1), (1, 1), (0, 5), (1, 1), (1, 1)]));
+    k0.extend_from_slice(b"ZZ-TEST-avi-mpeg4-I");
+    let mut nvop = vec![0x00, 0x00, 0x01, 0xB6];
+    nvop.extend_from_slice(&pack_bits(&[(1, 2), (0, 1), (1, 1), (0, 5), (1, 1), (0, 1)]));
+
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&2u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"XVID");
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    strh[32..36].copy_from_slice(&2u32.to_le_bytes());
+    let mut strf = vec![0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+    strf[16..20].copy_from_slice(b"XVID");
+    let mut strl = Vec::new();
+    push_chunk(&mut strl, b"strh", &strh);
+    push_chunk(&mut strl, b"strf", &strf);
+    let mut hdrl = Vec::new();
+    push_chunk(&mut hdrl, b"avih", &avih);
+    hdrl.extend_from_slice(&make_list(b"strl", &strl));
+
+    let mut movi = Vec::new();
+    let mut idx1 = Vec::new();
+    for (data, key) in [(&k0, true), (&nvop, false)] {
+        let off = 4u32 + movi.len() as u32;
+        push_chunk(&mut movi, b"00dc", data);
+        idx1.extend_from_slice(b"00dc");
+        idx1.extend_from_slice(&(if key { 0x10u32 } else { 0u32 }).to_le_bytes());
+        idx1.extend_from_slice(&off.to_le_bytes());
+        idx1.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    }
+    let mut riff = b"AVI ".to_vec();
+    riff.extend_from_slice(&make_list(b"hdrl", &hdrl));
+    riff.extend_from_slice(&make_list(b"movi", &movi));
+    if with_idx1 {
+        push_chunk(&mut riff, b"idx1", &idx1);
+    }
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(riff.len() as u32).to_le_bytes());
+    out.extend_from_slice(&riff);
+    out
 }
 
 pub fn demux_avi_check(bytes: &[u8]) -> Result<(), String> {
@@ -263,7 +645,7 @@ pub fn demux_avi_check(bytes: &[u8]) -> Result<(), String> {
         }
     };
     let config = demux.video_config();
-    if config.codec != Codec::H264 || config.width == 0 || config.height == 0 {
+    if !matches!(config.codec, Codec::H264 | Codec::Mpeg4Part2) || config.width == 0 || config.height == 0 {
         return Err("piste AVI acceptée avec métadonnées invalides".to_owned());
     }
     if config.codec_private.is_empty() || config.codec_private.len() > MAX_CODEC_PRIVATE_BYTES {
@@ -370,6 +752,97 @@ fn minimal_mp3_frame() -> Vec<u8> {
     frame
 }
 
+fn minimal_avi_mp3_seed() -> Vec<u8> {
+    let push_chunk = |dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]| {
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        dst.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            dst.push(0);
+        }
+    };
+    let make_list = |list_type: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut p = Vec::with_capacity(4 + body.len());
+        p.extend_from_slice(list_type);
+        p.extend_from_slice(body);
+        let mut out = Vec::new();
+        push_chunk(&mut out, b"LIST", &p);
+        out
+    };
+
+    let frame = minimal_mp3_frame();
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&33_333u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&2u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+
+    let mut vid_strh = [0u8; 56];
+    vid_strh[0..4].copy_from_slice(b"vids");
+    vid_strh[4..8].copy_from_slice(b"XVID");
+    vid_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    vid_strh[24..28].copy_from_slice(&30u32.to_le_bytes());
+    let mut vid_strf = [0u8; 40];
+    vid_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    vid_strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    vid_strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    vid_strf[16..20].copy_from_slice(b"XVID");
+    let mut vid_strl = Vec::new();
+    push_chunk(&mut vid_strl, b"strh", &vid_strh);
+    push_chunk(&mut vid_strl, b"strf", &vid_strf);
+
+    let mut aud_strh = [0u8; 56];
+    aud_strh[0..4].copy_from_slice(b"auds");
+    aud_strh[20..24].copy_from_slice(&1152u32.to_le_bytes());
+    aud_strh[24..28].copy_from_slice(&44_100u32.to_le_bytes());
+    aud_strh[32..36].copy_from_slice(&3u32.to_le_bytes());
+    let mut aud_strf = [0u8; 30];
+    aud_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+    aud_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    aud_strf[4..8].copy_from_slice(&44_100u32.to_le_bytes());
+    aud_strf[8..12].copy_from_slice(&16_000u32.to_le_bytes());
+    aud_strf[12..14].copy_from_slice(&1152u16.to_le_bytes());
+    aud_strf[16..18].copy_from_slice(&12u16.to_le_bytes());
+    aud_strf[18..20].copy_from_slice(&1u16.to_le_bytes());
+    let mut aud_strl = Vec::new();
+    push_chunk(&mut aud_strl, b"strh", &aud_strh);
+    push_chunk(&mut aud_strl, b"strf", &aud_strf);
+
+    let mut hdrl_body = Vec::new();
+    push_chunk(&mut hdrl_body, b"avih", &avih);
+    hdrl_body.extend_from_slice(&make_list(b"strl", &vid_strl));
+    hdrl_body.extend_from_slice(&make_list(b"strl", &aud_strl));
+
+    let mut movi_body = Vec::new();
+    let mut idx1_body = Vec::new();
+    let dummy_vid = b"ZZ-TEST-avi-mp3";
+    let vid_off = 4u32 + movi_body.len() as u32;
+    push_chunk(&mut movi_body, b"00dc", dummy_vid);
+    idx1_body.extend_from_slice(b"00dc");
+    idx1_body.extend_from_slice(&0x10u32.to_le_bytes());
+    idx1_body.extend_from_slice(&vid_off.to_le_bytes());
+    idx1_body.extend_from_slice(&(dummy_vid.len() as u32).to_le_bytes());
+    for _ in 0..3 {
+        let off = 4u32 + movi_body.len() as u32;
+        push_chunk(&mut movi_body, b"01wb", &frame);
+        idx1_body.extend_from_slice(b"01wb");
+        idx1_body.extend_from_slice(&0x10u32.to_le_bytes());
+        idx1_body.extend_from_slice(&off.to_le_bytes());
+        idx1_body.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    }
+
+    let mut riff_payload = b"AVI ".to_vec();
+    riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+    riff_payload.extend_from_slice(&make_list(b"movi", &movi_body));
+    push_chunk(&mut riff_payload, b"idx1", &idx1_body);
+
+    let mut avi = b"RIFF".to_vec();
+    avi.extend_from_slice(&(riff_payload.len() as u32).to_le_bytes());
+    avi.extend_from_slice(&riff_payload);
+    avi
+}
+
 fn decode_mp3_seeds() -> Vec<Vec<u8>> {
     let frame = minimal_mp3_frame();
 
@@ -403,7 +876,10 @@ fn decode_mp3_seeds() -> Vec<Vec<u8>> {
     // 5. Tag ID3v2.4 à taille synchsafe maximale suivi d'un faux en-tête de trame.
     let giant_id3 = b"ID3\x04\x00\x00\x7F\x7F\x7F\x7F\xFF\xFB\x90\x00".to_vec();
 
-    vec![valid, nested_id3, complex_id3, fake_headers, giant_id3]
+    // 6. Conteneur AVI fictif (ZZ-TEST-avi-mp3) avec piste audio MP3 0x0055 et idx1 (F.6b.1).
+    let avi_mp3 = minimal_avi_mp3_seed();
+
+    vec![valid, nested_id3, complex_id3, fake_headers, giant_id3, avi_mp3]
 }
 
 pub fn decode_mp3_check(bytes: &[u8]) -> Result<(), String> {
@@ -421,6 +897,19 @@ pub fn decode_mp3_check(bytes: &[u8]) -> Result<(), String> {
                     .map_err(|e| format!("bloc PCM invalide émis par decode_mp3 : {e}"))?;
             }
             Ok(None) | Err(_) => break,
+        }
+    }
+    for target_us in [26_000i64, 0] {
+        if session.seek(target_us).is_ok() {
+            for _ in 0..4 {
+                match session.next_block(&mut block) {
+                    Ok(Some((_frames, _pts_us))) => {
+                        ValidatedPcmBlock::validate(format, &block)
+                            .map_err(|e| format!("bloc PCM invalide après seek dans decode_mp3 : {e}"))?;
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
         }
     }
     Ok(())
@@ -589,6 +1078,32 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
         tracks: vec![piste(TrackKind::Subtitle, 3, true, true), piste(TrackKind::Audio, 2, false, true)],
         chapters: vec![],
     }));
+    // Sonde AVI MPEG-4 Part 2 (protocole v9, lot F.6b).
+    messages.push(Message::Probe(ProbeInfo {
+        container: Container::Avi,
+        duration_ms: 3_000,
+        video: Some(utsushi_ipc::VideoInfo {
+            width: 512,
+            height: 272,
+            codec: Codec::Mpeg4Part2,
+            pixel_format: PixelFormat::Unknown,
+            sar: None,
+            rotation: Rotation::Deg0,
+        }),
+        tracks: vec![TrackInfo {
+            kind: TrackKind::Video,
+            language: None,
+            title: Title::sanitized("ZZ-TEST"),
+            codec: Codec::Mpeg4Part2,
+            channels: 0,
+            sample_rate: 0,
+            default: true,
+            track_id: 1,
+            forced: false,
+            hearing_impaired: false,
+        }],
+        chapters: vec![],
+    }));
     messages
         .iter()
         .filter_map(|message| {
@@ -706,6 +1221,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn given_graine_avi_mpeg4_valide_when_ouverte_then_demux_produit_codec_mpeg4_part2() {
+        for with_idx1 in [true, false] {
+            let seed = synth_avi_mpeg4_seed(with_idx1);
+            let mut demux = AviDemuxer::open(Cursor::new(seed)).expect("graine AVI MPEG-4 valide");
+            assert_eq!(demux.video_config().codec, Codec::Mpeg4Part2);
+            let mut count = 0usize;
+            while let Some(pkt) = demux.next_packet().expect("paquet valide") {
+                assert!(!pkt.data.is_empty());
+                count += 1;
+            }
+            assert_eq!(count, 2, "I-VOP + N-VOP attendus (with_idx1={with_idx1})");
+        }
+    }
+
+    #[test]
     fn given_chaque_cible_when_on_applique_ses_entrees_de_depart_then_toutes_passent() {
         for target in ALL {
             let seeds = (target.seeds)();
@@ -732,6 +1262,7 @@ mod tests {
             assert_eq!(srt_check(input), Ok(()));
             assert_eq!(webvtt_check(input), Ok(()));
             assert_eq!(ass_check(input), Ok(()));
+            assert_eq!(ass_scene_check(input), Ok(()));
             assert_eq!(tx3g_check(input), Ok(()));
             assert_eq!(pgs_check(input), Ok(()));
             assert_eq!(vobsub_check(input), Ok(()));
@@ -770,6 +1301,14 @@ mod tests {
         for seed in &tx3g_seeds {
             assert_eq!((tx3g.check)(seed), Ok(()), "graine tx3g rejetee");
         }
+        let ass_scene = ALL.iter().find(|t| t.name == "ass_scene").expect("cible ass_scene presente");
+        assert!(!ass_scene.skeleton);
+        let ass_scene_seeds = (ass_scene.seeds)();
+        assert_eq!(ass_scene_seeds.len(), 3);
+        for seed in &ass_scene_seeds {
+            assert!(!seed.is_empty());
+            assert_eq!((ass_scene.check)(seed), Ok(()));
+        }
         assert!(ALL.iter().all(|t| !t.skeleton), "plus aucune cible squelette ne doit subsister");
     }
 
@@ -787,8 +1326,14 @@ mod tests {
     #[test]
     fn given_graines_mp3_when_comparees_au_corpus_libfuzzer_then_identiques_octet_a_octet() {
         let seeds = decode_mp3_seeds();
-        let names =
-            ["01-valid.bin", "02-nested-id3.bin", "03-complex-id3.bin", "04-fake-headers.bin", "05-giant-id3.bin"];
+        let names = [
+            "01-valid.bin",
+            "02-nested-id3.bin",
+            "03-complex-id3.bin",
+            "04-fake-headers.bin",
+            "05-giant-id3.bin",
+            "06-avi-mp3.bin",
+        ];
         assert_eq!(seeds.len(), names.len(), "nombre de graines MP3 différent des fichiers attendus");
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/decode_mp3");
         for (name, expected) in names.iter().zip(seeds.iter()) {
@@ -834,5 +1379,12 @@ mod tests {
                 .unwrap_or_else(|e| panic!("graine libFuzzer manquante ({}) : {e}", path.display()));
             assert_eq!(&actual, expected, "graine libFuzzer désynchronisée : {name}");
         }
+    }
+
+    #[test]
+    fn given_graine_avi_opendml_2_segments_when_verifiee_then_probe_et_demux_passent() {
+        let seed = synth_avi_mpeg4_opendml_2seg_seed();
+        assert_eq!(probe_check(&seed), Ok(()));
+        assert_eq!(demux_avi_check(&seed), Ok(()));
     }
 }

@@ -20,6 +20,8 @@
 !crates/utsushi-process/examples/**/*.rs
 !crates/utsushi-media/Cargo.toml
 !crates/utsushi-media/src/**/*.rs
+!crates/utsushi-riff/Cargo.toml
+!crates/utsushi-riff/src/**/*.rs
 
 !fuzz/Cargo.toml
 !fuzz/Cargo.lock

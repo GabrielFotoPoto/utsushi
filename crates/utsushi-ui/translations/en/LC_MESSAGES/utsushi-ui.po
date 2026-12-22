@@ -10,8 +10,8 @@ msgstr ""
 msgid "Aucun fichier ouvert"
 msgstr "No file open"
 
-msgid "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4 et AVI (H.264), MKV et MOV (H.264, HEVC)."
-msgstr "Drag a video file here, or open one. Formats played: MP4 and AVI (H.264), MKV and MOV (H.264, HEVC)."
+msgid "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4 (H.264), AVI (H.264, Xvid, DivX), MKV et MOV (H.264, HEVC)."
+msgstr "Drag a video file here, or open one. Formats played: MP4 (H.264), AVI (H.264, Xvid, DivX), MKV and MOV (H.264, HEVC)."
 
 msgid "Raccourci : Ctrl+O"
 msgstr "Shortcut: Ctrl+O"
@@ -166,6 +166,9 @@ msgstr "System extension required"
 msgid "Profil ou matériel incompatible"
 msgstr "Incompatible profile or hardware"
 
+msgid "Variante vidéo non prise en charge"
+msgstr "Unsupported video variant"
+
 msgid "Échec du décodeur système"
 msgstr "System decoder failed"
 
@@ -175,8 +178,8 @@ msgstr "It is incomplete or corrupted, so Utsushi cannot play it. Try copying or
 msgid "Utsushi doit partager les images avec le décodeur vidéo, ce que votre affichage ne permet pas (bureau à distance, pilote d'affichage de base ou deux cartes graphiques différentes). Essayez sur l'ordinateur lui-même, avec le pilote du fabricant."
 msgstr "Utsushi must share pictures with the video decoder, which your display does not allow (remote desktop, basic display driver or two different graphics cards). Try on the computer itself, with the manufacturer's driver."
 
-msgid "Cette version lit les fichiers MP4 et AVI (H.264), ainsi que MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, DivX ou AV1)."
-msgstr "This version plays MP4 and AVI (H.264), as well as MKV and MOV (H.264, HEVC). This file uses another format (for example WebM, DivX, or AV1)."
+msgid "Cette version lit les fichiers MP4 (H.264), AVI (H.264, Xvid, DivX), ainsi que MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, WMV ou AV1)."
+msgstr "This version plays MP4 (H.264), AVI (H.264, Xvid, DivX), as well as MKV and MOV (H.264, HEVC). This file uses another format (for example WebM, WMV, or AV1)."
 
 msgid "Le fichier a été déplacé, renommé ou supprimé."
 msgstr "The file was moved, renamed or deleted."
@@ -213,6 +216,9 @@ msgstr "This format requires a Windows video extension (for example HEVC, AV1 or
 
 msgid "La carte graphique de cet ordinateur ne sait pas décoder ce profil vidéo en matériel. Utsushi ne bascule pas sur un décodage logiciel."
 msgstr "This computer's graphics card cannot decode this video profile in hardware. Utsushi does not fall back to software decoding."
+
+msgid "Cette variante de la vidéo (par exemple QPel, GMC ou entrelacée) n'est pas prise en charge par cette version d'Utsushi. Choisissez un autre fichier."
+msgstr "This video variant (for example QPel, GMC, or interlaced) is not supported by this version of Utsushi. Choose another file."
 
 msgid "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."
 msgstr "The system decoder (Media Foundation) could not process this stream. Open the file again or choose another one."

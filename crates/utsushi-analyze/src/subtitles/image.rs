@@ -178,3 +178,10 @@ impl ImageCue {
         Ok(())
     }
 }
+
+/// Indique si une piste de sous-titres image n'a ete lue que partiellement
+/// (ensembles/paquets ecartes pour depassement de budget memoire ou cues ignorees au-dela du plafond).
+#[must_use]
+pub fn is_track_partially_read(budget_discarded: u64, dropped_cues: u64) -> bool {
+    budget_discarded > 0 || dropped_cues > 0
+}

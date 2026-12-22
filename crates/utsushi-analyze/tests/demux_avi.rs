@@ -51,11 +51,20 @@ fn chaque_forme_d_index_donne_les_memes_images() {
         for (sound_first, records) in [(false, false), (true, false), (false, true), (true, true)] {
             for segment in [None, Some(5)] {
                 let spec = SynthAviSpec { index, sound_first, records, segment, ..Default::default() };
-                assert_eq!(
-                    packets(&mut open(&spec).expect("AVI")),
-                    reference,
-                    "{index:?} {sound_first} {records} {segment:?}"
-                );
+                if segment.is_some() && index != AviIndex::OpenDml {
+                    // Multi-segment OpenDML sans `indx` : refus explicite (jamais de repli `movi`).
+                    assert_eq!(
+                        open(&spec).err(),
+                        Some(DemuxError::UnsupportedContainer),
+                        "{index:?} {sound_first} {records} {segment:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        packets(&mut open(&spec).expect("AVI")),
+                        reference,
+                        "{index:?} {sound_first} {records} {segment:?}"
+                    );
+                }
             }
         }
     }
@@ -391,8 +400,13 @@ fn un_saut_part_de_l_image_cle_precedente() {
 #[test]
 fn ce_qui_n_est_pas_lisible_est_refuse_avec_sa_cause() {
     let spec = SynthAviSpec::default;
-    assert_eq!(open(&SynthAviSpec { fourcc: *b"XVID", ..spec() }).err(), Some(DemuxError::UnsupportedCodec));
-    assert_eq!(open(&SynthAviSpec { fourcc: *b"HEVC", ..spec() }).err(), Some(DemuxError::UnsupportedCodec));
+    for bad_fourcc in [*b"DIV3", *b"DIV4", *b"DIV5", *b"MP42", *b"MP43", *b"MPG4", *b"HEVC"] {
+        assert_eq!(
+            open(&SynthAviSpec { fourcc: bad_fourcc, ..spec() }).err(),
+            Some(DemuxError::UnsupportedCodec),
+            "fourcc {bad_fourcc:?} doit etre refuse"
+        );
+    }
     assert_eq!(open(&SynthAviSpec { width: 0, ..spec() }).err(), Some(DemuxError::InvalidDimensions));
     assert_eq!(open(&SynthAviSpec { width: i32::MIN, ..spec() }).err(), Some(DemuxError::InvalidDimensions));
     assert_eq!(open(&SynthAviSpec { rate: 0, ..spec() }).err(), Some(DemuxError::InvalidTimestamp));

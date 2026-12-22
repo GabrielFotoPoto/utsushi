@@ -70,5 +70,6 @@ fn codec_name(codec: Codec) -> &'static str {
         Codec::Tx3g => "tx3g",
         Codec::Pgs => "pgs",
         Codec::VobSub => "vobsub",
+        Codec::Mpeg4Part2 => "mpeg4_part2",
     }
 }

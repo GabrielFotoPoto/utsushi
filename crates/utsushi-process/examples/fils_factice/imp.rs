@@ -35,6 +35,7 @@ struct Options {
     report: Option<String>,
     probes: Vec<usize>,
     harden: bool,
+    exit_code: Option<u32>,
 }
 
 fn options() -> Options {
@@ -49,6 +50,7 @@ fn options() -> Options {
             .map(|list| list.split(',').filter_map(|v| v.parse().ok()).collect())
             .unwrap_or_default(),
         harden: value("--harden").as_deref() != Some("0"),
+        exit_code: value("--exit-code").and_then(|v| v.parse().ok()),
     }
 }
 
@@ -125,6 +127,18 @@ pub(crate) fn main() {
     if options.mode == "silent-handshake" {
         park();
     }
+    if options.mode == "exit-before-hello" {
+        // Simule un arret premature avant Hello (ex. code 4 d'echec de confinement/durcissement, ou 0).
+        std::process::exit(options.exit_code.unwrap_or(4) as i32);
+    }
+    if options.mode == "close-stdout-before-hello" {
+        // Ferme la sortie standard sans quitter pour tester la perte du tube sur un fils encore vivant.
+        let raw = io::stdout().as_raw_handle();
+        drop(output);
+        // SAFETY : `raw` est la poignee stdout valide du processus courant, fermee une seule fois ici.
+        let _ = unsafe { CloseHandle(HANDLE(raw)) };
+        park();
+    }
     if options.mode == "exit-on-hello" {
         // Simule un ancien fils (ex. v2) qui lit le Hello v3 du principal et quitte sans répondre.
         let _ = read_message(&mut input);
@@ -141,8 +155,10 @@ pub(crate) fn main() {
         "watch-handles" => watch_handles(options.report.clone().expect("--report")),
         _ => {}
     }
-    // C44 : un fils d'une autre livraison, plus ancien (version 7, celle d avant ST.0) ou plus récent (version 9).
-    for (kind, version) in [("version", 7u8), ("version-future", 9)] {
+    // C44 : un fils d'une autre livraison, plus ancien (version 8, celle d'avant F.6b) ou plus récent (version 10).
+    let old_ver = (utsushi_ipc::PROTOCOL_VERSION - 1) as u8;
+    let future_ver = (utsushi_ipc::PROTOCOL_VERSION + 1) as u8;
+    for (kind, version) in [("version", old_ver), ("version-future", future_ver)] {
         if options.mode == "hostile" && options.kind == kind {
             raw(&mut output, &[8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', version, 0, options.role as u8]);
             park();
