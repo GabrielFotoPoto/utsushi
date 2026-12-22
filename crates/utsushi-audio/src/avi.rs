@@ -12,8 +12,11 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::collections::VecDeque;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, SeekFrom};
+use std::sync::Arc;
+
+use utsushi_riff::RiffError;
 
 use symphonia::core::audio::Channels;
 use symphonia::core::codecs::CodecParameters;
@@ -43,10 +46,16 @@ const MAX_AUDIO_CHUNKS: usize = 500_000;
 const MAX_CHUNK_BYTES: u32 = 2 * 1024 * 1024;
 /// Nombre maximal de chunks inspectes dans `movi` lors du repli sans `idx1`.
 const MAX_MOVI_CHUNKS: u32 = 2_000_000;
-/// Taille maximale du tampon de reassemblage de trames MP3 inter-chunks (64 Kio).
+/// Taille maximale du tampon de reassemblage et borne de recherche de resynchronisation MP3 (64 Kio).
+/// Note : une seule resynchronisation peut couvrir plus de `MAX_CONSECUTIVE_CORRUPT_FRAMES` (8) trames
+/// si elles tiennent dans cette limite de 64 Kio.
 const MAX_RESYNC_BYTES: usize = 64 * 1024;
-/// Nombre maximal d'octets ignores consecutivement lors d'une recherche de syncword MP3.
+/// Nombre maximal d'octets ignores consecutivement lors d'une recherche de syncword MP3 initiale.
 const MAX_SYNC_SKIP_BYTES: usize = 64 * 1024;
+/// Nombre maximal de trames MP3 abimees consecutives avant refus en `CorruptMedia`.
+pub(crate) const MAX_CONSECUTIVE_CORRUPT_FRAMES: u32 = 8;
+/// Taille maximale d'un paquet de silence synthetique (en echantillons par canal, borne la file `pending`).
+const SILENCE_PACKET_MAX_FRAMES: u64 = 4096;
 /// Profondeur maximale du reservoir de bits MP3 (`main_data_begin` sur 9 bits = 511 octets).
 const MP3_MAX_BIT_RESERVOIR_BYTES: usize = 511;
 
@@ -72,9 +81,16 @@ struct RiffChunk {
 }
 
 #[derive(Clone, Copy)]
-struct AudioChunk {
-    data_offset: u64,
+struct CachedAudioChunk {
+    chunk_pos: u64,
     size: u32,
+}
+
+/// Index AVI audio conserve en cache pour reouvrir ou changer de piste sans re-parcourir `idx1`/`movi`.
+pub struct AviAudioIndex {
+    file_len: u64,
+    streams: Vec<AviAudioStream>,
+    chunks_by_track: BTreeMap<u32, Vec<CachedAudioChunk>>,
 }
 
 #[derive(Clone, Copy)]
@@ -83,17 +99,27 @@ struct AviAudioStream {
     chunk_id: [u8; 4],
     channels: u8,
     sample_rate: u32,
+    strh_scale: u32,
+    strh_rate: u32,
+    strh_sample_size: u32,
     /// `None` si la piste audio est lisible (MP3 `0x0055` valide), sinon erreur limitee a cette piste.
     rejection: Option<ErrorCode>,
 }
 
 #[derive(Clone, Copy)]
 struct Mp3FrameInfo {
+    version: u8,
     frame_len: usize,
     samples: u64,
     sample_rate: u32,
     channels: u8,
     main_data_len: usize,
+}
+
+enum NextMp3Item {
+    Frame(StreamPos, Mp3FrameInfo, Vec<u8>),
+    Silence(u64),
+    Eof,
 }
 
 /// Snapshot leger de la position dans le flux de chunks pour le pre-roll au `seek`.
@@ -107,19 +133,31 @@ struct StreamPos {
 /// Demultiplexeur AVI audio borne implementant `FormatReader` (Symphonia 0.6).
 pub struct AviAudioReader {
     source: Box<dyn MediaSource>,
+    index: Arc<AviAudioIndex>,
     tracks: Vec<Track>,
     media_info: MediaInfo,
     metadata: MetadataLog,
     track_id: u32,
+    chunk_id: [u8; 4],
+    mpeg_version: u8,
+    samples_per_frame: u64,
     sample_rate: u32,
     channels: u8,
+    strh_scale: u32,
+    strh_rate: u32,
+    strh_sample_size: u32,
     stream_locked: bool,
     frames_read: u64,
-    chunks: Vec<AudioChunk>,
+    total_frame_bytes: u64,
+    consecutive_corrupt_frames: u32,
+    pending_silence_samples: u64,
     /// Index du prochain chunk a lire (ou en cours de lecture partielle).
     chunk_idx: usize,
     /// Octets deja consommes dans `chunks[chunk_idx]`.
     chunk_offset: usize,
+    /// Chunk verifie en cours de consommation (evite de relire le fichier si > `MAX_RESYNC_BYTES`).
+    loaded_chunk_idx: Option<usize>,
+    loaded_chunk_data: Vec<u8>,
     /// Tampon de reassemblage inter-chunks pour trames MP3 a cheval sur deux `01wb`.
     buf: Vec<u8>,
     buf_pos: usize,
@@ -214,44 +252,121 @@ impl AviAudioReader {
             return Err(ErrorCode::CorruptMedia);
         };
 
-        let mut chosen = select_audio_stream(&streams, wanted_track)?;
+        // Valide la piste demandee avant de parcourir `idx1`/`movi`.
+        let _ = select_audio_stream(&streams, wanted_track)?;
 
+        let readable_ids: Vec<([u8; 4], u32)> =
+            streams.iter().filter(|s| s.rejection.is_none()).map(|s| (s.chunk_id, s.track_id)).collect();
         let movi_body_start = movi_base.checked_add(4).ok_or(ErrorCode::CorruptMedia)?;
-        let chunks = if let Some((idx_start, idx_len)) = idx1_span {
-            match parse_idx1(
-                &mut *source,
+        let movi_limit = movi_end.min(file_len);
+        let max_idx1_entries = usize::try_from(MAX_IDX1_BYTES / 16).unwrap_or(1_048_576);
+        let max_scan_entries = MAX_AUDIO_CHUNKS.saturating_mul(readable_ids.len().max(1)).min(MAX_MOVI_CHUNKS as usize);
+
+        let raw_chunks = if let Some((idx_start, idx_len)) = idx1_span {
+            match utsushi_riff::parse_idx1_with_chunk_limit(
+                &mut source,
                 idx_start,
                 idx_len,
-                movi_base,
                 movi_body_start,
-                movi_end,
-                file_len,
-                chosen.chunk_id,
-            )? {
+                movi_limit,
+                u32::try_from(max_idx1_entries).unwrap_or(u32::MAX),
+                max_scan_entries,
+                MAX_MOVI_CHUNKS,
+                MAX_CHUNK_BYTES,
+                |id| readable_ids.iter().any(|&(cid, _)| cid == id),
+            )
+            .map_err(map_riff_error)?
+            {
                 Some(indexed) => indexed,
-                None => scan_movi(&mut *source, movi_body_start, movi_end, file_len, chosen.chunk_id)?,
+                None => utsushi_riff::scan_movi(
+                    &mut source,
+                    movi_body_start,
+                    movi_limit,
+                    MAX_MOVI_CHUNKS,
+                    max_scan_entries,
+                    MAX_BOX_DEPTH,
+                    |id| readable_ids.iter().any(|&(cid, _)| cid == id),
+                )
+                .map_err(map_riff_error)?,
             }
         } else {
-            scan_movi(&mut *source, movi_body_start, movi_end, file_len, chosen.chunk_id)?
+            utsushi_riff::scan_movi(
+                &mut source,
+                movi_body_start,
+                movi_limit,
+                MAX_MOVI_CHUNKS,
+                max_scan_entries,
+                MAX_BOX_DEPTH,
+                |id| readable_ids.iter().any(|&(cid, _)| cid == id),
+            )
+            .map_err(map_riff_error)?
         };
 
-        if chunks.is_empty() {
+        let mut chunks_by_track: BTreeMap<u32, Vec<CachedAudioChunk>> = BTreeMap::new();
+        for chunk in raw_chunks {
+            if chunk.size > MAX_CHUNK_BYTES {
+                return Err(ErrorCode::LimitExceeded);
+            }
+            if chunk.size == 0 {
+                continue;
+            }
+            if let Some(&(_, tid)) = readable_ids.iter().find(|&&(cid, _)| cid == chunk.id) {
+                let entry = chunks_by_track.entry(tid).or_default();
+                if entry.len() >= MAX_AUDIO_CHUNKS {
+                    return Err(ErrorCode::LimitExceeded);
+                }
+                entry.push(CachedAudioChunk { chunk_pos: chunk.chunk_pos, size: chunk.size });
+            }
+        }
+
+        let index = Arc::new(AviAudioIndex { file_len, streams, chunks_by_track });
+        Self::open_with_index(source, index, wanted_track)
+    }
+
+    /// Ouvre un lecteur AVI audio sur une source en reutilisant un index deja calcule (sans re-parcourir `idx1`/`movi`).
+    /// Si la taille du fichier a change, l'index est ignore et un nouveau parcours complet est effectue.
+    /// La taille suffit comme garde d'invalidation : l'en-tete reel (`id` + `size`) est verifie a la lecture de chaque chunk.
+    pub fn open_with_index(
+        mut source: Box<dyn MediaSource>,
+        index: Arc<AviAudioIndex>,
+        wanted_track: Option<u32>,
+    ) -> Result<Self, ErrorCode> {
+        let current_len = match source.byte_len() {
+            Some(len) => len,
+            None => source.seek(SeekFrom::End(0)).map_err(|_| ErrorCode::OpenFailed)?,
+        };
+        if current_len != index.file_len {
+            return Self::open(source, wanted_track);
+        }
+        let mut chosen = select_audio_stream(&index.streams, wanted_track)?;
+        if index.chunks_by_track.get(&chosen.track_id).is_none_or(Vec::is_empty) {
             return Err(ErrorCode::CorruptMedia);
         }
 
         let mut reader = Self {
             source,
+            index,
             tracks: Vec::new(),
             media_info: MediaInfo::default(),
             metadata: MetadataLog::default(),
             track_id: chosen.track_id,
+            chunk_id: chosen.chunk_id,
+            mpeg_version: 0,
+            samples_per_frame: 1152,
             sample_rate: chosen.sample_rate,
             channels: chosen.channels,
+            strh_scale: chosen.strh_scale,
+            strh_rate: chosen.strh_rate,
+            strh_sample_size: chosen.strh_sample_size,
             stream_locked: false,
             frames_read: 0,
-            chunks,
+            total_frame_bytes: 0,
+            consecutive_corrupt_frames: 0,
+            pending_silence_samples: 0,
             chunk_idx: 0,
             chunk_offset: 0,
+            loaded_chunk_idx: None,
+            loaded_chunk_data: Vec::new(),
             buf: Vec::new(),
             buf_pos: 0,
             current_sample: 0,
@@ -260,7 +375,8 @@ impl AviAudioReader {
 
         // Recoupe frequence et canaux declares dans WAVEFORMATEX avec la premiere trame MP3 :
         // s'ils different, la trame MP3 fait foi pour les parametres et horodatages.
-        let Some((_, first_info, _)) = reader.read_next_mp3_frame().map_err(|_| ErrorCode::CorruptMedia)? else {
+        let NextMp3Item::Frame(_, first_info, _) = reader.read_next_mp3_item().map_err(|_| ErrorCode::CorruptMedia)?
+        else {
             return Err(ErrorCode::CorruptMedia);
         };
         if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&first_info.sample_rate)
@@ -270,12 +386,16 @@ impl AviAudioReader {
         }
         chosen.sample_rate = first_info.sample_rate;
         chosen.channels = first_info.channels;
+        reader.mpeg_version = first_info.version;
+        reader.samples_per_frame = first_info.samples;
         reader.sample_rate = first_info.sample_rate;
         reader.channels = first_info.channels;
         reader.stream_locked = true;
         reader.reset_stream();
 
-        reader.tracks = streams
+        reader.tracks = reader
+            .index
+            .streams
             .iter()
             .copied()
             .filter(|s| s.rejection.is_none())
@@ -290,24 +410,148 @@ impl AviAudioReader {
         Ok(reader)
     }
 
+    /// Renvoie une reference partagee vers l'index AVI deja calcule (pour `reopen` / changement de piste).
+    pub fn index(&self) -> Arc<AviAudioIndex> {
+        Arc::clone(&self.index)
+    }
+
+    fn track_chunks(&self) -> &[CachedAudioChunk] {
+        self.index.chunks_by_track.get(&self.track_id).map_or(&[], Vec::as_slice)
+    }
+
     fn reset_stream(&mut self) {
         self.chunk_idx = 0;
         self.chunk_offset = 0;
+        self.loaded_chunk_idx = None;
+        self.loaded_chunk_data.clear();
         self.buf.clear();
         self.buf_pos = 0;
         self.current_sample = 0;
         self.frames_read = 0;
+        self.total_frame_bytes = 0;
+        self.consecutive_corrupt_frames = 0;
+        self.pending_silence_samples = 0;
         self.buf_chunks.clear();
     }
 
     fn seek_to_pos(&mut self, pos: StreamPos) {
         self.chunk_idx = pos.chunk_idx;
         self.chunk_offset = pos.chunk_offset;
+        self.loaded_chunk_idx = None;
+        self.loaded_chunk_data.clear();
         self.buf.clear();
         self.buf_pos = 0;
         self.current_sample = pos.sample_ts;
         self.frames_read = if pos.sample_ts > 0 { 1 } else { 0 };
+        self.total_frame_bytes = 0;
+        self.consecutive_corrupt_frames = 0;
+        self.pending_silence_samples = 0;
         self.buf_chunks.clear();
+    }
+
+    fn matches_stream(&self, info: Mp3FrameInfo) -> bool {
+        info.version == self.mpeg_version && info.sample_rate == self.sample_rate && info.channels == self.channels
+    }
+
+    fn peek_header_at(&self, pos: usize) -> Option<[u8; 4]> {
+        let s = self.buf.get(pos..pos.checked_add(4)?)?;
+        Some([*s.first()?, *s.get(1)?, *s.get(2)?, *s.get(3)?])
+    }
+
+    /// Plafond absolu (en echantillons) correspondant a `skipped_bytes` au debit MP3 Layer III minimal
+    /// valide pour la version MPEG du flux (32 kbps = 4000 octets/s en MPEG-1, 8 kbps = 1000 octets/s en MPEG-2/2.5).
+    /// Protege contre un `dwScale`/`dwRate` hostile demandant une duree de silence demesuree.
+    fn max_silence_samples_for_bytes(&self, skipped_bytes: usize) -> u64 {
+        let min_bytes_per_sec: u128 = if self.mpeg_version == 0x03 { 4_000 } else { 1_000 };
+        let bytes = u128::try_from(skipped_bytes).unwrap_or(u128::MAX);
+        let sr = u128::from(self.sample_rate.max(1));
+        let ceil_samples = bytes
+            .checked_mul(sr)
+            .and_then(|v| v.checked_add(min_bytes_per_sec.saturating_sub(1)))
+            .and_then(|v| v.checked_div(min_bytes_per_sec))
+            .unwrap_or(u128::from(u64::MAX));
+        let capped = u64::try_from(ceil_samples).unwrap_or(u64::MAX);
+        if skipped_bytes > 0 { capped.max(self.samples_per_frame) } else { 0 }
+    }
+
+    /// Estime la duree perdue (en echantillons) lors d'une resynchronisation bornee :
+    /// - En VBR/ABR par trame (`dwSampleSize == 0`) avec atterrissage en debut de chunk (`c_off == 0`),
+    ///   utilise la position du chunk (`c_idx * scale * sample_rate / rate - current_sample`), exacte a l'echantillon.
+    /// - Sinon (CBR decoupe arbitrairement ou atterrissage en milieu de chunk), convertit `skipped_bytes`
+    ///   via la taille moyenne observee des trames (`total_frame_bytes / frames_read`).
+    ///
+    /// Dans tous les cas, la duree est plafonnee par `max_silence_samples_for_bytes(skipped_bytes)`.
+    fn estimate_lost_samples(&self, skipped_bytes: usize, (c_idx, c_off): (usize, usize)) -> u64 {
+        let cap = self.max_silence_samples_for_bytes(skipped_bytes);
+        if self.strh_sample_size == 0 && self.strh_rate == self.sample_rate && self.strh_rate > 0 && c_off == 0 {
+            let expected = u128::try_from(c_idx).ok().and_then(|i| i.checked_mul(u128::from(self.strh_scale)));
+            if let Some(exp) = expected
+                && let Ok(exp_u64) = u64::try_from(exp)
+                && exp_u64 > self.current_sample
+            {
+                return exp_u64.saturating_sub(self.current_sample).min(cap);
+            }
+        }
+        if self.total_frame_bytes == 0 || self.frames_read == 0 {
+            return self.samples_per_frame.min(cap);
+        }
+        let num = u128::from(u64::try_from(skipped_bytes).unwrap_or(u64::MAX))
+            .saturating_mul(u128::from(self.samples_per_frame))
+            .saturating_mul(u128::from(self.frames_read))
+            .saturating_add(u128::from(self.total_frame_bytes / 2));
+        let est = num.checked_div(u128::from(self.total_frame_bytes)).unwrap_or(0);
+        u64::try_from(est).unwrap_or(self.samples_per_frame).min(cap)
+    }
+
+    /// Recherche bornee (<= `MAX_RESYNC_BYTES`, O(n) sans retour arriere) du prochain en-tete MP3
+    /// de memes caracteristiques (version, couche Layer III, frequence, canaux) confirme par l'en-tete suivant.
+    fn resync_next_confirmed_pair(&mut self) -> SymphoniaResult<u64> {
+        let mut skipped = 0usize;
+        loop {
+            self.buf_pos = self.buf_pos.saturating_add(1);
+            skipped = skipped.saturating_add(1);
+            if skipped > MAX_RESYNC_BYTES {
+                return Err(SymphoniaError::DecodeError("avi mp3 resync borne depassee"));
+            }
+            if self.buf.len().saturating_sub(self.buf_pos) < 4 {
+                self.fill_buf(4)?;
+                if self.buf.len().saturating_sub(self.buf_pos) < 4 {
+                    return Err(SymphoniaError::DecodeError("avi mp3 resync impossible avant EOF"));
+                }
+            }
+            let Some(hdr1) = self.peek_header_at(self.buf_pos) else {
+                return Err(corrupt_io());
+            };
+            let Some(info1) = parse_mp3_header(hdr1) else {
+                continue;
+            };
+            if !self.matches_stream(info1) {
+                continue;
+            }
+            let needed = info1.frame_len.checked_add(4).ok_or_else(corrupt_io)?;
+            if self.buf.len().saturating_sub(self.buf_pos) < needed {
+                self.fill_buf(needed)?;
+                if self.buf.len().saturating_sub(self.buf_pos) < needed {
+                    return Err(SymphoniaError::DecodeError("avi mp3 resync non confirme avant EOF"));
+                }
+            }
+            let Some(next_pos) = self.buf_pos.checked_add(info1.frame_len) else {
+                continue;
+            };
+            let Some(hdr2) = self.peek_header_at(next_pos) else {
+                continue;
+            };
+            if let Some(info2) = parse_mp3_header(hdr2)
+                && self.matches_stream(info2)
+            {
+                self.consecutive_corrupt_frames = self.consecutive_corrupt_frames.saturating_add(1);
+                if self.consecutive_corrupt_frames > MAX_CONSECUTIVE_CORRUPT_FRAMES {
+                    return Err(SymphoniaError::DecodeError("avi mp3 trop de trames abimees consecutives"));
+                }
+                let lost = self.estimate_lost_samples(skipped, self.current_chunk_pos());
+                return Ok(lost);
+            }
+        }
     }
 
     /// Position (chunk_idx, chunk_offset) correspondant a l'octet `buf_pos` dans `self.buf`.
@@ -342,7 +586,7 @@ impl AviAudioReader {
 
         let mut loaded = false;
         while self.buf.len().saturating_sub(self.buf_pos) < min_avail {
-            let Some(&chunk) = self.chunks.get(self.chunk_idx) else {
+            let Some(&chunk) = self.track_chunks().get(self.chunk_idx) else {
                 break;
             };
             let chunk_size = usize::try_from(chunk.size).map_err(|_| corrupt_io())?;
@@ -355,30 +599,38 @@ impl AviAudioReader {
             if avail_space == 0 {
                 return Err(SymphoniaError::DecodeError("avi mp3 resync buffer full"));
             }
+            if self.loaded_chunk_idx != Some(self.chunk_idx) {
+                let verified = utsushi_riff::read_verified_chunk(
+                    &mut self.source,
+                    chunk.chunk_pos,
+                    self.chunk_id,
+                    chunk.size,
+                    MAX_CHUNK_BYTES as usize,
+                )
+                .map_err(|_| corrupt_io())?;
+                self.loaded_chunk_data = verified;
+                self.loaded_chunk_idx = Some(self.chunk_idx);
+            }
             let remaining = chunk_size.saturating_sub(self.chunk_offset);
-            let to_read = remaining.min(avail_space);
-            let read_off = chunk
-                .data_offset
-                .checked_add(u64::try_from(self.chunk_offset).map_err(|_| corrupt_io())?)
-                .ok_or_else(corrupt_io)?;
-            self.source.seek(SeekFrom::Start(read_off)).map_err(|_| corrupt_io())?;
-            let old_len = self.buf.len();
-            self.buf.resize(old_len.saturating_add(to_read), 0);
-            let dst = self.buf.get_mut(old_len..).ok_or_else(corrupt_io)?;
-            self.source.read_exact(dst).map_err(|_| corrupt_io())?;
-            self.chunk_offset = self.chunk_offset.saturating_add(to_read);
+            let to_copy = remaining.min(avail_space);
+            let slice_end = self.chunk_offset.checked_add(to_copy).ok_or_else(corrupt_io)?;
+            let src = self.loaded_chunk_data.get(self.chunk_offset..slice_end).ok_or_else(corrupt_io)?;
+            self.buf.extend_from_slice(src);
+            self.chunk_offset = slice_end;
             self.buf_chunks.push((self.buf.len(), self.chunk_idx, self.chunk_offset));
             if self.chunk_offset >= chunk_size {
                 self.chunk_idx = self.chunk_idx.saturating_add(1);
                 self.chunk_offset = 0;
+                self.loaded_chunk_idx = None;
+                self.loaded_chunk_data.clear();
             }
             loaded = true;
         }
         Ok(loaded)
     }
 
-    /// Extrait la prochaine trame MP3 valide (et sa position d'origine dans les chunks).
-    fn read_next_mp3_frame(&mut self) -> SymphoniaResult<Option<(StreamPos, Mp3FrameInfo, Vec<u8>)>> {
+    /// Extrait la prochaine trame MP3 valide, un intervalle de silence apres resynchronisation bornee, ou EOF.
+    fn read_next_mp3_item(&mut self) -> SymphoniaResult<NextMp3Item> {
         let mut skipped = 0usize;
         let strict_boundary = self.frames_read > 0;
         loop {
@@ -387,39 +639,56 @@ impl AviAudioReader {
                 self.fill_buf(4)?;
                 let avail_after = self.buf.len().saturating_sub(self.buf_pos);
                 if avail_after < 4 {
-                    if self.chunk_idx < self.chunks.len() {
+                    if self.chunk_idx < self.track_chunks().len() {
                         return Err(corrupt_io());
                     }
                     if avail_after == 0 {
                         if skipped > 0 && strict_boundary {
                             return Err(SymphoniaError::DecodeError("avi mp3 flux corrompu"));
                         }
-                        return Ok(None);
+                        return Ok(NextMp3Item::Eof);
                     }
                     let tail = self.buf.get(self.buf_pos..).ok_or_else(corrupt_io)?;
                     if tail.iter().all(|&b| b == 0) {
-                        return Ok(None);
+                        return Ok(NextMp3Item::Eof);
                     }
                     return Err(SymphoniaError::DecodeError("avi mp3 queue tronquee ou corrompue"));
                 }
             }
-            let hdr_slice = self.buf.get(self.buf_pos..self.buf_pos.saturating_add(4)).ok_or_else(corrupt_io)?;
-            let hdr = [
-                *hdr_slice.first().ok_or_else(corrupt_io)?,
-                *hdr_slice.get(1).ok_or_else(corrupt_io)?,
-                *hdr_slice.get(2).ok_or_else(corrupt_io)?,
-                *hdr_slice.get(3).ok_or_else(corrupt_io)?,
-            ];
+            let hdr = self.peek_header_at(self.buf_pos).ok_or_else(corrupt_io)?;
             if let Some(info) = parse_mp3_header(hdr) {
-                if self.stream_locked && (info.sample_rate != self.sample_rate || info.channels != self.channels) {
-                    return Err(SymphoniaError::DecodeError("avi mp3 changement de frequence ou de canaux"));
+                if self.stream_locked && !self.matches_stream(info) {
+                    // Confirme s'il s'agit d'un changement reel de frequence/canaux (confirme par 2 en-tetes
+                    // consecutifs de memes parametres) -> CorruptMedia immediat ; un en-tete isole est traite
+                    // comme une trame abimee (silence + resynchronisation bornee).
+                    let needed = info.frame_len.checked_add(4).ok_or_else(corrupt_io)?;
+                    if self.buf.len().saturating_sub(self.buf_pos) < needed {
+                        self.fill_buf(needed)?;
+                    }
+                    let rem = self.buf.len().saturating_sub(self.buf_pos);
+                    let confirmed_change = rem >= needed
+                        && self
+                            .buf_pos
+                            .checked_add(info.frame_len)
+                            .and_then(|p| self.peek_header_at(p))
+                            .and_then(parse_mp3_header)
+                            .is_some_and(|next| {
+                                next.version == info.version
+                                    && next.sample_rate == info.sample_rate
+                                    && next.channels == info.channels
+                            });
+                    if confirmed_change {
+                        return Err(SymphoniaError::DecodeError("avi mp3 changement de frequence ou de canaux"));
+                    }
+                    let lost = self.resync_next_confirmed_pair()?;
+                    return Ok(NextMp3Item::Silence(lost));
                 }
                 if self.buf.len().saturating_sub(self.buf_pos) < info.frame_len {
                     self.fill_buf(info.frame_len)?;
                     if self.buf.len().saturating_sub(self.buf_pos) < info.frame_len {
                         // Fin normale acceptee uniquement sur la derniere trame en toute fin de fichier (EOF reel).
-                        if self.chunk_idx >= self.chunks.len() && self.frames_read > 0 {
-                            return Ok(None);
+                        if self.chunk_idx >= self.track_chunks().len() && self.frames_read > 0 {
+                            return Ok(NextMp3Item::Eof);
                         }
                         return Err(corrupt_io());
                     }
@@ -431,20 +700,24 @@ impl AviAudioReader {
                 self.buf_pos = end;
                 self.current_sample = self.current_sample.saturating_add(info.samples);
                 self.frames_read = self.frames_read.saturating_add(1);
-                return Ok(Some((start_pos, info, data)));
+                self.total_frame_bytes =
+                    self.total_frame_bytes.saturating_add(u64::try_from(info.frame_len).unwrap_or(0));
+                self.consecutive_corrupt_frames = 0;
+                return Ok(NextMp3Item::Frame(start_pos, info, data));
             }
-            // Une fois synchronise sur le flux MP3, toute perte de synchronisation en cours de flux est une erreur
-            // (sauf padding nul ou tag ID3v1 en toute fin de fichier reel).
+            // Une fois synchronise sur le flux MP3 : padding nul ou tag ID3v1 en fin de fichier -> EOF propre ;
+            // sinon resynchronisation bornee sur la prochaine paire d'en-tetes valides.
             if strict_boundary {
                 self.fill_buf(129)?;
-                if self.chunk_idx >= self.chunks.len() {
+                if self.chunk_idx >= self.track_chunks().len() {
                     let tail = self.buf.get(self.buf_pos..).ok_or_else(corrupt_io)?;
                     let is_id3v1 = tail.len() == 128 && tail.get(0..3) == Some(b"TAG".as_slice());
                     if is_id3v1 || tail.iter().all(|&b| b == 0) {
-                        return Ok(None);
+                        return Ok(NextMp3Item::Eof);
                     }
                 }
-                return Err(SymphoniaError::DecodeError("avi mp3 trame tronquee ou corrompue"));
+                let lost = self.resync_next_confirmed_pair()?;
+                return Ok(NextMp3Item::Silence(lost));
             }
             // Resynchronisation initiale octet par octet (ex. tag ID3v2 avant la premiere trame).
             self.buf_pos = self.buf_pos.saturating_add(1);
@@ -492,28 +765,38 @@ impl FormatReader for AviAudioReader {
 
         let mut history: VecDeque<(StreamPos, usize)> = VecDeque::new();
         let mut history_main_bytes = 0usize;
-        while let Some((frame_pos, info, _)) = self.read_next_mp3_frame()? {
-            let frame_end = frame_pos.sample_ts.saturating_add(info.samples);
-            if frame_end > target_sample {
-                // Pre-roll couvrant jusqu'a 511 octets de reservoir (`main_data_begin`) PLUS 1 trame pour
-                // le recouvrement du filtre MDCT.
-                let landing = select_preroll_pos(&history, frame_pos);
-                self.seek_to_pos(landing);
-                let req_ts = Timestamp::try_from(target_sample).map_err(|_| corrupt_io())?;
-                let act_ts = Timestamp::try_from(landing.sample_ts).map_err(|_| corrupt_io())?;
-                return Ok(SeekedTo { track_id: self.track_id, required_ts: req_ts, actual_ts: act_ts });
-            }
-            history.push_back((frame_pos, info.main_data_len));
-            history_main_bytes = history_main_bytes.saturating_add(info.main_data_len);
-            while history.len() > 2 {
-                let front_bytes = history.front().map_or(0, |e| e.1);
-                let back_bytes = history.back().map_or(0, |e| e.1);
-                let covered = history_main_bytes.saturating_sub(front_bytes).saturating_sub(back_bytes);
-                if covered >= MP3_MAX_BIT_RESERVOIR_BYTES {
-                    history.pop_front();
-                    history_main_bytes = history_main_bytes.saturating_sub(front_bytes);
-                } else {
-                    break;
+        loop {
+            match self.read_next_mp3_item()? {
+                NextMp3Item::Silence(lost) => {
+                    self.current_sample = self.current_sample.saturating_add(lost);
+                    history.clear();
+                    history_main_bytes = 0;
+                }
+                NextMp3Item::Eof => break,
+                NextMp3Item::Frame(frame_pos, info, _) => {
+                    let frame_end = frame_pos.sample_ts.saturating_add(info.samples);
+                    if frame_end > target_sample {
+                        // Pre-roll couvrant jusqu'a 511 octets de reservoir (`main_data_begin`) PLUS 1 trame pour
+                        // le recouvrement du filtre MDCT.
+                        let landing = select_preroll_pos(&history, frame_pos);
+                        self.seek_to_pos(landing);
+                        let req_ts = Timestamp::try_from(target_sample).map_err(|_| corrupt_io())?;
+                        let act_ts = Timestamp::try_from(landing.sample_ts).map_err(|_| corrupt_io())?;
+                        return Ok(SeekedTo { track_id: self.track_id, required_ts: req_ts, actual_ts: act_ts });
+                    }
+                    history.push_back((frame_pos, info.main_data_len));
+                    history_main_bytes = history_main_bytes.saturating_add(info.main_data_len);
+                    while history.len() > 2 {
+                        let front_bytes = history.front().map_or(0, |e| e.1);
+                        let back_bytes = history.back().map_or(0, |e| e.1);
+                        let covered = history_main_bytes.saturating_sub(front_bytes).saturating_sub(back_bytes);
+                        if covered >= MP3_MAX_BIT_RESERVOIR_BYTES {
+                            history.pop_front();
+                            history_main_bytes = history_main_bytes.saturating_sub(front_bytes);
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -526,12 +809,26 @@ impl FormatReader for AviAudioReader {
     }
 
     fn next_packet(&mut self) -> SymphoniaResult<Option<Packet>> {
-        let Some((pos, info, data)) = self.read_next_mp3_frame()? else {
-            return Ok(None);
-        };
-        let pts = Timestamp::try_from(pos.sample_ts).map_err(|_| corrupt_io())?;
-        let dur = SymphoniaDuration::from(info.samples);
-        Ok(Some(Packet::new(self.track_id, pts, dur, data)))
+        loop {
+            if self.pending_silence_samples > 0 {
+                let chunk_samples = self.pending_silence_samples.min(SILENCE_PACKET_MAX_FRAMES);
+                let pts = Timestamp::try_from(self.current_sample).map_err(|_| corrupt_io())?;
+                self.current_sample = self.current_sample.saturating_add(chunk_samples);
+                self.pending_silence_samples = self.pending_silence_samples.saturating_sub(chunk_samples);
+                return Ok(Some(Packet::new(self.track_id, pts, SymphoniaDuration::from(chunk_samples), Vec::new())));
+            }
+            match self.read_next_mp3_item()? {
+                NextMp3Item::Frame(pos, info, data) => {
+                    let pts = Timestamp::try_from(pos.sample_ts).map_err(|_| corrupt_io())?;
+                    let dur = SymphoniaDuration::from(info.samples);
+                    return Ok(Some(Packet::new(self.track_id, pts, dur, data)));
+                }
+                NextMp3Item::Silence(lost) => {
+                    self.pending_silence_samples = lost;
+                }
+                NextMp3Item::Eof => return Ok(None),
+            }
+        }
     }
 
     fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
@@ -652,6 +949,8 @@ fn parse_audio_strl(
     chunk_count: &mut u32,
 ) -> Result<Option<AviAudioStream>, ErrorCode> {
     let mut is_audio = false;
+    let mut strh_scale = 0u32;
+    let mut strh_rate = 0u32;
     let mut strh_sample_size = 0u32;
     let mut parsed_strf: Option<(u16, u8, u32, u16)> = None;
     let mut track_rejection: Option<ErrorCode> = None;
@@ -665,11 +964,11 @@ fn parse_audio_strl(
             let fcc_type = four_bytes_at(&buf, 0)?;
             if fcc_type == *b"auds" {
                 is_audio = true;
-                let scale = u32_le_at(&buf, 20)?;
-                let rate = u32_le_at(&buf, 24)?;
+                strh_scale = u32_le_at(&buf, 20)?;
+                strh_rate = u32_le_at(&buf, 24)?;
                 let dw_start = u32_le_at(&buf, 28)?;
                 strh_sample_size = u32_le_at(&buf, 44)?;
-                if scale == 0 || rate == 0 {
+                if strh_scale == 0 || strh_rate == 0 {
                     set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
                 }
                 // Refus limite a cette piste pour un decalage initial `dwStart` non nul.
@@ -744,7 +1043,16 @@ fn parse_audio_strl(
     }
     let chunk_id = stream_chunk_id(stream_index, b"wb")?;
     let track_id = u32::try_from(stream_index.saturating_add(1)).map_err(|_| ErrorCode::LimitExceeded)?;
-    Ok(Some(AviAudioStream { track_id, chunk_id, channels, sample_rate, rejection: track_rejection }))
+    Ok(Some(AviAudioStream {
+        track_id,
+        chunk_id,
+        channels,
+        sample_rate,
+        strh_scale,
+        strh_rate,
+        strh_sample_size,
+        rejection: track_rejection,
+    }))
 }
 
 fn stream_chunk_id(stream_index: usize, suffix: &[u8; 2]) -> Result<[u8; 4], ErrorCode> {
@@ -756,271 +1064,13 @@ fn stream_chunk_id(stream_index: usize, suffix: &[u8; 2]) -> Result<[u8; 4], Err
     Ok([b'0'.saturating_add(tens), b'0'.saturating_add(ones), suffix[0], suffix[1]])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_idx1(
-    source: &mut dyn MediaSource,
-    idx_start: u64,
-    idx_len: u64,
-    movi_base: u64,
-    movi_body_start: u64,
-    movi_end: u64,
-    file_len: u64,
-    wanted_id: [u8; 4],
-) -> Result<Option<Vec<AudioChunk>>, ErrorCode> {
-    let mut chunks = Vec::new();
-    let mut base_resolved: Option<u64> = None;
-    let mut cursor = movi_body_start;
-    let mut gap_chunks = 0u32;
-    let mut offset = 0u64;
-    let mut block = [0u8; 4096];
-    let movi_limit = movi_end.min(file_len);
-
-    while offset < idx_len {
-        let to_read =
-            usize::try_from((idx_len.saturating_sub(offset)).min(4096)).map_err(|_| ErrorCode::CorruptMedia)?;
-        let read_pos = idx_start.checked_add(offset).ok_or(ErrorCode::CorruptMedia)?;
-        source.seek(SeekFrom::Start(read_pos)).map_err(|_| ErrorCode::CorruptMedia)?;
-        let slice = block.get_mut(..to_read).ok_or(ErrorCode::CorruptMedia)?;
-        source.read_exact(slice).map_err(|_| ErrorCode::CorruptMedia)?;
-
-        let mut i = 0usize;
-        while i.saturating_add(16) <= to_read {
-            let entry_id = four_bytes_at(slice, i)?;
-            let flags = u32_le_at(slice, i.saturating_add(4))?;
-            let raw_off = u64::from(u32_le_at(slice, i.saturating_add(8))?);
-            let size = u32_le_at(slice, i.saturating_add(12))?;
-
-            // Les entrees de conteneur `LIST rec ` (`AVIIF_LIST` = 0x1) sont controlees dans le trou
-            // juste avant leur premier sous-chunk.
-            if entry_id == *b"rec " && (flags & 0x0000_0001) != 0 {
-                i = i.saturating_add(16);
-                continue;
-            }
-
-            if entry_id == wanted_id && size > MAX_CHUNK_BYTES {
-                return Err(ErrorCode::LimitExceeded);
-            }
-            let base = match base_resolved {
-                Some(b) => b,
-                None => match resolve_idx1_base(source, movi_base, movi_body_start, movi_limit, raw_off, entry_id) {
-                    Some(resolved) => {
-                        base_resolved = Some(resolved);
-                        resolved
-                    }
-                    None => return Ok(None),
-                },
-            };
-            let Some(chunk_pos) = base.checked_add(raw_off) else {
-                return Ok(None);
-            };
-            let Some(data_offset) = chunk_pos.checked_add(8) else {
-                return Ok(None);
-            };
-            let Some(data_end) = data_offset.checked_add(u64::from(size)) else {
-                return Ok(None);
-            };
-            // Entree hors movi, en double ou en desordre : abandonne idx1 au profit du parcours borne de movi.
-            if chunk_pos < movi_body_start || data_end > movi_limit || chunk_pos < cursor {
-                return Ok(None);
-            }
-            // Controle de couverture continue de `movi` : un trou n'est admis que s'il ne contient que
-            // `JUNK` ou des en-tetes `LIST rec `.
-            if chunk_pos > cursor && !verify_movi_gap(source, cursor, chunk_pos, movi_limit, file_len, &mut gap_chunks)?
-            {
-                return Ok(None);
-            }
-            // Recoupe FourCC et taille avec l'en-tete reel du chunk dans movi.
-            let Ok(real_hdr) = read_exact_at(source, chunk_pos, file_len, 8) else {
-                return Ok(None);
-            };
-            let Ok(real_id) = four_bytes_at(&real_hdr, 0) else {
-                return Ok(None);
-            };
-            let Ok(real_size) = u32_le_at(&real_hdr, 4) else {
-                return Ok(None);
-            };
-            if real_id != entry_id || real_size != size {
-                return Ok(None);
-            }
-            let padded_end = if !u64::from(size).is_multiple_of(2) && data_end < movi_limit {
-                data_end.checked_add(1).ok_or(ErrorCode::CorruptMedia)?
-            } else {
-                data_end
-            };
-            cursor = padded_end;
-
-            if entry_id == wanted_id {
-                if chunks.len() >= MAX_AUDIO_CHUNKS {
-                    return Err(ErrorCode::LimitExceeded);
-                }
-                if size > 0 {
-                    chunks.push(AudioChunk { data_offset, size });
-                }
-            }
-            i = i.saturating_add(16);
-        }
-        offset = offset.saturating_add(u64::try_from(to_read).map_err(|_| ErrorCode::CorruptMedia)?);
-    }
-
-    // Controle de fin de `movi` : aucun chunk non indexe apres la derniere entree, hors `JUNK` ou `LIST rec `.
-    if cursor < movi_limit && !verify_movi_gap(source, cursor, movi_limit, movi_limit, file_len, &mut gap_chunks)? {
-        return Ok(None);
-    }
-
-    if chunks.is_empty() { Ok(None) } else { Ok(Some(chunks)) }
-}
-
-/// Verifie de facon bornee que la plage `[pos, target)` dans `movi` ne contient que des chunks `JUNK`
-/// ou des en-tetes `LIST rec ` (12 octets).
-fn verify_movi_gap(
-    source: &mut dyn MediaSource,
-    mut pos: u64,
-    target: u64,
-    movi_limit: u64,
-    file_len: u64,
-    gap_chunks: &mut u32,
-) -> Result<bool, ErrorCode> {
-    while pos < target {
-        *gap_chunks = gap_chunks.saturating_add(1);
-        if *gap_chunks > MAX_MOVI_CHUNKS {
-            return Err(ErrorCode::LimitExceeded);
-        }
-        let Some(header_end) = pos.checked_add(8) else {
-            return Ok(false);
-        };
-        if header_end > movi_limit || header_end > target {
-            return Ok(false);
-        }
-        let Ok(head) = read_exact_at(source, pos, file_len, 8) else {
-            return Ok(false);
-        };
-        let Ok(id) = four_bytes_at(&head, 0) else {
-            return Ok(false);
-        };
-        let Ok(size_u32) = u32_le_at(&head, 4) else {
-            return Ok(false);
-        };
-        let size = u64::from(size_u32);
-        let Some(payload_end) = header_end.checked_add(size) else {
-            return Ok(false);
-        };
-        if payload_end > movi_limit {
-            return Ok(false);
-        }
-        if id == *b"JUNK" {
-            let padded_end = if !size.is_multiple_of(2) && payload_end < movi_limit {
-                let Some(p) = payload_end.checked_add(1) else {
-                    return Ok(false);
-                };
-                p
-            } else {
-                payload_end
-            };
-            if padded_end > target {
-                return Ok(false);
-            }
-            pos = padded_end;
-        } else if id == *b"LIST" {
-            if size < 4 {
-                return Ok(false);
-            }
-            let Some(list_hdr_end) = header_end.checked_add(4) else {
-                return Ok(false);
-            };
-            if list_hdr_end > target {
-                return Ok(false);
-            }
-            let Ok(list_type) = read_4_at(source, header_end, file_len) else {
-                return Ok(false);
-            };
-            if list_type != *b"rec " {
-                return Ok(false);
-            }
-            pos = list_hdr_end;
-        } else {
-            return Ok(false);
+fn map_riff_error(err: RiffError) -> ErrorCode {
+    match err {
+        RiffError::IndexTooLarge | RiffError::LimitExceeded | RiffError::NestingTooDeep => ErrorCode::LimitExceeded,
+        RiffError::Io(_) | RiffError::Truncated | RiffError::MalformedData | RiffError::HeaderMismatch => {
+            ErrorCode::CorruptMedia
         }
     }
-    Ok(pos == target)
-}
-
-fn resolve_idx1_base(
-    source: &mut dyn MediaSource,
-    movi_base: u64,
-    movi_body_start: u64,
-    movi_limit: u64,
-    raw_off: u64,
-    wanted_id: [u8; 4],
-) -> Option<u64> {
-    if let Some(rel_pos) = movi_base.checked_add(raw_off)
-        && rel_pos >= movi_body_start
-        && rel_pos.checked_add(8).is_some_and(|e| e <= movi_limit)
-        && read_4_at(source, rel_pos, movi_limit).is_ok_and(|id| id == wanted_id)
-    {
-        return Some(movi_base);
-    }
-    if raw_off >= movi_body_start
-        && raw_off.checked_add(8).is_some_and(|e| e <= movi_limit)
-        && read_4_at(source, raw_off, movi_limit).is_ok_and(|id| id == wanted_id)
-    {
-        return Some(0);
-    }
-    None
-}
-
-fn scan_movi(
-    source: &mut dyn MediaSource,
-    start: u64,
-    end: u64,
-    file_len: u64,
-    wanted_id: [u8; 4],
-) -> Result<Vec<AudioChunk>, ErrorCode> {
-    let mut chunks = Vec::new();
-    let mut count = 0u32;
-    walk_movi(source, start, end, file_len, 1, &mut count, wanted_id, &mut chunks)?;
-    Ok(chunks)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_movi(
-    source: &mut dyn MediaSource,
-    mut pos: u64,
-    end: u64,
-    file_len: u64,
-    depth: usize,
-    count: &mut u32,
-    wanted_id: [u8; 4],
-    out: &mut Vec<AudioChunk>,
-) -> Result<(), ErrorCode> {
-    if depth > MAX_BOX_DEPTH {
-        return Err(ErrorCode::LimitExceeded);
-    }
-    while let Some(chunk) = next_chunk(source, pos, end, file_len, count, MAX_MOVI_CHUNKS)? {
-        if chunk.id == *b"LIST" {
-            if chunk.payload_len < 4 {
-                return Err(ErrorCode::CorruptMedia);
-            }
-            let list_type = read_4_at(source, chunk.payload_start, file_len)?;
-            if list_type == *b"rec " {
-                let sub_start = chunk.payload_start.checked_add(4).ok_or(ErrorCode::CorruptMedia)?;
-                let sub_end = chunk.payload_start.checked_add(chunk.payload_len).ok_or(ErrorCode::CorruptMedia)?;
-                walk_movi(source, sub_start, sub_end, file_len, depth.saturating_add(1), count, wanted_id, out)?;
-            }
-        } else if chunk.id == wanted_id {
-            let size = u32::try_from(chunk.payload_len).map_err(|_| ErrorCode::LimitExceeded)?;
-            if size > MAX_CHUNK_BYTES {
-                return Err(ErrorCode::LimitExceeded);
-            }
-            if out.len() >= MAX_AUDIO_CHUNKS {
-                return Err(ErrorCode::LimitExceeded);
-            }
-            if size > 0 {
-                out.push(AudioChunk { data_offset: chunk.payload_start, size });
-            }
-        }
-        pos = chunk.next_pos;
-    }
-    Ok(())
 }
 
 /// Analyse un en-tete MPEG Audio Layer III de 4 octets (MPEG-1, MPEG-2, MPEG-2.5).
@@ -1077,7 +1127,7 @@ fn parse_mp3_header(hdr: [u8; 4]) -> Option<Mp3FrameInfo> {
     };
     let main_data_len =
         frame_len_usize.saturating_sub(4usize.saturating_add(crc_bytes).saturating_add(side_info_bytes));
-    Some(Mp3FrameInfo { frame_len: frame_len_usize, samples, sample_rate, channels, main_data_len })
+    Some(Mp3FrameInfo { version, frame_len: frame_len_usize, samples, sample_rate, channels, main_data_len })
 }
 
 fn next_chunk(

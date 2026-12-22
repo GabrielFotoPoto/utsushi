@@ -85,6 +85,39 @@ pub fn parse_idx1<R, F>(
     max_chunks: u32,
     max_entries: usize,
     max_gap_chunks: u32,
+    keep: F,
+) -> Result<Option<Vec<IndexedChunk>>, RiffError>
+where
+    R: Read + Seek,
+    F: FnMut([u8; 4]) -> bool,
+{
+    parse_idx1_with_chunk_limit(
+        source,
+        idx_start,
+        idx_len,
+        movi_body_start,
+        movi_end,
+        max_chunks,
+        max_entries,
+        max_gap_chunks,
+        u32::MAX,
+        keep,
+    )
+}
+
+/// Comme [`parse_idx1`], en rejetant immediatement par [`RiffError::LimitExceeded`] toute entree
+/// conservee (`keep(id) == true`) dont la taille declaree depasse `max_chunk_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_idx1_with_chunk_limit<R, F>(
+    source: &mut R,
+    idx_start: u64,
+    idx_len: u64,
+    movi_body_start: u64,
+    movi_end: u64,
+    max_chunks: u32,
+    max_entries: usize,
+    max_gap_chunks: u32,
+    max_chunk_bytes: u32,
     mut keep: F,
 ) -> Result<Option<Vec<IndexedChunk>>, RiffError>
 where
@@ -137,6 +170,11 @@ where
                 continue;
             }
 
+            let is_kept = keep(entry_id);
+            if is_kept && size > max_chunk_bytes {
+                return Err(RiffError::LimitExceeded);
+            }
+
             let resolved_base = match base {
                 Some(b) => b,
                 None => {
@@ -179,7 +217,7 @@ where
             };
             cursor = padded_end;
 
-            if keep(entry_id) {
+            if is_kept {
                 if kept.len() >= max_entries {
                     return Err(RiffError::IndexTooLarge);
                 }
@@ -684,12 +722,21 @@ mod tests {
         let (buf_oob, ms, me, is, il) = build_movi_and_idx1(&movi, &oob_idx);
         assert_eq!(parse_idx1(&mut Cursor::new(&buf_oob), is, il, ms, me, 100, 100, 10, |_| true), Ok(None));
 
-        // 3. Chevauchement (chunk_pos < cursor) -> Ok(None)
-        let mut ov_idx = Vec::new();
-        push_idx1_entry(&mut ov_idx, b"00dc", 0x10, 4, 4);
-        push_idx1_entry(&mut ov_idx, b"00dc", 0, 4, 4);
-        let (buf_ov, ms, me, is, il) = build_movi_and_idx1(&movi, &ov_idx);
+        // 3. Chevauchement pur (`chunk_pos < cursor`) avec fin exactement egale a `movi_end`
+        // (ainsi seule la defense `chunk_pos < cursor` rejette, pas `cursor < movi_end`).
+        let mut single_movi = Vec::new();
+        push_chunk(&mut single_movi, b"00dc", b"ZZ-TEST-0123"); // 8 + 12 = 20 octets
+        let mut ov_dup = Vec::new();
+        push_idx1_entry(&mut ov_dup, b"00dc", 0x10, 4, 12);
+        push_idx1_entry(&mut ov_dup, b"00dc", 0, 4, 12);
+        let (buf_ov, ms, me, is, il) = build_movi_and_idx1(&single_movi, &ov_dup);
         assert_eq!(parse_idx1(&mut Cursor::new(&buf_ov), is, il, ms, me, 100, 100, 10, |_| true), Ok(None));
+
+        let mut ov_partial = Vec::new();
+        push_idx1_entry(&mut ov_partial, b"00dc", 0x10, 4, 12);
+        push_idx1_entry(&mut ov_partial, b"00dc", 0, 12, 4); // chunk_pos=12 < cursor=24, data_end=24 == movi_end
+        let (buf_ov2, ms2, me2, is2, il2) = build_movi_and_idx1(&single_movi, &ov_partial);
+        assert_eq!(parse_idx1(&mut Cursor::new(&buf_ov2), is2, il2, ms2, me2, 100, 100, 10, |_| true), Ok(None));
         let _ = (buf, m_end);
     }
 

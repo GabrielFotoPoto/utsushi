@@ -5013,6 +5013,7 @@ dependencies = [
  "utsushi-audio",
  "utsushi-ipc",
  "utsushi-process",
+ "utsushi-riff",
  "utsushi-ui",
  "windows",
 ]
