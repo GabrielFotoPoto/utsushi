@@ -192,8 +192,23 @@ pub fn parse_ass_header(bytes: &[u8]) -> Result<AssHeader, AssError> {
     Ok(header)
 }
 
+/// Résultat d'une analyse ASS : les cues lues et le nombre d'événements ignorés.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssReport {
+    /// Cues valides, dans l'ordre du fichier.
+    pub cues: Vec<Cue>,
+    /// Nombre d'événements ignorés (minutage, ordre, durée, accolades trop imbriquées).
+    pub ignored_cues: usize,
+}
+
 /// Analyse un fichier ASS/SSA complet en mémoire (critères 3.1, 3.3, 3.4, 3.5).
 pub fn parse_ass(bytes: &[u8]) -> Result<Vec<Cue>, AssError> {
+    parse_ass_report(bytes).map(|report| report.cues)
+}
+
+/// Comme [`parse_ass`], avec le nombre d'événements ignorés. Un événement fautif n'est ignoré que s'il reste au
+/// moins une cue valide ; sinon la première erreur rencontrée est renvoyée.
+pub fn parse_ass_report(bytes: &[u8]) -> Result<AssReport, AssError> {
     if bytes.is_empty() {
         return Err(AssError::Empty);
     }
@@ -214,6 +229,8 @@ pub fn parse_ass(bytes: &[u8]) -> Result<Vec<Cue>, AssError> {
     let mut cues = Vec::new();
     let mut processed_events = 0usize;
     let mut tag_count = 0usize;
+    let mut ignored_cues = 0usize;
+    let mut first_error: Option<AssError> = None;
 
     for (line_idx, raw_line) in normalized.split('\n').enumerate() {
         if line_idx >= MAX_TOTAL_LINES {
@@ -259,13 +276,19 @@ pub fn parse_ass(bytes: &[u8]) -> Result<Vec<Cue>, AssError> {
                         return Err(AssError::TooManyEvents);
                     }
                     let rest = rest.strip_prefix(' ').unwrap_or(rest);
-                    // Un événement fautif (horodatage, durée nulle/trop longue, texte trop long) est ignoré
-                    // sans faire échouer le fichier entier ; les plafonds globaux restent fatals.
+                    let avant = tag_count;
                     match parse_dialogue_line(rest, &event_cols, &header, &mut tag_count) {
                         Ok(Some(cue)) => cues.push(cue),
                         Ok(None) => {}
-                        Err(err @ (AssError::BraceNestingTooDeep | AssError::TooManyTags)) => return Err(err),
-                        Err(_) => {}
+                        Err(error) if is_ignorable(error) => {
+                            // L'événement est ignoré : ses balises comptent quand même, une seule fois, sans
+                            // remettre le plafond à zéro.
+                            tag_count = avant;
+                            count_tags(rest, &mut tag_count)?;
+                            ignored_cues += 1;
+                            first_error.get_or_insert(error);
+                        }
+                        Err(error) => return Err(error),
                     }
                 }
             }
@@ -276,7 +299,46 @@ pub fn parse_ass(bytes: &[u8]) -> Result<Vec<Cue>, AssError> {
     if !saw_known_section {
         return Err(AssError::InvalidFormat);
     }
-    Ok(cues)
+    if cues.is_empty()
+        && let Some(error) = first_error
+    {
+        return Err(error);
+    }
+    Ok(AssReport { cues, ignored_cues })
+}
+
+/// Erreurs propres à un événement : elles rendent l'événement ignorable. Les plafonds globaux n'en font pas partie.
+fn is_ignorable(error: AssError) -> bool {
+    matches!(
+        error,
+        AssError::InvalidTimestamp
+            | AssError::NegativeTimestamp
+            | AssError::TimestampOutOfRange
+            | AssError::InvalidTimingOrder
+            | AssError::CueTooLong
+            | AssError::BraceNestingTooDeep
+    )
+}
+
+/// Compte au plus large les balises d'un événement ignoré : les `\` des blocs `{...}` de la ligne, comme
+/// `apply_override_block`.
+fn count_tags(line: &str, tag_count: &mut usize) -> Result<(), AssError> {
+    let mut rest = line;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let (block, suite) = match after.find('}') {
+            Some(close) => (&after[..close], &after[close + 1..]),
+            None => (after, ""),
+        };
+        for _ in block.bytes().filter(|octet| *octet == b'\\') {
+            *tag_count = tag_count.saturating_add(1);
+            if *tag_count > MAX_TAGS_PER_FILE {
+                return Err(AssError::TooManyTags);
+            }
+        }
+        rest = suite;
+    }
+    Ok(())
 }
 
 /// Fonction pure de bloc MKV `S_TEXT/ASS` (`ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`) :

@@ -256,8 +256,7 @@ fn given_f2d4_formats_enabled_when_checking_fr_and_en_texts_then_mp4_mkv_mov_are
     let dialog_en = english.get(dialog_fr).expect("traduction EN du filtre dialogue");
     assert!(dialog_en.contains("*.mp4;*.mov;*.mkv;*.avi"), "filtre dialogue EN inattendu : {dialog_en}");
 
-    let hint_fr =
-        "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4 et AVI (H.264), MKV et MOV (H.264, HEVC).";
+    let hint_fr = "Glissez un fichier vidéo ici, ou ouvrez-en un. Formats lus : MP4 (H.264), AVI (H.264, Xvid, DivX), MKV et MOV (H.264, HEVC).";
     assert_eq!(french.get(hint_fr).map(String::as_str), Some(hint_fr));
     let hint_en = english.get(hint_fr).expect("traduction EN de empty-hint");
     assert!(
@@ -290,4 +289,31 @@ fn given_f2d4_formats_enabled_when_checking_fr_and_en_texts_then_mp4_mkv_mov_are
             && unsupported_en.contains("HEVC"),
         "ErrorKind::Unsupported EN inattendu : {unsupported_en}"
     );
+}
+
+#[test]
+fn given_unsupported_video_variant_and_profile_when_checked_then_variant_does_not_blame_gpu_and_profile_keeps_gpu_message()
+ {
+    let french = po(Language::French);
+    let english = po(Language::English);
+
+    let (var_title_fr, var_detail_fr) = ErrorKind::UnsupportedVideoVariant.texts();
+    let var_title_en = english.get(var_title_fr).expect("traduction EN titre UnsupportedVideoVariant");
+    let var_detail_en = english.get(var_detail_fr).expect("traduction EN detail UnsupportedVideoVariant");
+    assert_eq!(french.get(var_title_fr).map(String::as_str), Some(var_title_fr));
+    assert_eq!(french.get(var_detail_fr).map(String::as_str), Some(var_detail_fr));
+
+    for text in [var_title_fr, var_detail_fr, var_title_en.as_str(), var_detail_en.as_str()] {
+        let lower = text.to_lowercase();
+        assert!(
+            !lower.contains("carte graphique") && !lower.contains("graphics card"),
+            "ne doit pas accuser le GPU : {text}"
+        );
+        assert!(!lower.contains("matériel") && !lower.contains("hardware"), "ne doit pas accuser le materiel : {text}");
+    }
+
+    let (_, prof_detail_fr) = ErrorKind::UnsupportedProfile.texts();
+    let prof_detail_en = english.get(prof_detail_fr).expect("traduction EN detail UnsupportedProfile");
+    assert!(prof_detail_fr.contains("carte graphique"), "UnsupportedProfile FR doit garder le message GPU");
+    assert!(prof_detail_en.contains("graphics card"), "UnsupportedProfile EN doit garder le message GPU");
 }

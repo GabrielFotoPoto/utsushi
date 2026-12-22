@@ -13,6 +13,7 @@
 compile_error!("la feature test-hooks de utsushi-audio est interdite en release");
 
 pub mod ac3;
+pub mod avi;
 #[cfg(windows)]
 pub mod child_main;
 pub mod decode;

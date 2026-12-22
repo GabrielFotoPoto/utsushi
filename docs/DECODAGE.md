@@ -107,3 +107,26 @@ Les tests marqués `#[ignore]` exigent un GPU, que le runner GitHub n'a pas (dé
 - **C17 sur le vrai décodeur** : `restrict_dll_search` est la première instruction de `main` (relu), mais le test de la DLL canari de 1.3 tourne sur le faux fils, pas sur `utsushi-decode`.
 - **Fence en `GENERIC_ALL` côté décodeur** (comme S2, ouverte par D3D12) : non resserrée ; le principal l'importe en `GENERIC_READ` (mesuré en D3D11, pas en D3D12).
 - **AppContainer** (lot 2), attente de la fence côté GPU et import dans wgpu / D3D12 (1.6).
+
+## macOS
+
+Sous-lot M.5c du [portage](LOT-MACOS.md). Code : `crates/utsushi-media/src/macos/`. Rien n'est partagé avec le décodeur de Windows, sauf le contrat des messages ; les règles de session sont celles de `packet_bridge.rs`.
+
+| Étape | Ce qui se passe | Où |
+|---|---|---|
+| Démarrage | `confine(Decode)` en première instruction : code 4 si le confinement manque, donc à tout lancement à la main ; un argument est refusé (code 2) | `main.rs` |
+| Ouverture | reçoit la liaison des paquets, jamais le fichier ; lit `avcC` ou `hvcC` et refuse ce que le rendu n'affiche pas (`UnsupportedBitDepth`, `UnsupportedChroma`) avant de créer le décodeur | `player.rs`, `parameters.rs` |
+| Pool | `PoolInit` porte les dimensions du flux lui-même, pas celles du conteneur ; 5 emplacements ; `handles`, `fence` et `luid` sont sans usage | `player.rs` |
+| Décodage | VideoToolbox, un paquet à la fois, décodeur matériel **exigé** ; surfaces `420v` (8 bits) ou `x420` (10 bits) | `video_toolbox.rs` |
+| Ordre | le système rend les images dans l'ordre du fichier : elles sont retenues autant que le flux l'annonce (`max_num_reorder_frames`, `sps_max_num_reorder_pics`), sinon autant que son niveau le permet | `reorder.rs`, `utsushi_ipc::h264`, `utsushi_ipc::hevc` |
+| Image | la surface part par le port Mach juste avant `FrameReady`, sans copie ; le fils la garde jusqu'à `FrameRelease` | `player.rs` |
+
+**Groupe ouvert.** Après un saut sur une image clé qui n'est pas une IDR, les images qui la suivent dans le fichier et s'affichent avant elle dépendent d'images jamais reçues : elles sont sautées.
+
+**Fichier abîmé.** Une image indécodable est sautée. Un en-tête de flux abîmé, ou un arrêt du matériel, coûte un groupe : la lecture reprend à l'image clé suivante, avec un décodeur neuf. Elle s'arrête sur une erreur typée après 30 échecs de suite, après 3 échecs étalés sur plus de 10 s de film, si aucune image n'est lisible jusqu'à la fin, ou si plus de 16 images de suite arrivent après leur tour (heures du fichier fausses). Un paquet dont les longueurs sont fausses arrête la lecture, comme sous Windows (contrat des paquets).
+
+**Mesuré** (vidéos de synthèse, construction de développement, puce de ce Mac) : 700 à 1 100 images par seconde en 1080p selon la charge, 15 Mio de mémoire résidente dans le fils, stable sur 3 000 images.
+
+**Tests** : session, files, paramètres et ordre sans matériel (`cargo test -p utsushi-media`) ; vrai fils confiné dans `tests/decodage_macos.rs`, dont cinq essais ignorés par défaut car ils exigent le décodeur matériel (`scripts/verify.sh` les lance, la CI non).
+
+**Limites** : un flux dont l'en-tête ne porte aucun SPS (paramètres seulement dans les images) est refusé ; un changement de dimensions en cours de lecture aussi, comme sous Windows ; la plage étendue n'est pas lue par les démultiplexeurs, VideoToolbox convertit donc en plage vidéo.

@@ -65,7 +65,8 @@ Dans tous les cas **le message actuel est corrigé** (il cite un installateur in
 ## 7. Numéro de version et CHANGELOG
 
 - **v0.1.0-rc.1** (tag `v0.1.0-rc.1`), puis `-rc.2` si des correctifs ; **v0.1.0** seulement après essai de l'utilisateur et son feu vert. Le changement de version de l'espace de travail (`Cargo.toml` et `crates/*/Cargo.toml`) doit aussi aligner les dépendances internes dans `fuzz/Cargo.toml` et les spikes dépendant de crates du workspace (`spikes/c37-fenetre-possedee/Cargo.toml`, `spikes/s73-superposition-transparente/Cargo.toml`) ainsi que leurs `Cargo.lock`.
-- `CHANGELOG.md` : la section « Non publié » devient `## [0.1.0-rc.1] - date`, avec les rubriques : **Ajouté** (lecteur, son, vitesse), **Limites connues**, **Non vérifié**, **Codecs**, **Sécurité** ; une nouvelle section « Non publié » reste en tête. Les notes de release reprennent cette section.
+- **Fragments** : les contributions s'ajoutent dans `changelog/<catégorie>/<sujet>.md` ou `<numéro-PR>-<sujet>.md` (catégories et format dans `changelog/README.md` et `CONTRIBUTING.md`). Au moment de la version, lancer `pwsh -NoProfile -File scripts/assembler-changelog.ps1` (ou `powershell -NoProfile -File scripts/assembler-changelog.ps1`) : le script insère les fragments dans les rubriques de `## Non publié`, dans un ordre stable, conserve les entrées déjà présentes dans cette section et retire les fragments utilisés.
+- `CHANGELOG.md` : une fois les fragments rassemblés, la section « Non publié » devient `## [0.1.0-rc.1] - date`, avec les rubriques : **Ajouté** (lecteur, son, vitesse), **Limites connues**, **Non vérifié**, **Codecs**, **Sécurité** ; une nouvelle section « Non publié » reste en tête. Les notes de release reprennent cette section.
 
 ## 8. Préalables bloquants (aucune publication tant qu'ils ne sont pas levés)
 

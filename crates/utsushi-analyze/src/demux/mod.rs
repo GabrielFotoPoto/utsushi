@@ -60,6 +60,8 @@ pub enum DemuxError {
     UnsupportedContainer,
     /// Codec vidéo absent ou non pris en charge (seuls H.264 et HEVC sont couverts en F.2).
     UnsupportedCodec,
+    /// Profil ou option codec hors perimetre (ex. MPEG-4 Part 2 QPel, GMC, entrelace).
+    UnsupportedProfile,
     /// Compression (`zlib`/bzlib/lzo), chiffrement ou encodage non autorisé sur la piste vidéo.
     UnsupportedEncoding,
     /// Lacing MKV détecté sur la piste vidéo (refusé en F.2c).
@@ -100,6 +102,7 @@ impl DemuxError {
             | DemuxError::UnsupportedEncoding
             | DemuxError::UnsupportedLacing
             | DemuxError::NoVideoTrack => ErrorCode::UnsupportedFormat,
+            DemuxError::UnsupportedProfile => ErrorCode::UnsupportedProfile,
             DemuxError::NestingTooDeep
             | DemuxError::TooManyTracks
             | DemuxError::IndexTooLarge
@@ -122,6 +125,7 @@ impl fmt::Display for DemuxError {
             DemuxError::Cancelled => "la lecture a été annulée",
             DemuxError::UnsupportedContainer => "ce conteneur n'est pas pris en charge",
             DemuxError::UnsupportedCodec | DemuxError::NoVideoTrack => "aucune piste vidéo prise en charge",
+            DemuxError::UnsupportedProfile => "ce profil video n'est pas pris en charge",
             DemuxError::UnsupportedEncoding => "cet encodage de piste vidéo n'est pas pris en charge",
             DemuxError::UnsupportedLacing => "l'entrelacement vidéo MKV n'est pas pris en charge",
             DemuxError::NestingTooDeep

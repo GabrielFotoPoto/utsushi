@@ -131,6 +131,25 @@ fn cm6_un_profil_refuse_arrete_le_fils_avec_une_erreur_typee() {
     assert_eq!(error, SpawnError::ConfinementFailed);
 }
 
+/// Garde RAII : ferme les tubes du fils, l'arrete et attend sa fin meme en cas d'echec d'assertion.
+struct ChildGuard(Option<ConfinedChild>);
+
+impl ChildGuard {
+    fn new(child: ConfinedChild) -> Self {
+        Self(Some(child))
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            drop(child.take_io());
+            let _ = child.stop();
+            let _ = child.wait(LIMIT);
+        }
+    }
+}
+
 #[test]
 fn cm26_sans_preuve_du_systeme_le_fils_est_refuse() {
     let launcher = launcher();
@@ -142,7 +161,13 @@ fn cm26_sans_preuve_du_systeme_le_fils_est_refuse() {
         ("profil-et-ecriture", Proof::WrongProfile),
         ("profil-et-dossiers", Proof::WrongProfile),
     ] {
-        let error = launcher.spawn(&spec(ChildRole::Decode, fault, "fds", &[])).unwrap_err();
+        let error = match launcher.spawn(&spec(ChildRole::Decode, fault, "attend", &[])) {
+            Ok(child) => {
+                let _guard = ChildGuard::new(child);
+                panic!("{fault} : le fils aurait du etre refuse");
+            }
+            Err(error) => error,
+        };
         assert_eq!(error, SpawnError::ConfinementNotProven(proof), "{fault}");
     }
     // Le fils de décodage, lui, attend la preuve avant de continuer.
@@ -151,7 +176,23 @@ fn cm26_sans_preuve_du_systeme_le_fils_est_refuse() {
     let error = launcher.spawn_with_fault(&dying, pause).unwrap_err();
     assert_eq!(error, SpawnError::ConfinementNotProven(Proof::NotAlive), "mort entre l'annonce et la preuve");
     // Le principal reste utilisable après chaque refus.
-    launcher.spawn(&spec(ChildRole::Decode, "aucune", "fds", &[])).expect("lancement suivant");
+    let _following =
+        ChildGuard::new(launcher.spawn(&spec(ChildRole::Decode, "aucune", "attend", &[])).expect("lancement suivant"));
+}
+
+#[test]
+fn cm26_un_echec_d_assertion_nettoie_le_fils_en_attente() {
+    let launcher = launcher();
+    let child = launcher.spawn(&spec(ChildRole::Decode, "aucune", "attend", &[])).expect("lancement");
+    let pid = child.pid();
+    assert!(is_running(pid), "le fils en attente doit etre vivant avant l'echec");
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = ChildGuard::new(child);
+        panic!("echec d'assertion simule");
+    }));
+    assert!(outcome.is_err(), "le panic simule doit etre intercepte");
+    assert!(!is_running(pid), "aucun fils ne doit rester vivant apres l'echec d'assertion");
 }
 
 #[test]

@@ -65,6 +65,7 @@ jobs:
           $ErrorActionPreference = 'Continue'
           foreach ($pair in @(
             @('utsushi-process', 'test-faults'),
+            @('utsushi-media', 'test-hooks'),
             @('utsushi-app', 'test-hooks')
           )) {
             $pkg = $pair[0]

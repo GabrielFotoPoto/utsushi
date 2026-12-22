@@ -41,6 +41,8 @@ required-features = ["test-child"]
 [dependencies]
 # Crate du même espace de travail : la sonde produit directement le type du contrat (C19).
 utsushi-ipc = { path = "../utsushi-ipc", version = "0.3.0-rc.1" }
+# Crate interne 0 unsafe / 0 dependance externe : lecture bornee idx1/movi et verification d'en-tete (F.6b.2).
+utsushi-riff = { path = "../utsushi-riff", version = "0.3.0-rc.1" }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # Crate du même espace de travail : recherche de DLL fermée (Windows) ou confinement (macOS), et prise du fichier (C14, C17).

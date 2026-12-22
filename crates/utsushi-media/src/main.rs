@@ -4,12 +4,12 @@
 //! Codes de sortie : 0 (principal parti ou fermeture propre), 1 (faute annoncée par `Error`), 2 (arguments),
 //! 3 (recherche de DLL ou Media Foundation impossibles). Aucune écriture sur la sortie d'erreur.
 //!
-//! Hors Windows, le décodeur n'existe pas encore (portage macOS : `docs/LOT-MACOS.md`) : le binaire se termine
-//! aussitôt avec le code 3, sans lire ni décoder quoi que ce soit, et donc jamais hors confinement.
+//! Sur macOS (`docs/LOT-MACOS.md`), aucun argument : 4 si le confinement n'est pas en place, avant toute lecture ; 0, 1
+//! et 2 comme ci-dessus. Ailleurs, le décodeur n'existe pas : 3 aussitôt, sans rien lire.
 
 #![forbid(unsafe_code)]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::io;
 use std::process::ExitCode;
 
@@ -22,7 +22,25 @@ use utsushi_media::{Runtime, packet_decoder, parse_args};
 #[cfg(windows)]
 use utsushi_process::{AppContainerProfile, Policies, child_side};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn main() -> ExitCode {
+    use utsushi_media::macos::player::{Exit, run};
+    use utsushi_process::ChildRole;
+    use utsushi_process::child_side::{EXIT_NOT_CONFINED, confine};
+
+    let Ok(channel) = confine(ChildRole::Decode) else {
+        return ExitCode::from(EXIT_NOT_CONFINED);
+    };
+    if std::env::args_os().len() > 1 {
+        return ExitCode::from(2);
+    }
+    match run(channel, io::stdin(), io::stdout().lock()) {
+        Exit::PeerGone => ExitCode::SUCCESS,
+        Exit::Failed(_) => ExitCode::from(1),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() -> ExitCode {
     ExitCode::from(3)
 }

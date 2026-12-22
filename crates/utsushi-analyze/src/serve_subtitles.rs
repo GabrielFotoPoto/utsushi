@@ -14,16 +14,19 @@
 //! Aucun chemin n'arrive ici, et aucun texte du fichier ne sort dans une erreur : un code (`ErrorCode`) seulement.
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 
 use utsushi_ipc::limits::MAX_OUTSTANDING_WINDOWS;
 use utsushi_ipc::{Codec, ErrorCode, IpcError, Kind, Message, Role, is_image_subtitle_codec, read_message};
 
+use crate::demux::DemuxError as MkvDemuxError;
+use crate::demux::mkv::MkvDemuxer;
+use crate::demux_mov::DemuxError as MovDemuxError;
 use crate::serve::{ServeError, send};
 use crate::subtitles::cue::Cue;
 use crate::subtitles::dispatch::{
-    SubtitleFormat, TrackCues, TrackData, detect_format, parse_images, parse_text, track_cues,
+    SubtitleFormat, TrackBlock, TrackCues, TrackData, detect_format, parse_images, parse_text, track_cues,
 };
 use crate::subtitles::image::ImageCue;
 use crate::subtitles::pgs::MAX_PGS_STREAM_BYTES;
@@ -132,6 +135,139 @@ pub fn serve_subtitles_session<R: Read>(
     tracks: impl FnOnce(R, u32) -> Result<TrackData, ErrorCode>,
 ) -> Result<(), ServeError> {
     serve_core(&mut Threaded::spawn(input)?, output, open, tracks)
+}
+
+/// Signature EBML (Matroska / MKV).
+const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
+
+/// Lit les blocs d'une piste de sous-titres d'un conteneur MKV (`MkvDemuxer::read_subtitle_blocks`) ou MP4
+/// (`demux_mov_text::read_text_samples`, par `track_ID` de `tkhd`) et les convertit en [`TrackData`].
+///
+/// Le conteneur est reconnu par ses premiers octets (jamais par l'extension). Les plafonds cumulés ST.9 restent
+/// appliqués ensuite par `track_cues` ; une piste MKV compressée zlib (`UnsupportedEncoding`) ou un `track_id`
+/// inconnu/forgé renvoie `ErrorCode::UnsupportedSubtitle`.
+pub fn read_container_subtitle_track<R: Read + Seek>(mut reader: R, track_id: u32) -> Result<TrackData, ErrorCode> {
+    if track_id == 0 {
+        return Err(ErrorCode::UnsupportedSubtitle);
+    }
+    let (head, filled) = read_magic(&mut reader)?;
+    if head.get(..filled).is_some_and(|prefix| prefix.starts_with(&EBML_MAGIC)) {
+        read_mkv_subtitle_track(reader, track_id)
+    } else if filled >= 8 && head.get(4..8) == Some(b"ftyp") {
+        read_mp4_subtitle_track(reader, track_id)
+    } else {
+        Err(ErrorCode::UnsupportedSubtitle)
+    }
+}
+
+fn read_magic(reader: &mut (impl Read + Seek)) -> Result<([u8; 8], usize), ErrorCode> {
+    reader.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
+    let mut head = [0u8; 8];
+    let mut filled = 0;
+    while filled < head.len() {
+        let Some(slot) = head.get_mut(filled..) else { break };
+        match reader.read(slot) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(ErrorCode::OpenFailed),
+        }
+    }
+    reader.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
+    Ok((head, filled))
+}
+
+fn read_mkv_subtitle_track<R: Read + Seek>(reader: R, track_id: u32) -> Result<TrackData, ErrorCode> {
+    let mut demux = MkvDemuxer::open(reader).map_err(mkv_subtitle_error)?;
+    let track_num = u64::from(track_id);
+    let scan = demux.read_subtitle_blocks(track_num).map_err(mkv_subtitle_error)?;
+    let track =
+        demux.subtitle_tracks().iter().find(|t| t.track_number == track_num).ok_or(ErrorCode::UnsupportedSubtitle)?;
+    let blocks = scan
+        .blocks
+        .into_iter()
+        .filter_map(|block| {
+            let start_ms = u64::try_from(block.start_us).ok()? / 1_000;
+            let duration_ms = block.duration_us.and_then(|d| u64::try_from(d).ok()).map_or(0, |d| d / 1_000);
+            Some(TrackBlock { start_ms, duration_ms, data: block.data })
+        })
+        .collect();
+    // Tout dépassement de plafond a déjà retourné `DemuxError::LimitExceeded` -> `ErrorCode::SubtitleTooLarge` sans
+    // envoyer de `TrackData`. `scan.partial` ne couvre plus qu'un fichier tronqué ou un bloc isolé abîmé : on conserve
+    // les répliques valides déjà lues (la vidéo est coupée au même endroit). L'utilisateur n'est pas prévenu car le
+    // protocole IPC v8 n'a pas de drapeau « partiel » (à prévoir dans un lot futur si besoin).
+    let _ = scan.partial;
+    Ok(TrackData { codec: track.codec, codec_private: track.codec_private.clone(), blocks })
+}
+
+fn read_mp4_subtitle_track<R: Read + Seek>(reader: R, track_id: u32) -> Result<TrackData, ErrorCode> {
+    let samples = crate::demux_mov_text::read_text_samples(reader, track_id).map_err(mov_subtitle_error)?;
+    let blocks = samples
+        .into_iter()
+        .filter_map(|sample| {
+            let start_us = u64::try_from(sample.start_us).ok()?;
+            let duration_us =
+                sample.end_us.checked_sub(sample.start_us).and_then(|d| u64::try_from(d).ok()).unwrap_or(0);
+            Some(TrackBlock { start_ms: start_us / 1_000, duration_ms: duration_us / 1_000, data: sample.data })
+        })
+        .collect();
+    Ok(TrackData { codec: Codec::Tx3g, codec_private: Vec::new(), blocks })
+}
+
+fn mkv_subtitle_error(error: MkvDemuxError) -> ErrorCode {
+    match error {
+        MkvDemuxError::Io(_) | MkvDemuxError::Cancelled => ErrorCode::OpenFailed,
+        MkvDemuxError::UnsupportedContainer
+        | MkvDemuxError::UnsupportedCodec
+        | MkvDemuxError::UnsupportedProfile
+        | MkvDemuxError::UnsupportedEncoding
+        | MkvDemuxError::UnsupportedLacing
+        | MkvDemuxError::NoVideoTrack => ErrorCode::UnsupportedSubtitle,
+        MkvDemuxError::NestingTooDeep
+        | MkvDemuxError::TooManyTracks
+        | MkvDemuxError::IndexTooLarge
+        | MkvDemuxError::PacketTooLarge
+        | MkvDemuxError::CodecPrivateTooLarge
+        | MkvDemuxError::HeaderStripTooLarge
+        | MkvDemuxError::LimitExceeded => ErrorCode::LimitExceeded,
+        MkvDemuxError::Truncated
+        | MkvDemuxError::MalformedData
+        | MkvDemuxError::InvalidDimensions
+        | MkvDemuxError::InvalidTimestamp => ErrorCode::CorruptMedia,
+    }
+}
+
+fn mov_subtitle_error(error: MovDemuxError) -> ErrorCode {
+    match error {
+        MovDemuxError::Io(_) => ErrorCode::OpenFailed,
+        MovDemuxError::NotIsoBmff
+        | MovDemuxError::FragmentedMov
+        | MovDemuxError::UnsupportedEditList
+        | MovDemuxError::UnsupportedCodec
+        | MovDemuxError::UnsupportedSampleDescription => ErrorCode::UnsupportedSubtitle,
+        MovDemuxError::TooManyBoxes
+        | MovDemuxError::NestingTooDeep
+        | MovDemuxError::MoovTooLarge
+        | MovDemuxError::StblTooLarge
+        | MovDemuxError::IndexTooLarge
+        | MovDemuxError::CodecPrivateTooLarge
+        | MovDemuxError::PacketTooLarge
+        | MovDemuxError::TooManyTracks
+        | MovDemuxError::DimensionOutOfRange
+        | MovDemuxError::TimestampOutOfRange => ErrorCode::LimitExceeded,
+        MovDemuxError::Truncated
+        | MovDemuxError::InvalidBoxSize
+        | MovDemuxError::BoxOverflow
+        | MovDemuxError::BoxTooShort
+        | MovDemuxError::DuplicateBox
+        | MovDemuxError::MissingMoov
+        | MovDemuxError::MissingVideoTrack
+        | MovDemuxError::MissingCodecPrivate
+        | MovDemuxError::IncompleteSampleTable
+        | MovDemuxError::ZeroTimescale
+        | MovDemuxError::InvalidDimensions
+        | MovDemuxError::SampleOutOfBounds => ErrorCode::CorruptMedia,
+    }
 }
 
 /// Ce que le principal a demandé en ouvrant.
