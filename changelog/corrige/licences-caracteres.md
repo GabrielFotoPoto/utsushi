@@ -1,1 +1,0 @@
-- `THIRD-PARTY-LICENSES` (`about.hbs`) : les guillemets et autres signes des textes de licence s'écrivent normalement, au lieu de `&quot;` ou `&lt;`. Commun à Windows et macOS ; vaut à partir de la prochaine version.

@@ -1,1 +1,0 @@
-- Portage macOS, sous-lot M.8c (`scripts/paquet-macos.sh`, `assets/macos/`, `docs/LOT-MACOS.md`, section « M.8 ») : paquet `Utsushi.app` avec son icône, signé en ad hoc avec le Hardened Runtime et sans aucun droit accordé. Il s'ouvre sur le Mac qui l'a construit ; la diffusion viendra avec M.12. Aucune dépendance nouvelle, aucune donnée personnelle.
