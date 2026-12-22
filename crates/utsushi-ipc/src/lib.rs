@@ -16,6 +16,7 @@ pub mod h264;
 pub mod hevc;
 pub mod limits;
 mod message;
+pub mod mpeg4;
 pub mod packet;
 mod readable;
 mod session;
@@ -34,4 +35,4 @@ pub use session::{Peer, Session, State, Verdict};
 
 /// Version du protocole annoncée dans la poignée de main. Une autre valeur, plus ancienne ou plus récente, est
 /// refusée au décodage (`UnsupportedVersion`) : aucune négociation, les binaires sont livrés ensemble (D11).
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;

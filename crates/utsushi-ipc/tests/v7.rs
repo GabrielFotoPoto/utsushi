@@ -41,12 +41,12 @@ fn given_la_version_courante_when_on_la_lit_then_c_est_la_7() {
 #[test]
 fn given_un_hello_v6_when_lu_par_le_nouveau_pair_then_unsupported_version() {
     for role in [1u8, 2, 3, 4] {
-        for version in [6u16, 7] {
+        for version in [6u16, 7, 8] {
             let frame = trame_brute(1, &charge_hello(version, role));
             assert_eq!(lire(&frame), Err(IpcError::UnsupportedVersion(version)), "rôle {role}");
         }
     }
-    let frame = trame_brute(1, &charge_hello(8, 2));
+    let frame = trame_brute(1, &charge_hello(PROTOCOL_VERSION, 2));
     assert_eq!(lire(&frame), Ok(Some(Message::Hello { role: Role::Analyze })));
 }
 
@@ -54,7 +54,11 @@ fn given_un_hello_v6_when_lu_par_le_nouveau_pair_then_unsupported_version() {
 fn given_un_hello_v7_when_un_ancien_pair_v6_le_lit_then_il_le_refuse() {
     let mut hello = Vec::new();
     write_message(&mut hello, &Message::Hello { role: Role::Main }).unwrap();
-    assert_eq!(u16::from_le_bytes([hello[9], hello[10]]), 8, "un pair v6 ou v7 lit 8 et refuse");
+    assert_eq!(
+        u16::from_le_bytes([hello[9], hello[10]]),
+        PROTOCOL_VERSION,
+        "un pair v6 ou v7 lit PROTOCOL_VERSION et refuse"
+    );
 }
 
 // ---- Drapeaux de piste (6.4, côté contrat) -----------------------------------------------------------

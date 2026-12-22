@@ -155,8 +155,10 @@ pub(crate) fn main() {
         "watch-handles" => watch_handles(options.report.clone().expect("--report")),
         _ => {}
     }
-    // C44 : un fils d'une autre livraison, plus ancien (version 7, celle d avant ST.0) ou plus récent (version 9).
-    for (kind, version) in [("version", 7u8), ("version-future", 9)] {
+    // C44 : un fils d'une autre livraison, plus ancien (version 8, celle d'avant F.6b) ou plus récent (version 10).
+    let old_ver = (utsushi_ipc::PROTOCOL_VERSION - 1) as u8;
+    let future_ver = (utsushi_ipc::PROTOCOL_VERSION + 1) as u8;
+    for (kind, version) in [("version", old_ver), ("version-future", future_ver)] {
         if options.mode == "hostile" && options.kind == kind {
             raw(&mut output, &[8, 0, 0, 0, 1, b'U', b'T', b'S', b'U', version, 0, options.role as u8]);
             park();
