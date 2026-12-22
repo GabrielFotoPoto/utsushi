@@ -376,7 +376,7 @@ fn un_saut_part_de_l_image_cle_precedente() {
 #[test]
 fn ce_qui_n_est_pas_lisible_est_refuse_avec_sa_cause() {
     let spec = SynthAviSpec::default;
-    assert_eq!(open(&SynthAviSpec { fourcc: *b"XVID", ..spec() }).err(), Some(DemuxError::UnsupportedCodec));
+    assert_eq!(open(&SynthAviSpec { fourcc: *b"DIV3", ..spec() }).err(), Some(DemuxError::UnsupportedCodec));
     assert_eq!(open(&SynthAviSpec { fourcc: *b"HEVC", ..spec() }).err(), Some(DemuxError::UnsupportedCodec));
     assert_eq!(open(&SynthAviSpec { width: 0, ..spec() }).err(), Some(DemuxError::InvalidDimensions));
     assert_eq!(open(&SynthAviSpec { width: i32::MIN, ..spec() }).err(), Some(DemuxError::InvalidDimensions));

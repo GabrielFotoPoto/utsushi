@@ -348,7 +348,138 @@ fn demux_avi_seeds() -> Vec<Vec<u8>> {
             seeds.push(build_synth_avi(&SynthAviSpec { index, records, sound_first, segment, ..Default::default() }));
         }
     }
+    seeds.push(synth_avi_mpeg4_seed(true));
+    seeds.push(synth_avi_mpeg4_seed(false));
     seeds
+}
+
+/// Construit une graine AVI MPEG-4 Part 2 (Xvid, 320x240, VOL + I-VOP + N-VOP, donnees fictives `ZZ-TEST-*`).
+fn synth_avi_mpeg4_seed(with_idx1: bool) -> Vec<u8> {
+    let push_chunk = |dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]| {
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        dst.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            dst.push(0);
+        }
+    };
+    let make_list = |kind: &[u8; 4], body: &[u8]| {
+        let mut p = Vec::with_capacity(4 + body.len());
+        p.extend_from_slice(kind);
+        p.extend_from_slice(body);
+        let mut out = Vec::new();
+        push_chunk(&mut out, b"LIST", &p);
+        out
+    };
+    let pack_bits = |pairs: &[(u32, u8)]| -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut cur, mut bits) = (0u8, 0u8);
+        for &(val, count) in pairs {
+            for i in (0..count).rev() {
+                cur = (cur << 1) | (((val >> i) & 1) as u8);
+                bits += 1;
+                if bits == 8 {
+                    out.push(cur);
+                    cur = 0;
+                    bits = 0;
+                }
+            }
+        }
+        if bits > 0 {
+            out.push(cur << (8 - bits));
+        }
+        out
+    };
+    // VOL 320x240 4:2:0 8-bit progressif sans QPel ni GMC (vop_time_increment_resolution = 25).
+    let mut vol = vec![0x00, 0x00, 0x01, 0x20];
+    vol.extend_from_slice(&pack_bits(&[
+        (0, 1),
+        (1, 8),
+        (1, 1),
+        (2, 4),
+        (1, 3),
+        (1, 4),
+        (1, 1),
+        (1, 2),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (1, 1),
+        (25, 16),
+        (1, 1),
+        (0, 1),
+        (1, 1),
+        (320, 13),
+        (1, 1),
+        (240, 13),
+        (1, 1),
+        (0, 1),
+        (1, 1),
+        (0, 2),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (1, 1),
+        (1, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+    ]));
+    // I-VOP + N-VOP fictifs (vop_time_increment sur 5 bits pour res = 25).
+    let mut k0 = vol;
+    k0.extend_from_slice(&[0x00, 0x00, 0x01, 0xB6]);
+    k0.extend_from_slice(&pack_bits(&[(0, 2), (0, 1), (1, 1), (0, 5), (1, 1), (1, 1)]));
+    k0.extend_from_slice(b"ZZ-TEST-avi-mpeg4-I");
+    let mut nvop = vec![0x00, 0x00, 0x01, 0xB6];
+    nvop.extend_from_slice(&pack_bits(&[(1, 2), (0, 1), (1, 1), (0, 5), (1, 1), (0, 1)]));
+
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&2u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"XVID");
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    strh[32..36].copy_from_slice(&2u32.to_le_bytes());
+    let mut strf = vec![0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+    strf[16..20].copy_from_slice(b"XVID");
+    let mut strl = Vec::new();
+    push_chunk(&mut strl, b"strh", &strh);
+    push_chunk(&mut strl, b"strf", &strf);
+    let mut hdrl = Vec::new();
+    push_chunk(&mut hdrl, b"avih", &avih);
+    hdrl.extend_from_slice(&make_list(b"strl", &strl));
+
+    let mut movi = Vec::new();
+    let mut idx1 = Vec::new();
+    for (data, key) in [(&k0, true), (&nvop, false)] {
+        let off = 4u32 + movi.len() as u32;
+        push_chunk(&mut movi, b"00dc", data);
+        idx1.extend_from_slice(b"00dc");
+        idx1.extend_from_slice(&(if key { 0x10u32 } else { 0u32 }).to_le_bytes());
+        idx1.extend_from_slice(&off.to_le_bytes());
+        idx1.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    }
+    let mut riff = b"AVI ".to_vec();
+    riff.extend_from_slice(&make_list(b"hdrl", &hdrl));
+    riff.extend_from_slice(&make_list(b"movi", &movi));
+    if with_idx1 {
+        push_chunk(&mut riff, b"idx1", &idx1);
+    }
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(riff.len() as u32).to_le_bytes());
+    out.extend_from_slice(&riff);
+    out
 }
 
 pub fn demux_avi_check(bytes: &[u8]) -> Result<(), String> {
@@ -360,7 +491,7 @@ pub fn demux_avi_check(bytes: &[u8]) -> Result<(), String> {
         }
     };
     let config = demux.video_config();
-    if config.codec != Codec::H264 || config.width == 0 || config.height == 0 {
+    if !matches!(config.codec, Codec::H264 | Codec::Mpeg4Part2) || config.width == 0 || config.height == 0 {
         return Err("piste AVI acceptée avec métadonnées invalides".to_owned());
     }
     if config.codec_private.is_empty() || config.codec_private.len() > MAX_CODEC_PRIVATE_BYTES {
@@ -934,6 +1065,21 @@ pub fn recent_check(bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_graine_avi_mpeg4_valide_when_ouverte_then_demux_produit_codec_mpeg4_part2() {
+        for with_idx1 in [true, false] {
+            let seed = synth_avi_mpeg4_seed(with_idx1);
+            let mut demux = AviDemuxer::open(Cursor::new(seed)).expect("graine AVI MPEG-4 valide");
+            assert_eq!(demux.video_config().codec, Codec::Mpeg4Part2);
+            let mut count = 0usize;
+            while let Some(pkt) = demux.next_packet().expect("paquet valide") {
+                assert!(!pkt.data.is_empty());
+                count += 1;
+            }
+            assert_eq!(count, 2, "I-VOP + N-VOP attendus (with_idx1={with_idx1})");
+        }
+    }
 
     #[test]
     fn given_chaque_cible_when_on_applique_ses_entrees_de_depart_then_toutes_passent() {

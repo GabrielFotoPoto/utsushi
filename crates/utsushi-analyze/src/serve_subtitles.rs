@@ -219,6 +219,7 @@ fn mkv_subtitle_error(error: MkvDemuxError) -> ErrorCode {
         MkvDemuxError::Io(_) | MkvDemuxError::Cancelled => ErrorCode::OpenFailed,
         MkvDemuxError::UnsupportedContainer
         | MkvDemuxError::UnsupportedCodec
+        | MkvDemuxError::UnsupportedProfile
         | MkvDemuxError::UnsupportedEncoding
         | MkvDemuxError::UnsupportedLacing
         | MkvDemuxError::NoVideoTrack => ErrorCode::UnsupportedSubtitle,
