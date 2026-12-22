@@ -57,6 +57,8 @@ fn creation_time(pid: u32) -> Option<u64> {
     Some(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
 }
 
+/// Un processus créé avant son parent présumé n'est pas son fils : Windows réutilise les PID. Une date illisible
+/// ne prouve rien, donc le processus est gardé (C18 ne doit jamais cacher un socket).
 fn born_after_parent(child: &Proc, parent: &Proc) -> bool {
     match (child.created, parent.created) {
         (Some(child_at), Some(parent_at)) => child_at >= parent_at,
@@ -88,15 +90,24 @@ pub fn tree(root: u32) -> Vec<Proc> {
     tree_of(&processes(), root)
 }
 
-/// Fils directs de `root` d'après une liste déjà lue.
-pub fn direct_children_of(all: &[Proc], root: u32) -> Vec<Proc> {
-    let top = all.iter().find(|p| p.pid == root).cloned();
-    let parent = top.unwrap_or(Proc { pid: root, parent: 0, exe: String::new(), created: None });
-    all.iter().filter(|p| p.parent == parent.pid && p.pid != root && born_after_parent(p, &parent)).cloned().collect()
+/// Fils directs de `root` d'après une liste déjà lue ; échoue si l'instantané est vide ou si `root` y manque.
+pub fn direct_children_of(all: &[Proc], root: u32) -> Result<Vec<Proc>, String> {
+    if all.is_empty() {
+        return Err("instantané des processus vide ou illisible".to_owned());
+    }
+    let top = all
+        .iter()
+        .find(|p| p.pid == root)
+        .ok_or_else(|| "processus courant absent de l'instantané des processus".to_owned())?;
+    Ok(all.iter().filter(|p| p.parent == root && p.pid != root && born_after_parent(p, top)).cloned().collect())
 }
 
 /// Fils directs du processus courant, `(pid, nom_exe_lowercase)`.
 pub fn direct_children() -> Vec<(u32, String)> {
     let me = std::process::id();
-    direct_children_of(&processes(), me).into_iter().map(|p| (p.pid, p.exe)).collect()
+    direct_children_of(&processes(), me)
+        .unwrap_or_else(|err| panic!("{err}"))
+        .into_iter()
+        .map(|p| (p.pid, p.exe))
+        .collect()
 }

@@ -521,7 +521,7 @@ fn given_un_processus_plus_ancien_que_son_parent_apparent_when_les_fils_directs_
         fake(4243, 4242, "descendant-etranger.exe", Some(1_500)),
         fake(2001, 1000, "fils.exe", Some(2_100)),
     ];
-    let mut family: Vec<u32> = direct_children_of(&all, 1000).iter().map(|p| p.pid).collect();
+    let mut family: Vec<u32> = direct_children_of(&all, 1000).expect("liste valide").iter().map(|p| p.pid).collect();
     family.sort_unstable();
     assert_eq!(family, vec![2001], "un processus créé avant le parent n'est pas son fils direct");
 }
@@ -534,21 +534,20 @@ fn given_un_vrai_fils_direct_when_les_fils_directs_sont_calcules_then_il_est_pre
         fake(2002, 2001, "petit-fils.exe", Some(2_500)),
         fake(3000, 0, "etranger.exe", Some(2_600)),
     ];
-    let mut family: Vec<u32> = direct_children_of(&all, 1000).iter().map(|p| p.pid).collect();
+    let mut family: Vec<u32> = direct_children_of(&all, 1000).expect("liste valide").iter().map(|p| p.pid).collect();
     family.sort_unstable();
     assert_eq!(family, vec![2001], "un vrai fils direct doit rester, le petit-fils n'est pas direct");
 }
 
 #[test]
-fn given_un_parent_absent_when_les_fils_directs_sont_calcules_then_ils_restent() {
+fn given_une_liste_vide_ou_sans_le_processus_courant_when_les_fils_directs_sont_calcules_then_echec() {
+    assert!(direct_children_of(&[], 1000).is_err(), "instantané vide");
     let all = [
         fake(2001, 1000, "fils.exe", Some(2_100)),
         fake(2002, 2001, "petit-fils.exe", Some(2_500)),
         fake(3000, 0, "etranger.exe", Some(2_600)),
     ];
-    let mut family: Vec<u32> = direct_children_of(&all, 1000).iter().map(|p| p.pid).collect();
-    family.sort_unstable();
-    assert_eq!(family, vec![2001], "un parent absent ne doit pas faire perdre ses fils présumés");
+    assert!(direct_children_of(&all, 1000).is_err(), "processus courant absent de la liste");
 }
 
 #[test]
