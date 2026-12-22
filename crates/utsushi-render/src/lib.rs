@@ -6,8 +6,8 @@
 //! graphique. Le code `unsafe` est confiné à `d3d`, `gpu`, `window` et à la création de la surface de
 //! `renderer`, chaque bloc avec sa justification.
 //!
-//! Hors Windows, seuls ces calculs sans GPU sont compilés (portage macOS, sous-lot M.0) : `d3d`, `gpu`,
-//! `renderer` et `window` sont propres à DX12 et Win32.
+//! `d3d`, `gpu`, `renderer` et `window` sont propres à DX12 et Win32 ; `macos` les remplace sur Metal (sous-lot M.6 de
+//! `docs/LOT-MACOS.md`). Ailleurs, seuls les calculs sans GPU sont compilés.
 
 #![deny(unsafe_code)]
 
@@ -17,6 +17,8 @@ pub mod error;
 pub mod geometry;
 #[cfg(windows)]
 pub mod gpu;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod matrix;
 pub mod pacer;
 #[cfg(windows)]
@@ -31,6 +33,8 @@ pub use error::{RenderError, SharedObject};
 pub use geometry::{LogicalRect, PhysicalRect, Rect, display_aspect, fit_rect, to_physical};
 #[cfg(windows)]
 pub use gpu::AdapterChoice;
+#[cfg(target_os = "macos")]
+pub use macos::*;
 pub use matrix::{ColorSetting, Matrix, MatrixSource, ResolvedMatrix};
 pub use pacer::{Decision, Pacer};
 #[cfg(windows)]

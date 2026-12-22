@@ -34,8 +34,9 @@
 La dernière version publiée figure dans les [versions GitHub](https://github.com/GabrielFotoPoto/utsushi/releases) et dans le [CHANGELOG](CHANGELOG.md), qui détaille chaque mise à jour.
 
 **Lecture vidéo et audio**
-- **Vidéo** : MP4 et AVI en H.264 (8 bits), MKV et MOV en H.264 (8 bits) et HEVC (8 bits et Main 10 4:2:0 SDR BT.709 en P010 via l'extension HEVC Microsoft), rendu GPU `wgpu` et horloge audio maître.
+- **Vidéo** : MP4 en H.264 (8 bits), AVI en H.264 (8 bits) et MPEG-4 Part 2 (Xvid/DivX : `XVID`, `DIVX`, `DX50`, `MP4V`, `FMP4`, progressif sans QPel ni GMC), MKV et MOV en H.264 (8 bits) et HEVC (8 bits et Main 10 4:2:0 SDR BT.709 en P010 via l'extension HEVC Microsoft), rendu GPU `wgpu` et horloge audio maître.
 - **Audio** : PCM, FLAC, Vorbis, MP3 (`symphonia`, Rust), AC-3 et E-AC-3 (Dolby Digital / Digital Plus dans MKV et MP4 via `oxideav-ac3`, Rust pur), et AAC-LC (mono, stéréo et 5.1 via Windows Media Foundation). Les flux 5.1 et 7.1 sont ramenés en stéréo par downmix ITU-R BS.775 ; les formats non pris en charge (Opus, ALAC, AAC 7.1, 3/4/5/7 canaux, AV1, VP9...) affichent un message explicite, jamais de silence trompeur.
+- **Sous-titres** : SRT, WebVTT et ASS/SSA en fichier externe ou en piste MKV, et tx3g (`mov_text`) en piste MP4. Ils sont affichés en texte simple, sans les couleurs, positions, polices ni effets du fichier. Les sous-titres en image (PGS, VobSub) ne sont pas encore affichés, et les pistes MKV compressées (zlib) sont refusées.
 - **Contrôles de lecture** : vitesse de 0,25x à 4x, « Aller à un temps », image par image, boucles A-B, action de fin, volume mémorisé (jamais le muet), plein écran avec barre dédiée, vue minimale, instance unique (`--new-window` pour ouvrir une seconde fenêtre).
 - **Liste de lecture par dossier** : ouvrir un dossier charge les vidéos prises en charge dans l'ordre naturel dans un panneau latéral (en mémoire uniquement, rien n'est enregistré sur le disque).
 
@@ -79,7 +80,7 @@ utsushi.exe [--fullscreen] [--new-window] [--] [fichier.mp4 | dossier]
 |---|---|
 | ![Fenêtre vide : Aucun fichier ouvert, bouton Ouvrir un fichier](docs/captures/lecteur-vide.png) | ![Écran vide avec la liste des fichiers récents](docs/captures/lecteur-recents.png) |
 
-L'écran vide rappelle les formats lus (MP4 et AVI en H.264 ; MKV et MOV en H.264 et HEVC) et propose « Ouvrir un fichier » ou « Ouvrir un dossier ». Les fichiers récents (4 visibles, 10 au plus ; nom du fichier sans son dossier, et date d'ouverture) sont des boutons ; « Effacer la liste » demande confirmation. Un fichier n'entre dans la liste qu'à sa première image : un fichier en échec n'y entre pas.
+L'écran vide rappelle les formats lus (MP4 en H.264 ; AVI en H.264 et Xvid/DivX ; MKV et MOV en H.264 et HEVC) et propose « Ouvrir un fichier » ou « Ouvrir un dossier ». Les fichiers récents (4 visibles, 10 au plus ; nom du fichier sans son dossier, et date d'ouverture) sont des boutons ; « Effacer la liste » demande confirmation. Un fichier n'entre dans la liste qu'à sa première image : un fichier en échec n'y entre pas.
 
 ![Lecture d'une vidéo, barre de commandes sous l'image](docs/captures/lecteur-lecture.png)
 
@@ -110,7 +111,7 @@ La barre du plein écran est une seconde fenêtre, au bas de l'écran : les deux
 
 ![Erreur lisible : Format non pris en charge](docs/captures/lecteur-erreur.png)
 
-Un fichier absent, refusé, d'un autre format (WebM, DivX, AV1), abîmé, un GPU ou un décodeur qui lâche, un délai dépassé : le lecteur affiche un titre et une explication lisibles (jamais le chemin du fichier) et reste utilisable. « Ouvrir un autre fichier » rouvre le dialogue, « Fermer » (ou `Échap`) ferme le message. Quand l'erreur vient d'une action sur une vidéo déjà ouverte (dossier illisible, emplacement impossible à ouvrir), elle s'affiche par-dessus la vidéo, en pause, et `Échap` ramène à l'image.
+Un fichier absent, refusé, d'un autre format (WebM, WMV, AV1), abîmé, un GPU ou un décodeur qui lâche, un délai dépassé : le lecteur affiche un titre et une explication lisibles (jamais le chemin du fichier) et reste utilisable. « Ouvrir un autre fichier » rouvre le dialogue, « Fermer » (ou `Échap`) ferme le message. Quand l'erreur vient d'une action sur une vidéo déjà ouverte (dossier illisible, emplacement impossible à ouvrir), elle s'affiche par-dessus la vidéo, en pause, et `Échap` ramène à l'image.
 
 ### Raccourcis clavier
 
@@ -211,7 +212,7 @@ Espace de travail Cargo (`Cargo.toml`, crates dans `crates/`, édition 2024, Rus
 | `utsushi-analyze` | processus d'analyse confiné `utsushi-analyze-child` : sonde bornée, démultiplexage, analyse SRT et boucle IPC |
 | `utsushi-media` | processus de décodage vidéo confiné `utsushi-decode` (Media Foundation, NV12 et P010) |
 | `utsushi-audio` | processus de décodage audio confiné `utsushi-audio` (Symphonia, MFT AAC, `oxideav-ac3`, downmix BS.775) |
-| `utsushi-render` | rendu GPU `wgpu`, synchronisation sur horloge audio maître, surface dédiée |
+| `utsushi-render` | rendu GPU `wgpu` (DX12 sous Windows, Metal sur macOS), synchronisation sur horloge audio maître, surface dédiée |
 | `utsushi-ui` | interface Slint, table d'actions, ligne de commande, thèmes Sumi Prune, traductions `@tr`/`.po` FR et EN, clavier |
 | `utsushi-app` | processus principal `utsushi.exe` : moteur de lecture, fenêtres, dialogue d'ouverture, liste de lecture, instance unique |
 | `utsushi-store` | préférences versionnées, clé locale, reprise de lecture HMAC, fichiers récents, journal borné ([documentation](docs/DONNEES-LOCALES.md)) |

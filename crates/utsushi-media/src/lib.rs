@@ -9,40 +9,62 @@
 //! - un **seek** se fait **sur place** ([`source`]) : vidage du décodeur (`MFT_MESSAGE_COMMAND_FLUSH`) puis `SetCurrentPosition` sur le démultiplexeur, sans recréer le lecteur ni ouvrir de poignée (MP4 comme AVI, issue #165) ;
 //! - toute faute est annoncée par un `Error` typé, puis le processus s'arrête ([`decoder`], [`error`]).
 //!
-//! Détails, mesures et pièges : `docs/DECODAGE.md`. Windows seulement (lot 1). Le code `unsafe` tient dans
-//! `handle_stream`, `gpu`, `source` et `synth`, commenté ; le reste est du Rust sûr.
+//! Détails, mesures et pièges : `docs/DECODAGE.md`. Le code `unsafe` tient dans `handle_stream`, `gpu`, `source` et
+//! `synth`, commenté ; le reste est du Rust sûr.
+//!
+//! Tout ce qui précède vaut pour Windows. Sur macOS, le même binaire est un autre décodeur : [`macos`].
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 #![deny(unsafe_code)]
 
+#[cfg(windows)]
 pub mod annexb;
+#[cfg(windows)]
 pub mod decoder;
+#[cfg(windows)]
 pub mod error;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod gpu;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod handle_stream;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod mft;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod mft_mpeg4s;
+#[cfg(windows)]
 pub mod packet_bridge;
+#[cfg(windows)]
 pub mod packet_decoder;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod source;
 /// Vidéos de synthèse et motif de contrôle (tests uniquement).
-#[cfg(feature = "synth")]
+#[cfg(all(windows, feature = "synth"))]
 #[allow(unsafe_code)]
 pub mod synth;
 
+#[cfg(windows)]
 use utsushi_ipc::ErrorCode;
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
+#[cfg(windows)]
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
+#[cfg(windows)]
 use crate::error::Fail;
 
 /// COM et Media Foundation démarrés pour la durée de vie du processus (ou du test).
+#[cfg(windows)]
 #[derive(Debug)]
 pub struct Runtime(());
 
+#[cfg(windows)]
 impl Runtime {
     pub fn start() -> Result<Runtime, Fail> {
         // SAFETY : initialisation de COM puis de Media Foundation, défaites dans l'ordre inverse par `Drop`.
@@ -58,6 +80,7 @@ impl Runtime {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Runtime {
     fn drop(&mut self) {
         // SAFETY : défait exactement ce que `start` a fait.
@@ -73,6 +96,7 @@ impl Drop for Runtime {
 /// F.2a sur l'entrée standard, confiné en AppContainer `utsushi.decode`) et, sous la fonctionnalité de développement
 /// `dev-diag` uniquement (absente du binaire livré, CD12), `--diag <fichier>` (une ligne de diagnostic sans chemin ni
 /// nom de la vidéo ajoutée au fichier quand le décodeur échoue).
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub luid: u64,
@@ -83,6 +107,7 @@ pub struct Args {
 }
 
 /// Lit les arguments ; tout ce qui n'est pas connu est refusé (le principal est le seul à lancer ce processus).
+#[cfg(windows)]
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, &'static str> {
     let mut args = args.into_iter();
     let (mut luid, mut packet_channel, mut packet_ipc, mut hevc_store_dir) = (None, false, false, None);
@@ -121,7 +146,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, &'sta
     Ok(Args { luid: luid.ok_or("missing --luid")?, diag, packet_channel, packet_ipc, hevc_store_dir })
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

@@ -27,6 +27,7 @@ symphonia = { version = "0.6.1", default-features = false, features = [
   "mp3",
 ] }
 utsushi-ipc = { version = "0.3.0-rc.1", path = "../utsushi-ipc" }
+utsushi-riff = { version = "0.3.0-rc.1", path = "../utsushi-riff" }
 # AC-3 / E-AC-3 : fork miroir figé (aucune modification) de OxideAV, épinglé par révision complète (docs/LOT-AC3.md).
 oxideav-ac3 = { version = "0.0.13", git = "https://github.com/GabrielFotoPoto/oxideav-ac3", rev = "a1aee47e354975cd557a0d72517a567157a704ba" }
 oxideav-core = { version = "0.1.44", git = "https://github.com/GabrielFotoPoto/oxideav-core", rev = "698fa021dab5b67eaceec1b1d02ccb957833b429" }

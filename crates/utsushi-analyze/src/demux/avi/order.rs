@@ -25,6 +25,11 @@ pub(super) struct DisplayOrder {
     /// Plus grand compteur complet depuis le départ, et images répétées depuis.
     last: i64,
     repeated: i64,
+    /// Avance du compteur par image : 2 le plus souvent (un par trame), 1 chez certains encodeurs.
+    step: i64,
+    /// Images observées depuis leur IDR, et celles dont l'écart du compteur est impair.
+    seen: u32,
+    odd: u32,
 }
 
 impl DisplayOrder {
@@ -33,7 +38,7 @@ impl DisplayOrder {
     }
 
     fn start(header: Option<PictureOrder>) -> DisplayOrder {
-        DisplayOrder { header, info: header, anchor: None, previous: 0, last: 0, repeated: 0 }
+        DisplayOrder { header, info: header, anchor: None, previous: 0, last: 0, repeated: 0, step: 2, seen: 0, odd: 0 }
     }
 
     /// Suit le SPS d'une image, s'il y en a un.
@@ -50,7 +55,22 @@ impl DisplayOrder {
     }
 
     pub(super) fn restart(&mut self) {
-        *self = DisplayOrder::start(self.header);
+        *self = DisplayOrder { step: self.step, ..DisplayOrder::start(self.header) };
+    }
+
+    /// Déduit l'avance du compteur des premières images : comptées une par une, la moitié des écarts sont impairs ;
+    /// comptées deux par deux, aucun, sauf image abîmée. D'où le seuil d'un quart.
+    pub(super) fn observe(&mut self, nals: &[&[u8]]) {
+        self.adopt(nals);
+        let Some((lsb, idr)) = self.position(nals) else { return };
+        let (_, first) = *self.anchor.get_or_insert((0, lsb));
+        if idr {
+            self.anchor = Some((0, lsb));
+        } else if self.info.as_ref().is_some_and(PictureOrder::is_frames_only) {
+            self.seen = self.seen.saturating_add(1);
+            self.odd = self.odd.saturating_add(u32::from(lsb.abs_diff(first) % 2 == 1));
+            self.step = if self.odd > 0 && self.odd.saturating_mul(4) >= self.seen { 1 } else { 2 };
+        }
     }
 
     /// Le compteur d'ordre d'une image, et si c'est une IDR. `None` si le flux ne l'écrit pas.
@@ -96,8 +116,7 @@ impl DisplayOrder {
                 *self.anchor.insert((frame.saturating_add(leading), count))
             }
         };
-        // Le compteur avance de 2 par image complète (un par trame).
-        count.saturating_sub(base).checked_div(2).unwrap_or(0).saturating_add(start)
+        count.saturating_sub(base).checked_div(self.step).unwrap_or(0).saturating_add(start)
     }
 
     /// Le compteur complet le plus proche du précédent : `lsb` repart de 0 tous les `range`.

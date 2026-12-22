@@ -41,6 +41,8 @@ pub enum ErrorKind {
     SystemExtensionMissing,
     /// Profil vidéo ou matériel GPU incompatible avec le décodage matériel sans retour CPU (F.1, D2).
     UnsupportedProfile,
+    /// Variante vidéo non prise en charge (ex. MPEG-4 Part 2 QPel, GMC ou entrelacé), sans mettre en cause le GPU (F.6b.4).
+    UnsupportedVideoVariant,
     /// Échec du décodeur système (Media Foundation), distinct d'une extension absente ou d'un média corrompu (F.1).
     DecoderFailed,
     /// Dossier portable de l'application non lisible par le confinement Windows AppContainer (D10, CD11).
@@ -76,7 +78,7 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 33] = [
+    pub const ALL: [ErrorKind; 34] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -94,6 +96,7 @@ impl ErrorKind {
         ErrorKind::LocationFailed,
         ErrorKind::SystemExtensionMissing,
         ErrorKind::UnsupportedProfile,
+        ErrorKind::UnsupportedVideoVariant,
         ErrorKind::DecoderFailed,
         ErrorKind::SandboxFolderUnreadable,
         ErrorKind::UnsupportedAudioAc3,
@@ -133,6 +136,7 @@ impl ErrorKind {
             ErrorKind::LocationFailed => "location-failed",
             ErrorKind::SystemExtensionMissing => "system-extension-missing",
             ErrorKind::UnsupportedProfile => "unsupported-profile",
+            ErrorKind::UnsupportedVideoVariant => "unsupported-video-variant",
             ErrorKind::DecoderFailed => "decoder-failed",
             ErrorKind::SandboxFolderUnreadable => "sandbox-folder-unreadable",
             ErrorKind::UnsupportedAudioAc3 => "unsupported-audio-dolby",
@@ -165,7 +169,7 @@ impl ErrorKind {
             ),
             ErrorKind::Unsupported => (
                 "Format non pris en charge",
-                "Cette version lit les fichiers MP4 et AVI (H.264), ainsi que MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, DivX ou AV1).",
+                "Cette version lit les fichiers MP4 (H.264), AVI (H.264, Xvid, DivX), ainsi que MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, WMV ou AV1).",
             ),
             ErrorKind::Missing => ("Fichier introuvable", "Le fichier a été déplacé, renommé ou supprimé."),
             ErrorKind::Denied => (
@@ -219,6 +223,10 @@ impl ErrorKind {
             ErrorKind::UnsupportedProfile => (
                 "Profil ou matériel incompatible",
                 "La carte graphique de cet ordinateur ne sait pas décoder ce profil vidéo en matériel. Utsushi ne bascule pas sur un décodage logiciel.",
+            ),
+            ErrorKind::UnsupportedVideoVariant => (
+                "Variante vidéo non prise en charge",
+                "Cette variante de la vidéo (par exemple QPel, GMC ou entrelacée) n'est pas prise en charge par cette version d'Utsushi. Choisissez un autre fichier.",
             ),
             ErrorKind::DecoderFailed => (
                 "Échec du décodeur système",

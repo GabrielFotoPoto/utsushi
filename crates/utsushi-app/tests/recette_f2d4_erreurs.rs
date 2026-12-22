@@ -47,7 +47,7 @@ fn expected_en_error(kind: ErrorKind) -> (&'static str, &'static str) {
         ),
         ErrorKind::Unsupported => (
             "Unsupported format",
-            "This version plays MP4 and AVI (H.264), as well as MKV and MOV (H.264, HEVC). This file uses another format (for example WebM, DivX, or AV1).",
+            "This version plays MP4 (H.264), AVI (H.264, Xvid, DivX), as well as MKV and MOV (H.264, HEVC). This file uses another format (for example WebM, WMV, or AV1).",
         ),
         ErrorKind::SystemExtensionMissing => (
             "System extension required",
@@ -56,6 +56,10 @@ fn expected_en_error(kind: ErrorKind) -> (&'static str, &'static str) {
         ErrorKind::UnsupportedProfile => (
             "Incompatible profile or hardware",
             "This computer's graphics card cannot decode this video profile in hardware. Utsushi does not fall back to software decoding.",
+        ),
+        ErrorKind::UnsupportedVideoVariant => (
+            "Unsupported video variant",
+            "This video variant (for example QPel, GMC, or interlaced) is not supported by this version of Utsushi. Choose another file.",
         ),
         ErrorKind::DecoderFailed => (
             "System decoder failed",
@@ -126,6 +130,7 @@ fn cf2d4_2_given_format_error_kinds_when_formatted_then_messages_are_clear_and_l
         ErrorKind::Unsupported,
         ErrorKind::SystemExtensionMissing,
         ErrorKind::UnsupportedProfile,
+        ErrorKind::UnsupportedVideoVariant,
         ErrorKind::DecoderFailed,
     ] {
         assert_rendered_error_fr_en(&main, kind);

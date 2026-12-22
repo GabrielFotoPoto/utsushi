@@ -236,6 +236,12 @@ impl Image {
         Ok(Image(surface))
     }
 
+    /// Passe une surface fabriquée par un test par les mêmes contrôles que celles d'un fils.
+    #[cfg(all(feature = "test-faults", debug_assertions))]
+    pub fn verified_for_test(surface: CFRetained<IOSurfaceRef>, pool: &PoolInit) -> Result<Image, &'static str> {
+        Image::verified(surface, &Contract::of(pool).ok_or("surface_format")?)
+    }
+
     pub fn surface(&self) -> &IOSurfaceRef {
         &self.0
     }

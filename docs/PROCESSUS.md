@@ -91,7 +91,7 @@ C14 garantit que le fils ne reçoit pas le chemin et ne peut pas écrire dans le
 
 ## macOS : lancement confiné et supervision (sous-lot M.3)
 
-Code : `crates/utsushi-process/src/macos/`. Critères et écarts acceptés : [LOT-MACOS.md](LOT-MACOS.md) ; voie prouvée par le [spike M.1](../spikes/m1-confinement/RAPPORT.md). **Le lecteur macOS n'existe pas encore** : seul le fils d'analyse s'en sert (M.4 et M.5b, plus bas).
+Code : `crates/utsushi-process/src/macos/`. Critères et écarts acceptés : [LOT-MACOS.md](LOT-MACOS.md) ; voie prouvée par le [spike M.1](../spikes/m1-confinement/RAPPORT.md). **Le lecteur macOS n'existe pas encore** : seuls les fils d'analyse (M.4 et M.5b, plus bas) et de décodage (M.5c, [DECODAGE.md](DECODAGE.md)) s'en servent.
 
 Trois processus : le principal (`Launcher`), le faucheur (`utsushi-reaper`, parent de tous les fils) et le fils (`child_side`).
 
@@ -148,7 +148,7 @@ flowchart LR
 | `ID3D12Fence` | décodage terminé avant l'annonce ; `fence_val` ne fait que numéroter |
 | Poignée de texture en lecture seule | le fils garde le droit d'écrire dans la surface (écart accepté du spike M.2) |
 
-Tests : `tests/images_macos.rs` (vrais fils confinés, dont sept fils compromis) et `crates/utsushi-analyze/tests/processus_macos.rs` (vrai fils d'analyse en lecture continue sur MOV, MKV et AVI, avec saut). Le décodeur lui-même vient en M.5c.
+Tests : `tests/images_macos.rs` (vrais fils confinés, dont sept fils compromis) et `crates/utsushi-analyze/tests/processus_macos.rs` (vrai fils d'analyse en lecture continue sur MOV, MKV et AVI, avec saut). Le décodeur : [DECODAGE.md](DECODAGE.md), section « macOS ».
 
 ### Session et délais (M.3b)
 
@@ -188,4 +188,4 @@ Limites connues :
 - La preuve porte sur les opérations que le système sait dire (services Mach, réseau, `fork`, lecture et écriture de quelques chemins : dossier personnel, `/Users`, `/Volumes`, `/private/tmp`, `/private/etc/hosts`). Elle ne voit pas un accès ajouté à un autre dossier, ni la règle IOKit, ni l'exécution ; cette dernière est éprouvée par un test. Elle repose donc aussi sur la confiance dans le binaire du fils, qui contient son profil.
 - `sandbox_check` et `posix_spawnattr_setjetsam_ext` sont des interfaces privées d'Apple : absentes, le fils est refusé.
 - `Child::open` rouvre le fichier par le chemin que donne son descripteur, puis exige le même fichier (volume et numéro) : un fichier supprimé ou remplacé entre-temps est refusé (`Handoff`), alors que Windows le lirait encore.
-- Le décodage matériel et le son sous ces profils ne sont pas testés ici (éprouvés par les spikes, à reprendre en M.5 et M.10).
+- Le son sous ces profils n'est pas testé ici (éprouvé par le spike, à reprendre en M.10) ; le décodage matériel l'est dans `crates/utsushi-media/tests/decodage_macos.rs`.
