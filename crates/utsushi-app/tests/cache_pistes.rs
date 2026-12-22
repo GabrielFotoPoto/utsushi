@@ -1,4 +1,5 @@
 //! Lot S-a : les pistes gardées en mémoire du fichier ouvert (S17, S21). Données fictives.
+#![cfg(windows)]
 
 use utsushi_app::piste_soustitres::TrackCache;
 
