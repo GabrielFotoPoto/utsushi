@@ -106,6 +106,9 @@ const MAX_AUDIO_EVENTS_PER_POLL: usize = 8;
 
 /// Cadence d'attente du fil audio dédié quand aucune commande n'arrive.
 const AUDIO_THREAD_POLL: Duration = Duration::from_millis(5);
+/// Attente du bloc suivant, au plus et par tour, une fois le précédent rendu : le fils n'en envoie qu'un à la fois. Sans
+/// elle, un tour ne prend qu'un bloc de 20 ms, et la sortie se vide si [`AUDIO_THREAD_POLL`] dure plus longtemps.
+const REFILL_WAIT: Duration = Duration::from_millis(5);
 /// Délai entre deux tentatives de réouverture du périphérique après une perte.
 const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// Au-delà, une perte de périphérique qui ne se récupère pas devient une panne audio signalée.
@@ -848,7 +851,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         Ok(())
     }
 
-    /// Fait avancer le dialogue avec le fils audio et l'alimentation de la sortie WASAPI sans jamais bloquer.
+    /// Fait avancer le dialogue avec le fils audio et l'alimentation de la sortie, sans bloquer plus de [`REFILL_WAIT`].
     pub fn poll(&mut self, file: &File) -> Result<(), ErrorKind> {
         if self.stop_gate.is_stopped() {
             return Ok(());
@@ -944,11 +947,13 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             self.flush_pending()?;
         }
 
+        let refill_until = Instant::now() + REFILL_WAIT;
+        let mut wait = Duration::ZERO;
         for _ in 0..MAX_AUDIO_EVENTS_PER_POLL {
             if self.stop_gate.is_stopped() {
                 return Ok(());
             }
-            let Some(event) = self.child.next_event(Duration::ZERO) else {
+            let Some(event) = self.child.next_event(std::mem::take(&mut wait)) else {
                 break;
             };
             match event {
@@ -979,6 +984,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                         continue;
                     }
                     self.on_block_ready(offset_bytes, frames, pts_us)?;
+                    if self.pending_release.is_none() {
+                        wait = refill_until.saturating_duration_since(Instant::now());
+                    }
                 }
                 ChildEvent::Message(Message::Eos { epoch }) => {
                     if epoch == self.epoch {
@@ -2146,6 +2154,56 @@ mod tests {
         pipeline.child.events.push_back(track_reply(1, 3, None, 48_000, 3));
         assert_eq!(pipeline.poll(&file), Ok(()));
         assert_eq!(pipeline.take_track_result(), Some(Err(ErrorKind::UnsupportedAudio)));
+    }
+
+    /// Un fils réel : il ne décode le bloc suivant qu'une fois le précédent rendu, donc il n'est jamais prêt tout de suite.
+    struct OneBlockAtATimePeer {
+        inner: MockAudioPeer,
+        is_block_due: bool,
+    }
+
+    impl AudioPeer for OneBlockAtATimePeer {
+        fn next_event(&mut self, wait: Duration) -> Option<ChildEvent> {
+            if let Some(event) = self.inner.next_event(wait) {
+                return Some(event);
+            }
+            if !std::mem::take(&mut self.is_block_due) || wait.is_zero() {
+                return None;
+            }
+            Some(ChildEvent::Message(Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 }))
+        }
+
+        fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
+            self.inner.open(file, epoch, start_us)
+        }
+
+        fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
+            self.inner.seek(epoch, mode, target_us)
+        }
+
+        fn send(&mut self, message: Message) -> Result<(), SendError> {
+            self.is_block_due = matches!(message, Message::AudioBlockRelease { .. });
+            self.inner.send(message)
+        }
+
+        fn stop(&mut self) {
+            self.inner.stop();
+        }
+    }
+
+    /// GIVEN un fils qui répond aussitôt le bloc rendu WHEN le fil audio passe une fois THEN il prend plusieurs blocs : un
+    /// seul par passage viderait la sortie dès que son attente de 5 ms en dure plus de 20 (machine lente, PR #311).
+    #[test]
+    fn given_a_child_sending_one_block_at_a_time_when_polled_once_then_several_blocks_are_taken() {
+        MOCK_SATURATED.with(|c| c.set(false));
+        MOCK_PUSHED.with(|c| *c.borrow_mut() = Arc::new(Mutex::new(0)));
+        let block = Message::AudioBlockReady { epoch: 1, offset_bytes: 0, frames: 960, pts_us: 0 };
+        let start =
+            [ChildEvent::Message(Message::Hello { role: Role::Audio }), ring_init(1), ChildEvent::Message(block)];
+        let peer = OneBlockAtATimePeer { inner: MockAudioPeer::new(start), is_block_due: false };
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, false);
+        pipeline.poll(&dummy_file()).expect("poll");
+        assert!(pipeline.blocks_received() >= 4, "{} bloc(s) en un passage", pipeline.blocks_received());
     }
 
     /// GIVEN la pause et un bloc retenu WHEN la piste 1 est jouée THEN seul le format entrant change ici (`MockRing` n'a
