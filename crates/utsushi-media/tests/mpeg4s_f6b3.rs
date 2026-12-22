@@ -10,9 +10,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use utsushi_ipc::limits::MAX_DIMENSION;
-use utsushi_ipc::packet::{PacketMessage, StreamInit, VideoPacket, read_packet_message, write_packet_message};
+use utsushi_ipc::packet::{
+    PacketMessage, PacketSession, StreamInit, VideoPacket, read_packet_message, write_packet_message,
+};
 use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Message, Peer, PixelFormat, Role, Rotation, Sar};
 use utsushi_media::Runtime;
+use utsushi_media::annexb::{CodecConfig, packet_to_annexb};
 use utsushi_media::gpu::{Gpu, validate_nv12_upload_layout};
 use utsushi_media::mft::MftDecoder;
 use utsushi_media::mft_mpeg4s::{
@@ -270,6 +273,7 @@ fn given_mpeg4s_whitelist_when_checked_then_only_exact_system32_dll_and_clsid_ac
 // ---- Decodage complet, FLUSH, >= 10 seeks sans fuite de poignees, flux corrompu ----
 
 #[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_synth_xvid_packed_stream_when_decoded_and_flushed_10_times_then_complete_monotonic_and_no_handle_leak() {
     let Some(avi) = generate_synth_xvid_avi() else {
         eprintln!("ffmpeg/libxvid absent : test GPU MPEG-4 Part 2 ignore");
@@ -373,68 +377,97 @@ fn given_synth_xvid_packed_stream_when_decoded_and_flushed_10_times_then_complet
 #[test]
 fn given_corrupt_mpeg4_packets_when_decoded_then_exact_typed_errors_and_no_panic() {
     let _rt = Runtime::start().expect("MF runtime");
-    let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
-    let mut mft = MftDecoder::open(&gpu, Codec::Mpeg4Part2, 512, 272).expect("MftDecoder::open Mpeg4Part2");
+    let mut mft = Mpeg4sMft::open(512, 272).expect("Mpeg4sMft::open");
 
     // 0. Sans VOL de reference pose (Point 1) : refuse avant ProcessInput (compteur == 0).
-    let err_no_ref = mft.push_packet(&gpu, &[0x00, 0x00, 0x01, 0xB6, 0x00], 0).unwrap_err();
+    let err_no_ref = mft.try_push_input(&[0x00, 0x00, 0x01, 0xB6, 0x00], 0).unwrap_err();
     assert_eq!(err_no_ref.code, ErrorCode::CorruptMedia);
     assert_eq!(err_no_ref.at, "mpeg4 reference vol missing");
-    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
+    assert_eq!(mft.process_input_calls(), 0);
 
     // Pose du VOL de reference valide avant les tests de paquets corrompus.
     let valid_vol = utsushi_ipc::mpeg4::find_and_parse_vol(&synth_vol(512, 272, 1, 8, false, false, false))
         .expect("VOL de reference valide");
-    mft.set_mpeg4_vol(&valid_vol).expect("set_mpeg4_vol");
+    mft.set_reference_vol(&valid_vol).expect("set_reference_vol");
 
     // 1. Paquet vide -> CorruptMedia AVANT ProcessInput (compteur reste a 0).
-    let err_empty = mft.push_packet(&gpu, &[], 0).unwrap_err();
+    let err_empty = mft.try_push_input(&[], 0).unwrap_err();
     assert_eq!(err_empty.code, ErrorCode::CorruptMedia);
     assert_eq!(err_empty.at, "empty mpeg4 packet");
-    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
+    assert_eq!(mft.process_input_calls(), 0);
 
     // 2. VOL tronque et VOL malforme dans un paquet -> CorruptMedia AVANT ProcessInput (compteur reste a 0).
-    let err_trunc = mft.push_packet(&gpu, &[0x00, 0x00, 0x01, 0x20, 0x00], 33_367).unwrap_err();
+    let err_trunc = mft.try_push_input(&[0x00, 0x00, 0x01, 0x20, 0x00], 33_367).unwrap_err();
     assert_eq!(err_trunc.code, ErrorCode::CorruptMedia);
     assert_eq!(err_trunc.at, "mpeg4 vol truncated");
-    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
+    assert_eq!(mft.process_input_calls(), 0);
 
-    let err_malformed = mft.push_packet(&gpu, &[0x00, 0x00, 0x01, 0x20, 0x00, 0x84, 0x00, 0x00], 33_367).unwrap_err();
+    let err_malformed = mft.try_push_input(&[0x00, 0x00, 0x01, 0x20, 0x00, 0x84, 0x00, 0x00], 33_367).unwrap_err();
     assert_eq!(err_malformed.code, ErrorCode::CorruptMedia);
     assert_eq!(err_malformed.at, "mpeg4 vol malformed");
-    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
+    assert_eq!(mft.process_input_calls(), 0);
 
-    // 3. VOL QPel et GMC injectes directement dans MftDecoder -> UnsupportedProfile AVANT ProcessInput.
-    let err_qpel = mft.push_packet(&gpu, &synth_vol(512, 272, 1, 8, false, false, true), 66_734).unwrap_err();
+    // 3. VOL QPel et GMC injectes directement dans Mpeg4sMft -> UnsupportedProfile AVANT ProcessInput.
+    let err_qpel = mft.try_push_input(&synth_vol(512, 272, 1, 8, false, false, true), 66_734).unwrap_err();
     assert_eq!(err_qpel.code, ErrorCode::UnsupportedProfile);
     assert_eq!(err_qpel.at, "mpeg4 vol changed");
-    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
+    assert_eq!(mft.process_input_calls(), 0);
 
-    let err_gmc = mft.push_packet(&gpu, &synth_vol(512, 272, 1, 8, false, true, false), 100_101).unwrap_err();
+    let err_gmc = mft.try_push_input(&synth_vol(512, 272, 1, 8, false, true, false), 100_101).unwrap_err();
     assert_eq!(err_gmc.code, ErrorCode::UnsupportedProfile);
     assert_eq!(err_gmc.at, "mpeg4 vol changed");
-    assert_eq!(mft.mpeg4s_process_input_calls(), 0);
+    assert_eq!(mft.process_input_calls(), 0);
 
     // 4. Bruit pur sans VOL (ne panique pas et ne produit aucune image fantome, ou renvoie une erreur typee).
     for (i, payload) in [&[0x00, 0x00, 0x01, 0xB6][..], &[0xFF; 17][..], &[0x00; 7][..]].iter().enumerate() {
-        match mft.push_packet(&gpu, payload, (i as i64) * 33_367) {
-            Ok(frames) => assert!(frames.is_empty(), "du bruit pur ne doit produire aucune image"),
+        match mft.try_push_input(payload, (i as i64) * 33_367) {
+            Ok(_) => match mft.pull_one_output() {
+                Ok(frame) => assert!(frame.is_none(), "du bruit pur ne doit produire aucune image"),
+                Err(e) => assert!(
+                    matches!(e.code, ErrorCode::DecoderFailed | ErrorCode::CorruptMedia),
+                    "erreur inattendue en sortie sur bruit pur : {e:?}"
+                ),
+            },
             Err(e) => assert!(
                 matches!(e.code, ErrorCode::DecoderFailed | ErrorCode::CorruptMedia),
                 "erreur inattendue sur bruit pur : {e:?}"
             ),
         }
     }
-    match mft.drain(&gpu) {
-        Ok(frames) => assert!(frames.is_empty(), "drain apres bruit pur ne doit produire aucune image"),
-        Err(e) => assert!(
+    if let Err(e) = mft.begin_drain() {
+        assert!(
             matches!(e.code, ErrorCode::DecoderFailed | ErrorCode::CorruptMedia),
-            "erreur inattendue au drain : {e:?}"
-        ),
+            "erreur inattendue au begin_drain : {e:?}"
+        );
+    } else {
+        match mft.pull_one_output() {
+            Ok(frame) => assert!(frame.is_none(), "drain apres bruit pur ne doit produire aucune image"),
+            Err(e) => assert!(
+                matches!(e.code, ErrorCode::DecoderFailed | ErrorCode::CorruptMedia),
+                "erreur inattendue au drain : {e:?}"
+            ),
+        }
     }
 }
 
 #[test]
+fn given_excessive_dimensions_when_opening_mpeg4s_mft_then_limit_exceeded_before_allocation() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let err_w = match Mpeg4sMft::open(MAX_DIMENSION + 2, 272) {
+        Ok(_) => panic!("ouverture largeur excessive aurait du echouer"),
+        Err(e) => e,
+    };
+    assert_eq!(err_w.code, ErrorCode::LimitExceeded);
+
+    let err_h = match Mpeg4sMft::open(512, MAX_DIMENSION + 2) {
+        Ok(_) => panic!("ouverture hauteur excessive aurait du echouer"),
+        Err(e) => e,
+    };
+    assert_eq!(err_h.code, ErrorCode::LimitExceeded);
+}
+
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_excessive_dimensions_when_opening_mft_decoder_mpeg4_then_limit_exceeded_before_gpu_pool() {
     let _rt = Runtime::start().expect("MF runtime");
     let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
@@ -472,6 +505,7 @@ impl Drop for StagedExe {
 }
 
 #[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_confined_utsushi_decode_appcontainer_when_decoding_mpeg4_part2_then_pool_init_and_frames_delivered() {
     let Some(avi) = generate_synth_xvid_avi() else {
         eprintln!("ffmpeg/libxvid absent : test AppContainer MPEG-4 Part 2 ignore");
@@ -685,6 +719,48 @@ fn synth_vol(width: u16, height: u16, chroma: u8, bpp: u8, interlaced: bool, gmc
 
 #[test]
 fn given_rejected_vol_on_stream_init_when_handled_then_mft_never_opened() {
+    let cases: [(&str, Vec<u8>, u32, u32, ErrorCode); 8] = [
+        ("VOL absent", vec![0x00, 0x00, 0x01, 0xB6, 0x00], 512, 272, ErrorCode::CorruptMedia),
+        ("VOL tronque", vec![0x00, 0x00, 0x01, 0x20, 0x00], 512, 272, ErrorCode::CorruptMedia),
+        ("QPel", synth_vol(512, 272, 1, 8, false, false, true), 512, 272, ErrorCode::UnsupportedProfile),
+        ("GMC", synth_vol(512, 272, 1, 8, false, true, false), 512, 272, ErrorCode::UnsupportedProfile),
+        ("Entrelace", synth_vol(512, 272, 1, 8, true, false, false), 512, 272, ErrorCode::UnsupportedProfile),
+        ("10 bits", synth_vol(512, 272, 1, 10, false, false, false), 512, 272, ErrorCode::UnsupportedBitDepth),
+        ("4:2:2", synth_vol(512, 272, 2, 8, false, false, false), 512, 272, ErrorCode::UnsupportedChroma),
+        (
+            "Dimensions VOL != StreamInit",
+            synth_vol(640, 360, 1, 8, false, false, false),
+            512,
+            272,
+            ErrorCode::CorruptMedia,
+        ),
+    ];
+
+    for (label, vol, w, h, expected_code) in cases {
+        let mut session = PacketSession::new();
+        session.receive(&PacketMessage::Hello { role: Role::Analyze }).expect("Hello");
+        let init = StreamInit {
+            epoch: 1,
+            codec: Codec::Mpeg4Part2,
+            width: w,
+            height: h,
+            matrix: ColorMatrix::Bt601,
+            full_range: false,
+            sar: Sar::new(1, 1),
+            rotation: Rotation::Deg0,
+            codec_private: vol,
+        };
+        session.receive(&PacketMessage::StreamInit(init.clone())).expect("StreamInit session");
+        let err = CodecConfig::parse(init.codec, &init.codec_private)
+            .and_then(|cfg| cfg.validate_stream_dimensions(init.width, init.height))
+            .unwrap_err();
+        assert_eq!(err.code, expected_code, "cas {label}");
+    }
+}
+
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_rejected_vol_on_stream_init_when_handled_with_gpu_then_mft_never_opened() {
     let _rt = Runtime::start().expect("MF runtime");
     let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
 
@@ -728,6 +804,82 @@ fn given_rejected_vol_on_stream_init_when_handled_then_mft_never_opened() {
 
 #[test]
 fn given_repeated_vol_in_stream_and_after_flush_when_identical_accepted_when_different_refused_before_mft() {
+    let _rt = Runtime::start().expect("MF runtime");
+
+    let valid_vol = synth_vol(512, 272, 1, 8, false, false, false);
+    let config = CodecConfig::parse(Codec::Mpeg4Part2, &valid_vol).expect("CodecConfig::parse valide");
+    config.validate_stream_dimensions(512, 272).expect("validate_stream_dimensions");
+    let vol_ref = config.mpeg4_vol.as_ref().expect("mpeg4_vol");
+
+    let mut mft = Mpeg4sMft::open(512, 272).expect("Mpeg4sMft::open");
+    mft.set_reference_vol(vol_ref).expect("set_reference_vol");
+
+    // 1. VOL repete identique suivi d'un VOP : accepte par annexb et envoye une fois a ProcessInput.
+    assert_eq!(mft.process_input_calls(), 0);
+    let mut same_vol_pkt = valid_vol.clone();
+    same_vol_pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x00]);
+    let annexb = packet_to_annexb(&config, &same_vol_pkt, true).expect("packet_to_annexb identique");
+    assert!(mft.try_push_input(&annexb, 0).expect("try_push_input identique"));
+    let calls_after_valid = mft.process_input_calls();
+    assert_eq!(calls_after_valid, 1, "un paquet valide doit incrementer ProcessInput");
+
+    // 2. VOL repete different (dimensions) ou QPel/GMC en cours de flux : refuse AVANT tout envoi a la MFT.
+    for (label, bad_vol) in [
+        ("dimensions differentes", synth_vol(640, 360, 1, 8, false, false, false)),
+        ("QPel mid-stream", synth_vol(512, 272, 1, 8, false, false, true)),
+        ("GMC mid-stream", synth_vol(512, 272, 1, 8, false, true, false)),
+    ] {
+        let mut pkt = bad_vol;
+        pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x00]);
+        let err_annexb = packet_to_annexb(&config, &pkt, false).unwrap_err();
+        assert_eq!(err_annexb.code, ErrorCode::UnsupportedProfile, "cas {label} (annexb)");
+        assert_eq!(err_annexb.at, "mpeg4 vol changed", "cas {label} (annexb)");
+        let err_mft = mft.try_push_input(&pkt, 33_367).unwrap_err();
+        assert_eq!(err_mft.code, ErrorCode::UnsupportedProfile, "cas {label} (mft)");
+        assert_eq!(err_mft.at, "mpeg4 vol changed", "cas {label} : doit echouer avant ProcessInput");
+        assert_eq!(mft.process_input_calls(), calls_after_valid, "cas {label} : ProcessInput ne doit pas augmenter");
+    }
+
+    // 3. Vrai FLUSH (MFT_MESSAGE_COMMAND_FLUSH) + re-validation du VOL de reference.
+    mft.set_reference_vol(vol_ref).expect("set_reference_vol epoque 2");
+    mft.flush().expect("vrai FLUSH");
+    assert_eq!(mft.process_input_calls(), calls_after_valid);
+
+    // 4. Apres le vrai FLUSH : chaque refus (dimensions, QPel, GMC) echoue sans incrementer ProcessInput.
+    for (label, bad_vol) in [
+        ("dimensions post-flush", synth_vol(640, 360, 1, 8, false, false, false)),
+        ("QPel post-flush", synth_vol(512, 272, 1, 8, false, false, true)),
+        ("GMC post-flush", synth_vol(512, 272, 1, 8, false, true, false)),
+    ] {
+        let mut pkt = bad_vol;
+        pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x00]);
+        let err_annexb = packet_to_annexb(&config, &pkt, true).unwrap_err();
+        assert_eq!(err_annexb.code, ErrorCode::UnsupportedProfile, "cas {label} (annexb)");
+        let err_mft = mft.try_push_input(&pkt, 0).unwrap_err();
+        assert_eq!(err_mft.code, ErrorCode::UnsupportedProfile, "cas {label} (mft)");
+        assert_eq!(
+            mft.process_input_calls(),
+            calls_after_valid,
+            "cas {label} : ProcessInput ne doit pas augmenter apres vrai FLUSH"
+        );
+    }
+
+    // 5. Un paquet valide apres le vrai FLUSH est bien envoye a ProcessInput.
+    let annexb_post_flush = packet_to_annexb(&config, &same_vol_pkt, true).expect("packet_to_annexb post-flush");
+    assert!(mft.try_push_input(&annexb_post_flush, 0).expect("try_push_input post-flush"));
+    let calls_post_flush_valid = mft.process_input_calls();
+    assert_eq!(calls_post_flush_valid, calls_after_valid + 1);
+
+    // 6. StreamInit epoque 3 avec VOL QPel : refuse par CodecConfig::parse avant FLUSH et sans appeler ProcessInput.
+    let err = CodecConfig::parse(Codec::Mpeg4Part2, &synth_vol(512, 272, 1, 8, false, false, true)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnsupportedProfile);
+    assert_eq!(err.at, "mpeg4 vol qpel");
+    assert_eq!(mft.process_input_calls(), calls_post_flush_valid);
+}
+
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_repeated_vol_in_stream_and_after_flush_with_gpu_then_packet_decoder_enforces_guard() {
     let _rt = Runtime::start().expect("MF runtime");
     let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
 
