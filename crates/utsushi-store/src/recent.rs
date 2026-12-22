@@ -63,7 +63,7 @@ impl RecentList {
     }
 
     /// Retire les entrées dont le chemin satisfait `exclude` ; rend leur nombre.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn remove_where(&mut self, exclude: impl Fn(&str) -> bool) -> usize {
         let before = self.entries.len();
         self.entries.retain(|e| !exclude(&e.path));

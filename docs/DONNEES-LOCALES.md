@@ -64,6 +64,16 @@ Les fichiers d'un dossier de la liste (et de ses sous-dossiers) ne laissent **au
 - **Aucun chemin** hors de ce fichier et des récents : erreurs (`ExclusionError`, sans chemin), `Debug` de `Store` (un compteur), journal (identifiants fixes), messages de l'interface (codes traduits ; la liste est montrée à l'utilisateur lui-même, jamais journalisée).
 - **Limites connues** : (1) un partage réseau autre que l'administratif local (`\\serveur\partage` qui désigne un dossier local) n'est pas ramené au disque local ; (2) un fichier réuni par un **lien physique** (hard link) à un fichier d'un dossier exclu n'est pas reconnu (rien ne permet de le dire sans identifiant de fichier) ; (3) les comparaisons passent par `to_lowercase` après `canonicalize`, qui rend la casse du disque : un chemin qui n'existe plus peut différer sur des lettres exotiques ; (4) le **lancement par l'Explorateur** (« Ouvrir avec », double-clic) peut alimenter la liste « Documents récents » de Windows **avant** qu'Utsushi ne voie le chemin : ce n'est pas du ressort du lecteur (le dialogue d'Utsushi, lui, ne l'alimente jamais).
 
+## Sur macOS (sous-lot M.9a)
+
+Mêmes fichiers, mêmes bornes et mêmes règles, avec ces différences :
+
+- **Dossier** : `~/Library/Application Support/Utsushi/`, réservé au compte (dossier `0700`, fichiers `0600`).
+- **Chiffrement** : CommonCrypto (`CCRandomGenerateBytes`, `CCHmac`), mêmes vecteurs RFC 4231.
+- **Chemin normalisé** : minuscules et lettres accentuées en un seul caractère (macOS ouvre le même fichier que son « é » soit écrit en un ou deux caractères) ; les barres ne changent pas.
+- **Dossiers exclus** : en plus de l'écriture et de la résolution, chaque dossier parent est comparé par son **emplacement réel** (volume et numéro de dossier). C'est ce qui reconnaît `/System/Volumes/Data/Users/...`, autre chemin de `/Users/...` sans lien symbolique.
+- **Limite** : sur un volume qui distingue la casse, deux fichiers qui n'en diffèrent que par là partagent leur position de reprise, et deux dossiers leur exclusion.
+
 ## Interface publique (`utsushi_store::Store`)
 
 | Besoin de l'interface | Appel |
