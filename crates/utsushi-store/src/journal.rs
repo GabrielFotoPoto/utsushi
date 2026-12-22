@@ -5,7 +5,6 @@
 //! passe dans `utsushi.log.1` (remplacé) et un nouveau commence, soit 64 Kio au plus en tout.
 
 use crate::fsio;
-use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -72,12 +71,12 @@ impl Journal {
     }
 
     fn try_record(&self, event: Event, now: u64) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
+        fsio::create_private_dir(&self.dir)?;
         let path = self.dir.join(FILE_NAME);
         if std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_BYTES) {
             std::fs::rename(&path, self.dir.join(ROTATED_NAME))?;
         }
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = fsio::private_file().create(true).append(true).open(&path)?;
         writeln!(file, "{now} {}", event.render())
     }
 

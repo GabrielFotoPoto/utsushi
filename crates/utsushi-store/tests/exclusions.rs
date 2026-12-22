@@ -1,25 +1,35 @@
 //! Sous-lot 2.7 : filtre d'exclusion de vie privée (C92 à C96, C102). Dossiers réels sous le dossier temporaire,
 //! noms fictifs `ZZ-TEST-*`. Les cas qui demandent un droit ou une fonction du système (lien symbolique, nom court
 //! 8.3, lettre de lecteur substituée) disent à voix haute quand ils sont ignorés : ils ne comptent alors pour rien.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 mod commun;
 
 use commun::{NOW, TempDir, contains_ci};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(windows)]
+use std::{os::windows::process::CommandExt, process::Command, sync::Mutex};
 use utsushi_store::exclusions::{self, ExclusionError, ExclusionFault};
 use utsushi_store::{NotWritten, SaveOutcome, Store};
 
 const MARKER: &str = "ZZ-TEST-prive";
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 /// Une seule lettre de lecteur substituée à la fois dans tout le processus de test.
+#[cfg(windows)]
 static SUBST: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::{symlink as symlink_to_dir, symlink as symlink_to_file};
+#[cfg(windows)]
+use std::os::windows::fs::{symlink_dir as symlink_to_dir, symlink_file as symlink_to_file};
+
+/// Un chemin absolu fictif : `C:\DEMO` ou `/DEMO`.
+fn rooted(rest: &str) -> String {
+    format!("{}{rest}", if cfg!(windows) { "C:\\" } else { "/" })
+}
 
 /// Arbre de dossiers de test : racine unique, supprimée à la fin (liens retirés avant, sans suivre leur cible).
 struct Tree {
@@ -50,7 +60,14 @@ impl Tree {
         path
     }
 
+    /// macOS n'a pas de jonction : un lien symbolique de dossier joue ce rôle.
+    #[cfg(target_os = "macos")]
+    fn junction(&mut self, link: &Path, target: &Path) {
+        assert!(self.symlink_dir(link, target), "lien non créé");
+    }
+
     /// Jonction `link` vers `target` (pas de droit particulier requis).
+    #[cfg(windows)]
     fn junction(&mut self, link: &Path, target: &Path) {
         let status = Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(link).arg(target).output().expect("cmd");
         assert!(status.status.success(), "jonction non créée");
@@ -59,7 +76,7 @@ impl Tree {
 
     /// Lien symbolique de dossier ; `false` si le système le refuse (droit ou mode développeur manquant).
     fn symlink_dir(&mut self, link: &Path, target: &Path) -> bool {
-        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+        if symlink_to_dir(target, link).is_ok() {
             self.links.push(link.to_owned());
             return true;
         }
@@ -67,7 +84,7 @@ impl Tree {
     }
 
     fn symlink_file(&mut self, link: &Path, target: &Path) -> bool {
-        if std::os::windows::fs::symlink_file(target, link).is_ok() {
+        if symlink_to_file(target, link).is_ok() {
             self.links.push(link.to_owned());
             return true;
         }
@@ -156,6 +173,21 @@ fn c92_l_exclusion_vaut_au_redemarrage_et_sans_ecrire_dans_le_dossier_de_donnees
     assert_eq!(reopened.resume_position(&other), Some(90), "les autres fichiers gardent leur reprise");
 }
 
+/// macOS garde les `..` d'un chemin ; Windows les retire avant de comparer.
+#[cfg(target_os = "macos")]
+#[test]
+fn c92_un_dossier_exclu_seulement_traverse_par_un_chemin_n_exclut_pas_le_fichier() {
+    let tree = Tree::new();
+    let excluded = tree.dir(MARKER);
+    let outside = tree.file(&tree.dir("autre"), "film.mp4");
+    let inside = tree.file(&excluded, "film.mp4");
+    let dir = TempDir::new();
+    let store = store_excluding(&dir, &excluded);
+    assert!(!store.is_excluded(&excluded.join("../autre/film.mp4")), "{}", outside.display());
+    assert!(store.is_excluded(&tree.root.join("autre/..").join(MARKER).join("film.mp4")), "{}", inside.display());
+    assert!(store.is_excluded(&excluded.join("../autre/absent.mp4")), "introuvable : dans le doute, exclu");
+}
+
 #[test]
 fn c92_un_dossier_voisin_et_un_fichier_du_dossier_parent_restent_enregistres() {
     let tree = Tree::new();
@@ -185,7 +217,7 @@ fn c92_le_nom_d_un_fichier_ne_fait_pas_d_un_fichier_un_dossier_exclu() {
 fn c92_sans_liste_d_exclusion_rien_ne_change_meme_pour_un_chemin_qui_n_existe_pas() {
     let dir = TempDir::new();
     let mut store = open(&dir);
-    let file = Path::new(r"C:\Videos\ZZ-TEST-film-secret.mp4");
+    let file = Path::new(commun::FILE_A);
     assert!(!store.is_excluded(file));
     assert_eq!(store.note_opened(file, NOW), Ok(true));
 }
@@ -197,7 +229,7 @@ fn c93_un_chemin_invalide_est_refuse_et_la_liste_reste_valide() {
     let tree = Tree::new();
     let good = tree.dir(MARKER);
     let a_file = tree.file(&tree.root, "fichier.txt");
-    let too_long = PathBuf::from(format!(r"C:\{}", "a".repeat(exclusions::MAX_PATH_CHARS)));
+    let too_long = PathBuf::from(rooted(&"a".repeat(exclusions::MAX_PATH_CHARS)));
     let dir = TempDir::new();
     let mut store = store_excluding(&dir, &good);
     let before = snapshot(&dir);
@@ -225,7 +257,7 @@ fn c93_un_chemin_trop_long_est_refuse_avant_tout_acces_au_disque() {
     // Plus de 1 024 caractères : refusé même s'il existe (borne des récents, `recent.rs`).
     let dir = TempDir::new();
     let mut store = open(&dir);
-    let long = PathBuf::from(format!(r"C:\{}", "é".repeat(1024)));
+    let long = PathBuf::from(rooted(&"é".repeat(1024)));
     assert_eq!(store.add_exclusion(&long).unwrap_err(), ExclusionError::TooLong);
     assert!(dir.names().is_empty());
 }
@@ -253,10 +285,13 @@ fn c93_un_dossier_ajouter_deux_fois_n_est_qu_une_entree() {
     store.add_exclusion(&excluded).expect("première");
     let upper = PathBuf::from(excluded.to_string_lossy().to_uppercase());
     store.add_exclusion(&upper).expect("même dossier, autre casse");
-    store.add_exclusion(&PathBuf::from(format!("{}\\", excluded.display()))).expect("barre finale");
+    store
+        .add_exclusion(&PathBuf::from(format!("{}{}", excluded.display(), std::path::MAIN_SEPARATOR)))
+        .expect("barre finale");
     assert_eq!(store.exclusions().len(), 1);
 }
 
+#[cfg(windows)]
 #[test]
 fn c93_l_entree_est_ecrite_sous_sa_forme_canonique_sans_prefixe_etendu() {
     let tree = Tree::new();
@@ -284,11 +319,16 @@ fn c94_sous_dossiers_chemins_avec_points_points_casse_et_barres() {
         PathBuf::from(file.to_string_lossy().to_uppercase()),
         PathBuf::from(file.to_string_lossy().to_lowercase()),
         PathBuf::from(file.to_string_lossy().replace('\\', "/")),
+        #[cfg(windows)]
         PathBuf::from(format!(r"\\?\{}", file.display())),
         tree.root.join("ailleurs").join("..").join(MARKER).join("saison 1").join("épisodes").join("ep1.mp4"),
         excluded.join("saison 1").join("..").join("saison 1").join("épisodes").join("ep1.mp4"),
         excluded.join(".").join("saison 1").join("épisodes").join("ep1.mp4"),
-        PathBuf::from(file.to_string_lossy().replace("\\saison 1\\", "\\\\saison 1\\\\")),
+        if cfg!(windows) {
+            PathBuf::from(file.to_string_lossy().replace("\\saison 1\\", "\\\\saison 1\\\\"))
+        } else {
+            PathBuf::from(file.to_string_lossy().replace("/saison 1/", "//saison 1//"))
+        },
     ];
     for form in forms {
         assert!(store.is_excluded(&form), "contournement non vu : {}", MARKER);
@@ -302,10 +342,12 @@ fn c94_un_dossier_ajoute_avec_une_barre_finale_ou_une_autre_casse_exclut_pareil(
     let excluded = tree.dir(MARKER);
     let file = tree.file(&excluded, "film.mp4");
     for spelled in [
-        format!("{}\\", excluded.display()),
+        format!("{}{}", excluded.display(), std::path::MAIN_SEPARATOR),
         format!("{}/", excluded.display().to_string().replace('\\', "/")),
         excluded.to_string_lossy().to_uppercase(),
+        #[cfg(windows)]
         format!(r"\\?\{}", excluded.display()),
+        #[cfg(windows)]
         format!(r"\\?\{}\", excluded.display()),
     ] {
         let dir = TempDir::new();
@@ -380,6 +422,7 @@ fn c94_un_lien_symbolique_de_dossier_ou_de_fichier_est_suivi_dans_les_deux_sens(
     assert_recorded(&mut store, &outside_file);
 }
 
+#[cfg(windows)]
 #[test]
 fn c94_un_nom_court_8_3_est_exclu() {
     let tree = Tree::new();
@@ -402,6 +445,7 @@ fn c94_un_nom_court_8_3_est_exclu() {
     assert_traceless(&mut store, &dir, &file);
 }
 
+#[cfg(windows)]
 fn short_path(path: &Path) -> PathBuf {
     let output = Command::new("cmd")
         .raw_arg(format!("/C for %I in (\"{}\") do @echo %~sI", path.display()))
@@ -411,8 +455,10 @@ fn short_path(path: &Path) -> PathBuf {
 }
 
 /// Lettre de lecteur substituée à un dossier, retirée à la fin.
+#[cfg(windows)]
 struct Subst(String);
 
+#[cfg(windows)]
 impl Subst {
     fn new(target: &Path) -> Option<Self> {
         let letter = ('E'..='Z').rev().find(|l| !Path::new(&format!("{l}:\\")).exists())?;
@@ -422,12 +468,14 @@ impl Subst {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Subst {
     fn drop(&mut self) {
         let _ = Command::new("subst").arg(&self.0).arg("/D").output();
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn c94_une_lettre_de_lecteur_substituee_est_exclue_dans_les_deux_sens() {
     let _guard = SUBST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -452,6 +500,7 @@ fn c94_une_lettre_de_lecteur_substituee_est_exclue_dans_les_deux_sens() {
     assert_traceless(&mut store, &dir, &file);
 }
 
+#[cfg(windows)]
 #[test]
 fn c94_le_partage_administratif_local_d_un_dossier_est_exclu() {
     // `\\localhost\C$\...` et `\\127.0.0.1\C$\...` désignent le disque local : même fichier, autre écriture.
@@ -497,7 +546,7 @@ fn c94_un_chemin_relatif_est_resolu_comme_le_systeme_le_ferait() {
     let dir = TempDir::new();
     let mut store = open(&dir);
     let added = store.add_exclusion(&excluded);
-    let relative = PathBuf::from(format!(r"target\{MARKER}-rel\film.mp4"));
+    let relative = Path::new("target").join(format!("{MARKER}-rel")).join("film.mp4");
     let excluded_relative = store.is_excluded(&relative);
     let _ = fs::remove_dir_all(&excluded);
     added.expect("exclusion");
@@ -652,22 +701,35 @@ fn retirer_un_dossier_le_remet_dans_l_enregistrement_et_vide_le_fichier_a_la_fin
 // ----- C102 : fichier d'exclusion illisible -----
 
 fn faulty_cases() -> Vec<(&'static str, Vec<u8>, ExclusionFault)> {
-    let big = format!("utsushi-exclusions 1\n{}", "C:\\a\n".repeat(exclusions::MAX_FILE_BYTES / 4)).into_bytes();
-    let many_lines: String = (0..=exclusions::MAX_ENTRIES).map(|i| format!("C:\\a{i}\n")).collect();
+    let big = format!("utsushi-exclusions 1\n{}", format!("{}\n", rooted("a")).repeat(exclusions::MAX_FILE_BYTES / 3))
+        .into_bytes();
+    let many_lines: String = (0..=exclusions::MAX_ENTRIES).map(|i| format!("{}\n", rooted(&format!("a{i}")))).collect();
     let many = format!("utsushi-exclusions 1\n{many_lines}").into_bytes();
     vec![
         ("trop gros", big, ExclusionFault::TooLarge),
         ("trop d'entrées", many, ExclusionFault::TooManyEntries),
-        ("sans en-tête", b"C:\\a\n".to_vec(), ExclusionFault::Malformed),
+        ("sans en-tête", format!("{}\n", rooted("a")).into_bytes(), ExclusionFault::Malformed),
         ("vide", Vec::new(), ExclusionFault::Malformed),
-        ("version inconnue", b"utsushi-exclusions 2\nC:\\a\n".to_vec(), ExclusionFault::UnknownVersion),
+        (
+            "version inconnue",
+            format!("utsushi-exclusions 2\n{}\n", rooted("a")).into_bytes(),
+            ExclusionFault::UnknownVersion,
+        ),
         ("pas du texte", vec![0xff, 0xfe, 0x00, 0x80], ExclusionFault::NotText),
         ("entrée relative", b"utsushi-exclusions 1\nDEMO\\Prive\n".to_vec(), ExclusionFault::Malformed),
-        ("ligne vide", b"utsushi-exclusions 1\nC:\\a\n\nC:\\b\n".to_vec(), ExclusionFault::Malformed),
-        ("caractère de contrôle", b"utsushi-exclusions 1\nC:\\a\x07\n".to_vec(), ExclusionFault::Malformed),
+        (
+            "ligne vide",
+            format!("utsushi-exclusions 1\n{0}\n\n{0}b\n", rooted("a")).into_bytes(),
+            ExclusionFault::Malformed,
+        ),
+        (
+            "caractère de contrôle",
+            format!("utsushi-exclusions 1\n{}\x07\n", rooted("a")).into_bytes(),
+            ExclusionFault::Malformed,
+        ),
         (
             "chemin trop long",
-            format!("utsushi-exclusions 1\nC:\\{}\n", "a".repeat(2000)).into_bytes(),
+            format!("utsushi-exclusions 1\n{}\n", rooted(&"a".repeat(2000))).into_bytes(),
             ExclusionFault::Malformed,
         ),
     ]
@@ -724,7 +786,7 @@ fn c102_un_fichier_qui_est_un_dossier_est_illisible_et_garde() {
     fs::create_dir_all(dir.file("exclusions.dat")).expect("dossier à la place du fichier");
     let mut store = open(&dir);
     assert_eq!(store.exclusions_fault(), Some(ExclusionFault::Unreadable));
-    assert_eq!(store.note_opened(Path::new(r"C:\Videos\ZZ-TEST-a.mp4"), NOW), Ok(false));
+    assert_eq!(store.note_opened(Path::new(commun::FILE_A), NOW), Ok(false));
     assert!(dir.file("exclusions.dat").is_dir());
 }
 
@@ -756,7 +818,8 @@ fn c102_reparer_le_fichier_puis_reessayer_reprend_l_enregistrement_et_la_liste()
 fn c102_un_fichier_valide_de_la_borne_est_accepte() {
     let tree = Tree::new();
     let dir = TempDir::new();
-    let lines: String = (0..exclusions::MAX_ENTRIES).map(|i| format!("{}\\d{i}\n", tree.root.display())).collect();
+    let lines: String =
+        (0..exclusions::MAX_ENTRIES).map(|i| format!("{}\n", tree.root.join(format!("d{i}")).display())).collect();
     dir.put("exclusions.dat", format!("utsushi-exclusions 1\n{lines}").as_bytes());
     let store = open(&dir);
     assert_eq!(store.exclusions_fault(), None);
@@ -775,7 +838,7 @@ fn c29_aucun_chemin_dans_le_journal_les_erreurs_ni_le_debug() {
     store.note_opened(&file, NOW).expect("exclu");
     store.save_position(&file, 100, NOW).expect("exclu");
     let errors = [
-        store.add_exclusion(Path::new(&format!(r"{}\ZZ-TEST-absent", tree.root.display()))).unwrap_err(),
+        store.add_exclusion(&tree.root.join("ZZ-TEST-absent")).unwrap_err(),
         store.add_exclusion(Path::new("ZZ-TEST-relatif")).unwrap_err(),
     ];
     for error in errors {
@@ -818,7 +881,7 @@ fn c94_un_chemin_que_le_systeme_ne_resout_pas_est_exclu_par_defaut() {
 fn c94_sans_exclusion_un_chemin_inexistant_n_est_pas_exclu() {
     let dir = TempDir::new();
     let store = open(&dir);
-    assert!(!store.is_excluded(Path::new(r"C:\ZZ-TEST-introuvable\film.mp4")));
+    assert!(!store.is_excluded(Path::new(&rooted("ZZ-TEST-introuvable/film.mp4"))));
 }
 
 #[test]
@@ -864,4 +927,53 @@ fn c95_si_l_ecriture_de_la_liste_echoue_les_recents_purges_ne_reviennent_pas() {
     assert!(store.add_exclusion(&excluded).is_err());
     assert!(store.exclusions().is_empty(), "la liste n'a pas été adoptée");
     assert!(!dir.exists("recent.dat"), "les récents du dossier restent retirés du disque");
+}
+
+// ----- CM22 : les chemins de macOS (docs/LOT-MACOS.md) -----
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cm22_les_accents_ecrits_de_deux_facons_ne_contournent_pas_l_exclusion() {
+    let tree = Tree::new();
+    let excluded = tree.dir("ZZ-TEST-prive-e\u{301}te\u{301}");
+    let file = tree.file(&excluded, "film.mp4");
+    let composed = tree.root.join("zz-test-PRIVE-\u{e9}t\u{c9}").join("film.mp4");
+    let dir = TempDir::new();
+    let mut store = store_excluding(&dir, &excluded);
+    assert_traceless(&mut store, &dir, &file);
+    assert_traceless(&mut store, &dir, &composed);
+    // Même une fois le dossier supprimé, quand seule l'écriture du chemin peut le dire.
+    fs::remove_dir_all(&excluded).expect("suppression");
+    assert!(store.is_excluded(&composed));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cm22_les_autres_chemins_du_meme_dossier_sont_exclus() {
+    let tree = Tree::new();
+    let excluded = tree.dir(MARKER);
+    let file = tree.file(&excluded, "film.mp4");
+    let real = file.to_string_lossy().into_owned();
+    assert!(real.starts_with("/private/var/"), "dossier temporaire attendu sous /private/var");
+    let dir = TempDir::new();
+    let mut store = store_excluding(&dir, &excluded);
+    for other in [real.replacen("/private/var/", "/var/", 1), format!("/System/Volumes/Data{real}")] {
+        let other = Path::new(&other);
+        assert!(other.exists(), "autre chemin du même fichier");
+        assert_traceless(&mut store, &dir, other);
+    }
+    // Et l'inverse : le dossier ajouté par son autre chemin.
+    let dir = TempDir::new();
+    let mut store = store_excluding(&dir, Path::new(&format!("/System/Volumes/Data{}", excluded.display())));
+    assert_traceless(&mut store, &dir, &file);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cm22_exclure_la_racine_du_disque_exclut_tout() {
+    let tree = Tree::new();
+    let file = tree.file(&tree.dir("autre"), "film.mp4");
+    let dir = TempDir::new();
+    let mut store = store_excluding(&dir, Path::new("/"));
+    assert_traceless(&mut store, &dir, &file);
 }

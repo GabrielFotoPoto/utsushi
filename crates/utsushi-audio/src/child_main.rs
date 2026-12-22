@@ -1,36 +1,45 @@
 //! Boucle du processus fils `utsushi-audio.exe` (lot son S.1).
 //!
 //! Codes de sortie : 0 fin propre, 2 erreur IPC/protocole, 3 erreur interne/tampon,
-//! 4 confinement AppContainer `utsushi.audio` ou politiques STRICT absents (aucun repli, CS3).
+//! 4 confinement AppContainer `utsushi.audio` ou politiques STRICT absents (aucun repli, CS3) ; sur macOS, profil
+//! Seatbelt audio refusé.
 #![allow(unsafe_code)]
 
+use std::fs::File;
 use std::io::{self, Write};
+#[cfg(windows)]
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::process::ExitCode;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(windows)]
 use utsushi_ipc::limits::MAX_AUDIO_RING_BYTES;
 use utsushi_ipc::{AudioRingInit, ErrorCode, Message, Role, read_message, write_message};
+#[cfg(windows)]
 use utsushi_process::{AppContainerProfile, Policies, child_side};
+#[cfg(windows)]
 use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+#[cfg(windows)]
 use windows::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
 
 use crate::decode::AudioDecoderSession;
 use crate::ring::PcmRingWriter;
 
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 const SAMPLE_RATE: u32 = 48_000;
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 const CHANNELS: u8 = 2;
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 const BLOCK_FRAMES: u32 = 960; // 20 ms à 48 kHz
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 const BLOCK_DURATION_US: i64 = 20_000;
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 const BLOCK_BYTES: u32 = BLOCK_FRAMES * (CHANNELS as u32) * 4;
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 const SYNTH_BLOCKS: u32 = 4;
 
+#[cfg(windows)]
 fn parse_ring_args_from<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<(u64, u32)> {
     let mut ring_handle: Option<u64> = None;
     let mut ring_bytes: Option<u32> = None;
@@ -55,11 +64,13 @@ fn parse_ring_args_from<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<(
     Some((ring_handle?, ring_bytes?))
 }
 
+#[cfg(windows)]
 fn parse_ring_args() -> Option<(u64, u32)> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     parse_ring_args_from(args.iter().map(String::as_str))
 }
 
+#[cfg(windows)]
 fn take_inherited_ring_args() -> Option<(OwnedHandle, u32)> {
     static TAKEN: AtomicBool = AtomicBool::new(false);
     let (raw, bytes) = parse_ring_args()?;
@@ -95,6 +106,22 @@ fn take_inherited_ring_args() -> Option<(OwnedHandle, u32)> {
     Some((owned, bytes))
 }
 
+/// Sur macOS : le profil Seatbelt audio d'abord, puis le tampon et le fichier, reçus par le canal du principal.
+#[cfg(target_os = "macos")]
+pub fn run() -> ExitCode {
+    use utsushi_process::ChildRole;
+    use utsushi_process::child_side::{EXIT_NOT_CONFINED, confine};
+
+    let Ok(channel) = confine(ChildRole::Audio) else {
+        return ExitCode::from(EXIT_NOT_CONFINED);
+    };
+    let Ok(ring) = channel.take_ring() else {
+        return ExitCode::from(3);
+    };
+    serve(|handle| channel.take_announced_file(handle).ok(), || PcmRingWriter::from_received(ring).ok())
+}
+
+#[cfg(windows)]
 pub fn run() -> ExitCode {
     // C17 + D10 : restriction DLL, profil AppContainer exact `utsushi.audio` et politiques STRICT.
     // Aucun repli hors AppContainer (CS3).
@@ -105,11 +132,24 @@ pub fn run() -> ExitCode {
         return ExitCode::from(4);
     }
 
-    #[cfg(feature = "test-hooks")]
+    #[cfg(all(windows, feature = "test-hooks"))]
     if let Some(code) = maybe_run_test_hook() {
         return code;
     }
 
+    serve(
+        // Point de verite unique : refuse 0, usize::MAX, stdin/stdout/stderr, objets non disque et toute seconde prise.
+        |file_handle| child_side::take_handed_file(file_handle).ok(),
+        || {
+            let (ring_handle, ring_bytes) = take_inherited_ring_args()?;
+            PcmRingWriter::from_inherited(ring_handle, ring_bytes).ok()
+        },
+    )
+}
+
+/// Dialogue avec le principal, une fois confiné : `take_file` rend le fichier annoncé par `Open`, `take_ring` le tampon
+/// PCM accordé par le principal.
+fn serve(take_file: impl FnOnce(u64) -> Option<File>, take_ring: impl FnOnce() -> Option<PcmRingWriter>) -> ExitCode {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
 
@@ -131,24 +171,18 @@ pub fn run() -> ExitCode {
         _ => return ExitCode::from(2),
     };
 
-    // Adopte la poignee de fichier disque en lecture seule via le point de verite unique `take_handed_file`
-    // (refuse 0, usize::MAX, stdin/stdout/stderr, objets non disque et toute seconde prise).
-    let Ok(file) = child_side::take_handed_file(file_handle) else {
+    let Some(file) = take_file(file_handle) else {
         let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::OpenFailed });
         return ExitCode::from(3);
     };
 
     // 3. Mappage en écriture de la section PCM anonyme créée et accordée par le principal.
-    let Some((ring_handle, ring_bytes)) = take_inherited_ring_args() else {
-        let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::Internal });
-        return ExitCode::from(3);
-    };
-    let Ok(mut ring) = PcmRingWriter::from_inherited(ring_handle, ring_bytes) else {
+    let Some(mut ring) = take_ring() else {
         let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::Internal });
         return ExitCode::from(3);
     };
 
-    // 4. Ouverture du décodeur réel (Symphonia FLAC/Vorbis/WAV/MP3 ou MFT AAC <= 2 ch) sur la poignée RO.
+    // 4. Ouverture du décodeur réel (Symphonia FLAC/Vorbis/WAV/MP3 ou AAC du système) sur la poignée RO.
     let mut session = match AudioDecoderSession::open_track(file, start_us, wanted_track) {
         Ok(s) => s,
         Err(code) => {
@@ -294,7 +328,7 @@ fn select_track_reply(session: &mut AudioDecoderSession, epoch: u32, track_id: u
     }
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 fn run_synth_hook() -> ExitCode {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
@@ -356,7 +390,7 @@ fn run_synth_hook() -> ExitCode {
     }
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 fn stream_synth_epoch(
     stdin: &mut impl io::Read,
     stdout: &mut impl Write,
@@ -429,7 +463,7 @@ fn wait_after_eos(stdin: &mut impl io::Read, stdout: &mut impl Write, epoch: u32
     }
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 fn fill_sine_440(buf: &mut [f32], block_idx: u32) {
     let base_frame = block_idx * BLOCK_FRAMES;
     for frame in 0..BLOCK_FRAMES {
@@ -441,7 +475,7 @@ fn fill_sine_440(buf: &mut [f32], block_idx: u32) {
     }
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 fn maybe_run_test_hook() -> Option<ExitCode> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--test-synth") {
@@ -460,7 +494,7 @@ fn maybe_run_test_hook() -> Option<ExitCode> {
     None
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 fn run_fault_hook(mode: &str) -> ExitCode {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
@@ -619,7 +653,7 @@ fn run_fault_hook(mode: &str) -> ExitCode {
     }
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(all(windows, feature = "test-hooks"))]
 fn run_confinement_probe(secret_path: &str, tcp_port: u16, udp_port: u16, parent_pid: u32) -> ExitCode {
     use std::net::{TcpStream, UdpSocket};
     use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
@@ -707,7 +741,7 @@ fn run_confinement_probe(secret_path: &str, tcp_port: u16, udp_port: u16, parent
     ExitCode::SUCCESS
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::parse_ring_args_from;
 

@@ -9,12 +9,13 @@ import { GotoRow } from "temps.slint";
 import { EndChoiceRow } from "fin.slint";
 import { PlaylistPanel, PlaylistRow } from "liste.slint";
 import { Texts } from "texts.slint";
+import { Platform } from "platform.slint";
 import { OsdWindow } from "osd.slint";
 import { MenuRow, MenuWindow } from "menu.slint";
 import { PropertiesWindow, PropertyChapterRow, PropertyTrackRow } from "properties.slint";
 import { ShortcutRow, ShortcutsWindow } from "raccourcis.slint";
 
-export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, SubtitleStyleView, ShortcutsWindow, Theme, Texts }
+export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, Platform, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, SubtitleStyleView, ShortcutsWindow, Theme, Texts }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -309,7 +310,7 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    RecentList {
+                    if Platform.has-storage: RecentList {
                         rows: root.recents;
                         enabled: root.recents-enabled;
                         open(index) => { root.open-recent(index); }
@@ -658,7 +659,7 @@ export component MainWindow inherits Window {
                         font-size: Theme.font-size;
                         accessible-role: none;
                     }
-                    Text {
+                    if Platform.has-sound : Text {
                         text: root.volume-text;
                         color: Theme.text;
                         font-size: Theme.font-size;
@@ -820,7 +821,7 @@ export component BarWindow inherits Window {
                     min-width: 4.5rem;
                     accessible-role: none;
                 }
-                Text {
+                if Platform.has-sound : Text {
                     text: root.volume-text;
                     color: Theme.text;
                     font-size: Theme.font-size;

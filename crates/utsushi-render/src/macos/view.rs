@@ -72,6 +72,11 @@ impl VideoView {
         self.view.setFrame(NSRect::new(NSPoint::new(x, y), size));
     }
 
+    /// Cachée, la vue laisse voir l'interface.
+    pub fn set_visible(&self, is_visible: bool) {
+        self.view.setHidden(!is_visible);
+    }
+
     /// Cible à confier au rendu, avec la taille donnée à [`VideoView::place`].
     pub fn target(&self, width: u32, height: u32) -> WindowTarget {
         WindowTarget { layer: self.view.ivars().clone(), width, height, _user: self.users.clone() }

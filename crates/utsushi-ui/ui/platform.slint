@@ -1,0 +1,9 @@
+// Ce que le systeme et la version offrent : le programme le regle a la creation de chaque fenetre, l'interface ne montre
+// alors ni commande sans effet ni texte d'un autre systeme. Valeurs par defaut : la version Windows complete.
+export global Platform {
+    in property <bool> macos: false;
+    in property <bool> has-sound: true;
+    in property <bool> has-subtitles: true;
+    // Reglages et historique gardes d'une session a l'autre.
+    in property <bool> has-storage: true;
+}

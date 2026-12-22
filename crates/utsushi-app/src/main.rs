@@ -71,7 +71,29 @@ fn report(message: &str) {
     }
 }
 
-#[cfg(not(windows))]
+/// Sans instance unique (sous-lot M.11) : chaque lancement ouvre sa fenêtre.
+#[cfg(target_os = "macos")]
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    use utsushi_ui::cmdline;
+
+    let command = match cmdline::parse(std::env::args_os().skip(1)) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(u8::try_from(cmdline::USAGE_EXIT_CODE).unwrap_or(2));
+        }
+    };
+    match utsushi_app::macos::app::run(command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Utsushi : {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
-    println!("Utsushi {} : Windows seulement dans cette version.", env!("CARGO_PKG_VERSION"));
+    println!("Utsushi {} : Windows et macOS seulement dans cette version.", env!("CARGO_PKG_VERSION"));
 }

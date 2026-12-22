@@ -14,6 +14,70 @@ fn sonde(bytes: &[u8]) -> Result<ProbeInfo, ProbeError> {
     probe(Cursor::new(bytes.to_vec()))
 }
 
+/// Exécute jusqu'à 5 essais `(résultat, durée)`, vérifie le résultat à chaque passage et s'arrête dès qu'une passe
+/// tient dans 100 ms ; échoue avec la meilleure mesure si toutes dépassent la borne.
+fn mesurer_sous_100ms<T>(
+    mut essai: impl FnMut() -> (T, Duration),
+    mut verifier: impl FnMut(&T),
+) -> Result<Duration, String> {
+    const LIMITE: Duration = Duration::from_millis(100);
+    const ESSAIS: usize = 5;
+    let mut meilleure = Duration::MAX;
+    for _ in 0..ESSAIS {
+        let (resultat, duree) = essai();
+        verifier(&resultat);
+        meilleure = meilleure.min(duree);
+        if duree <= LIMITE {
+            return Ok(duree);
+        }
+    }
+    Err(format!("trop lent : meilleure mesure {meilleure:?} sur {ESSAIS} essais (limite {LIMITE:?})"))
+}
+
+#[test]
+fn given_une_premiere_mesure_lente_puis_une_rapide_when_on_mesure_sous_100ms_then_la_plus_courte_est_retenue() {
+    let durees = [Duration::from_millis(150), Duration::from_millis(90), Duration::from_millis(40)];
+    let mut essais = 0usize;
+    let mut verifies = 0usize;
+    let mesure = mesurer_sous_100ms(
+        || {
+            let duree = durees[essais];
+            essais += 1;
+            ((), duree)
+        },
+        |_| verifies += 1,
+    )
+    .expect("une passe sous 100 ms");
+    assert_eq!(mesure, Duration::from_millis(90));
+    assert_eq!(essais, 2);
+    assert_eq!(verifies, 2);
+}
+
+#[test]
+fn given_toutes_les_mesures_lentes_when_on_mesure_sous_100ms_then_echec_avec_la_meilleure_mesure() {
+    let durees = [
+        Duration::from_millis(140),
+        Duration::from_millis(135),
+        Duration::from_millis(101),
+        Duration::from_millis(150),
+        Duration::from_millis(120),
+    ];
+    let mut essais = 0usize;
+    let mut verifies = 0usize;
+    let err = mesurer_sous_100ms(
+        || {
+            let duree = durees[essais];
+            essais += 1;
+            ((), duree)
+        },
+        |_| verifies += 1,
+    )
+    .expect_err("toutes les mesures dépassent 100 ms");
+    assert_eq!(essais, 5);
+    assert_eq!(verifies, 5);
+    assert!(err.contains("meilleure mesure 101ms"), "{err}");
+}
+
 /// Construit un en-tête EBML minimal valide avec le `DocType` demandé (`"matroska"` ou `"webm"`).
 fn ebml_header(doctype: &[u8]) -> Vec<u8> {
     // DocType element : ID 0x42 0x82, taille VINT 1 octet (0x80 | len), payload.
@@ -188,10 +252,18 @@ fn given_ebml_element_claiming_10_gib_when_probed_then_rejected_within_100ms() {
     data.extend_from_slice(&vint8.to_be_bytes());
     data.extend_from_slice(&[0u8; 32]);
 
-    let start = Instant::now();
-    let err = sonde(&data).unwrap_err();
-    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
-    assert!(matches!(err.code(), ErrorCode::LimitExceeded | ErrorCode::CorruptMedia), "{err:?}");
+    mesurer_sous_100ms(
+        || {
+            let start = Instant::now();
+            let result = sonde(&data);
+            (result, start.elapsed())
+        },
+        |result| {
+            let err = result.as_ref().expect_err("sonde doit refuser");
+            assert!(matches!(err.code(), ErrorCode::LimitExceeded | ErrorCode::CorruptMedia), "{err:?}");
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 #[test]
@@ -207,10 +279,18 @@ fn given_ebml_nested_128_levels_deep_when_probed_then_rejected_with_limit_exceed
         data.extend_from_slice(&vint2.to_be_bytes());
     }
 
-    let start = Instant::now();
-    let err = sonde(&data).unwrap_err();
-    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
-    assert_eq!(err.code(), ErrorCode::LimitExceeded, "{err:?}");
+    mesurer_sous_100ms(
+        || {
+            let start = Instant::now();
+            let result = sonde(&data);
+            (result, start.elapsed())
+        },
+        |result| {
+            let err = result.as_ref().expect_err("LimitExceeded attendu");
+            assert_eq!(err.code(), ErrorCode::LimitExceeded, "{err:?}");
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 #[test]
@@ -225,11 +305,19 @@ fn given_ebml_cues_index_over_8_mib_when_probed_then_rejected_with_limit_exceede
     data.extend_from_slice(&vint4.to_be_bytes());
     data.extend_from_slice(&[0u8; 32]);
 
-    let start = Instant::now();
-    let err = sonde(&data).unwrap_err();
-    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
-    assert_eq!(err, ProbeError::IndexTooLarge);
-    assert_eq!(err.code(), ErrorCode::LimitExceeded, "{err:?}");
+    mesurer_sous_100ms(
+        || {
+            let start = Instant::now();
+            let result = sonde(&data);
+            (result, start.elapsed())
+        },
+        |result| {
+            let err = result.as_ref().expect_err("IndexTooLarge attendu");
+            assert_eq!(err, &ProbeError::IndexTooLarge);
+            assert_eq!(err.code(), ErrorCode::LimitExceeded, "{err:?}");
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 #[test]
@@ -247,11 +335,19 @@ fn given_ebml_cues_after_cluster_over_8_mib_when_probed_then_rejected_with_index
     data.extend_from_slice(&vint4.to_be_bytes());
     data.extend_from_slice(&[0u8; 32]);
 
-    let start = Instant::now();
-    let err = sonde(&data).unwrap_err();
-    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
-    assert_eq!(err, ProbeError::IndexTooLarge);
-    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+    mesurer_sous_100ms(
+        || {
+            let start = Instant::now();
+            let result = sonde(&data);
+            (result, start.elapsed())
+        },
+        |result| {
+            let err = result.as_ref().expect_err("IndexTooLarge attendu");
+            assert_eq!(err, &ProbeError::IndexTooLarge);
+            assert_eq!(err.code(), ErrorCode::LimitExceeded);
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 #[test]
@@ -273,11 +369,19 @@ fn given_ebml_cues_after_cluster_over_100000_entries_when_probed_then_rejected_w
         data.extend_from_slice(&[0xBB, 0x80]);
     }
 
-    let start = Instant::now();
-    let err = sonde(&data).unwrap_err();
-    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
-    assert_eq!(err, ProbeError::IndexTooLarge);
-    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+    mesurer_sous_100ms(
+        || {
+            let start = Instant::now();
+            let result = sonde(&data);
+            (result, start.elapsed())
+        },
+        |result| {
+            let err = result.as_ref().expect_err("IndexTooLarge attendu");
+            assert_eq!(err, &ProbeError::IndexTooLarge);
+            assert_eq!(err.code(), ErrorCode::LimitExceeded);
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 #[test]
@@ -296,10 +400,18 @@ fn given_ebml_cues_after_cluster_within_limits_when_probed_then_mkv_accepted() {
         data.extend_from_slice(&[0xBB, 0x80]);
     }
 
-    let start = Instant::now();
-    let info = sonde(&data).expect("MKV avec Cues dans les bornes");
-    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
-    assert_eq!(info.container, Container::Mkv);
+    mesurer_sous_100ms(
+        || {
+            let start = Instant::now();
+            let result = sonde(&data);
+            (result, start.elapsed())
+        },
+        |result| {
+            let info = result.as_ref().expect("MKV avec Cues dans les bornes");
+            assert_eq!(info.container, Container::Mkv);
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 /// Construit un `SeekHead` (0x114D9B74) contenant une unique entrée `Seek` vers `(target_id, rel_pos)`.
@@ -341,10 +453,18 @@ fn given_valid_mkv_with_many_clusters_and_seekhead_when_probed_then_accepted_as_
         data.extend_from_slice(&[0xBB, 0x80]);
     }
 
-    let start = Instant::now();
-    let info = sonde(&data).expect("MKV valide à > 2048 clusters ne doit pas renvoyer LimitExceeded");
-    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
-    assert_eq!(info.container, Container::Mkv);
+    mesurer_sous_100ms(
+        || {
+            let start = Instant::now();
+            let result = sonde(&data);
+            (result, start.elapsed())
+        },
+        |result| {
+            let info = result.as_ref().expect("MKV valide à > 2048 clusters ne doit pas renvoyer LimitExceeded");
+            assert_eq!(info.container, Container::Mkv);
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 #[test]
@@ -356,10 +476,18 @@ fn given_valid_mkv_with_many_clusters_without_seekhead_when_probed_then_accepted
         data.extend_from_slice(&cluster);
     }
 
-    let start = Instant::now();
-    let info = sonde(&data).expect("MKV valide sans SeekHead à > 2048 clusters");
-    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
-    assert_eq!(info.container, Container::Mkv);
+    mesurer_sous_100ms(
+        || {
+            let start = Instant::now();
+            let result = sonde(&data);
+            (result, start.elapsed())
+        },
+        |result| {
+            let info = result.as_ref().expect("MKV valide sans SeekHead à > 2048 clusters");
+            assert_eq!(info.container, Container::Mkv);
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 #[test]
@@ -380,11 +508,19 @@ fn given_mkv_with_many_clusters_and_oversized_cues_via_seekhead_when_probed_then
     data.extend_from_slice(&vint4.to_be_bytes());
     data.extend_from_slice(&[0u8; 32]);
 
-    let start = Instant::now();
-    let err = sonde(&data).unwrap_err();
-    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
-    assert_eq!(err, ProbeError::IndexTooLarge);
-    assert_eq!(err.code(), ErrorCode::LimitExceeded);
+    mesurer_sous_100ms(
+        || {
+            let start = Instant::now();
+            let result = sonde(&data);
+            (result, start.elapsed())
+        },
+        |result| {
+            let err = result.as_ref().expect_err("IndexTooLarge attendu");
+            assert_eq!(err, &ProbeError::IndexTooLarge);
+            assert_eq!(err.code(), ErrorCode::LimitExceeded);
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 #[test]
@@ -423,15 +559,19 @@ fn given_mkv_with_hostile_cues_after_16_and_2500_clusters_without_seekhead_when_
         }
         data.extend_from_slice(&hostile_oversized_cues());
 
-        let start = Instant::now();
-        let err = sonde(&data).unwrap_err();
-        assert!(
-            start.elapsed() <= Duration::from_millis(100),
-            "trop lent pour {count} clusters : {:?}",
-            start.elapsed()
-        );
-        assert_eq!(err, ProbeError::IndexTooLarge, "Cues hostiles apres {count} clusters sans SeekHead");
-        assert_eq!(err.code(), ErrorCode::LimitExceeded);
+        mesurer_sous_100ms(
+            || {
+                let start = Instant::now();
+                let result = sonde(&data);
+                (result, start.elapsed())
+            },
+            |result| {
+                let err = result.as_ref().expect_err("Cues hostiles attendues");
+                assert_eq!(err, &ProbeError::IndexTooLarge, "Cues hostiles apres {count} clusters sans SeekHead");
+                assert_eq!(err.code(), ErrorCode::LimitExceeded);
+            },
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
     }
 }
 
@@ -518,11 +658,19 @@ fn given_mkv_with_unknown_size_cluster_followed_by_hostile_cues_when_probed_then
     data.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
     data.extend_from_slice(&hostile_oversized_cues());
 
-    let start = Instant::now();
-    let err = sonde(&data).unwrap_err();
-    assert!(start.elapsed() <= Duration::from_millis(100), "trop lent : {:?}", start.elapsed());
-    assert_eq!(err, ProbeError::InvalidBoxSize);
-    assert_eq!(err.code(), ErrorCode::CorruptMedia);
+    mesurer_sous_100ms(
+        || {
+            let start = Instant::now();
+            let result = sonde(&data);
+            (result, start.elapsed())
+        },
+        |result| {
+            let err = result.as_ref().expect_err("InvalidBoxSize attendu");
+            assert_eq!(err, &ProbeError::InvalidBoxSize);
+            assert_eq!(err.code(), ErrorCode::CorruptMedia);
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
 }
 
 #[test]

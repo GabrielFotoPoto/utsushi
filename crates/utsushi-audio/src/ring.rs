@@ -1,9 +1,8 @@
-//! Tampon circulaire PCM f32 anonyme en mémoire partagée Windows (lot son S.1).
+//! Tampon circulaire PCM f32 anonyme en mémoire partagée (lot son S.1).
 //!
-//! - Le **principal** crée la section anonyme engagée (`CreateFileMappingW` avec `PAGE_READWRITE | SEC_COMMIT`,
-//!   nom nul, jamais d'objet nommé global) et la mappe en **`FILE_MAP_READ` uniquement**.
-//! - Le principal transmet au fils une poignée dupliquée avec le seul droit minimal `FILE_MAP_WRITE` via
-//!   `Supervisor::spawn_with_section` (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
+//! - Le **principal** crée la section anonyme et la mappe en **lecture seule** (`ring/windows.rs`, `ring/macos.rs`).
+//! - Il la transmet au fils, qui l'ouvre en écriture : sous Windows par une poignée dupliquée avec le seul droit
+//!   `FILE_MAP_WRITE` (`Supervisor::spawn_with_section`), sur macOS par le canal du fils (`Launcher::supervise_audio`).
 //! - Le principal n'importe jamais une section choisie par le fils : `accept_init` exige la poignée exacte
 //!   qu'il a lui-même accordée, et `read_validated_block` recopie chaque bloc dans un tampon privé avant
 //!   de vérifier que chaque échantillon est fini (`is_finite()`, rejet de tout `NaN`/`Inf`).
@@ -11,22 +10,20 @@
 
 use std::fmt;
 use std::io;
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 
 use utsushi_ipc::AudioRingInit;
 use utsushi_ipc::limits::{MAX_AUDIO_BLOCK_FRAMES, MAX_AUDIO_RING_BYTES, MAX_POSITION_US};
 
 use crate::pcm::{PcmError, PcmFormat, ValidatedPcmBlock};
-use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEMORY_BASIC_INFORMATION,
-    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile,
-    VirtualQuery,
-};
-use windows::core::PCWSTR;
 
-/// Borne haute d'une poignée Windows transmise sur 32 bits.
-const MAX_WIN_HANDLE: u64 = 0xFFFF_FFFE;
+#[cfg(target_os = "macos")]
+#[path = "ring/macos.rs"]
+mod section;
+#[cfg(windows)]
+#[path = "ring/windows.rs"]
+mod section;
+
+use section::{BorrowedSection, MappedSection, OwnedSection};
 
 /// Erreur de création, de liaison ou de lecture d'un tampon circulaire PCM.
 #[derive(Debug)]
@@ -65,52 +62,30 @@ impl fmt::Display for RingError {
 
 impl std::error::Error for RingError {}
 
-/// Vue mappée RAII (libère automatiquement `UnmapViewOfFile` puis `OwnedHandle` au `Drop`).
-struct MappedSection {
-    view: MEMORY_MAPPED_VIEW_ADDRESS,
-    len: usize,
-    handle: OwnedHandle,
-}
-
-// SAFETY : la vue est détenue exclusivement par son propriétaire (`PcmRingWriter` ou `PcmRingReader`).
-unsafe impl Send for MappedSection {}
-
-impl Drop for MappedSection {
-    fn drop(&mut self) {
-        // SAFETY : `self.view` provient d'un `MapViewOfFile` réussi et n'est démappé qu'ici.
-        unsafe {
-            let _ = UnmapViewOfFile(self.view);
-        }
-    }
-}
-
 /// Côté fils audio : mappe en écriture la section anonyme créée et accordée par le principal.
 pub struct PcmRingWriter {
     section: MappedSection,
 }
 
 impl PcmRingWriter {
-    /// Ouvre en écriture (`FILE_MAP_WRITE`) la poignée de section détenue exclusivement par l'appelant.
-    pub fn from_inherited(handle: OwnedHandle, capacity_bytes: u32) -> Result<Self, RingError> {
-        let raw_handle = handle.as_raw_handle() as u64;
-        if raw_handle == 0 || raw_handle > MAX_WIN_HANDLE {
-            return Err(RingError::InvalidParam("handle"));
-        }
+    /// Ouvre en écriture la section détenue exclusivement par l'appelant.
+    pub fn from_inherited(handle: OwnedSection, capacity_bytes: u32) -> Result<Self, RingError> {
         if capacity_bytes == 0 || capacity_bytes > MAX_AUDIO_RING_BYTES || !capacity_bytes.is_multiple_of(4) {
             return Err(RingError::InvalidParam("capacity_bytes"));
         }
-        // SAFETY : `handle` est une poignée propriétaire (`OwnedHandle`) de section mappable en `FILE_MAP_WRITE`.
-        let view =
-            unsafe { MapViewOfFile(HANDLE(handle.as_raw_handle()), FILE_MAP_WRITE, 0, 0, capacity_bytes as usize) };
-        if view.Value.is_null() {
-            return Err(RingError::Io(io::Error::last_os_error()));
-        }
-        Ok(Self { section: MappedSection { view, len: capacity_bytes as usize, handle } })
+        Ok(Self { section: MappedSection::open_writable(handle, capacity_bytes)? })
     }
 
-    /// Valeur numérique de la poignée héritée à confirmer dans `AudioRingInit::handle`.
+    /// Ouvre en écriture une section reçue du principal, dont la taille est celle de l'objet.
+    #[cfg(target_os = "macos")]
+    pub fn from_received(section: OwnedSection) -> Result<Self, RingError> {
+        let len = section::size_of(&section).map_err(RingError::Io)?;
+        Self::from_inherited(section, u32::try_from(len).map_err(|_| RingError::InvalidParam("capacity_bytes"))?)
+    }
+
+    /// Valeur à confirmer dans `AudioRingInit::handle` : la poignée héritée sous Windows, une constante sur macOS.
     pub fn raw_handle(&self) -> u64 {
-        self.section.handle.as_raw_handle() as u64
+        self.section.announced_handle()
     }
 
     /// Capacité en octets du tampon circulaire.
@@ -129,8 +104,8 @@ impl PcmRingWriter {
         if end > self.section.len {
             return Err(RingError::OutOfBounds);
         }
-        // SAFETY : `start..end` est dans `0..self.section.len` et la vue est mappée en `FILE_MAP_WRITE`.
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.section.view.Value.cast::<u8>().add(start), byte_len) };
+        // SAFETY : `start..end` est dans `0..self.section.len` et la vue du fils est mappée en écriture.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.section.as_ptr().add(start), byte_len) };
         for (chunk, sample) in dst.as_chunks_mut::<4>().0.iter_mut().zip(samples.iter()) {
             *chunk = sample.to_le_bytes();
         }
@@ -138,8 +113,7 @@ impl PcmRingWriter {
     }
 }
 
-/// Côté principal : crée la section anonyme engagée (`SEC_COMMIT`), la mappe en lecture seule stricte
-/// (`FILE_MAP_READ`) et revalide chaque bloc PCM.
+/// Côté principal : crée la section anonyme, la mappe en lecture seule stricte et revalide chaque bloc PCM.
 pub struct PcmRingReader {
     section: MappedSection,
     format: Option<PcmFormat>,
@@ -149,55 +123,18 @@ pub struct PcmRingReader {
 }
 
 impl PcmRingReader {
-    /// Crée côté principal une section anonyme entièrement engagée (`PAGE_READWRITE | SEC_COMMIT`)
-    /// et la mappe en lecture seule stricte (`FILE_MAP_READ`).
+    /// Crée côté principal une section anonyme et la mappe en lecture seule stricte.
     pub fn create(capacity_bytes: u32) -> Result<Self, RingError> {
         if capacity_bytes == 0 || capacity_bytes > MAX_AUDIO_RING_BYTES || !capacity_bytes.is_multiple_of(4) {
             return Err(RingError::InvalidParam("capacity_bytes"));
         }
-        let expected = capacity_bytes as usize;
-        // SAFETY : création d'une section anonyme (nom nul) adossée au fichier d'échange avec `SEC_COMMIT`
-        // pour garantir que toutes les pages sont engagées dès la création (aucun défaut de page possible).
-        let handle = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                None,
-                PAGE_PROTECTION_FLAGS(PAGE_READWRITE.0 | SEC_COMMIT.0),
-                0,
-                capacity_bytes,
-                PCWSTR::null(),
-            )
-        }
-        .map_err(|e| RingError::Io(io::Error::from_raw_os_error(e.code().0)))?;
-        // SAFETY : `handle` vient d'être créé par le principal et lui appartient exclusivement.
-        let owned = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-
-        // SAFETY : mappage en lecture seule stricte côté principal (jamais FILE_MAP_WRITE).
-        let view = unsafe { MapViewOfFile(HANDLE(owned.as_raw_handle()), FILE_MAP_READ, 0, 0, expected) };
-        if view.Value.is_null() {
-            return Err(RingError::Io(io::Error::last_os_error()));
-        }
-        let section = MappedSection { view, len: expected, handle: owned };
-
-        // Vérifie que la région mappée est bien engagée (`MEM_COMMIT`) et couvre toute la capacité (C16).
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY : `section.view.Value` est une adresse valide de vue mappée.
-        let queried = unsafe {
-            VirtualQuery(Some(section.view.Value), &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
-        };
-        if queried == 0 {
-            return Err(RingError::Io(io::Error::last_os_error()));
-        }
-        if info.State != MEM_COMMIT || info.RegionSize < expected {
-            return Err(RingError::BackingTooSmall { expected, actual: info.RegionSize });
-        }
-
+        let section = MappedSection::create(capacity_bytes)?;
         Ok(Self { section, format: None, last_pts_us: None, scratch: Vec::new() })
     }
 
-    /// Poignée de la section à passer à `Supervisor::spawn_with_section` (dupliquée en `FILE_MAP_WRITE` uniquement).
-    pub fn section_handle(&self) -> BorrowedHandle<'_> {
-        self.section.handle.as_handle()
+    /// Section à passer à `Supervisor::spawn_with_section` (Windows) ou `Launcher::supervise_audio` (macOS).
+    pub fn section_handle(&self) -> BorrowedSection<'_> {
+        self.section.borrow()
     }
 
     /// Valide le message `AudioRingInit` reçu du fils : refuse toute poignée qui ne correspond pas à la
@@ -282,10 +219,10 @@ impl PcmRingReader {
 
         // Copie unique dans un tampon privé avant validation (prévient tout TOCTOU avec le fils).
         self.scratch.resize(byte_len, 0);
-        // SAFETY : `start..end` est borné dans `0..self.section.len` et la vue est mappée en `FILE_MAP_READ`
-        // sur une section `SEC_COMMIT` créée par le principal.
+        // SAFETY : `start..end` est borné dans `0..self.section.len` et la vue, créée par le principal, est lisible en
+        // entier tant que `self.section` vit.
         unsafe {
-            let src = self.section.view.Value.cast::<u8>().add(start);
+            let src = self.section.as_ptr().add(start);
             std::ptr::copy_nonoverlapping(src, self.scratch.as_mut_ptr(), byte_len);
         }
 
@@ -310,20 +247,10 @@ impl PcmRingReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Memory::PAGE_READONLY;
 
     #[test]
-    fn section_principale_est_engagee_lecture_seule_et_rejette_poignee_etrangere() {
+    fn section_non_accordee_par_le_principal_est_rejetee() {
         let mut reader = PcmRingReader::create(64 * 1024).expect("création section principale");
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY : adresse de vue valide appartenant à `reader`.
-        let queried = unsafe {
-            VirtualQuery(Some(reader.section.view.Value), &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
-        };
-        assert!(queried > 0);
-        assert_eq!(info.State, MEM_COMMIT, "la section principale doit être engagée (MEM_COMMIT)");
-        assert_eq!(info.Protect, PAGE_READONLY, "la vue du principal doit être en lecture seule stricte");
-
         let rogue = AudioRingInit {
             epoch: 1,
             handle: 0xDEAD,
@@ -358,5 +285,31 @@ mod tests {
         let mut out = Vec::new();
         reader.read_validated_block(0, 2, 0, &mut out).expect("read_validated_block");
         assert_eq!(out, vec![0.25, -0.25, 0.5, -0.5]);
+    }
+
+    #[test]
+    fn given_a_non_finite_or_out_of_range_block_when_read_then_it_is_refused_and_nothing_is_kept() {
+        let mut reader = PcmRingReader::create(64 * 1024).expect("création");
+        let mut writer =
+            PcmRingWriter::from_inherited(reader.section_handle().try_clone_to_owned().expect("copie"), 64 * 1024)
+                .expect("écrivain");
+        let handle = writer.raw_handle();
+        let init = AudioRingInit {
+            epoch: 1,
+            handle,
+            capacity_bytes: 64 * 1024,
+            sample_rate: 48_000,
+            channels: 2,
+            decoder: "test".to_string(),
+        };
+        reader.accept_init(&init, handle).expect("accept_init");
+        let mut out = vec![1.0];
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            writer.write_block(0, &[0.0, bad]).expect("write_block");
+            assert!(matches!(reader.read_validated_block(0, 1, 0, &mut out), Err(RingError::NonFiniteSample)));
+            assert!(out.is_empty());
+        }
+        assert!(matches!(reader.read_validated_block(64 * 1024 - 4, 1, 0, &mut out), Err(RingError::OutOfBounds)));
+        assert!(matches!(writer.write_block(64 * 1024 - 4, &[0.0, 0.0]), Err(RingError::OutOfBounds)));
     }
 }

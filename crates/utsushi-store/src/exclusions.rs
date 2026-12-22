@@ -13,7 +13,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use crate::recent;
 
@@ -24,6 +24,7 @@ pub const MAX_PATH_CHARS: usize = recent::MAX_PATH_CHARS;
 /// Taille maximale du fichier, en octets.
 pub const MAX_FILE_BYTES: usize = 64 * 1024;
 
+const SEPARATOR: char = std::path::MAIN_SEPARATOR;
 const HEADER: &str = "utsushi-exclusions 1";
 const HEADER_PREFIX: &str = "utsushi-exclusions ";
 
@@ -167,7 +168,10 @@ impl ExclusionList {
         if self.entries.is_empty() {
             return false;
         }
-        let Ok(absolute) = std::path::absolute(path) else { return true };
+        // macOS garde les `..`, que Windows retire : un dossier seulement traversé ne contient pas le fichier.
+        let climbs = cfg!(target_os = "macos") && path.components().any(|part| part == Component::ParentDir);
+        let absolute = if climbs { fs::canonicalize(path) } else { std::path::absolute(path) };
+        let Ok(absolute) = absolute else { return true };
         let mut roots: Vec<String> = Vec::with_capacity(self.entries.len() * 2);
         for entry in &self.entries {
             roots.push(key_of(entry));
@@ -176,7 +180,13 @@ impl ExclusionList {
                 roots.push(key_of(&now.to_string_lossy()));
             }
         }
+        #[cfg(target_os = "macos")]
+        let places: Vec<_> = self.entries.iter().filter_map(|entry| place_of(Path::new(entry))).collect();
         absolute.ancestors().any(|ancestor| {
+            #[cfg(target_os = "macos")]
+            if place_of(ancestor).is_some_and(|place| places.contains(&place)) {
+                return true;
+            }
             let lexical = key_of(&ancestor.to_string_lossy());
             // Le fichier et chacun de ses dossiers doivent être résolus : sinon on ne sait pas où le chemin mène.
             let Ok(real) = fs::canonicalize(ancestor) else { return true };
@@ -232,8 +242,15 @@ fn without_verbatim(text: &str) -> String {
     text.strip_prefix(r"\\?\").or_else(|| text.strip_prefix(r"\\.\")).unwrap_or(text).to_owned()
 }
 
+/// Forme comparable d'un chemin, sans barre finale (la racine du disque devient vide).
+#[cfg(target_os = "macos")]
+fn key_of(text: &str) -> String {
+    crate::identity::normalize(Path::new(text)).trim_end_matches(SEPARATOR).to_owned()
+}
+
 /// Forme comparable d'un chemin : sans préfixe étendu, barres inverses, partage administratif de la machine ramené
 /// à son lecteur, minuscules, sans barre finale (la racine d'un lecteur devient `c:`).
+#[cfg(windows)]
 fn key_of(text: &str) -> String {
     let flat = without_verbatim(text).replace('/', "\\");
     let local = local_share_as_drive(&flat).unwrap_or(flat);
@@ -245,6 +262,7 @@ fn key_of(text: &str) -> String {
 }
 
 /// `\\localhost\C$\x`, `\\127.0.0.1\C$\x` et `\\<cet ordinateur>\C$\x` désignent `C:\x`.
+#[cfg(windows)]
 fn local_share_as_drive(path: &str) -> Option<String> {
     let rest = path.strip_prefix(r"\\")?;
     let (host, after) = rest.split_once('\\')?;
@@ -265,16 +283,25 @@ fn local_share_as_drive(path: &str) -> Option<String> {
 
 /// `candidate` est `root` ou dans `root` (les deux au format de [`key_of`]) : `d2` n'est pas dans `d`.
 fn within(candidate: &str, root: &str) -> bool {
-    candidate.strip_prefix(root).is_some_and(|tail| tail.is_empty() || tail.starts_with('\\'))
+    candidate.strip_prefix(root).is_some_and(|tail| tail.is_empty() || tail.starts_with(SEPARATOR))
+}
+
+/// Le même dossier du disque, quel que soit le chemin écrit. macOS donne plusieurs chemins au même dossier sans lien
+/// symbolique (`/Users` et `/System/Volumes/Data/Users`).
+#[cfg(target_os = "macos")]
+fn place_of(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Chemin fictif de `chars` caractères (`C:\` compris), distinct par `n`.
+    /// Chemin fictif de `chars` caractères (racine comprise), distinct par `n`.
     fn entry(n: usize, chars: usize, filler: char) -> String {
-        let head = format!(r"C:\{n:03}");
+        let root = if cfg!(windows) { r"C:\" } else { "/DE" };
+        let head = format!("{root}{n:03}");
         format!("{head}{}", filler.to_string().repeat(chars - head.chars().count()))
     }
 

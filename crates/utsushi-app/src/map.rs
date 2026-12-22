@@ -4,10 +4,13 @@
 //! [`ErrorKind`] stable ; les textes sont dans `utsushi-ui`. Le détail technique reste dans `Debug` et n'est jamais
 //! affiché ni journalisé avec un chemin (C29).
 
+#[cfg(any(windows, test))]
 use std::io;
 
 use utsushi_ipc::{Codec, Container, ErrorCode, PixelFormat, PoolInit, ProbeInfo};
-use utsushi_process::{Failure, SendError, SpawnError};
+#[cfg(windows)]
+use utsushi_process::SpawnError;
+use utsushi_process::{Failure, SendError};
 use utsushi_render::RenderError;
 use utsushi_ui::ErrorKind;
 
@@ -85,6 +88,7 @@ pub fn kind_of_send(error: &SendError) -> ErrorKind {
 }
 
 /// Pourquoi un processus fils n'a pas pu démarrer (D10, CD8, CD11).
+#[cfg(windows)]
 pub fn kind_of_spawn(error: &SpawnError) -> ErrorKind {
     match error {
         SpawnError::ExecutableUnreadableByAppContainer => ErrorKind::SandboxFolderUnreadable,
@@ -99,6 +103,7 @@ pub fn kind_of_spawn(error: &SpawnError) -> ErrorKind {
 }
 
 /// Ouverture du fichier par le principal (C11) : introuvable, refusé, ou autre cause.
+#[cfg(windows)]
 pub fn kind_of_io(error: &io::Error) -> ErrorKind {
     // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_BAD_NETPATH, ERROR_INVALID_NAME, ERROR_BAD_PATHNAME.
     const MISSING: [i32; 5] = [2, 3, 53, 123, 161];
@@ -133,7 +138,9 @@ pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
         (Container::Mov | Container::Mkv, Codec::H264 | Codec::Hevc) => Ok(()),
         // F.6a : AVI en H.264 via IMFSourceReader confiné (D10, liste blanche MFT).
         // F.6b.4 : AVI en MPEG-4 Part 2 (Xvid/DivX) via canal de paquets v2 + Mpeg4s Decoder MFT confiné.
-        (Container::Avi, Codec::H264 | Codec::Mpeg4Part2) => Ok(()),
+        (Container::Avi, Codec::H264) => Ok(()),
+        // VideoToolbox ne décode pas Xvid et DivX : refus dès la sonde sur macOS.
+        (Container::Avi, Codec::Mpeg4Part2) if cfg!(windows) => Ok(()),
         _ => Err(ErrorKind::Unsupported),
     }
 }
@@ -213,7 +220,8 @@ mod tests {
 
         let mut xvid = probe(Codec::Mpeg4Part2, 640, 360, 1);
         xvid.container = Container::Avi;
-        assert_eq!(check_probe(&xvid), Ok(()));
+        let expected = if cfg!(windows) { Ok(()) } else { Err(ErrorKind::Unsupported) };
+        assert_eq!(check_probe(&xvid), expected);
 
         // DIV3, MP43, MPG4 sont sondes en Codec::Unknown et restent refuses.
         let mut div3 = probe(Codec::Unknown, 640, 360, 1);
@@ -336,6 +344,7 @@ mod tests {
         assert_eq!(kind_of_render(&RenderError::SlotOutOfPool { slot: 9, pool_len: 5 }), ErrorKind::DecoderFault);
     }
 
+    #[cfg(windows)]
     #[test]
     fn given_io_errors_when_mapped_then_missing_denied_and_other_are_told_apart() {
         assert_eq!(kind_of_io(&io::Error::from(io::ErrorKind::NotFound)), ErrorKind::Missing);
@@ -485,6 +494,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn given_spawn_errors_when_mapped_then_unreadable_folder_is_distinct_and_never_leaks_user_account() {
         assert_eq!(kind_of_spawn(&SpawnError::ExecutableUnreadableByAppContainer), ErrorKind::SandboxFolderUnreadable);

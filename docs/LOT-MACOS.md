@@ -251,8 +251,8 @@ Chaque sous-lot est une branche et une PR, avec un résultat observable et ses c
 | **M.5** Décodage VideoToolbox | `utsushi-decode` macOS par paquets, IOSurface transmises ; démultiplexage MP4 et AVI vers la voie par paquets (parité ; tout report d'un format est soumis à validation avant M.5). Découpé en M.5a (démultiplexage, **fait**, détail sous le tableau), M.5b (transport des paquets et des images, **fait**, voir `docs/PROCESSUS.md`) et M.5c (décodeur, **fait**, voir `docs/DECODAGE.md`) | CM10, CM11 | `objc2-video-toolbox`, `objc2-core-media`, `objc2-core-video`, `objc2-io-surface` |
 | **M.6** Rendu Metal (**fait**, voir `docs/RENDU.md`) | `utsushi-render` sur Metal, `NSView` fille, import en deux plans | CM12, CM13, CM14 | fonctionnalité `metal` de wgpu, `objc2-metal`, `objc2-quartz-core`, et `objc2-app-kit` et `objc2-foundation` pour la vue (prévus en M.8) |
 | **M.7** Maquette macOS | maquette des raccourcis `Cmd`, du menu, du plein écran et de l'OSD, **validée par l'utilisateur** ; `docs/maquettes/macos/macos-fr.html`, **validée le 2026-12-21**, six choix selon les recommandations | - | aucune |
-| **M.8** Intégration de l'application | `utsushi-app` macOS : fenêtre, dialogue, emplacement, anti-veille, langue, ratio, placement, paquet `.app` et icône | CM15, CM16 | `objc2-app-kit`, `objc2-foundation`, `objc2-io-kit` |
-| **M.9** Données locales | `utsushi-store` macOS (CommonCrypto, Application Support, exclusions APFS) | CM21, CM22 | aucune |
+| **M.8** Intégration de l'application (**fait** : M.8a, M.8b et M.8c, voir plus bas) | `utsushi-app` macOS : fenêtre, dialogue, emplacement, anti-veille, langue, ratio, placement, paquet `.app` et icône | CM15, CM16 | `objc2-app-kit`, `objc2-foundation`, `objc2-io-kit` |
+| **M.9** Données locales (**fait** : M.9a stockage, voir [DONNEES-LOCALES.md](DONNEES-LOCALES.md), et M.9b, voir plus bas) | `utsushi-store` macOS (CommonCrypto, Application Support, exclusions APFS) | CM21, CM22 | aucune |
 | **M.10** Son | `cpal` CoreAudio, tampon `shm`, AAC par AudioToolbox, fils audio confiné | CM8, CM19, CM20 | `objc2-audio-toolbox` (déjà dans `Cargo.lock`) |
 | **M.11** Ouverture par le Finder et contrôles système | événement « open documents », `--new-window`, `MPNowPlayingInfoCenter` | CM17, CM18 | `objc2-media-player` |
 | **M.12** Recette, signature et livraison | recette macOS (zéro socket réseau, fichier tronqué, corrompus, consommation), paquet signé ad hoc, essai sur un paquet réellement téléchargé (quarantaine) sur les versions visées, contrôle de provenance qui réussit sur le paquet publié et échoue sur un paquet modifié ; puis Developer ID et notarisation **si** le compte existe | CM23, CM24, CM25 | aucune |
@@ -283,6 +283,69 @@ Sous Windows, Media Foundation lit lui-même les MP4 et les AVI. Sur macOS, ces 
 - HEVC 10 bits (`P010`) est lu par la référence Windows mais absent de CM13, qui ne cite que NV12 : décodé depuis M.5c (surface `x420`), contrôlé par le principal comme NV12 et affiché depuis M.6.
 
 Tests : `crates/utsushi-analyze/tests/demux_avi.rs` ; cible de fuzzing `demux_avi`.
+
+### M.8 : l'application
+
+Découpé en trois : **M.8a** le moteur de lecture, **M.8b** la fenêtre, les menus et les raccourcis de la maquette M.7, **M.8c** le paquet `Utsushi.app` et son icône.
+
+`utsushi-app/src/engine.rs` et `app.rs` restent propres à Windows : ils manipulent directement AppContainer, les poignées et les fenêtres Win32. macOS a son moteur et son application dans `crates/utsushi-app/src/macos/`. Le modèle, les vues et les textes (`utsushi-ui`), le cadenceur, les calculs d'image (`utsushi-render`) et la table des erreurs (`map.rs`) sont communs.
+
+**Moteur (M.8a)** : mêmes commandes et mêmes événements que sous Windows, avec ces différences.
+
+| Sujet | Windows | macOS |
+|---|---|---|
+| Fils d'une lecture | sonde, puis nouveau fils d'analyse et décodeur | un seul fils d'analyse sonde puis lit ; le décodeur n'est lancé qu'après une sonde acceptée |
+| Saut demandé avant la première image | gardé, appliqué au pool | pareil |
+| Image en attente (pause) | fence surveillée | une image annoncée est déjà finie : aucun délai ne court |
+| Recyclage du décodeur en pause | sur le nombre de poignées | absent : le défaut contourné est propre à Direct3D |
+| Son | horloge audio maître | absent avant M.10 : horloge du système |
+
+Tests : `crates/utsushi-app/tests/moteur_macos.rs` (vrais fils confinés, vrai GPU, film de synthèse H.264 en MOV, sans fenêtre) ; quatre essais sur cinq exigent le décodeur matériel, lancés par `scripts/verify.sh`. Non vérifié : mort d'un fils en pleine lecture vue du moteur (couverte au niveau de la supervision), vrais films.
+
+**Fenêtre (M.8b)** : `app.rs` (branchement du modèle), `menu.rs` (barre des menus et menu contextuel), `window.rs` (fenêtres filles), `osd.rs` (retours à l'écran), `system.rs` (dialogue, Finder, presse-papiers, langue, anti-veille). Ce que les deux systèmes affichent de la même façon est dans `crates/utsushi-app/src/panels.rs`.
+
+| Sujet | Windows | macOS |
+|---|---|---|
+| Commandes | menu contextuel Slint | barre des menus du système, et menu contextuel du système |
+| Touches avec ⌘ | la fenêtre | la barre des menus |
+| Touches sans ⌘ | la fenêtre | la fenêtre aussi : la barre les montre sans les prendre, car elles servent aux champs, à la liste et aux choix ouverts |
+| Retours à l'écran | fenêtre superposée | vue posée sur la vidéo, dans la même fenêtre |
+| Barre du plein écran, raccourcis, propriétés | fenêtres possédées | fenêtres filles, sur le bureau du plein écran |
+| Dialogue d'ouverture | filtre par extension, puis « Tous les fichiers » | feuille de la fenêtre, tous les fichiers ; la sonde décide |
+| Débit affiché | annoncé par le conteneur | mesuré sur les deux dernières secondes reçues |
+| Fenêtre masquée | la lecture continue | pareil ; la dernière image attend le retour de la fenêtre |
+
+- **Slint remplace la barre des menus** à chaque changement de focus d'une de ses fenêtres, sans réglage pour l'éviter : `App::keep_menus` remet la nôtre juste après.
+- **Touches de modification** : Slint annonce Maj et ⌘ par les caractères que Windows emploie pour Ctrl+P et Ctrl+Q. `input_from_slint_on_macos` les écarte : ⌘ puis Maj ouvrait sinon la liste de lecture.
+- **Sans son**, l'interface ne propose ni volume ni sous-titres (`ui/platform.slint`).
+
+Écarts : ratio non imposé quand on redimensionne la fenêtre ; une seule instance et « Ouvrir avec » du Finder en M.11.
+
+Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au clavier (CM15 et CM16), lancé par `scripts/verify.sh`. **Non vérifié** : barre du plein écran et transition (l'essai le dit quand l'écran est verrouillé) ; souris, pavé tactile, glisser-déposer et menu contextuel ; ⌘E, ⌘M, ⌘H, ⌥← et ⌥→ (chapitres) ; placement de la vidéo, du bandeau et des fenêtres filles à l'œil ; VoiceOver ; vrais films.
+
+**Revue de code (M.8a à M.8c, 2026-12-21)** : 11 constats, tous corrigés. Couverts par un essai : flèches avec ⌘ dans « Aller à un temps », ⌘W devant une feuille d'ouverture, débit par-dessus les préférences, répétition d'une touche tenue (règle seule), doubles cachés `._film.mp4` et noms accentués. **Corrigés sans essai** : sortie du plein écran par le bouton vert, « Toujours au-dessus » après un plein écran, ⌃ clic, clavier rendu au bon panneau, ⌘W devant « À propos », chemin relatif du terminal.
+
+**Paquet (M.8c)** : `sh scripts/paquet-macos.sh` construit `target/macos/Utsushi.app` en version livrée, avec l'icône du logo (`assets/macos/icone.svg`), et le signe en ad hoc avec le Hardened Runtime, sans aucun droit accordé (CM23).
+
+- **Les fils sont dans `Contents/Helpers`**, pas à côté du lecteur : dans `Contents/MacOS`, macOS prend un fils pour l'application entière et veut lire le paquet. Le confinement le refuse, et IOSurface plante. L'emplacement règle le problème sans élargir le profil.
+- **Identifiant** : `fr.utsushi.lecteur`, modifiable tant que rien n'est publié ; les données de M.9 en dépendront peut-être.
+- Recette `crates/utsushi-app/tests/paquet_macos.rs`, lancée par `scripts/verify.sh` : le vrai paquet lit une vidéo sans socket réseau et ses fils ne lui survivent pas (CM25 pour `AF_INET` et `AF_INET6`) ; un fils modifié après signature est refusé avec une erreur lisible (CM24).
+- **Non vérifié** : sockets `AF_UNIX` de CM25 ; paquet téléchargé donc mis en quarantaine (M.12) ; version minimale annoncée, macOS 15, jamais essayée ; construction du paquet en CI.
+
+### M.9b : les données dans le lecteur (2026-12-21)
+
+`crates/utsushi-app/src/macos/storage.rs` relie la fenêtre aux règles de `data.rs`, communes avec Windows : préférences, message de première utilisation, fichiers récents, reprise, dossiers exclus, mode privé, effacement.
+
+- **Un fichier compte à sa première image** : avant, il n'entre pas dans les récents et sa position gardée ne change pas.
+- **Place de la fenêtre** : en points, comptés depuis le bas de l'écran principal. Elle y revient tant que 100 points de sa barre de titre restent visibles et qu'elle tient dans un écran ; sinon elle s'ouvre au centre. Rien n'est gardé en plein écran ni depuis le Dock.
+- **Effacer vaut pour le fichier ouvert** : après « Effacer la reprise », « Effacer l'historique » ou un passage par le mode privé, la position du fichier ouvert n'est pas réécrite quand on le quitte.
+- **Reprise et préférences** : un fichier qui démarre pendant que les préférences sont ouvertes reprend à leur fermeture.
+- **Deux lecteurs ouverts** : chacun réécrirait les fichiers en entier. Le premier les tient par un verrou (`fr.utsushi.lecteur.lock`, vide, dans le dossier temporaire de l'utilisateur) ; le second reprend les réglages, ne garde rien et affiche le message du stockage indisponible. L'instance unique (M.11) remplacera cette règle.
+- **Dialogue d'ouverture** : AppKit note le dernier dossier visité dans les réglages de l'application. Le lecteur efface cette note après chaque dialogue, au démarrage et à la fermeture (clés `NSNavLastRootDirectory`, `NSNavLastCurrentDirectory`, `NSOSPLastRootDirectory`). L'effacement n'a pas été observé avec un vrai dialogue.
+- **Chemins** : les `..` sont retirés à l'ouverture, pour qu'un fichier n'ait qu'une position et qu'une ligne.
+- **Fermeture par le système** (« Quitter » du Dock, extinction) : la position est gardée aussi ; macOS arrête alors l'application sans rendre la main à sa boucle d'événements.
+- **Essais** : le scénario de la fenêtre couvre CM21 (rien n'est écrit au premier lancement, récents, reprise, mode privé, effacement) ; la recette du paquet couvre la fermeture par le système, avec un dossier personnel temporaire. CM22 est couvert dans `utsushi-store`.
+- **Non vérifié** : le panneau et les dialogues à la souris, l'ajout d'un dossier exclu par le dialogue, l'effet du dialogue d'ouverture sur les « Éléments récents » du système, plusieurs écrans réels.
 
 Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
 

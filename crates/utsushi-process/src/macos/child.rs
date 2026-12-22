@@ -4,6 +4,7 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, Write};
+use std::os::fd::BorrowedFd;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,11 +15,12 @@ use std::time::{Duration, Instant};
 use utsushi_ipc::limits::MAX_POOL_SLOTS;
 use utsushi_ipc::{Codec, IpcError, Message, Peer, Role, SeekMode, Session, State, Verdict};
 
-use super::child_side::FILE_FROM_CHANNEL;
+use super::child_side::{FILE_FROM_CHANNEL, RING_FROM_CHANNEL};
 use super::images::{Contract, Image, ImageReceiver};
 use super::launcher::{ChildSpec, ConfinedChild, LaunchStage, Launcher, SpawnError};
 use super::os;
 use super::packets::PacketEnd;
+use super::profile::ChildRole;
 use crate::failure::Failure;
 use crate::watchdog::{Timeouts, Trigger, Watchdog};
 
@@ -104,6 +106,21 @@ impl Launcher {
     /// ([`Child::next_event`]).
     pub fn supervise(&self, spec: &ChildSpec, timeouts: Timeouts) -> Result<Child, SpawnError> {
         self.supervise_with(spec, timeouts, |_| Ok(()))
+    }
+
+    /// Lance le fils audio et lui remet `ring`, la mémoire partagée où il écrit son PCM. Rend aussi la valeur que
+    /// `AudioRingInit::handle` doit porter.
+    pub fn supervise_audio(
+        &self,
+        spec: &ChildSpec,
+        ring: BorrowedFd<'_>,
+        timeouts: Timeouts,
+    ) -> Result<(Child, u64), SpawnError> {
+        if spec.role != ChildRole::Audio {
+            return Err(SpawnError::InvalidExecutable);
+        }
+        let child = self.supervise_with(spec, timeouts, |process| process.send_ring(ring))?;
+        Ok((child, RING_FROM_CHANNEL))
     }
 
     /// `prepare` s'exécute une fois le fils prouvé confiné, avant la poignée de main.

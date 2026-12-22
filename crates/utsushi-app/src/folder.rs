@@ -162,7 +162,7 @@ pub fn neighbor_within(current: &Path, direction: Direction, limit: usize) -> Re
         let name = entry.file_name();
         if same_name(&name, current_name) {
             found_current = true;
-            names.push(current_name.to_owned());
+            names.push(name);
         } else if is_playable_name(&name) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
             names.push(name);
         }
@@ -188,15 +188,32 @@ pub fn neighbor_within(current: &Path, direction: Direction, limit: usize) -> Re
     Ok(next.map(|i| dir.join(&names[i])))
 }
 
-/// Windows ne distingue pas les majuscules des minuscules dans un nom de fichier.
+/// Ni Windows ni macOS (par défaut) ne distinguent les majuscules dans un nom de fichier.
 fn same_name(a: &OsString, b: &std::ffi::OsStr) -> bool {
-    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    a == b || comparable(a) == comparable(b)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn comparable(name: &std::ffi::OsStr) -> String {
+    name.to_string_lossy().to_lowercase()
+}
+
+/// macOS ouvre le même fichier que son « é » soit écrit en un caractère ou en deux.
+#[cfg(target_os = "macos")]
+fn comparable(name: &std::ffi::OsStr) -> String {
+    let name = name.to_string_lossy().to_lowercase();
+    if name.is_ascii() {
+        return name;
+    }
+    objc2_foundation::NSString::from_str(&name).precomposedStringWithCanonicalMapping().to_string()
 }
 
 /// Un nom de fichier que la liste accepte : extension prise en charge (table unique `formats`), aucun caractère de
 /// contrôle (entrée non fiable).
 pub fn is_playable_name(name: &std::ffi::OsStr) -> bool {
-    crate::formats::is_playable_name(name)
+    // Sur un disque exFAT, macOS double chaque « film.mp4 » d'un « ._film.mp4 » caché, qui n'est pas une vidéo.
+    let is_hidden = cfg!(target_os = "macos") && name.as_encoded_bytes().starts_with(b".");
+    !is_hidden && crate::formats::is_playable_name(name)
 }
 
 /// Ordre naturel : les suites de chiffres se comparent par leur valeur (2 avant 10), le reste sans tenir compte de la
@@ -343,6 +360,20 @@ mod tests {
         assert_eq!(next(&folder.path("zz-test-1.MP4")), Ok(Some("ZZ-TEST-2.mp4".into())));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sur_macos_les_doubles_caches_sont_ignores_et_les_accents_reconnus() {
+        let folder = Folder::new("macos");
+        for name in ["ZZ-TEST-e\u{301}te\u{301}-1.mp4", "ZZ-TEST-e\u{301}te\u{301}-2.mp4", "._ZZ-TEST-1.mp4"] {
+            folder.file(name);
+        }
+        let listing = list_folder(folder.path("x").parent().unwrap()).unwrap();
+        assert_eq!(listing.files.len(), 2);
+        let typed = folder.path("ZZ-TEST-\u{e9}t\u{e9}-1.mp4");
+        assert_eq!(next(&typed), Ok(Some("ZZ-TEST-e\u{301}te\u{301}-2.mp4".into())));
+        assert_eq!(previous(&typed), Ok(None));
+    }
+
     #[test]
     fn given_the_current_file_deleted_when_next_then_the_error_says_it_is_missing() {
         // C82 : fichier supprimé entre-temps.
@@ -376,11 +407,15 @@ mod tests {
             folder.file(&format!("ZZ-TEST-{index:02}.mp4"));
         }
         let beyond = folder.path("ZZ-TEST-45.mp4");
-        let previous =
-            neighbor_within(&beyond, Direction::Previous, 10).expect("le fichier affiché reste dans la liste");
-        let previous = name_of(previous).expect("un précédent existe");
-        assert_ne!(previous, "ZZ-TEST-44.mp4", "les entrées au-delà de la borne ne sont pas lues");
-        assert_eq!(neighbor_within(&beyond, Direction::Next, 10), Ok(None));
+        // Seules les 10 premières entrées comptent, dans l'ordre du système : alphabétique sous Windows, quelconque ailleurs.
+        let entries = fs::read_dir(beyond.parent().unwrap()).unwrap().take(10);
+        let mut read: Vec<String> = entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        read.sort();
+        let near = |direction| name_of(neighbor_within(&beyond, direction, 10).expect("le fichier affiché reste"));
+        let before = read.iter().rev().find(|name| name.as_str() < "ZZ-TEST-45.mp4");
+        let after = read.iter().find(|name| name.as_str() > "ZZ-TEST-45.mp4");
+        assert_eq!(near(Direction::Previous).as_ref(), before);
+        assert_eq!(near(Direction::Next).as_ref(), after);
         // Une borne qui ne coupe rien donne la liste complète.
         assert_eq!(name_of(neighbor_within(&beyond, Direction::Previous, 100).unwrap()).unwrap(), "ZZ-TEST-44.mp4");
     }

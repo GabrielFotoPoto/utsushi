@@ -4,6 +4,7 @@
 // Comme controles.slint, il ne lit que Espace et Entree (activation du controle qui a le focus) : toute autre touche
 // remonte a la fenetre, puis a la table d'actions (C39).
 import { Theme } from "theme.slint";
+import { Platform } from "platform.slint";
 import { Texts } from "texts.slint";
 import { Button, FocusRing } from "controles.slint";
 import { SubtitleColors, SubtitleStyleView } from "subtitle_style.slint";
@@ -442,23 +443,24 @@ export component PreferencesPanel inherits Rectangle {
                             toggled => { root.set("always-on-top", root.always-on-top ? 0 : 1); }
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
-                        Toggle {
+                        if Platform.has-storage : Toggle {
                             text: Texts.pref-start-fullscreen;
                             checked: root.start-fullscreen;
                             toggled => { root.set("start-fullscreen", root.start-fullscreen ? 0 : 1); }
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
-                        Hint { text: Texts.start-fullscreen-hint; }
-                        Toggle {
+                        if Platform.has-storage : Hint { text: Texts.start-fullscreen-hint; }
+                        if !Platform.macos : Toggle {
                             text: Texts.pref-magnetic-edges;
                             checked: root.magnetic-edges;
                             toggled => { root.set("magnetic-edges", root.magnetic-edges ? 0 : 1); }
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
-                        Hint { text: Texts.window-hint; }
+                        if Platform.has-storage : Hint { text: Texts.window-hint; }
                     }
+                    if !Platform.has-storage : Hint { text: Texts.private-hint; }
                 }
-                VerticalLayout {
+                if Platform.has-storage : VerticalLayout {
                     horizontal-stretch: 1;
                     spacing: Theme.spacing;
                     alignment: start;
@@ -640,7 +642,7 @@ export component PreferencesPanel inherits Rectangle {
                     }
                 }
             }
-                Group {
+                if Platform.has-subtitles : Group {
                     title: Texts.pref-subtitles;
                     HorizontalLayout {
                         spacing: Theme.spacing * 1.5;

@@ -34,8 +34,8 @@ use utsushi_ui::subtitles::SubtitleTrack;
 use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::wheel::{WheelAccumulator, scroll_inputs};
 use utsushi_ui::{
-    BarWindow, Language, MainWindow, PlaylistRow, RecentRow, Texts, apply_theme_to_bar, apply_theme_to_main,
-    format_time, wire_seek_time_bar, wire_seek_time_main,
+    BarWindow, Language, MainWindow, RecentRow, Texts, apply_theme_to_bar, apply_theme_to_main, format_time,
+    wire_seek_time_bar, wire_seek_time_main,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
@@ -55,9 +55,10 @@ use crate::folder::{self, Direction};
 use crate::location;
 use crate::menu_window::{Anchor, MenuPopup, place_in, work_area_near};
 use crate::osd::Overlay;
+use crate::panels::{self, from_probe};
 use crate::piste_soustitres::{NextChoice, SelectRefusal, Shown, SubtitleTracks, language_rank};
 use crate::placement::{self, WindowState};
-use crate::properties_window::{PropertiesPopup, copy_text_to_clipboard, from_probe};
+use crate::properties_window::{PropertiesPopup, copy_text_to_clipboard};
 use crate::shortcuts_window::{ShortcutsPopup, centered_rect};
 use crate::single::handoff::hand_over;
 use crate::single::{Commit, Listener, Server};
@@ -1758,72 +1759,18 @@ impl App {
     /// Pousse l'état du modèle vers les fenêtres et l'anti-veille.
     fn refresh(&self) {
         let model = self.model.borrow();
-        let (screen, error_kind) = match model.screen() {
-            Screen::Empty => (0, ""),
-            Screen::Opening => (1, ""),
-            // Une erreur de 2.4 (dossier illisible) recouvre la vidéo ouverte sans la fermer.
-            Screen::Video => model.error().map_or((2, ""), |error| (3, error.kind.id())),
-            Screen::Error(error) => (3, error.kind.id()),
-        };
-        let main = &self.main;
-        main.set_screen(screen);
-        // Les textes sont traduits par l'interface (`ui/texts.slint`) : le programme ne donne que des identifiants.
-        main.set_error_kind(error_kind.into());
-        main.set_playing(model.is_playing());
-        main.set_fullscreen(model.is_fullscreen());
-        main.set_minimal(model.is_minimal());
+        panels::show_model(&self.main, &model);
         sizing::set_suspended(model.is_minimal() || model.is_fullscreen() || !matches!(model.screen(), Screen::Video));
         snapping::set_fullscreen(model.is_fullscreen());
-        let (position, duration) = (model.position_us(), model.duration_us());
-        main.set_position_seconds(seconds(position));
-        main.set_duration_seconds(seconds(duration));
-        main.set_position_text(format_time(position).into());
-        // Le temps de droite : la durée, ou le temps restant « -mm:ss » (2.3, C80).
-        let right_text = model.right_time_text();
-        main.set_duration_text(right_text.as_str().into());
-        main.set_remaining(model.remaining());
-        main.set_rate(model.rate);
-        main.set_requested_rate(model.requested_rate);
-        main.set_volume(model.volume());
-        main.set_muted(model.is_muted());
-        main.set_goto_open(model.goto_open());
-        main.set_goto_duration_text(format_time(duration).into());
-        let goto_error = model.goto_error();
-        main.set_goto_error_code(goto_error.map_or(0, |error| error.kind.code()));
-        main.set_goto_error_input(goto_error.map_or("", |error| error.input.as_str()).into());
-        main.set_status(model.status().code());
-        // Boucles et action de fin (2.5) : les temps sont formats ici, l'interface les met en phrase.
-        main.set_marker_a_seconds(model.marker_a_us().map_or(-1.0, seconds));
-        main.set_marker_b_seconds(model.marker_b_us().map_or(-1.0, seconds));
-        main.set_marker_a_text(format_time(model.marker_a_us().unwrap_or(0)).into());
-        main.set_marker_b_text(format_time(model.marker_b_us().unwrap_or(0)).into());
-        let marker_error = model.marker_error();
-        main.set_marker_error_code(marker_error.map_or(0, |error| error.kind.code()));
-        main.set_marker_error_b_text(format_time(marker_error.map_or(0, |error| error.b_us)).into());
-        main.set_marker_error_ref_text(format_time(marker_error.map_or(0, |error| error.ref_us)).into());
-        main.set_file_loop(model.file_loop());
-        main.set_end_action(model.end_action().code());
-        main.set_end_choice_open(model.end_choice_open());
-        main.set_end_choice_index(i32::try_from(model.end_choice_index()).unwrap_or(0));
         if let Some(bar) = self.bar.borrow().as_ref() {
-            bar.set_playing(model.is_playing());
-            bar.set_position_seconds(seconds(position));
-            bar.set_duration_seconds(seconds(duration));
-            bar.set_position_text(format_time(position).into());
-            bar.set_duration_text(right_text.as_str().into());
-            bar.set_volume(model.volume());
-            bar.set_muted(model.is_muted());
-            bar.set_marker_a(model.marker_a_us().map_or(-1.0, seconds));
-            bar.set_marker_b(model.marker_b_us().map_or(-1.0, seconds));
+            panels::show_model_in_bar(bar, &model);
         }
-        main.set_prefs_open(model.preferences_open());
-        self.sync_playlist(&model);
         let covered = model.preferences_open() || model.notice_shown();
         self.show_video(model.has_video() && !covered);
         let was_open = self.prefs_were_open.replace(covered);
         if was_open && !covered {
             // Le panneau (ou l'erreur posée sur la vidéo) se ferme : le focus revient à la fenêtre et l'image, masquée pendant ce temps, se redessine.
-            main.invoke_focus_window();
+            self.main.invoke_focus_window();
             if let Some(engine) = self.engine.borrow().as_ref() {
                 let size = self.video_size();
                 engine.send(EngineCommand::Resize { width: size.0, height: size.1 });
@@ -1832,53 +1779,6 @@ impl App {
         self.guard.borrow_mut().update(model.is_playing());
         drop(model);
         self.sync_smtc();
-    }
-
-    fn sync_playlist(&self, model: &Model) {
-        let pl = model.playlist();
-        let main = &self.main;
-        main.set_playlist_open(pl.is_open());
-        main.set_playlist_folder_name(pl.folder_name().into());
-        main.set_playlist_total(i32::try_from(pl.len()).unwrap_or(i32::MAX));
-        main.set_playlist_current(if pl.is_empty() {
-            0
-        } else {
-            i32::try_from(pl.current_index() + 1).unwrap_or(i32::MAX)
-        });
-        main.set_playlist_focused_number(if pl.is_empty() {
-            0
-        } else {
-            i32::try_from(pl.focused_index() + 1).unwrap_or(i32::MAX)
-        });
-        main.set_playlist_ignored(i32::try_from(pl.ignored_count()).unwrap_or(i32::MAX));
-        main.set_playlist_truncated(pl.is_truncated());
-        main.set_playlist_stopped_failures(pl.stopped_after_failures());
-        main.set_playlist_shuffle(pl.is_shuffled());
-        main.set_playlist_shuffle_position(
-            pl.shuffle_position().map_or(0, |pos| i32::try_from(pos + 1).unwrap_or(i32::MAX)),
-        );
-        if pl.is_open() {
-            let window = pl.window();
-            main.set_playlist_hidden_before(i32::try_from(window.hidden_before).unwrap_or(i32::MAX));
-            main.set_playlist_hidden_after(i32::try_from(window.hidden_after).unwrap_or(i32::MAX));
-            let rows: Vec<PlaylistRow> = window
-                .rows
-                .into_iter()
-                .map(|row| PlaylistRow {
-                    index: i32::try_from(row.index).unwrap_or(0),
-                    number: row.number,
-                    name: row.name.into(),
-                    is_current: row.is_current,
-                    is_focused: row.is_focused,
-                    unreadable: row.unreadable,
-                })
-                .collect();
-            main.set_playlist_rows(ModelRc::new(VecModel::from(rows)));
-        } else {
-            main.set_playlist_hidden_before(0);
-            main.set_playlist_hidden_after(0);
-            main.set_playlist_rows(ModelRc::new(VecModel::<PlaylistRow>::default()));
-        }
     }
 
     fn sync_smtc(&self) {
@@ -3183,10 +3083,6 @@ fn build_properties(
     Some(from_probe(path_owned.as_deref(), *file_size, info, language))
 }
 
-fn seconds(us: i64) -> f32 {
-    (us.max(0) as f64 / 1_000_000.0) as f32
-}
-
 /// Anti-rebond du glisser-déposer : aucun filtre par extension ici, la sonde décide comme pour « Tous les fichiers ».
 fn accept_drop(last_drop: &mut Option<Instant>, now: Instant, path: PathBuf) -> Option<PathBuf> {
     let recent = last_drop.replace(now).is_some_and(|at| now.saturating_duration_since(at) < DROP_WINDOW);
@@ -3299,6 +3195,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::panels::seconds;
     use utsushi_render::Matrix;
 
     fn started(guessed: bool, matrix: Matrix) -> Started {

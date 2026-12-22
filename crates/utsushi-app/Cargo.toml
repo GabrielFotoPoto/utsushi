@@ -23,6 +23,11 @@ required-features = ["test-hooks"]
 name = "moteur_son"
 required-features = ["test-hooks"]
 
+# AppKit exige le fil principal, que le lanceur d'essais de Rust garde pour lui.
+[[test]]
+name = "fenetre_macos"
+harness = false
+
 [features]
 # Crochets de test (synchro du starter audio dans `son_s3`) : absents des builds non-test et du binaire release.
 test-hooks = []
@@ -66,6 +71,36 @@ windows = { version = "0.62", features = [
   "Media",
   "Win32_System_WinRT",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+utsushi-ipc = { path = "../utsushi-ipc", version = "0.3.0-rc.1" }
+utsushi-process = { path = "../utsushi-process", version = "0.3.0-rc.1" }
+utsushi-render = { path = "../utsushi-render", version = "0.3.0-rc.1" }
+utsushi-store = { path = "../utsushi-store", version = "0.3.0-rc.1" }
+utsushi-ui = { path = "../utsushi-ui", version = "0.3.0-rc.1" }
+# Mêmes versions et fonctionnalités que utsushi-ui, comme sous Windows.
+slint = { version = "=1.19.1", default-features = false, features = [
+  "std", "backend-winit", "accessibility", "compat-1-2", "renderer-software", "unstable-winit-030",
+] }
+# Dialogue d'ouverture : la réponse arrive par un bloc.
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+  "std", "block2", "NSApplication", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor",
+  "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSPasteboard",
+  "NSResponder", "NSSavePanel", "NSScreen", "NSText", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation",
+  "objc2-quartz-core",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "std", "NSArray", "NSDate", "NSDateFormatter", "NSDictionary", "NSFormatter", "NSGeometry", "NSLocale", "NSNotification", "NSObject", "NSOperation", "NSProcessInfo", "NSRunLoop", "NSString",
+  "NSURL", "NSUserDefaults", "objc2-core-foundation",
+] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Recette du paquet : demander à l'application de quitter comme le fait le Dock.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSRunningApplication", "libc"] }
+utsushi-media = { path = "../utsushi-media", version = "0.3.0-rc.1", features = ["synth"] }
+utsushi-analyze = { path = "../utsushi-analyze", version = "0.3.0-rc.1", features = ["corpus"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 # Vidéos de synthèse des tests (aucun fichier personnel) : le générateur de utsushi-media, derrière sa fonctionnalité.
