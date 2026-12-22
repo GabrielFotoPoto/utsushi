@@ -226,3 +226,14 @@ fn given_eac3_51_when_reading_blocks_then_block_size_is_bounded() {
         assert_eq!(block.len(), frames as usize * 6);
     }
 }
+
+/// GIVEN un flux AC-3 ou E-AC-3 brut hors conteneur (mot de synchronisation dans les deux ordres d'octets) WHEN il est
+/// ouvert THEN il est refusé avec le code du flux brut, distinct des autres formats refusés.
+#[test]
+fn given_a_raw_ac3_stream_outside_any_container_when_opened_then_it_is_refused_with_its_own_code() {
+    for sync in [[0x0B, 0x77], [0x77, 0x0B]] {
+        let mut raw = sync.to_vec();
+        raw.resize(1024, 0);
+        assert_eq!(AudioDecoderSession::open_bytes(raw, None).err(), Some(ErrorCode::UnsupportedAudioAc3), "{sync:?}");
+    }
+}

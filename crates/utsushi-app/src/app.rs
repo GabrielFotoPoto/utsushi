@@ -1335,7 +1335,7 @@ impl App {
                 self.main.set_audio_notice_id("".into());
                 self.clear_subtitles();
             }
-            // Avis audio non bloquant (AC-3, DTS, panne du module audio) : la vidéo continue sans son (lot son S.3).
+            // Avis audio non bloquant (Opus, DTS, panne du module audio) : la vidéo continue sans son (lot son S.3).
             Event::AudioNotice { error, serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     self.main.set_audio_notice_id(error.kind.id().into());

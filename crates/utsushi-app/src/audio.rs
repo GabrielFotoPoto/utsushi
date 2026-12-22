@@ -4,7 +4,7 @@
 //! - Section mémoire partagée PCM anonyme créée par le principal (`PcmRingReader`, lecture seule) et
 //!   accordée au fils en écriture seule via `Supervisor::spawn_with_section`.
 //! - Rééchantillonnage `rubato` (`PcmResampler`) et sortie WASAPI partagée (`WasapiOutput`) côté principal.
-//! - Isolation complète : toute erreur ou panne du fils audio (AC-3, DTS, crash, trame invalide,
+//! - Isolation complète : toute erreur ou panne du fils audio (Opus, DTS, crash, trame invalide,
 //!   `NaN`/`Inf`) arrête proprement le fils audio et remonte un `ErrorKind` attribué au son, sans jamais
 //!   interrompre la lecture vidéo.
 
