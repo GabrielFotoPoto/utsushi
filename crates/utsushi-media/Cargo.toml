@@ -1,6 +1,6 @@
 [package]
 name = "utsushi-media"
-description = "Processus de décodage : Media Foundation par poignée de fichier, pool de textures (lot 1.4)."
+description = "Processus de décodage : Media Foundation sous Windows (lot 1.4), VideoToolbox sur macOS (M.5c)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,6 +18,27 @@ dev-diag = []
 [[bin]]
 name = "utsushi-decode"
 path = "src/main.rs"
+
+# Faucheur des tests macOS (synth uniquement, absent du binaire livré) : lance le vrai fils de décodage confiné.
+[[bin]]
+name = "reaper-test-decode"
+path = "src/bin/reaper_test_decode.rs"
+required-features = ["synth"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+utsushi-ipc = { version = "0.3.0-rc.1", path = "../utsushi-ipc" }
+utsushi-process = { version = "0.3.0-rc.1", path = "../utsushi-process" }
+# Décodage par VideoToolbox (sous-lot M.5c de docs/LOT-MACOS.md) : API C seulement, sans Objective-C.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "bitflags"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelBufferPool", "CVReturn", "bitflags", "objc2-io-surface"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "IOSurfaceTypes", "bitflags", "libc", "objc2-core-foundation"] }
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "VTBase", "VTCompressionProperties", "VTCompressionSession", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "VTSession", "bitflags", "objc2-core-media", "objc2-core-video"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+utsushi-media = { path = ".", version = "0.3.0-rc.1", features = ["synth"] }
+utsushi-analyze = { path = "../utsushi-analyze", version = "0.3.0-rc.1", features = ["corpus"] }
+utsushi-process = { version = "0.3.0-rc.1", path = "../utsushi-process", features = ["test-faults"] }
 
 [target.'cfg(windows)'.dependencies]
 utsushi-ipc = { version = "0.3.0-rc.1", path = "../utsushi-ipc" }

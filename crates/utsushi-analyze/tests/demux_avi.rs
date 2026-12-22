@@ -102,10 +102,15 @@ fn les_parametres_viennent_de_l_en_tete_ou_du_flux() {
 /// Ordre de décodage I P B B P B B : les images B s'affichent avant la référence qui les précède dans le fichier.
 #[test]
 fn les_images_b_retrouvent_leur_heure_d_affichage() {
+    // Le compteur avance de 2 par image chez la plupart des encodeurs, de 1 chez celui de macOS.
+    [2, 1].into_iter().for_each(les_images_b_sont_a_l_heure);
+}
+
+fn les_images_b_sont_a_l_heure(step: u32) {
     let orders = [0, 3, 1, 2, 6, 4, 5];
     let group = |n: usize| -> Vec<(Vec<u8>, bool)> {
         let image = |(i, order): (usize, &u32)| {
-            let slice = synth_slice(i == 0, i == 0 || i % 3 == 1, 2 * order);
+            let slice = synth_slice(i == 0, i == 0 || i % 3 == 1, step * order);
             let frame = if i == 0 { annexb(&[&synth_sps(), &PPS, &slice]) } else { annexb(&[&slice]) };
             (frame, i == 0)
         };
@@ -119,6 +124,16 @@ fn les_images_b_retrouvent_leur_heure_d_affichage() {
     let after = packets(&mut demuxer);
     assert_eq!(times_ms(&after), expected[7..]);
     assert!(after[0].discontinuity && !after[1].discontinuity);
+}
+
+/// Un bit faux dans le compteur d'une image ne change pas l'heure des autres.
+#[test]
+fn une_image_abimee_ne_decale_pas_tout_le_film() {
+    let slice = |n: u32| synth_slice(n == 0, true, if n == 5 { 11 } else { 2 * n });
+    let first = annexb(&[&synth_sps(), &PPS, &slice(0)]);
+    let frames = (0..30).map(|n| (if n == 0 { first.clone() } else { annexb(&[&slice(n)]) }, n == 0)).collect();
+    let mut demuxer = open(&SynthAviSpec { frames, ..Default::default() }).expect("AVI");
+    assert_eq!(times_ms(&packets(&mut demuxer)), (0..30).map(|n| n * 40).collect::<Vec<_>>());
 }
 
 /// Le compteur d'ordre repart de 0 toutes les 32 images avec 6 bits.

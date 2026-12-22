@@ -47,6 +47,9 @@ pub struct SynthMovSpec {
     pub use_co64: bool,
     /// Décalage `edts`/`elst` simple (en ticks média, >= 0) si présent.
     pub simple_edts_media_time: Option<i32>,
+    /// Vraies images (données, image clé), à la place des images fictives ; `frame_count` et `keyframe_interval` ne
+    /// servent alors plus.
+    pub samples: Vec<(Vec<u8>, bool)>,
 }
 
 impl Default for SynthMovSpec {
@@ -73,6 +76,7 @@ impl Default for SynthMovSpec {
             moov_at_end: true,
             use_co64: false,
             simple_edts_media_time: Some(1_000),
+            samples: Vec::new(),
         }
     }
 }
@@ -192,14 +196,8 @@ fn build_ctts(frame_count: u32, pattern: &[i32], version: u8) -> Vec<u8> {
     full_box(b"ctts", version, [0, 0, 0], &body)
 }
 
-fn build_stss(frame_count: u32, interval: u32) -> Vec<u8> {
-    let step = interval.max(1);
-    let mut indices = Vec::new();
-    let mut idx = 1u32;
-    while idx <= frame_count {
-        indices.push(idx);
-        idx = idx.saturating_add(step);
-    }
+fn build_stss(is_key: &[bool]) -> Vec<u8> {
+    let indices: Vec<u32> = (1..).zip(is_key).filter(|(_, is_key)| **is_key).map(|(index, _)| index).collect();
     let mut body = Vec::with_capacity(4 + indices.len() * 4);
     body.extend_from_slice(&(indices.len() as u32).to_be_bytes());
     for i in indices {
@@ -254,10 +252,9 @@ pub fn build_elst(entries: &[(u32, i32, i16, i16)]) -> Vec<u8> {
     mov_box(b"edts", &elst)
 }
 
-/// Construit un fichier MOV synthétique complet avec NALU length-prefixed plausibles (H.264 ou HEVC).
-pub fn build_synth_mov(spec: &SynthMovSpec) -> Vec<u8> {
-    let mut mdat_payload = Vec::new();
-    let mut sample_sizes = Vec::with_capacity(spec.frame_count as usize);
+/// NALU length-prefixed plausibles, sans vraie image.
+fn fake_samples(spec: &SynthMovSpec) -> Vec<(Vec<u8>, bool)> {
+    let mut samples = Vec::with_capacity(spec.frame_count as usize);
     let step = spec.keyframe_interval.max(1);
     let is_hevc = spec.codec_fourcc == *b"hvc1" || spec.codec_fourcc == *b"hev1";
     for i in 0..spec.frame_count {
@@ -279,9 +276,18 @@ pub fn build_synth_mov(spec: &SynthMovSpec) -> Vec<u8> {
             pkt.extend_from_slice(&[0x41, 0x9A, 0x24, 0x6C]);
         }
         pkt.extend_from_slice(&i.to_be_bytes());
-        sample_sizes.push(pkt.len() as u32);
-        mdat_payload.extend_from_slice(&pkt);
+        samples.push((pkt, is_key));
     }
+    samples
+}
+
+/// Construit un fichier MOV synthétique complet avec NALU length-prefixed plausibles (H.264 ou HEVC).
+pub fn build_synth_mov(spec: &SynthMovSpec) -> Vec<u8> {
+    let samples = if spec.samples.is_empty() { fake_samples(spec) } else { spec.samples.clone() };
+    let frame_count = samples.len() as u32;
+    let sample_sizes: Vec<u32> = samples.iter().map(|(data, _)| data.len() as u32).collect();
+    let is_key: Vec<bool> = samples.iter().map(|(_, is_key)| *is_key).collect();
+    let mdat_payload = samples.into_iter().flat_map(|(data, _)| data).collect::<Vec<u8>>();
 
     let ftyp = ftyp_mov();
     let mdat = mov_box(b"mdat", &mdat_payload);
@@ -289,18 +295,18 @@ pub fn build_synth_mov(spec: &SynthMovSpec) -> Vec<u8> {
     let make_moov = |mdat_data_offset: u64| -> Vec<u8> {
         let mut stbl_payload = Vec::new();
         stbl_payload.extend_from_slice(&build_stsd(spec));
-        stbl_payload.extend_from_slice(&build_stts(spec.frame_count, spec.frame_delta));
+        stbl_payload.extend_from_slice(&build_stts(frame_count, spec.frame_delta));
         if !spec.ctts_pattern.is_empty() {
-            stbl_payload.extend_from_slice(&build_ctts(spec.frame_count, &spec.ctts_pattern, spec.ctts_version));
+            stbl_payload.extend_from_slice(&build_ctts(frame_count, &spec.ctts_pattern, spec.ctts_version));
         }
-        stbl_payload.extend_from_slice(&build_stss(spec.frame_count, spec.keyframe_interval));
-        stbl_payload.extend_from_slice(&build_stsc(spec.frame_count));
+        stbl_payload.extend_from_slice(&build_stss(&is_key));
+        stbl_payload.extend_from_slice(&build_stsc(frame_count));
         stbl_payload.extend_from_slice(&build_stsz(&sample_sizes));
         stbl_payload.extend_from_slice(&build_chunk_offsets(mdat_data_offset, spec.use_co64));
         let stbl = mov_box(b"stbl", &stbl_payload);
         let minf = mov_box(b"minf", &stbl);
 
-        let total_ticks = spec.frame_count.saturating_mul(spec.frame_delta);
+        let total_ticks = frame_count.saturating_mul(spec.frame_delta);
         let mut mdia_payload = Vec::new();
         mdia_payload.extend_from_slice(&build_mdhd(spec.timescale, total_ticks));
         mdia_payload.extend_from_slice(&build_hdlr(b"vide"));
