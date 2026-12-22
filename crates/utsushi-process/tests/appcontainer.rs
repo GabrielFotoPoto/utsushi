@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use utsushi_ipc::{Message, Peer, Role};
 use utsushi_process::{
@@ -356,41 +356,66 @@ fn cd4_network_tcp_and_udp_blocked_with_unconfined_control() {
     let udp6_addr = udp6.local_addr().expect("udp6 addr").to_string();
     udp6.set_read_timeout(Some(Duration::from_millis(50))).expect("udp6 timeout");
 
+    const CTRL_PAYLOAD: &[u8] = b"ctrl";
+
     let stop = Arc::new(AtomicBool::new(false));
+    // Compteurs separes entre le temoin non confine (`CTRL_PAYLOAD`) et les fils confines (tout autre
+    // paquet) : un paquet tardif ou renvoye du temoin ne peut jamais etre compte sur un fils confine.
+    let ctrl_tcp4_hits = Arc::new(AtomicUsize::new(0));
+    let ctrl_udp4_hits = Arc::new(AtomicUsize::new(0));
+    let ctrl_tcp6_hits = Arc::new(AtomicUsize::new(0));
+    let ctrl_udp6_hits = Arc::new(AtomicUsize::new(0));
     let tcp4_hits = Arc::new(AtomicUsize::new(0));
     let udp4_hits = Arc::new(AtomicUsize::new(0));
     let tcp6_hits = Arc::new(AtomicUsize::new(0));
     let udp6_hits = Arc::new(AtomicUsize::new(0));
 
-    let spawn_tcp = |listener: TcpListener, hits: Arc<AtomicUsize>, stop: Arc<AtomicBool>| {
-        thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 8];
-                    let _ = s.read(&mut buf);
-                    hits.fetch_add(1, Ordering::Relaxed);
+    let spawn_tcp =
+        |listener: TcpListener, ctrl_hits: Arc<AtomicUsize>, confined_hits: Arc<AtomicUsize>, stop: Arc<AtomicBool>| {
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok((mut s, _)) = listener.accept() {
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0u8; 8];
+                        let mut total = 0;
+                        while total < CTRL_PAYLOAD.len() {
+                            match s.read(&mut buf[total..]) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => total += n,
+                            }
+                        }
+                        if &buf[..total] == CTRL_PAYLOAD {
+                            ctrl_hits.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            confined_hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(10));
                 }
-                thread::sleep(Duration::from_millis(10));
-            }
-        })
-    };
-    let spawn_udp = |sock: UdpSocket, hits: Arc<AtomicUsize>, stop: Arc<AtomicBool>| {
-        thread::spawn(move || {
-            let mut buf = [0u8; 16];
-            while !stop.load(Ordering::Relaxed) {
-                if let Ok((n, _)) = sock.recv_from(&mut buf)
-                    && n > 0
-                {
-                    hits.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+    let spawn_udp =
+        |sock: UdpSocket, ctrl_hits: Arc<AtomicUsize>, confined_hits: Arc<AtomicUsize>, stop: Arc<AtomicBool>| {
+            thread::spawn(move || {
+                let mut buf = [0u8; 16];
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok((n, _)) = sock.recv_from(&mut buf)
+                        && n > 0
+                    {
+                        if &buf[..n] == CTRL_PAYLOAD {
+                            ctrl_hits.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            confined_hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
-            }
-        })
-    };
+            })
+        };
 
-    let t_tcp4 = spawn_tcp(tcp4, Arc::clone(&tcp4_hits), Arc::clone(&stop));
-    let t_udp4 = spawn_udp(udp4, Arc::clone(&udp4_hits), Arc::clone(&stop));
-    let t_tcp6 = spawn_tcp(tcp6, Arc::clone(&tcp6_hits), Arc::clone(&stop));
-    let t_udp6 = spawn_udp(udp6, Arc::clone(&udp6_hits), Arc::clone(&stop));
+    let t_tcp4 = spawn_tcp(tcp4, Arc::clone(&ctrl_tcp4_hits), Arc::clone(&tcp4_hits), Arc::clone(&stop));
+    let t_udp4 = spawn_udp(udp4, Arc::clone(&ctrl_udp4_hits), Arc::clone(&udp4_hits), Arc::clone(&stop));
+    let t_tcp6 = spawn_tcp(tcp6, Arc::clone(&ctrl_tcp6_hits), Arc::clone(&tcp6_hits), Arc::clone(&stop));
+    let t_udp6 = spawn_udp(udp6, Arc::clone(&ctrl_udp6_hits), Arc::clone(&udp6_hits), Arc::clone(&stop));
 
     let net_args = [
         "--mode",
@@ -408,20 +433,49 @@ fn cd4_network_tcp_and_udp_blocked_with_unconfined_control() {
         "--udp-ext",
         "192.0.2.1:53",
     ];
+    let mut ctrl_args = Vec::with_capacity(net_args.len() + 2);
+    ctrl_args.extend_from_slice(&net_args);
+    ctrl_args.extend_from_slice(&["--payload", "ctrl"]);
     let expected_keys = ["tcp", "udp", "tcp6", "udp6", "tcp_ext", "udp_ext"];
 
     // Temoin non confine : atteint exactement ces memes sockets IPv4 et IPv6 (TCP et UDP).
-    let (_ref_child, ref_map) = run_probe(&exe_src, &net_args, Confinement::Unconfined, &media);
-    thread::sleep(Duration::from_millis(150));
+    let (_ref_child, ref_map) = run_probe(&exe_src, &ctrl_args, Confinement::Unconfined, &media);
+    // Attente bornee (10 s) des 4 compteurs temoin, avec renvoi UDP depuis le temoin si un datagramme
+    // se perd en boucle locale sous forte charge CPU.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut next_udp_retry = Instant::now() + Duration::from_millis(250);
+    while (ctrl_tcp4_hits.load(Ordering::Relaxed) < 1
+        || ctrl_udp4_hits.load(Ordering::Relaxed) < 1
+        || ctrl_tcp6_hits.load(Ordering::Relaxed) < 1
+        || ctrl_udp6_hits.load(Ordering::Relaxed) < 1)
+        && Instant::now() < deadline
+    {
+        let now = Instant::now();
+        let miss_udp4 = ctrl_udp4_hits.load(Ordering::Relaxed) < 1;
+        let miss_udp6 = ctrl_udp6_hits.load(Ordering::Relaxed) < 1;
+        if (miss_udp4 || miss_udp6) && now >= next_udp_retry {
+            let mut retry_args = vec!["--mode", "network", "--payload", "ctrl"];
+            if miss_udp4 {
+                retry_args.extend_from_slice(&["--udp", &udp4_addr]);
+            }
+            if miss_udp6 {
+                retry_args.extend_from_slice(&["--udp6", &udp6_addr]);
+            }
+            let _ = run_probe(&exe_src, &retry_args, Confinement::Unconfined, &media);
+            next_udp_retry = Instant::now() + Duration::from_millis(250);
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     for key in expected_keys {
         assert!(ref_map.contains_key(key), "CD4 temoin : resultat sonde manquant pour `{key}` ({ref_map:?})");
     }
     assert_eq!(ref_map.get("tcp").map(String::as_str), Some("CONNECTED"), "CD4 temoin : TCP4 doit reussir");
     assert_eq!(ref_map.get("tcp6").map(String::as_str), Some("CONNECTED"), "CD4 temoin : TCP6 doit reussir");
-    assert!(tcp4_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir TCP4");
-    assert!(udp4_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir UDP4");
-    assert!(tcp6_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir TCP6");
-    assert!(udp6_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir UDP6");
+    assert!(ctrl_tcp4_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir TCP4");
+    assert!(ctrl_udp4_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir UDP4");
+    assert!(ctrl_tcp6_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir TCP6");
+    assert!(ctrl_udp6_hits.load(Ordering::Relaxed) >= 1, "CD4 temoin : le serveur doit recevoir UDP6");
 
     // Fils confines (les deux profils) sur les memes sockets/ports : refus reseau AppContainer et 0 octet recu.
     // - Hors boucle locale IPv4 (`192.0.2.1:80`) : Windows renvoie `WSAEACCES` (10013).

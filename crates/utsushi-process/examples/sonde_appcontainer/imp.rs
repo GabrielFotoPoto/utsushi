@@ -137,13 +137,13 @@ fn check_open_process(pid: u32) -> String {
     results.join(",")
 }
 
-fn check_tcp(addr: &str) -> String {
+fn check_tcp(addr: &str, payload: &[u8]) -> String {
     let Ok(parsed) = addr.parse::<SocketAddr>() else {
         return "BAD_ADDR".into();
     };
     match TcpStream::connect_timeout(&parsed, Duration::from_millis(800)) {
         Ok(mut stream) => {
-            let _ = stream.write_all(b"ping");
+            let _ = stream.write_all(payload);
             "CONNECTED".into()
         }
         Err(e) => match e.raw_os_error() {
@@ -153,12 +153,12 @@ fn check_tcp(addr: &str) -> String {
     }
 }
 
-fn check_udp(addr: &str) -> String {
+fn check_udp(addr: &str, payload: &[u8]) -> String {
     let Ok(parsed) = addr.parse::<SocketAddr>() else {
         return "BAD_ADDR".into();
     };
     let bind_addr = if parsed.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    match UdpSocket::bind(bind_addr).and_then(|s| s.send_to(b"ping", parsed)) {
+    match UdpSocket::bind(bind_addr).and_then(|s| s.send_to(payload, parsed)) {
         Ok(n) => format!("SENT({n})"),
         Err(e) => format!("ERR({})", e.raw_os_error().unwrap_or(-1)),
     }
@@ -266,29 +266,31 @@ pub(crate) fn main() {
             entries.push(format!("write_ro={write_ro}"));
         }
         "network" => {
+            let payload = arg(&args, "--payload").unwrap_or_else(|| "ping".into());
+            let bytes = payload.as_bytes();
             if let Some(addr) = arg(&args, "--tcp") {
-                entries.push(format!("tcp={}", check_tcp(&addr)));
+                entries.push(format!("tcp={}", check_tcp(&addr, bytes)));
             }
             if let Some(addr) = arg(&args, "--udp") {
-                entries.push(format!("udp={}", check_udp(&addr)));
+                entries.push(format!("udp={}", check_udp(&addr, bytes)));
             }
             if let Some(addr) = arg(&args, "--tcp6") {
-                entries.push(format!("tcp6={}", check_tcp(&addr)));
+                entries.push(format!("tcp6={}", check_tcp(&addr, bytes)));
             }
             if let Some(addr) = arg(&args, "--udp6") {
-                entries.push(format!("udp6={}", check_udp(&addr)));
+                entries.push(format!("udp6={}", check_udp(&addr, bytes)));
             }
             if let Some(addr) = arg(&args, "--tcp-ext") {
-                entries.push(format!("tcp_ext={}", check_tcp(&addr)));
+                entries.push(format!("tcp_ext={}", check_tcp(&addr, bytes)));
             }
             if let Some(addr) = arg(&args, "--udp-ext") {
-                entries.push(format!("udp_ext={}", check_udp(&addr)));
+                entries.push(format!("udp_ext={}", check_udp(&addr, bytes)));
             }
             if let Some(addr) = arg(&args, "--tcp6-ext") {
-                entries.push(format!("tcp6_ext={}", check_tcp(&addr)));
+                entries.push(format!("tcp6_ext={}", check_tcp(&addr, bytes)));
             }
             if let Some(addr) = arg(&args, "--udp6-ext") {
-                entries.push(format!("udp6_ext={}", check_udp(&addr)));
+                entries.push(format!("udp6_ext={}", check_udp(&addr, bytes)));
             }
         }
         "parent" => {
