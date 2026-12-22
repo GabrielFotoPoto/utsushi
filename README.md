@@ -27,7 +27,7 @@
 
 **Utsushi** (映し, « projeter ») est un lecteur vidéo libre écrit en Rust, conçu pour rester simple, léger, pilotable au clavier et strict sur la sécurité comme sur la vie privée. L'analyse des fichiers, le décodage vidéo et le décodage audio tournent dans des **processus confinés Windows AppContainer**, **sans aucun socket réseau** ni télémétrie.
 
-> **Statut** : en développement (pré-version Windows `v0.3.0-rc.1`, **64 bits non signée** ; voir les [versions GitHub](https://github.com/GabrielFotoPoto/utsushi/releases/latest) et la [notice Windows](docs/PREVERSION-WINDOWS.md) pour SmartScreen, les empreintes `SHA256SUMS` et les limites connues). Windows 11 est testé ; Windows 10 n'est pas testé ; macOS (construction et tests portables en CI) et Linux sont en préparation. L'ergonomie privilégie les bases utiles à tous (tout au clavier, contrastes lisibles, français et anglais) sans démarche de conformité RGAA ni test avec lecteur d'écran.
+> **Statut** : en développement (pré-version Windows `v0.3.0-rc.2`, **64 bits non signée** ; voir les [versions GitHub](https://github.com/GabrielFotoPoto/utsushi/releases/latest) et la [notice Windows](docs/PREVERSION-WINDOWS.md) pour SmartScreen, les empreintes `SHA256SUMS` et les limites connues). Windows 11 est testé ; Windows 10 n'est pas testé ; macOS (construction et tests portables en CI) et Linux sont en préparation. L'ergonomie privilégie les bases utiles à tous (tout au clavier, contrastes lisibles, français et anglais) sans démarche de conformité RGAA ni test avec lecteur d'écran.
 
 ## Fonctionnalités
 

@@ -4699,11 +4699,11 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utsushi-ipc"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 
 [[package]]
 name = "utsushi-process"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "libc",
  "utsushi-ipc",
@@ -4712,7 +4712,7 @@ dependencies = [
 
 [[package]]
 name = "utsushi-render"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "utsushi-ipc",
  "utsushi-process",
