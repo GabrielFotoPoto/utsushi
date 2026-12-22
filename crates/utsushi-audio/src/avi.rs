@@ -47,6 +47,8 @@ const MAX_CHUNK_BYTES: u32 = 2 * 1024 * 1024;
 /// Nombre maximal de chunks inspectes dans `movi` lors du repli sans `idx1`.
 const MAX_MOVI_CHUNKS: u32 = 2_000_000;
 /// Taille maximale du tampon de reassemblage et borne de recherche de resynchronisation MP3 (64 Kio).
+/// Note : une seule resynchronisation peut couvrir plus de `MAX_CONSECUTIVE_CORRUPT_FRAMES` (8) trames
+/// si elles tiennent dans cette limite de 64 Kio.
 const MAX_RESYNC_BYTES: usize = 64 * 1024;
 /// Nombre maximal d'octets ignores consecutivement lors d'une recherche de syncword MP3 initiale.
 const MAX_SYNC_SKIP_BYTES: usize = 64 * 1024;
@@ -456,30 +458,49 @@ impl AviAudioReader {
         Some([*s.first()?, *s.get(1)?, *s.get(2)?, *s.get(3)?])
     }
 
+    /// Plafond absolu (en echantillons) correspondant a `skipped_bytes` au debit MP3 Layer III minimal
+    /// valide pour la version MPEG du flux (32 kbps = 4000 octets/s en MPEG-1, 8 kbps = 1000 octets/s en MPEG-2/2.5).
+    /// Protege contre un `dwScale`/`dwRate` hostile demandant une duree de silence demesuree.
+    fn max_silence_samples_for_bytes(&self, skipped_bytes: usize) -> u64 {
+        let min_bytes_per_sec: u128 = if self.mpeg_version == 0x03 { 4_000 } else { 1_000 };
+        let bytes = u128::try_from(skipped_bytes).unwrap_or(u128::MAX);
+        let sr = u128::from(self.sample_rate.max(1));
+        let ceil_samples = bytes
+            .checked_mul(sr)
+            .and_then(|v| v.checked_add(min_bytes_per_sec.saturating_sub(1)))
+            .and_then(|v| v.checked_div(min_bytes_per_sec))
+            .unwrap_or(u128::from(u64::MAX));
+        let capped = u64::try_from(ceil_samples).unwrap_or(u64::MAX);
+        if skipped_bytes > 0 { capped.max(self.samples_per_frame) } else { 0 }
+    }
+
     /// Estime la duree perdue (en echantillons) lors d'une resynchronisation bornee :
     /// - En VBR/ABR par trame (`dwSampleSize == 0`) avec atterrissage en debut de chunk (`c_off == 0`),
     ///   utilise la position du chunk (`c_idx * scale * sample_rate / rate - current_sample`), exacte a l'echantillon.
     /// - Sinon (CBR decoupe arbitrairement ou atterrissage en milieu de chunk), convertit `skipped_bytes`
     ///   via la taille moyenne observee des trames (`total_frame_bytes / frames_read`).
+    ///
+    /// Dans tous les cas, la duree est plafonnee par `max_silence_samples_for_bytes(skipped_bytes)`.
     fn estimate_lost_samples(&self, skipped_bytes: usize, (c_idx, c_off): (usize, usize)) -> u64 {
+        let cap = self.max_silence_samples_for_bytes(skipped_bytes);
         if self.strh_sample_size == 0 && self.strh_rate == self.sample_rate && self.strh_rate > 0 && c_off == 0 {
             let expected = u128::try_from(c_idx).ok().and_then(|i| i.checked_mul(u128::from(self.strh_scale)));
             if let Some(exp) = expected
                 && let Ok(exp_u64) = u64::try_from(exp)
                 && exp_u64 > self.current_sample
             {
-                return exp_u64.saturating_sub(self.current_sample);
+                return exp_u64.saturating_sub(self.current_sample).min(cap);
             }
         }
         if self.total_frame_bytes == 0 || self.frames_read == 0 {
-            return self.samples_per_frame;
+            return self.samples_per_frame.min(cap);
         }
         let num = u128::from(u64::try_from(skipped_bytes).unwrap_or(u64::MAX))
             .saturating_mul(u128::from(self.samples_per_frame))
             .saturating_mul(u128::from(self.frames_read))
             .saturating_add(u128::from(self.total_frame_bytes / 2));
         let est = num.checked_div(u128::from(self.total_frame_bytes)).unwrap_or(0);
-        u64::try_from(est).unwrap_or(self.samples_per_frame)
+        u64::try_from(est).unwrap_or(self.samples_per_frame).min(cap)
     }
 
     /// Recherche bornee (<= `MAX_RESYNC_BYTES`, O(n) sans retour arriere) du prochain en-tete MP3
@@ -637,15 +658,17 @@ impl AviAudioReader {
             let hdr = self.peek_header_at(self.buf_pos).ok_or_else(corrupt_io)?;
             if let Some(info) = parse_mp3_header(hdr) {
                 if self.stream_locked && !self.matches_stream(info) {
-                    // Confirme s'il s'agit d'un changement reel de frequence/canaux (suivi d'une 2e trame
-                    // coherente ou EOF) -> CorruptMedia immediat ; sinon resynchronisation bornee.
+                    // Confirme s'il s'agit d'un changement reel de frequence/canaux (confirme par 2 en-tetes
+                    // consecutifs de memes parametres) -> CorruptMedia immediat ; un en-tete isole est traite
+                    // comme une trame abimee (silence + resynchronisation bornee).
                     let needed = info.frame_len.checked_add(4).ok_or_else(corrupt_io)?;
                     if self.buf.len().saturating_sub(self.buf_pos) < needed {
                         self.fill_buf(needed)?;
                     }
                     let rem = self.buf.len().saturating_sub(self.buf_pos);
-                    let confirmed_change = if rem >= needed {
-                        self.buf_pos
+                    let confirmed_change = rem >= needed
+                        && self
+                            .buf_pos
                             .checked_add(info.frame_len)
                             .and_then(|p| self.peek_header_at(p))
                             .and_then(parse_mp3_header)
@@ -653,10 +676,7 @@ impl AviAudioReader {
                                 next.version == info.version
                                     && next.sample_rate == info.sample_rate
                                     && next.channels == info.channels
-                            })
-                    } else {
-                        self.chunk_idx >= self.track_chunks().len() && rem == info.frame_len
-                    };
+                            });
                     if confirmed_change {
                         return Err(SymphoniaError::DecodeError("avi mp3 changement de frequence ou de canaux"));
                     }

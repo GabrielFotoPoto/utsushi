@@ -67,6 +67,8 @@ pub struct AudioDecoderSession {
     epoch_start_us: i64,
     /// Indique si au moins un échantillon valide a été produit (interdit le silence trompeur CS5).
     produced_any: bool,
+    /// Indique qu'au moins une trame a été décodée avec succès (même si rognée par `priming_remaining`).
+    decoded_any: bool,
     /// Fin du démultiplexage atteinte (plus qu'à vider `pending`).
     eof: bool,
     /// Débit estimé (bits/s) sur les paquets lus, 0 si inconnu.
@@ -181,6 +183,7 @@ impl AudioDecoderSession {
             emitted_frames: 0,
             epoch_start_us: start_us.clamp(0, MAX_POSITION_US),
             produced_any: false,
+            decoded_any: false,
             eof: false,
             bitrate_bps: 0,
             bytes_read: 0,
@@ -387,6 +390,8 @@ impl AudioDecoderSession {
     fn fill_until(&mut self, wanted_samples: usize) -> Result<(), ErrorCode> {
         let mut ch = usize::from(self.channels);
         let mut tmp = Vec::<f32>::new();
+        let is_avi = self.avi_index.is_some();
+        let mut local_consecutive_errors = 0u32;
 
         while !self.eof && self.pending.len() < wanted_samples {
             let next_packet = self.format.as_mut().ok_or(ErrorCode::CorruptMedia)?.next_packet();
@@ -399,9 +404,9 @@ impl AudioDecoderSession {
                         return Err(ErrorCode::LimitExceeded);
                     }
                     // Paquet de silence synthetique emis par `AviAudioReader` apres resynchronisation bornee.
-                    if self.avi_index.is_some() && packet.data.is_empty() {
+                    if is_avi && packet.data.is_empty() {
                         let dur = packet.dur.get();
-                        if self.produced_any && dur > 0 {
+                        if (self.produced_any || self.decoded_any) && dur > 0 {
                             if let Backend::Symphonia(dec) = &mut self.backend {
                                 dec.reset();
                             }
@@ -415,21 +420,32 @@ impl AudioDecoderSession {
                     match &mut self.backend {
                         Backend::Symphonia(dec) => match dec.decode(&packet) {
                             Ok(buf) => {
-                                self.consecutive_decode_errors = 0;
+                                if is_avi {
+                                    self.consecutive_decode_errors = 0;
+                                } else {
+                                    local_consecutive_errors = 0;
+                                }
+                                self.decoded_any = true;
                                 if buf.spec().channels().count() != ch {
                                     return Err(ErrorCode::CorruptMedia);
                                 }
                                 buf.copy_to_vec_interleaved(&mut tmp);
                             }
                             Err(SymphoniaError::DecodeError(_)) => {
-                                self.consecutive_decode_errors = self.consecutive_decode_errors.saturating_add(1);
-                                if self.consecutive_decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                                let count = if is_avi {
+                                    self.consecutive_decode_errors = self.consecutive_decode_errors.saturating_add(1);
+                                    self.consecutive_decode_errors
+                                } else {
+                                    local_consecutive_errors = local_consecutive_errors.saturating_add(1);
+                                    local_consecutive_errors
+                                };
+                                if count >= MAX_CONSECUTIVE_DECODE_ERRORS {
                                     return Err(ErrorCode::CorruptMedia);
                                 }
                                 // Reprise bornee MP3 dans AVI : une trame a en-tete valide mais contenu illisible
                                 // est remplacee par un silence de meme duree (`packet.dur`) pour preserver les PTS.
                                 let dur = packet.dur.get();
-                                if self.avi_index.is_some() && self.produced_any && dur > 0 {
+                                if is_avi && (self.produced_any || self.decoded_any) && dur > 0 {
                                     dec.reset();
                                     self.push_silence_frames(dur, packet.trim_start.get(), packet.trim_end.get())?;
                                 }
@@ -439,15 +455,16 @@ impl AudioDecoderSession {
                         },
                         Backend::Ac3(dec) => match dec.decode_packet(&packet.data, &mut tmp) {
                             Ok(()) => {
-                                self.consecutive_decode_errors = 0;
+                                local_consecutive_errors = 0;
+                                self.decoded_any = true;
                                 if let Some(actual) = dec.channels() {
                                     self.channels = actual;
                                     ch = usize::from(actual);
                                 }
                             }
                             Err(Ac3Error::Recoverable) => {
-                                self.consecutive_decode_errors = self.consecutive_decode_errors.saturating_add(1);
-                                if self.consecutive_decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                                local_consecutive_errors = local_consecutive_errors.saturating_add(1);
+                                if local_consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
                                     return Err(ErrorCode::CorruptMedia);
                                 }
                                 continue;
@@ -459,7 +476,8 @@ impl AudioDecoderSession {
                         #[cfg(windows)]
                         Backend::MftAac(mft) => {
                             mft.decode_packet(&packet.data, &mut tmp)?;
-                            self.consecutive_decode_errors = 0;
+                            local_consecutive_errors = 0;
+                            self.decoded_any = true;
                         }
                     }
 
@@ -510,6 +528,7 @@ impl AudioDecoderSession {
             return Err(ErrorCode::LimitExceeded);
         }
         self.pending.extend(std::iter::repeat_n(0.0f32, samples));
+        self.produced_any = true;
         Ok(())
     }
 
@@ -1038,5 +1057,73 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Arbitrage Lot B (pt 3) : GIVEN un flux MP3 seul (hors AVI) contenant des trames valides suivies de
+    /// trames a contenu corrompu (< 8 puis >= 8 consecutives)
+    /// WHEN il est decode par `AudioDecoderSession`
+    /// THEN le comportement est strictement identique a `main` : compteur local a `fill_until` (jamais persiste
+    /// dans `self.consecutive_decode_errors`), 0 silence synthetique insere, et `CorruptMedia` a partir de 8 erreurs.
+    #[test]
+    fn given_standalone_mp3_with_decode_errors_when_decoded_then_matches_main_non_persistent_counter() {
+        // Trame MPEG-1 Layer III 48 kHz stereo 128 kbps (384 octets) silence valide.
+        let mut ok_frame = vec![0u8; 384];
+        ok_frame[0] = 0xFF;
+        ok_frame[1] = 0xFB;
+        ok_frame[2] = (9 << 4) | 0x04;
+        ok_frame[3] = 0x04;
+
+        // Trame a en-tete valide mais side-info/donnees corrompues (declenche DecodeError Symphonia).
+        let mut bad_frame = ok_frame.clone();
+        for b in bad_frame[4..].iter_mut() {
+            *b = 0xFF;
+        }
+
+        // 1. 2 trames valides + 5 trames corrompues (< 8) -> termine proprement, 0 silence ajoute,
+        //    et `self.consecutive_decode_errors` reste a 0 (non persiste hors AVI).
+        let mut mp3_5 = Vec::new();
+        mp3_5.extend_from_slice(&ok_frame);
+        mp3_5.extend_from_slice(&ok_frame);
+        for _ in 0..5 {
+            mp3_5.extend_from_slice(&bad_frame);
+        }
+        let mut session = AudioDecoderSession::open_bytes(mp3_5, Some("mp3")).expect("ouverture MP3 seul");
+        assert!(session.avi_index.is_none());
+        let mut out = Vec::new();
+        let mut total_frames = 0u64;
+        while let Some((frames, _)) =
+            session.next_block(&mut out).expect("MP3 < 8 erreurs consecutives ne doit pas echouer")
+        {
+            total_frames += u64::from(frames);
+        }
+        assert!(
+            total_frames > 0 && total_frames <= 2 * 1152,
+            "aucun silence synthetique hors AVI (frames={total_frames})"
+        );
+        assert_eq!(
+            session.consecutive_decode_errors, 0,
+            "hors AVI, le compteur d'erreurs ne doit pas persister sur la session"
+        );
+
+        // 2. 2 trames valides + 9 trames corrompues (>= 8) -> CorruptMedia.
+        let mut mp3_9 = Vec::new();
+        mp3_9.extend_from_slice(&ok_frame);
+        mp3_9.extend_from_slice(&ok_frame);
+        for _ in 0..9 {
+            mp3_9.extend_from_slice(&bad_frame);
+        }
+        let mut session9 = AudioDecoderSession::open_bytes(mp3_9, Some("mp3")).expect("ouverture MP3 9 erreurs");
+        let mut err = None;
+        loop {
+            match session9.next_block(&mut out) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(err, Some(ErrorCode::CorruptMedia), "MP3 seul >= 8 erreurs consecutives -> CorruptMedia");
     }
 }

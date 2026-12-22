@@ -1966,3 +1966,184 @@ fn audio_riff_index_cache_invalidated_when_file_size_changes() {
     }
     assert_eq!(count_diff, 25, "le nouveau parcours doit lire les 25 trames du fichier modifie");
 }
+
+/// Arbitrage Lot B (pt 4) : GIVEN un AVI avec `dwScale` et `dwRate` hostiles (ex. 48_000_000 / 48_000 = 1000 s/chunk)
+/// WHEN une trame d'en-tete abimee (384 octets) est sautee par resynchronisation
+/// THEN le silence emis est plafonne a ce que representent les octets sautes au debit MP3 minimal (MPEG-1 : 32 kbps = 4000 o/s).
+#[test]
+fn fix_mp3_hostile_dw_scale_and_dw_rate_cap_silence_to_min_mp3_bitrate() {
+    let ok = make_mp3_frame_48k_stereo(9); // 384 octets, MPEG-1 Layer III 48 kHz stereo
+    let mut bad_hdr = ok.clone();
+    bad_hdr[0] = 0x00;
+    bad_hdr[1] = 0xAA;
+
+    let chunks = vec![ok.clone(), ok.clone(), bad_hdr, ok.clone(), ok.clone(), ok];
+    let avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 48_000_000, // hostile : 1000 secondes par chunk
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+
+    let mut session = AudioDecoderSession::open_bytes(avi, Some("avi")).expect("ouverture AVI dwScale hostile");
+    let (total_frames, _, _) = drain_all(&mut session);
+    // 5 trames valides (5 * 1152 = 5760) + au plus ceil(384 * 48_000 / 4_000) = 4608 echantillons de silence.
+    let max_expected = 5 * 1152 + 4_608;
+    assert!(
+        total_frames <= max_expected,
+        "silence doit etre borne par le debit MP3 minimal (total_frames={total_frames}, max={max_expected})"
+    );
+    assert!(total_frames >= 5 * 1152 + 1152, "au moins 1 trame de silence attendue (total_frames={total_frames})");
+}
+
+/// Arbitrage Lot B (pt 5) : GIVEN un AVI contenant une zone abimee (trames 2..=4, 48..120 ms)
+/// WHEN on seek directement dans la zone abimee (cible 72 ms) en cours de lecture ou a l'ouverture sur fichier
+/// THEN le son reprend proprement avec des PTS exacts (0 decalage A/V).
+#[test]
+fn fix_mp3_seek_into_damaged_zone_preserves_pts_and_av_sync() {
+    let ok = make_mp3_frame_48k_stereo(9);
+    let mut bad_hdr = ok.clone();
+    bad_hdr[0] = 0x00;
+    bad_hdr[1] = 0xAA;
+
+    // 2 trames valides (0..48 ms) + 3 trames abimees (48..120 ms) + 5 trames valides (120..240 ms) = 10 trames.
+    let chunks = vec![
+        ok.clone(),
+        ok.clone(),
+        bad_hdr.clone(),
+        bad_hdr.clone(),
+        bad_hdr,
+        ok.clone(),
+        ok.clone(),
+        ok.clone(),
+        ok.clone(),
+        ok,
+    ];
+    let avi = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1152,
+        scale: 1152,
+        rate: 48_000,
+        sample_size: 0,
+        chunks: &chunks,
+        with_idx1: true,
+    });
+
+    // Cas A : seek en memoire (open_bytes) dans la zone abimee (72 ms) -> reprend a 120 ms avec PTS exact.
+    let mut mem_session = AudioDecoderSession::open_bytes(avi.clone(), Some("avi")).expect("ouverture memoire");
+    let mut buf = Vec::new();
+    let _ = mem_session.next_block(&mut buf).expect("premier bloc");
+    mem_session.seek(72_000).expect("seek dans zone abimee");
+    let (frames_a, pts_a, _) = drain_all(&mut mem_session);
+    assert_eq!(pts_a.first().copied(), Some(120_000), "PTS du 1er bloc apres zone abimee doit etre exact (120 ms)");
+    assert_eq!(frames_a, 5 * 1152, "doit emettre exactement les 5 trames restantes (120..240 ms)");
+
+    // Cas B : ouverture directe sur fichier a `start_us = 72_000` (dans la zone abimee avant tout bloc emis)
+    // -> emet le silence de 72 a 120 ms (2304 echantillons) puis les 5 trames valides (120..240 ms) sans decalage.
+    let tmp = std::env::temp_dir().join(format!("ZZ-TEST-avi-seek-damaged-{}.avi", std::process::id()));
+    std::fs::write(&tmp, &avi).expect("ecriture AVI temporaire");
+    let file = std::fs::File::open(&tmp).expect("ouverture AVI temporaire");
+    let mut file_session = AudioDecoderSession::open(file, 72_000).expect("ouverture a 72 ms dans zone abimee");
+    let (frames_b, pts_b, _) = drain_all(&mut file_session);
+    let _ = std::fs::remove_file(&tmp);
+
+    assert_eq!(pts_b.first().copied(), Some(72_000), "ouverture a 72 ms doit emettre le silence depuis la cible 72 ms");
+    let expected_b = 2_304 + 5 * 1152; // 48 ms de silence (72..120 ms) + 120 ms de trames valides (120..240 ms)
+    assert_eq!(
+        frames_b, expected_b,
+        "duree totale apres ouverture a 72 ms doit couvrir exactement 72..240 ms (observe={frames_b}, attendu={expected_b})"
+    );
+}
+
+/// Arbitrage Lot B (pt 6a) : GIVEN un en-tete MP3 isole (non confirme par le suivant) avec frequence ou canaux differents
+/// WHEN le flux est lu
+/// THEN il est traite comme une trame abimee (silence + resynchronisation), pas `CorruptMedia`.
+#[test]
+fn fix_mp3_isolated_rate_or_channel_header_resyncs_with_silence() {
+    let ok_48k_stereo = make_mp3_frame_custom(9, 1, false);
+    let iso_44k_stereo = make_mp3_frame_custom(9, 0, false);
+    let iso_48k_mono = make_mp3_frame_custom(9, 1, true);
+
+    for (label, isolated) in [("frequence 44.1 kHz isolee", iso_44k_stereo), ("canaux mono isole", iso_48k_mono)] {
+        let chunks = vec![
+            ok_48k_stereo.clone(),
+            ok_48k_stereo.clone(),
+            isolated,
+            ok_48k_stereo.clone(),
+            ok_48k_stereo.clone(),
+            ok_48k_stereo.clone(),
+        ];
+        let avi = build_avi_with_mp3(&AviAudioSpec {
+            format_tag: 0x0055,
+            channels: 2,
+            sample_rate: 48_000,
+            avg_bytes_per_sec: 16_000,
+            block_align: 1152,
+            scale: 1152,
+            rate: 48_000,
+            sample_size: 0,
+            chunks: &chunks,
+            with_idx1: true,
+        });
+        let mut session = AudioDecoderSession::open_bytes(avi, Some("avi")).expect(label);
+        let (total_frames, pts_list, _) = drain_all(&mut session);
+        assert_eq!(total_frames, 6 * 1152, "{label} : silence + reprise sans decalage");
+        assert!(pts_list.windows(2).all(|w| w[1] > w[0]), "{label} : PTS strictement croissants");
+    }
+}
+
+/// Arbitrage Lot B (pt 6b) : GIVEN un changement de frequence ou de canaux confirme par 2 en-tetes consecutifs
+/// WHEN le flux est lu
+/// THEN le flux echoue en `CorruptMedia`.
+#[test]
+fn fix_mp3_confirmed_two_consecutive_rate_or_channel_headers_fail_corrupt_media() {
+    let ok_48k_stereo = make_mp3_frame_custom(9, 1, false);
+    let f_44k_stereo = make_mp3_frame_custom(9, 0, false);
+    let f_48k_mono = make_mp3_frame_custom(9, 1, true);
+
+    for (label, changed) in [("2 trames 44.1 kHz", f_44k_stereo), ("2 trames mono", f_48k_mono)] {
+        let chunks = vec![
+            ok_48k_stereo.clone(),
+            ok_48k_stereo.clone(),
+            changed.clone(),
+            changed,
+            ok_48k_stereo.clone(),
+            ok_48k_stereo.clone(),
+        ];
+        let avi = build_avi_with_mp3(&AviAudioSpec {
+            format_tag: 0x0055,
+            channels: 2,
+            sample_rate: 48_000,
+            avg_bytes_per_sec: 16_000,
+            block_align: 1152,
+            scale: 1152,
+            rate: 48_000,
+            sample_size: 0,
+            chunks: &chunks,
+            with_idx1: true,
+        });
+        let mut session = AudioDecoderSession::open_bytes(avi, Some("avi")).expect(label);
+        let mut buf = Vec::new();
+        let mut err = None;
+        loop {
+            match session.next_block(&mut buf) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(err, Some(ErrorCode::CorruptMedia), "{label} : changement confirme -> CorruptMedia");
+    }
+}
