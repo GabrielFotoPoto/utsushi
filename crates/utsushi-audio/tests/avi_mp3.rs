@@ -1850,3 +1850,119 @@ fn fix_mp3_200_isolated_damaged_frames_play_to_end_linear_io_and_drift_under_one
         avi_len + 4096
     );
 }
+
+/// Arbitrage Lot A (pt 1) : GIVEN un index AVI en cache calcule sur un fichier de taille T1
+/// WHEN on reouvre avec `open_with_index` sur un fichier de taille T1 (inchangee) vs T2 (differente)
+/// THEN le cache est reutilise pour T1 (O(1) I/O) et invalide / re-parcouru pour T2.
+#[test]
+fn audio_riff_index_cache_invalidated_when_file_size_changes() {
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use symphonia::core::formats::FormatReader;
+    use symphonia::core::io::MediaSource;
+    use utsushi_audio::avi::AviAudioReader;
+
+    struct CountingCursor {
+        inner: Cursor<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+        seeks: Arc<AtomicUsize>,
+    }
+
+    impl Read for CountingCursor {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for CountingCursor {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.seeks.fetch_add(1, Ordering::SeqCst);
+            self.inner.seek(pos)
+        }
+    }
+
+    impl MediaSource for CountingCursor {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.inner.get_ref().len() as u64)
+        }
+    }
+
+    let chunks_10: Vec<Vec<u8>> = (0..10).map(|_| make_mp3_frame_custom(9, 1, false)).collect();
+    let chunks_25: Vec<Vec<u8>> = (0..25).map(|_| make_mp3_frame_custom(9, 1, false)).collect();
+    let avi_10 = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1,
+        scale: 1,
+        rate: 16_000,
+        sample_size: 1,
+        chunks: &chunks_10,
+        with_idx1: true,
+    });
+    let avi_25 = build_avi_with_mp3(&AviAudioSpec {
+        format_tag: 0x0055,
+        channels: 2,
+        sample_rate: 48_000,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1,
+        scale: 1,
+        rate: 16_000,
+        sample_size: 1,
+        chunks: &chunks_25,
+        with_idx1: true,
+    });
+    assert_ne!(avi_10.len(), avi_25.len());
+
+    let reader_init = AviAudioReader::open(Box::new(Cursor::new(avi_10.clone())), None).expect("ouverture initiale");
+    let cached_index = reader_init.index();
+    drop(reader_init);
+
+    // 1. Meme taille -> cache reutilise (O(1) I/O), 10 paquets lus.
+    let r_same = Arc::new(AtomicUsize::new(0));
+    let s_same = Arc::new(AtomicUsize::new(0));
+    let mut reader_same = AviAudioReader::open_with_index(
+        Box::new(CountingCursor { inner: Cursor::new(avi_10), reads: Arc::clone(&r_same), seeks: Arc::clone(&s_same) }),
+        Arc::clone(&cached_index),
+        None,
+    )
+    .expect("reouverture meme taille");
+    assert!(
+        r_same.load(Ordering::SeqCst) <= 2 && s_same.load(Ordering::SeqCst) <= 2,
+        "meme taille doit reutiliser le cache sans re-parcourir (reads={}, seeks={})",
+        r_same.load(Ordering::SeqCst),
+        s_same.load(Ordering::SeqCst)
+    );
+    let mut count_same = 0usize;
+    while reader_same.next_packet().expect("lecture meme taille").is_some() {
+        count_same += 1;
+    }
+    assert_eq!(count_same, 10);
+
+    // 2. Taille differente -> cache invalide, re-parcours complet, 25 paquets lus.
+    let r_diff = Arc::new(AtomicUsize::new(0));
+    let s_diff = Arc::new(AtomicUsize::new(0));
+    let mut reader_diff = AviAudioReader::open_with_index(
+        Box::new(CountingCursor { inner: Cursor::new(avi_25), reads: Arc::clone(&r_diff), seeks: Arc::clone(&s_diff) }),
+        cached_index,
+        None,
+    )
+    .expect("reouverture taille differente doit re-parcourir");
+    assert!(
+        r_diff.load(Ordering::SeqCst) > 5,
+        "taille differente doit invalider le cache et re-parcourir l'en-tete/idx1 (reads={})",
+        r_diff.load(Ordering::SeqCst)
+    );
+    let mut count_diff = 0usize;
+    while reader_diff.next_packet().expect("lecture taille differente").is_some() {
+        count_diff += 1;
+    }
+    assert_eq!(count_diff, 25, "le nouveau parcours doit lire les 25 trames du fichier modifie");
+}

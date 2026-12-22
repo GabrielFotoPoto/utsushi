@@ -86,6 +86,7 @@ struct CachedAudioChunk {
 
 /// Index AVI audio conserve en cache pour reouvrir ou changer de piste sans re-parcourir `idx1`/`movi`.
 pub struct AviAudioIndex {
+    file_len: u64,
     streams: Vec<AviAudioStream>,
     chunks_by_track: BTreeMap<u32, Vec<CachedAudioChunk>>,
 }
@@ -316,16 +317,25 @@ impl AviAudioReader {
             }
         }
 
-        let index = Arc::new(AviAudioIndex { streams, chunks_by_track });
+        let index = Arc::new(AviAudioIndex { file_len, streams, chunks_by_track });
         Self::open_with_index(source, index, wanted_track)
     }
 
     /// Ouvre un lecteur AVI audio sur une source en reutilisant un index deja calcule (sans re-parcourir `idx1`/`movi`).
+    /// Si la taille du fichier a change, l'index est ignore et un nouveau parcours complet est effectue.
+    /// La taille suffit comme garde d'invalidation : l'en-tete reel (`id` + `size`) est verifie a la lecture de chaque chunk.
     pub fn open_with_index(
-        source: Box<dyn MediaSource>,
+        mut source: Box<dyn MediaSource>,
         index: Arc<AviAudioIndex>,
         wanted_track: Option<u32>,
     ) -> Result<Self, ErrorCode> {
+        let current_len = match source.byte_len() {
+            Some(len) => len,
+            None => source.seek(SeekFrom::End(0)).map_err(|_| ErrorCode::OpenFailed)?,
+        };
+        if current_len != index.file_len {
+            return Self::open(source, wanted_track);
+        }
         let mut chosen = select_audio_stream(&index.streams, wanted_track)?;
         if index.chunks_by_track.get(&chosen.track_id).is_none_or(Vec::is_empty) {
             return Err(ErrorCode::CorruptMedia);
