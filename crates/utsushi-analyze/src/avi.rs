@@ -20,9 +20,13 @@ use utsushi_ipc::limits::{
 use utsushi_ipc::{
     Codec, Container, Message, PixelFormat, ProbeInfo, Rotation, Title, TrackInfo, TrackKind, VideoInfo,
 };
+use utsushi_riff::{
+    MAX_OPENDML_INDEX_ENTRIES, MAX_RIFF_SEGMENTS, MAX_TAIL_SCAN_CHUNKS, RiffError, index_covers_strh_length,
+    parse_riff_segments_budgeted, probe_opendml_index_budgeted, verify_movi_tails_budgeted,
+};
 
 use crate::error::ProbeError;
-use crate::limits::{MAX_BOX_DEPTH, MAX_BOXES, MAX_BYTES_READ};
+use crate::limits::{MAX_BOX_DEPTH, MAX_BOXES, MAX_BYTES_READ, MAX_VIDEO_PACKET_BYTES};
 
 /// Taille maximale acceptee pour un chunk `strf` audio (`WAVEFORMATEX`, 64 Kio).
 const MAX_AUDIO_STRF_BYTES: u64 = 64 * 1024;
@@ -125,39 +129,81 @@ impl<R: Read + Seek> AviReader<'_, R> {
 }
 
 struct ParsedHdrl {
+    avih_us_per_frame: u32,
+    avih_total_frames: u32,
     avih_width: u32,
     avih_height: u32,
+    dmlh_total_frames: Option<u32>,
     duration_ms: u64,
     video: Option<VideoInfo>,
+    video_stream_index: Option<usize>,
+    video_scale_rate: Option<(u32, u32)>,
     tracks: Vec<TrackInfo>,
     stream_count: usize,
+    stream_indexes: Vec<(usize, u64, u64)>,
+    /// `(stream_index, dwLength, dwSampleSize)` issus de `strh` pour verifier la couverture sur borne `MAX_TAIL_SCAN_CHUNKS`.
+    stream_strh_lengths: Vec<(usize, u32, u32)>,
+}
+
+fn map_riff_error(err: RiffError) -> ProbeError {
+    match err {
+        RiffError::Io(kind) => ProbeError::Io(kind),
+        RiffError::Truncated => ProbeError::Truncated,
+        RiffError::MalformedData | RiffError::HeaderMismatch | RiffError::OutOfSegments => ProbeError::InvalidBoxSize,
+        RiffError::IndexTooLarge => ProbeError::IndexTooLarge,
+        RiffError::LimitExceeded => ProbeError::TooManyBoxes,
+        RiffError::ReadBudgetExceeded => ProbeError::ReadBudgetExceeded,
+        RiffError::NestingTooDeep => ProbeError::NestingTooDeep,
+    }
+}
+
+fn is_stream_chunk_id(id: [u8; 4], stream_index: usize) -> bool {
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    let Some((high, low)) = digit(id[0]).zip(digit(id[1])) else {
+        return false;
+    };
+    let num = high.saturating_mul(16).saturating_add(low);
+    usize::try_from(num).ok() == Some(stream_index)
+}
+
+fn duration_from_frames(frames: u64, us_per_frame: u32, scale_rate: Option<(u32, u32)>) -> Result<Option<u64>> {
+    if frames == 0 {
+        return Ok(None);
+    }
+    // Meme source prioritaire que le demux : `strh` (`dwScale` / `dwRate`) en priorite,
+    // repli sur `avih` (`dwMicroSecPerFrame`) si `strh` est absent ou nul.
+    let ms_u128 = if let Some((scale, rate)) = scale_rate
+        && scale > 0
+        && rate > 0
+    {
+        let num = u128::from(frames)
+            .checked_mul(u128::from(scale))
+            .and_then(|v| v.checked_mul(1_000))
+            .ok_or(ProbeError::DurationOutOfRange)?;
+        num.checked_div(u128::from(rate)).ok_or(ProbeError::DurationOutOfRange)?
+    } else if us_per_frame > 0 {
+        let total_us =
+            u128::from(frames).checked_mul(u128::from(us_per_frame)).ok_or(ProbeError::DurationOutOfRange)?;
+        total_us.checked_div(1000).ok_or(ProbeError::DurationOutOfRange)?
+    } else {
+        return Ok(None);
+    };
+    let ms = u64::try_from(ms_u128).map_err(|_| ProbeError::DurationOutOfRange)?;
+    if ms > MAX_DURATION_MS {
+        return Err(ProbeError::DurationOutOfRange);
+    }
+    Ok(Some(ms))
 }
 
 /// Sonde un conteneur RIFF dont l'en-tete `RIFF....AVI ` (12 octets) a deja ete verifie.
 pub(crate) fn probe_avi<R: Read + Seek>(reader: &mut R, len: u64, bytes_read: &mut u64) -> Result<ProbeInfo> {
-    let mut avi = AviReader { reader, len, bytes_read, chunks: 0 };
-    let riff_size_bytes = avi.read_at::<4>(4)?;
-    let riff_size = u64::from(u32::from_le_bytes(riff_size_bytes));
-    if riff_size < 4 {
-        return Err(ProbeError::InvalidBoxSize);
-    }
-    let riff_end = 8u64.checked_add(riff_size).ok_or(ProbeError::BoxOverflow)?;
-    if riff_end > len {
-        return Err(ProbeError::Truncated);
-    }
-    // Detecte un second segment RIFF `AVIX` (OpenDML) et refuse proprement sans ignorer la suite.
-    let next_riff_pos = if !riff_size.is_multiple_of(2) && riff_end < len {
-        riff_end.checked_add(1).ok_or(ProbeError::BoxOverflow)?
-    } else {
-        riff_end
-    };
-    if next_riff_pos.checked_add(12).is_some_and(|e| e <= len) {
-        let next_head = avi.read_at::<12>(next_riff_pos)?;
-        if next_head.get(0..4) == Some(b"RIFF".as_slice()) && next_head.get(8..12) == Some(b"AVIX".as_slice()) {
-            return Err(ProbeError::UnsupportedContainer);
-        }
-    }
+    let segments = parse_riff_segments_budgeted(reader, len, MAX_RIFF_SEGMENTS, bytes_read, MAX_BYTES_READ)
+        .map_err(map_riff_error)?;
+    let has_avix = segments.len() > 1;
+    let seg0 = segments.first().ok_or(ProbeError::Truncated)?;
+    let riff_end = seg0.riff_end;
 
+    let mut avi = AviReader { reader, len, bytes_read, chunks: 0 };
     let mut pos = 12u64;
     while let Some(RiffChunk { id, payload_start, payload_len, next_pos }) = avi.next_chunk(pos, riff_end)? {
         // Fichier minimal de signature seule (ex. F.1 `RIFF\x24\0\0\0AVI ` suivi de zeros).
@@ -172,11 +218,177 @@ pub(crate) fn probe_avi<R: Read + Seek>(reader: &mut R, len: u64, bytes_read: &m
             if list_type == *b"hdrl" {
                 let list_start = payload_start.checked_add(4).ok_or(ProbeError::BoxOverflow)?;
                 let list_end = payload_start.checked_add(payload_len).ok_or(ProbeError::BoxOverflow)?;
-                let parsed = parse_hdrl(&mut avi, list_start, list_end)?;
+                let mut parsed = parse_hdrl(&mut avi, list_start, list_end)?;
+                let mut video_indexed_frames: Option<u64> = None;
+                let max_chunk_bytes = u32::try_from(MAX_VIDEO_PACKET_BYTES).unwrap_or(u32::MAX);
+
+                if has_avix {
+                    let mut movi_segments = Vec::with_capacity(segments.len());
+                    for seg in &segments {
+                        let Some(movi) = seg.movi else {
+                            return Err(ProbeError::Truncated);
+                        };
+                        movi_segments.push(movi);
+                    }
+                    // Selectionne la piste cible d'apres les en-tetes (`strh`/`strf`) avant de lire le moindre index :
+                    // s'il y a une piste video, la couverture video ne peut jamais etre prouvee par le son seul.
+                    if let Some(video_idx) = parsed.video_stream_index {
+                        let Some(&(_, indx_start, indx_len)) =
+                            parsed.stream_indexes.iter().find(|&&(si, _, _)| si == video_idx)
+                        else {
+                            return Err(ProbeError::UnsupportedContainer);
+                        };
+                        let summary = probe_opendml_index_budgeted(
+                            avi.reader,
+                            len,
+                            indx_start,
+                            indx_len,
+                            &segments,
+                            |cid| is_stream_chunk_id(cid, video_idx),
+                            MAX_OPENDML_INDEX_ENTRIES,
+                            max_chunk_bytes,
+                            false,
+                            avi.bytes_read,
+                            MAX_BYTES_READ,
+                        )
+                        .map_err(map_riff_error)?;
+                        let (strh_len, strh_ss) = parsed
+                            .stream_strh_lengths
+                            .iter()
+                            .find(|&&(si, _, _)| si == video_idx)
+                            .map_or((0, 0), |&(_, l, ss)| (l, ss));
+                        let accept_on_limit = index_covers_strh_length(summary.total_entries, None, strh_len, strh_ss);
+                        verify_movi_tails_budgeted(
+                            avi.reader,
+                            &movi_segments,
+                            &summary.last_end_per_segment,
+                            MAX_TAIL_SCAN_CHUNKS,
+                            MAX_BOX_DEPTH,
+                            accept_on_limit,
+                            avi.bytes_read,
+                            MAX_BYTES_READ,
+                            |cid, _| is_stream_chunk_id(cid, video_idx),
+                        )
+                        .map_err(map_riff_error)?;
+                        video_indexed_frames = Some(summary.total_entries);
+                    } else {
+                        // AVI audio seul en multi-segment : controle la premiere piste audio lisible (ou la 1re piste).
+                        let chosen_stream = parsed
+                            .tracks
+                            .iter()
+                            .find(|t| t.kind == TrackKind::Audio && t.codec != Codec::Unknown)
+                            .or_else(|| parsed.tracks.first())
+                            .and_then(|t| usize::try_from(t.track_id.saturating_sub(1)).ok());
+                        let Some(target_idx) = chosen_stream else {
+                            return Err(ProbeError::UnsupportedContainer);
+                        };
+                        let Some(&(_, indx_start, indx_len)) =
+                            parsed.stream_indexes.iter().find(|&&(si, _, _)| si == target_idx)
+                        else {
+                            return Err(ProbeError::UnsupportedContainer);
+                        };
+                        let summary = probe_opendml_index_budgeted(
+                            avi.reader,
+                            len,
+                            indx_start,
+                            indx_len,
+                            &segments,
+                            |cid| is_stream_chunk_id(cid, target_idx),
+                            MAX_OPENDML_INDEX_ENTRIES,
+                            max_chunk_bytes,
+                            true,
+                            avi.bytes_read,
+                            MAX_BYTES_READ,
+                        )
+                        .map_err(map_riff_error)?;
+                        let (strh_len, strh_ss) = parsed
+                            .stream_strh_lengths
+                            .iter()
+                            .find(|&&(si, _, _)| si == target_idx)
+                            .map_or((0, 0), |&(_, l, ss)| (l, ss));
+                        let accept_on_limit = index_covers_strh_length(summary.total_entries, None, strh_len, strh_ss);
+                        verify_movi_tails_budgeted(
+                            avi.reader,
+                            &movi_segments,
+                            &summary.last_end_per_segment,
+                            MAX_TAIL_SCAN_CHUNKS,
+                            MAX_BOX_DEPTH,
+                            accept_on_limit,
+                            avi.bytes_read,
+                            MAX_BYTES_READ,
+                            |cid, sz| sz > 0 && is_stream_chunk_id(cid, target_idx),
+                        )
+                        .map_err(map_riff_error)?;
+                    }
+                } else if let Some(video_idx) = parsed.video_stream_index
+                    && let Some(movi0) = seg0.movi
+                    && let Some(&(_, indx_start, indx_len)) =
+                        parsed.stream_indexes.iter().find(|&&(si, _, _)| si == video_idx)
+                {
+                    // En mono-segment, si la piste video a un `indx`, la sonde Option A le controle
+                    // (budget 500k + MAX_BYTES_READ + fin de movi) et l'index fait foi sur `dmlh` (meme si 0 entree).
+                    let summary = probe_opendml_index_budgeted(
+                        avi.reader,
+                        len,
+                        indx_start,
+                        indx_len,
+                        &segments,
+                        |cid| is_stream_chunk_id(cid, video_idx),
+                        MAX_OPENDML_INDEX_ENTRIES,
+                        max_chunk_bytes,
+                        false,
+                        avi.bytes_read,
+                        MAX_BYTES_READ,
+                    )
+                    .map_err(map_riff_error)?;
+                    let (strh_len, strh_ss) = parsed
+                        .stream_strh_lengths
+                        .iter()
+                        .find(|&&(si, _, _)| si == video_idx)
+                        .map_or((0, 0), |&(_, l, ss)| (l, ss));
+                    let accept_on_limit = index_covers_strh_length(summary.total_entries, None, strh_len, strh_ss);
+                    verify_movi_tails_budgeted(
+                        avi.reader,
+                        &[movi0],
+                        &summary.last_end_per_segment,
+                        MAX_TAIL_SCAN_CHUNKS,
+                        MAX_BOX_DEPTH,
+                        accept_on_limit,
+                        avi.bytes_read,
+                        MAX_BYTES_READ,
+                        |cid, _| is_stream_chunk_id(cid, video_idx),
+                    )
+                    .map_err(map_riff_error)?;
+                    video_indexed_frames = Some(summary.total_entries);
+                }
+
+                // Duree totale OpenDML : des qu'un index OpenDML video `indx` est present, il fait foi sur `dmlh`
+                // (y compris s'il contient 0 entree : aucune duree tiree du seul `dmlh`).
+                // Le repli `avih` n'est evalue (et valide) que si aucun `strh` valide n'a fourni de duree.
+                if let Some(idx_frames) = video_indexed_frames {
+                    parsed.duration_ms =
+                        duration_from_frames(idx_frames, parsed.avih_us_per_frame, parsed.video_scale_rate)?
+                            .unwrap_or(0);
+                } else if let Some(dmlh_frames) = parsed.dmlh_total_frames
+                    && let Some(ms) =
+                        duration_from_frames(u64::from(dmlh_frames), parsed.avih_us_per_frame, parsed.video_scale_rate)?
+                {
+                    parsed.duration_ms = ms;
+                } else if parsed.duration_ms == 0
+                    && let Some(ms) =
+                        duration_from_frames(u64::from(parsed.avih_total_frames), parsed.avih_us_per_frame, None)?
+                {
+                    parsed.duration_ms = ms;
+                }
+
                 return build_probe_info(parsed);
             }
         }
         pos = next_pos;
+    }
+
+    if has_avix {
+        return Err(ProbeError::UnsupportedContainer);
     }
 
     let info =
@@ -186,10 +398,46 @@ pub(crate) fn probe_avi<R: Read + Seek>(reader: &mut R, len: u64, bytes_read: &m
 }
 
 fn parse_hdrl<R: Read + Seek>(avi: &mut AviReader<'_, R>, start: u64, end: u64) -> Result<ParsedHdrl> {
-    let mut parsed =
-        ParsedHdrl { avih_width: 0, avih_height: 0, duration_ms: 0, video: None, tracks: Vec::new(), stream_count: 0 };
+    let mut parsed = ParsedHdrl {
+        avih_us_per_frame: 0,
+        avih_total_frames: 0,
+        avih_width: 0,
+        avih_height: 0,
+        dmlh_total_frames: None,
+        duration_ms: 0,
+        video: None,
+        video_stream_index: None,
+        video_scale_rate: None,
+        tracks: Vec::new(),
+        stream_count: 0,
+        stream_indexes: Vec::new(),
+        stream_strh_lengths: Vec::new(),
+    };
     walk_hdrl(avi, start, end, 1, &mut parsed)?;
     Ok(parsed)
+}
+
+fn parse_odml<R: Read + Seek>(
+    avi: &mut AviReader<'_, R>,
+    mut pos: u64,
+    end: u64,
+    depth: usize,
+    out: &mut ParsedHdrl,
+) -> Result<()> {
+    if depth > MAX_BOX_DEPTH {
+        return Err(ProbeError::NestingTooDeep);
+    }
+    while let Some(RiffChunk { id, payload_start, payload_len, next_pos }) = avi.next_chunk(pos, end)? {
+        if id == *b"dmlh" {
+            if payload_len < 4 {
+                return Err(ProbeError::BoxTooShort);
+            }
+            let buf = avi.read_at::<4>(payload_start)?;
+            out.dmlh_total_frames = Some(u32_le_at(&buf, 0)?);
+        }
+        pos = next_pos;
+    }
+    Ok(())
 }
 
 fn walk_hdrl<R: Read + Seek>(
@@ -210,19 +458,10 @@ fn walk_hdrl<R: Read + Seek>(
             let buf = avi.read_at::<56>(payload_start)?;
             let us_per_frame = u32_le_at(&buf, 0)?;
             let total_frames = u32_le_at(&buf, 16)?;
+            out.avih_us_per_frame = us_per_frame;
+            out.avih_total_frames = total_frames;
             out.avih_width = u32_le_at(&buf, 32)?;
             out.avih_height = u32_le_at(&buf, 36)?;
-            if us_per_frame > 0 && total_frames > 0 {
-                let total_us = u128::from(us_per_frame)
-                    .checked_mul(u128::from(total_frames))
-                    .ok_or(ProbeError::DurationOutOfRange)?;
-                let ms_u128 = total_us.checked_div(1000).ok_or(ProbeError::DurationOutOfRange)?;
-                let ms = u64::try_from(ms_u128).map_err(|_| ProbeError::DurationOutOfRange)?;
-                if ms > MAX_DURATION_MS {
-                    return Err(ProbeError::DurationOutOfRange);
-                }
-                out.duration_ms = ms;
-            }
         } else if id == *b"LIST" {
             if payload_len < 4 {
                 return Err(ProbeError::BoxTooShort);
@@ -233,6 +472,8 @@ fn walk_hdrl<R: Read + Seek>(
             let next_depth = depth.saturating_add(1);
             if list_type == *b"strl" {
                 parse_strl(avi, sub_start, sub_end, next_depth, out)?;
+            } else if list_type == *b"odml" {
+                parse_odml(avi, sub_start, sub_end, next_depth, out)?;
             } else {
                 // Sous-liste imbriquee dans `hdrl` : verifie la profondeur bornee (CF6-3).
                 walk_hdrl(avi, sub_start, sub_end, next_depth, out)?;
@@ -267,6 +508,7 @@ fn parse_strl<R: Read + Seek>(
     let mut height = 0u32;
     let mut stream_duration_ms = 0u64;
     let mut strh_sample_size = 0u32;
+    let mut strh_length = 0u32;
     let mut strh_dw_start = 0u32;
     let mut strh_scale = 0u32;
     let mut strh_rate = 0u32;
@@ -290,6 +532,7 @@ fn parse_strl<R: Read + Seek>(
             strh_scale = scale;
             strh_rate = rate;
             let length = u32_le_at(&buf, 32)?;
+            strh_length = length;
             strh_sample_size = u32_le_at(&buf, 44)?;
             kind = Some(match &fcc_type {
                 b"vids" => TrackKind::Video,
@@ -331,6 +574,8 @@ fn parse_strl<R: Read + Seek>(
             audio_sample_rate = sr;
             audio_block_align = block_align;
             audio_is_mp3_0055 = is_mp3_0055;
+        } else if id == *b"indx" {
+            out.stream_indexes.push((stream_index, payload_start, payload_len));
         }
         pos = next_pos;
     }
@@ -338,6 +583,7 @@ fn parse_strl<R: Read + Seek>(
     let Some(track_kind) = kind else {
         return Ok(());
     };
+    out.stream_strh_lengths.push((stream_index, strh_length, strh_sample_size));
     if track_kind == TrackKind::Audio
         && (strh_dw_start != 0
             || (audio_is_mp3_0055
@@ -364,6 +610,11 @@ fn parse_strl<R: Read + Seek>(
     }
 
     if track_kind == TrackKind::Video && out.video.is_none() {
+        out.video_stream_index = Some(stream_index);
+        out.video_scale_rate = Some((strh_scale, strh_rate));
+        if stream_duration_ms > 0 {
+            out.duration_ms = stream_duration_ms;
+        }
         let w = if width > 0 { width } else { out.avih_width };
         let h = if height > 0 { height } else { out.avih_height };
         if w > MAX_DIMENSION || h > MAX_DIMENSION {
