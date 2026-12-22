@@ -23,6 +23,23 @@ windows = { version = "0.62", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Surface Metal et lecture des images du décodeur : macOS seulement, mêmes versions que celles tirées par wgpu.
+[target.'cfg(target_os = "macos")'.dependencies]
+utsushi-process = { path = "../utsushi-process", version = "0.3.0-rc.1" }
+wgpu = { version = "=30.0.2", default-features = false, features = ["metal", "wgsl", "std"] }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSGraphics", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSObject", "objc2-core-foundation"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "objc2-io-surface"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-metal"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+utsushi-process = { path = "../utsushi-process", version = "0.3.0-rc.1", features = ["test-faults"] }
+# Fenêtre de l'exemple `fenetre_nue`, comme sous Windows.
+winit = "0.30"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"] }
+
 [target.'cfg(windows)'.dev-dependencies]
 # Fenêtre nue de l'exemple `fenetre_nue` ; D3D11 sert au producteur de synthèse des tests (il joue le fils de décodage).
 winit = "0.30"
