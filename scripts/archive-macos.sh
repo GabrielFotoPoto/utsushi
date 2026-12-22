@@ -4,9 +4,10 @@
 # - SHA256SUMS-macos : l'empreinte de l'archive.
 # Usage : sh scripts/archive-macos.sh <THIRD-PARTY-LICENSES>
 set -eu
+licences=${1:?"usage : sh scripts/archive-macos.sh <THIRD-PARTY-LICENSES>"}
+licences=$(cd "$(dirname "$licences")" && pwd -P)/$(basename "$licences")
 cd "$(dirname "$0")/.."
 
-licences=${1:?"usage : sh scripts/archive-macos.sh <THIRD-PARTY-LICENSES>"}
 sortie=target/macos
 app=$sortie/Utsushi.app
 [ "$(wc -c < "$licences")" -ge 1024 ] || { echo "Echec : $licences trop court" >&2; exit 1; }
@@ -29,6 +30,7 @@ ditto -c -k --norsrc --keepParent "$travail/$nom" "$sortie/$nom.zip"
 # Ce qui sera telecharge, relu : meme contenu et signature intacte.
 mkdir "$travail/relu"
 ditto -x -k "$sortie/$nom.zip" "$travail/relu"
+[ "$(ls -A "$travail/relu")" = "$nom" ] || { echo "Echec : contenu inattendu dans l'archive" >&2; exit 1; }
 diff -r "$travail/$nom" "$travail/relu/$nom"
 codesign --verify --deep --strict "$travail/relu/$nom/Utsushi.app"
 (cd "$sortie" && shasum -a 256 "$nom.zip" > SHA256SUMS-macos)

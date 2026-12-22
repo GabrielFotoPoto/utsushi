@@ -13,8 +13,11 @@ fils='utsushi-reaper utsushi-analyze-child utsushi-decode utsushi-audio'
 
 # Sans cela, les programmes garderaient les chemins de cette machine, donc le nom de son utilisateur.
 racine=$(pwd -P)
-cargo_home=${CARGO_HOME:-$HOME/.cargo}
-export RUSTFLAGS="--remap-path-prefix=$racine=/utsushi --remap-path-prefix=$cargo_home=/cargo"
+cargo_home=$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)
+# Forme codee : un espace dans un chemin couperait RUSTFLAGS en deux.
+unset RUSTFLAGS
+CARGO_ENCODED_RUSTFLAGS=$(printf '%s\037%s' "--remap-path-prefix=$racine=/utsushi" "--remap-path-prefix=$cargo_home=/cargo")
+export CARGO_ENCODED_RUSTFLAGS
 # Un dossier a part : ces options referaient toute la construction ordinaire.
 export CARGO_TARGET_DIR=$racine/target/paquet
 cargo build --release --locked -p utsushi-app -p utsushi-process -p utsushi-analyze -p utsushi-media -p utsushi-audio
@@ -27,7 +30,7 @@ for nom in $fils; do
 done
 
 # Le numero de version de macOS n'admet que des chiffres : « 0.3.0-rc.1 » devient « 0.3.0 ».
-version=$(cargo pkgid -p utsushi-app)
+version=$(cargo pkgid --locked -p utsushi-app)
 version=${version##*[#@]}
 cp assets/macos/Info.plist "$app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
@@ -59,7 +62,7 @@ for binaire in "$app/Contents/MacOS/"* "$app/Contents/Helpers/"*; do
     printf '%s\n' "$details" | grep -q 'flags=.*runtime' || { echo "Echec : $binaire sans Hardened Runtime" >&2; exit 1; }
     droits=$(codesign -d --entitlements - --xml "$binaire" 2>/dev/null)
     [ -z "$droits" ] || { echo "Echec : droits inattendus sur $binaire" >&2; exit 1; }
-    if LC_ALL=C grep -aqF -e "$HOME/" -e "$racine/" "$binaire"; then
+    if LC_ALL=C grep -aqF -e "$HOME/" -e "$racine/" -e "$cargo_home/" "$binaire"; then
         echo "Echec : chemin de cette machine dans $binaire" >&2
         exit 1
     fi
