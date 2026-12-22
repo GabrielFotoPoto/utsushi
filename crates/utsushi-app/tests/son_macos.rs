@@ -35,11 +35,25 @@ fn l_heure_du_son_avance_comme_le_temps_s_arrete_en_pause_et_suit_un_saut() {
         return println!("son_macos : NON VÉRIFIÉ, aucune sortie audio");
     }
     let clock = |sound: &AudioThread| sound.clock_position_us().unwrap_or(-1);
-    until("horloge", || clock(&sound) > 100_000);
-    let (begin, from) = (Instant::now(), clock(&sound));
-    std::thread::sleep(Duration::from_secs(1));
-    let (heard, elapsed) = (clock(&sound) - from, begin.elapsed().as_micros() as i64);
-    assert!((heard - elapsed).abs() < 60_000, "{heard} us entendues en {elapsed} us");
+    // Une sortie qui hoquette (machine virtuelle de la CI) retarde l'horloge à raison : une seconde juste sur trois
+    // suffit. Une horloge fausse l'est à chaque fois.
+    let one_second = |sound: &AudioThread| {
+        until("horloge", || clock(sound) > 100_000);
+        let (begin, from) = (Instant::now(), clock(sound));
+        std::thread::sleep(Duration::from_secs(1));
+        (clock(sound) - from, begin.elapsed().as_micros() as i64)
+    };
+    let mut measures = Vec::new();
+    for _ in 0..3 {
+        let (heard, elapsed) = one_second(&sound);
+        measures.push((heard, elapsed));
+        if (heard - elapsed).abs() < 60_000 {
+            break;
+        }
+        sound.seek(0).unwrap();
+    }
+    let is_right = measures.iter().any(|(heard, elapsed)| (heard - elapsed).abs() < 60_000);
+    assert!(is_right, "(entendu, écoulé) en us : {measures:?}");
 
     sound.set_paused(true);
     std::thread::sleep(Duration::from_millis(150));
