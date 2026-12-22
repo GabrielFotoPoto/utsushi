@@ -17,7 +17,7 @@ use slint::ComponentHandle;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 use utsushi_ui::menu::{ContextMenu, MenuLevel};
 use utsushi_ui::theme::Theme;
-use utsushi_ui::{MenuRow, MenuWindow, apply_theme_to_menu};
+use utsushi_ui::{MenuRow, MenuWindow, apply_theme_to_menu, set_menu_rows};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SW_HIDE, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow};
@@ -168,7 +168,7 @@ impl MenuPopup {
             })
             .collect();
         self.window.set_with_badges(menu.level() == MenuLevel::Subtitles);
-        self.window.set_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+        set_menu_rows(&self.window, rows);
         self.set_selected(menu.selected());
     }
 
