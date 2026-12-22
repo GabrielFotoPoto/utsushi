@@ -117,6 +117,7 @@ struct Media {
     title: Title,
     sample: Option<SampleEntry>,
     audio: Option<AudioEntry>,
+    subtitle_codec: Codec,
 }
 
 /// Ce que la sonde retient d'une entrée audio de `stsd` : codec, canaux et fréquence (`0` : inconnu).
@@ -903,6 +904,8 @@ impl<R: Read + Seek> Prober<R> {
         }
         if let Some(audio) = media.audio {
             (info.codec, info.channels, info.sample_rate) = (audio.codec, audio.channels, audio.sample_rate);
+        } else if media.kind == TrackKind::Subtitle {
+            info.codec = media.subtitle_codec;
         }
         if media.kind != TrackKind::Video || !want_video {
             return Ok(ParsedTrack { info, video: None });
@@ -951,12 +954,16 @@ impl<R: Read + Seek> Prober<R> {
         // La description d'image n'a de sens que pour une piste vidéo : lue sur une piste audio, l'entrée `mp4a`
         // (36 octets de champs, pas 86) ferait chercher `pasp` au milieu de `esds`.
         let mut audio = None;
+        let mut subtitle_codec = Codec::Unknown;
         match (track_kind(handler), minf) {
             (TrackKind::Video, Some(minf)) => sample = self.parse_minf(&minf)?,
             (TrackKind::Audio, Some(minf)) => audio = self.parse_audio_minf(&minf)?,
+            (TrackKind::Subtitle, Some(minf)) if handler != Some(*b"clcp") => {
+                subtitle_codec = self.parse_subtitle_minf(&minf)?;
+            }
             _ => {}
         }
-        Ok(Media { kind: track_kind(handler), language, title, sample, audio })
+        Ok(Media { kind: track_kind(handler), language, title, sample, audio, subtitle_codec })
     }
 
     /// Nom du handler : texte C (terminé par un octet nul) venu du fichier, assaini (UTF-8 remplacé si invalide,
@@ -1067,6 +1074,58 @@ impl<R: Read + Seek> Prober<R> {
             channels: channels.unwrap_or(0),
             sample_rate: rate.unwrap_or(0),
         }))
+    }
+
+    /// Codec de sous-titres MP4 de `minf` > `stbl` > `stsd` : une structure abîmée ou ambiguë (doublon,
+    /// boîte courte ou mal formée) vaut `Codec::Unknown`, sans refuser le fichier ; seules les erreurs d'E/S
+    /// et les budgets (`TooManyBoxes`, `ReadBudgetExceeded`, `TooManyTracks`) restent fatales.
+    fn parse_subtitle_minf(&mut self, minf: &BoxHeader) -> Result<Codec> {
+        match self.parse_subtitle_minf_strict(minf) {
+            Ok(codec) => Ok(codec),
+            Err(
+                error @ (ProbeError::Io(_)
+                | ProbeError::TooManyBoxes
+                | ProbeError::ReadBudgetExceeded
+                | ProbeError::TooManyTracks),
+            ) => Err(error),
+            Err(_) => Ok(Codec::Unknown),
+        }
+    }
+
+    fn parse_subtitle_minf_strict(&mut self, minf: &BoxHeader) -> Result<Codec> {
+        let mut codec = Codec::Unknown;
+        let mut seen_stbl = false;
+        let mut pos = minf.payload_start;
+        while let Some(stbl) = self.next_box(&mut pos, minf.end)? {
+            if stbl.kind != *b"stbl" {
+                continue;
+            }
+            only_once(&mut seen_stbl)?;
+            let mut seen_stsd = false;
+            let mut inner = stbl.payload_start;
+            while let Some(stsd) = self.next_box(&mut inner, stbl.end)? {
+                if stsd.kind == *b"stsd" {
+                    only_once(&mut seen_stsd)?;
+                    codec = self.parse_subtitle_stsd(&stsd)?;
+                }
+            }
+        }
+        Ok(codec)
+    }
+
+    /// Première entrée de sous-titres de `stsd` : seul `tx3g` est reconnu (`Codec::Tx3g`), tout autre format
+    /// ou entrée absente/tronquée vaut `Codec::Unknown`.
+    fn parse_subtitle_stsd(&mut self, stsd: &BoxHeader) -> Result<Codec> {
+        let Some(raw) = lenient(self.payload::<8>(stsd, 0))? else { return Ok(Codec::Unknown) };
+        let mut f = Fields::new(&raw);
+        f.skip(4)?;
+        let count = f.u32()?;
+        if count == 0 {
+            return Ok(Codec::Unknown);
+        }
+        let mut pos = stsd.payload_start.checked_add(8).ok_or(ProbeError::BoxOverflow)?;
+        let Some(entry) = self.next_box(&mut pos, stsd.end)? else { return Ok(Codec::Unknown) };
+        Ok(subtitle_codec_of(&entry.kind))
     }
 
     /// Rotation d'affichage d'après la matrice de `tkhd` (ISO 14496-12). Seuls les quarts de tour exacts sont
@@ -1323,6 +1382,14 @@ fn audio_codec_of(fourcc: &[u8; 4]) -> Codec {
         b"Opus" => Codec::Opus,
         b".mp3" => Codec::Mp3,
         b"sowt" | b"twos" | b"lpcm" | b"in24" | b"in32" | b"fl32" | b"fl64" => Codec::Pcm,
+        _ => Codec::Unknown,
+    }
+}
+
+/// Codec d'une entrée de sous-titres MP4 d'après son fourcc : seul `tx3g` est reconnu.
+fn subtitle_codec_of(fourcc: &[u8; 4]) -> Codec {
+    match fourcc {
+        b"tx3g" => Codec::Tx3g,
         _ => Codec::Unknown,
     }
 }

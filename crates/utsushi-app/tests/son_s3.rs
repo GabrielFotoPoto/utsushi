@@ -322,15 +322,16 @@ fn critere_4_given_killed_audio_child_when_polled_then_fault_is_attributed_to_au
     );
 }
 
-/// GIVEN une lecture audio en cours et un délai de garde court (300 ms)
-/// WHEN la lecture est mise en pause pendant 600 ms (> délai de garde) puis reprise
+/// GIVEN une lecture audio en cours et un délai de garde (2000 ms)
+/// WHEN la lecture est mise en pause pendant 3000 ms (> délai de garde) puis reprise
 /// THEN le fils audio n'est pas tué pendant la pause et livre de nouveaux blocs PCM à la reprise.
 #[test]
 fn given_pause_longer_than_watchdog_when_resumed_then_audio_continues_playing() {
     let _shared = handle_measure_lock().read().expect("verrou");
     let staged = StagedAudioExe::stage("pause-watchdog");
     let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-aac.mp4")).expect("ouverture fixture H.264+AAC");
-    let timeouts = Timeouts { frame: Duration::from_millis(300), ..Timeouts::default() };
+    // 2000 ms laisse une marge suffisante au démarrage du fils audio sous charge CI (premier bloc PCM).
+    let timeouts = Timeouts { frame: Duration::from_millis(2000), ..Timeouts::default() };
     let mut pipeline =
         AudioPipeline::spawn(supervisor(), staged.path.clone(), timeouts, 0, false).expect("lancement utsushi-audio");
 
@@ -343,8 +344,8 @@ fn given_pause_longer_than_watchdog_when_resumed_then_audio_continues_playing() 
     assert!(pipeline.blocks_received() > 0);
 
     pipeline.set_paused(true);
-    // Pause volontairement plus longue que `timeouts.frame` (600 ms > 300 ms) tout en continuant de sonder l'IPC.
-    let pause_until = Instant::now() + Duration::from_millis(600);
+    // La pause doit dépasser `timeouts.frame` (3000 ms > 2000 ms) pour prouver que le chien de garde est suspendu.
+    let pause_until = Instant::now() + Duration::from_millis(3000);
     while Instant::now() < pause_until {
         pipeline.poll(&file).expect("la pause ne doit pas déclencher le chien de garde");
         std::thread::sleep(Duration::from_millis(20));
@@ -976,7 +977,8 @@ fn critere_saut_3_given_pause_longer_than_frame_timeout_when_seek_and_resume_the
     reset_audio_block_telemetry();
     let staged = StagedAudioExe::stage("saut-c3-pause");
     let file = File::open(video_audio_fixture("ZZ-TEST-s3-h264-aac.mp4")).expect("ouverture fixture H.264+AAC");
-    let timeouts = Timeouts { frame: Duration::from_millis(400), ..Timeouts::default() };
+    // 2000 ms laisse une marge suffisante au démarrage du fils audio sous charge CI (premier bloc PCM).
+    let timeouts = Timeouts { frame: Duration::from_millis(2000), ..Timeouts::default() };
     let mut driver = AudioThread::spawn(Arc::clone(supervisor()), staged.path.clone(), timeouts, &file, 0, false)
         .expect("lancement AudioThread confine");
     let blocks = driver.blocks_received();
@@ -989,9 +991,9 @@ fn critere_saut_3_given_pause_longer_than_frame_timeout_when_seek_and_resume_the
     }
     assert!(blocks.load(Ordering::Acquire) > 0);
 
-    // Pause plus longue que `timeouts.frame` (800 ms > 400 ms).
+    // La pause doit dépasser `timeouts.frame` (3000 ms > 2000 ms) pour vérifier l'absence de `NoFrame` en pause.
     driver.set_paused(true);
-    let pause_end = Instant::now() + Duration::from_millis(800);
+    let pause_end = Instant::now() + Duration::from_millis(3000);
     while Instant::now() < pause_end {
         driver.poll(&file).expect("0 NoFrame attendu pendant une pause plus longue que timeouts.frame");
         std::thread::sleep(Duration::from_millis(10));

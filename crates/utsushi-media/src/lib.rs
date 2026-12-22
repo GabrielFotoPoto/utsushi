@@ -24,6 +24,8 @@ pub mod gpu;
 pub mod handle_stream;
 #[allow(unsafe_code)]
 pub mod mft;
+#[allow(unsafe_code)]
+pub mod mft_mpeg4s;
 pub mod packet_bridge;
 pub mod packet_decoder;
 #[allow(unsafe_code)]

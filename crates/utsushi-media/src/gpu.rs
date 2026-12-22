@@ -21,7 +21,35 @@ use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGID
 use windows::core::Interface;
 
 use crate::error::Fail;
+use utsushi_ipc::limits::MAX_DIMENSION;
 use utsushi_ipc::{ErrorCode, PixelFormat};
+
+/// Verifie les dimensions, le pas de ligne (`row_pitch`) et la taille d'un tampon CPU NV12 avant
+/// toute copie vers une texture D3D11 (derogation ciblee a D2, reservee a `Mpeg4s Decoder MFT`).
+/// Retourne le nombre exact d'octets requis (`row_pitch * (height + height / 2)`).
+pub fn validate_nv12_upload_layout(width: u32, height: u32, row_pitch: u32, buf_len: usize) -> Result<usize, Fail> {
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(Fail::new(ErrorCode::LimitExceeded, "nv12 upload dimensions > MAX_DIMENSION"));
+    }
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(Fail::new(ErrorCode::CorruptMedia, "nv12 upload invalid dimensions"));
+    }
+    if row_pitch < width {
+        return Err(Fail::new(ErrorCode::DecoderFailed, "nv12 upload row_pitch < width"));
+    }
+    let total_rows =
+        height.checked_add(height / 2).ok_or_else(|| Fail::new(ErrorCode::LimitExceeded, "nv12 rows overflow"))?;
+    let pitch_usize =
+        usize::try_from(row_pitch).map_err(|_| Fail::new(ErrorCode::LimitExceeded, "nv12 pitch overflow"))?;
+    let rows_usize =
+        usize::try_from(total_rows).map_err(|_| Fail::new(ErrorCode::LimitExceeded, "nv12 rows usize overflow"))?;
+    let required =
+        pitch_usize.checked_mul(rows_usize).ok_or_else(|| Fail::new(ErrorCode::LimitExceeded, "nv12 size overflow"))?;
+    if buf_len < required {
+        return Err(Fail::new(ErrorCode::DecoderFailed, "nv12 buffer shorter than layout"));
+    }
+    Ok(required)
+}
 
 /// Convertit le format de pixels IPC en format DXGI du pool partagé.
 fn dxgi_format_for(pixel_format: PixelFormat) -> Result<DXGI_FORMAT, Fail> {
@@ -241,6 +269,33 @@ impl Gpu {
         // à la description de `source`. Le contexte est protégé pour plusieurs fils (`SetMultithreadProtected`).
         unsafe {
             self.context.CopySubresourceRegion(target, 0, 0, 0, 0, source, subresource, Some(&area));
+            self.context4.Signal(&pool.fence, fence_value).map_err(|e| Fail::gpu("fence signal", &e))?;
+            self.context.Flush();
+        }
+        Ok(())
+    }
+
+    /// Charge un tampon CPU NV12 vers l'emplacement `slot` du pool partage D3D11 puis signale `fence_value`.
+    /// Derogation ciblee a D2 (accord utilisateur 2026-12-21), reservee exclusivement a `Mpeg4s Decoder MFT`
+    /// (`Codec::Mpeg4Part2`, MFT logicielle `MF_SA_D3D11_AWARE = 0`). Tailles et pas de ligne verifies avant copie.
+    pub fn upload_nv12_and_signal(
+        &self,
+        pool: &Pool,
+        slot: usize,
+        cpu_nv12: &[u8],
+        row_pitch: u32,
+        fence_value: u64,
+    ) -> Result<(), Fail> {
+        if pool.pixel_format != PixelFormat::Nv12 {
+            return Err(Fail::new(ErrorCode::UnsupportedProfile, "cpu upload requires nv12 pool"));
+        }
+        let _required = validate_nv12_upload_layout(pool.width, pool.height, row_pitch, cpu_nv12.len())?;
+        let target = pool.textures.get(slot).ok_or_else(|| Fail::new(ErrorCode::Internal, "slot out of pool"))?;
+        // SAFETY : `validate_nv12_upload_layout` garantit que `cpu_nv12` couvre au moins
+        // `row_pitch * (pool.height + pool.height / 2)` octets et que `row_pitch >= pool.width` sur une
+        // texture `DXGI_FORMAT_NV12` `D3D11_USAGE_DEFAULT` ; le contexte est protege `SetMultithreadProtected`.
+        unsafe {
+            self.context.UpdateSubresource(target, 0, None, cpu_nv12.as_ptr().cast(), row_pitch, 0);
             self.context4.Signal(&pool.fence, fence_value).map_err(|e| Fail::gpu("fence signal", &e))?;
             self.context.Flush();
         }
