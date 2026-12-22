@@ -406,10 +406,43 @@ pub struct Mpeg4sMft {
     _module: Arc<LoadedMpeg4sLibrary>,
 }
 
+#[cfg(feature = "test-hooks")]
+std::thread_local! {
+    static TEST_DLL_OVERRIDE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Remplace temporairement le nom de DLL charge par [`Mpeg4sMft::open`] sur le thread courant
+/// (`CF6b-4` : simulation Windows N sans `mp4sdecd.dll` dans `packet_bridge`, interdit en release).
+#[cfg(feature = "test-hooks")]
+pub struct Mpeg4sDllOverrideGuard {
+    previous: Option<String>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl Mpeg4sDllOverrideGuard {
+    pub fn set(dll_name: &str) -> Self {
+        let previous = TEST_DLL_OVERRIDE.with(|slot| slot.borrow_mut().replace(dll_name.to_owned()));
+        Self { previous }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl Drop for Mpeg4sDllOverrideGuard {
+    fn drop(&mut self) {
+        TEST_DLL_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
 impl Mpeg4sMft {
     /// Valide les dimensions (`CF6b-3`), charge `System32\mp4sdecd.dll` (`CF6b-4`, `CF6b-6`),
     /// configure l'entree `MP4V` et la sortie `NV12`.
     pub fn open(width: u32, height: u32) -> Result<Self, Fail> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(override_name) = TEST_DLL_OVERRIDE.with(|slot| slot.borrow().clone()) {
+            return Self::open_with_dll_name(width, height, &override_name);
+        }
         Self::open_with_dll_name(width, height, ALLOWED_MPEG4S_MFT_DLL)
     }
 

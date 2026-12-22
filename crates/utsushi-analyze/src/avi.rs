@@ -373,9 +373,12 @@ fn parse_strl<R: Read + Seek>(
             return Err(ProbeError::InvalidDimensions);
         }
         if w > 0 && h > 0 {
-            let codec = video_codec_from_fourcc(format_fourcc)
-                .or_else(|| video_codec_from_fourcc(handler_fourcc))
-                .unwrap_or(Codec::Unknown);
+            let codec = if format_fourcc == [0; 4] {
+                video_codec_from_fourcc(handler_fourcc)
+            } else {
+                video_codec_from_fourcc(format_fourcc)
+            }
+            .unwrap_or(Codec::Unknown);
             out.video = Some(VideoInfo {
                 width: w,
                 height: h,
@@ -464,6 +467,7 @@ pub(crate) fn video_codec_from_fourcc(fourcc: [u8; 4]) -> Option<Codec> {
         b"H264" | b"AVC1" | b"X264" | b"DAVC" | b"VSSH" => Some(Codec::H264),
         b"HEVC" | b"HVC1" | b"H265" => Some(Codec::Hevc),
         b"MPG2" | b"MPEG" => Some(Codec::Mpeg2),
+        b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" => Some(Codec::Mpeg4Part2),
         _ => None,
     }
 }

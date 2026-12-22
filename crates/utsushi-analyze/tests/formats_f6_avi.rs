@@ -105,15 +105,24 @@ fn cf6_1_given_a_valid_h264_avi_when_probed_then_container_codec_dimensions_and_
     }
 }
 
-/// CF6-4 : un AVI DivX / Xvid (MPEG-4 Part 2) n'est jamais classe comme H.264 (Codec::Unknown -> refuse par map).
+/// F.6b.4 (CF6b-1 / CF6b-5) : un AVI MPEG-4 Part 2 autorise (`XVID`, `DIVX`, `DX50`, `MP4V`, `FMP4`) est sonde
+/// en `Codec::Mpeg4Part2` ; les codecs voisins MSMPEG4 (`DIV3`, `DIV4`, `DIV5`, `MP42`, `MP43`, `MPG4`) restent
+/// `Codec::Unknown` (et un `strf` refuse ne retombe jamais sur le `strh` handler).
 #[test]
-fn cf6_4_given_a_divx_or_xvid_avi_when_probed_then_codec_is_unknown() {
-    for fourcc in [b"DIVX", b"DX50", b"XVID", b"MP4V", b"xvid"] {
+fn f6b4_given_mpeg4_part2_or_msmpeg4_avi_when_probed_then_only_contract_fourccs_are_mpeg4_part2() {
+    for fourcc in [b"XVID", b"xvid", b"DIVX", b"divx", b"DX50", b"MP4V", b"FMP4"] {
         let bytes = build_avi(640, 360, 25, 50, fourcc, false);
-        let info = probe(&mut Cursor::new(&bytes)).expect("sonde AVI DivX");
+        let info = probe(&mut Cursor::new(&bytes)).expect("sonde AVI MPEG-4 Part 2");
         assert_eq!(info.container, Container::Avi);
         let video = info.video.expect("piste video presente");
-        assert_eq!(video.codec, Codec::Unknown, "fourcc {:?} doit etre refuse (Unknown)", fourcc);
+        assert_eq!(video.codec, Codec::Mpeg4Part2, "fourcc {:?} doit etre Mpeg4Part2", fourcc);
+    }
+    for fourcc in [b"DIV3", b"DIV4", b"DIV5", b"MP42", b"MP43", b"MPG4"] {
+        let bytes = build_avi(640, 360, 25, 50, fourcc, false);
+        let info = probe(&mut Cursor::new(&bytes)).expect("sonde AVI MSMPEG4");
+        assert_eq!(info.container, Container::Avi);
+        let video = info.video.expect("piste video presente");
+        assert_eq!(video.codec, Codec::Unknown, "fourcc {:?} doit rester refuse (Unknown)", fourcc);
     }
 }
 

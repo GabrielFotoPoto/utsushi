@@ -852,3 +852,72 @@ fn given_split_vol_start_code_across_two_packets_when_pushed_to_mft_then_refused
         );
     }
 }
+
+/// CF6b-4 (DLL `mp4sdecd.dll` absente, Windows N) sur le chemin complet `packet_bridge` :
+/// `run_bridge_with_channel` renvoie immediatement `Message::Error { code: ErrorCode::DecoderFailed }`
+/// sur le tube de controle, sans blocage ni boucle de relance.
+#[test]
+#[ignore = "exige un GPU D3D11 (scripts/verify.ps1)"]
+fn cf6b4_given_missing_mp4sdecd_dll_in_packet_bridge_then_reports_decoder_failed_immediately() {
+    use std::io::Cursor;
+    use utsushi_ipc::{read_message, write_message};
+    use utsushi_media::mft_mpeg4s::Mpeg4sDllOverrideGuard;
+    use utsushi_media::packet_bridge::{BridgeConfig, run_bridge_with_channel};
+
+    let _rt = Runtime::start().expect("MF runtime");
+    let luid = default_adapter_luid();
+
+    // Flux de controle via tube OS (reste ouvert pendant l'init du decodeur).
+    let (ctrl_rx, mut ctrl_tx) = std::io::pipe().expect("ctrl pipe");
+    write_message(&mut ctrl_tx, &Message::Hello { role: Role::Main }).expect("write Hello");
+    write_message(&mut ctrl_tx, &Message::Open { epoch: 1, file_handle: 1, start_us: 0 }).expect("write Open");
+
+    // Flux de paquets : Hello + StreamInit Mpeg4Part2 avec VOL valide.
+    let vol = synth_vol(512, 272, 1, 8, false, false, false);
+    let (pkt_rx, mut pkt_tx) = std::io::pipe().expect("pkt pipe");
+    write_packet_message(&mut pkt_tx, &PacketMessage::Hello { role: Role::Analyze }).expect("write pkt Hello");
+    write_packet_message(
+        &mut pkt_tx,
+        &PacketMessage::StreamInit(StreamInit {
+            epoch: 1,
+            codec: Codec::Mpeg4Part2,
+            width: 512,
+            height: 272,
+            matrix: ColorMatrix::Bt601,
+            full_range: false,
+            sar: Sar::new(1, 1),
+            rotation: Rotation::Deg0,
+            codec_private: vol,
+        }),
+    )
+    .expect("write StreamInit");
+
+    let mut ctrl_out = Vec::new();
+    let t0 = Instant::now();
+    let outcome = {
+        let _guard = Mpeg4sDllOverrideGuard::set("zz_test_missing_mp4sdecd.dll");
+        run_bridge_with_channel(
+            BridgeConfig { luid, hevc_store_dir: None },
+            None,
+            ctrl_rx,
+            &mut ctrl_out,
+            pkt_rx,
+            Some(Vec::<u8>::new()),
+        )
+    };
+    drop(ctrl_tx);
+    drop(pkt_tx);
+    assert!(t0.elapsed() < Duration::from_secs(5), "aucun blocage attendu : {:?}", t0.elapsed());
+    assert!(outcome.is_err(), "le pont doit echouer quand mp4sdecd.dll est absente");
+
+    // Lire les messages emis sur le tube de controle : Hello(Decode) puis Error(DecoderFailed).
+    let mut reader = Cursor::new(ctrl_out);
+    let mut messages = Vec::new();
+    while let Ok(Some(msg)) = read_message(&mut reader) {
+        messages.push(msg);
+    }
+    assert!(
+        messages.iter().any(|m| matches!(m, Message::Error { code: ErrorCode::DecoderFailed })),
+        "ErrorCode::DecoderFailed attendu sur le tube de controle, recu : {messages:?}"
+    );
+}

@@ -120,7 +120,8 @@ pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
         // F.2d.3 : MOV et MKV en H.264 et HEVC sont orchestrés par le moteur via le canal de paquets v1.
         (Container::Mov | Container::Mkv, Codec::H264 | Codec::Hevc) => Ok(()),
         // F.6a : AVI en H.264 via IMFSourceReader confiné (D10, liste blanche MFT).
-        (Container::Avi, Codec::H264) => Ok(()),
+        // F.6b.4 : AVI en MPEG-4 Part 2 (Xvid/DivX) via canal de paquets v2 + Mpeg4s Decoder MFT confiné.
+        (Container::Avi, Codec::H264 | Codec::Mpeg4Part2) => Ok(()),
         _ => Err(ErrorKind::Unsupported),
     }
 }
@@ -193,19 +194,33 @@ mod tests {
     }
 
     #[test]
-    fn given_an_avi_probe_when_checked_then_h264_is_accepted_and_divx_unknown_is_unsupported() {
+    fn given_an_avi_probe_when_checked_then_h264_and_mpeg4_part2_are_accepted_and_unknown_is_unsupported() {
         let mut h264 = probe(Codec::H264, 640, 360, 1);
         h264.container = Container::Avi;
         assert_eq!(check_probe(&h264), Ok(()));
 
-        let mut divx = probe(Codec::Unknown, 640, 360, 1);
-        divx.container = Container::Avi;
-        assert_eq!(check_probe(&divx), Err(ErrorKind::Unsupported));
+        let mut xvid = probe(Codec::Mpeg4Part2, 640, 360, 1);
+        xvid.container = Container::Avi;
+        assert_eq!(check_probe(&xvid), Ok(()));
 
-        let mut p010 = probe(Codec::H264, 640, 360, 1);
-        p010.container = Container::Avi;
-        p010.video.as_mut().expect("vidéo").pixel_format = PixelFormat::P010;
-        assert_eq!(check_probe(&p010), Err(ErrorKind::UnsupportedBitDepth));
+        // DIV3, MP43, MPG4 sont sondes en Codec::Unknown et restent refuses.
+        let mut div3 = probe(Codec::Unknown, 640, 360, 1);
+        div3.container = Container::Avi;
+        assert_eq!(check_probe(&div3), Err(ErrorKind::Unsupported));
+
+        // MPEG-4 Part 2 en dehors d'AVI (ex. MP4/MKV/MOV) reste refuse.
+        for other in [Container::Mp4, Container::Mkv, Container::Mov] {
+            let mut info = probe(Codec::Mpeg4Part2, 640, 360, 1);
+            info.container = other;
+            assert_eq!(check_probe(&info), Err(ErrorKind::Unsupported), "{other:?}");
+        }
+
+        for codec in [Codec::H264, Codec::Mpeg4Part2] {
+            let mut p010 = probe(codec, 640, 360, 1);
+            p010.container = Container::Avi;
+            p010.video.as_mut().expect("vidéo").pixel_format = PixelFormat::P010;
+            assert_eq!(check_probe(&p010), Err(ErrorKind::UnsupportedBitDepth), "{codec:?}");
+        }
     }
 
     #[test]

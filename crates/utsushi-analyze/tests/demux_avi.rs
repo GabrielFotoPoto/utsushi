@@ -376,8 +376,13 @@ fn un_saut_part_de_l_image_cle_precedente() {
 #[test]
 fn ce_qui_n_est_pas_lisible_est_refuse_avec_sa_cause() {
     let spec = SynthAviSpec::default;
-    assert_eq!(open(&SynthAviSpec { fourcc: *b"DIV3", ..spec() }).err(), Some(DemuxError::UnsupportedCodec));
-    assert_eq!(open(&SynthAviSpec { fourcc: *b"HEVC", ..spec() }).err(), Some(DemuxError::UnsupportedCodec));
+    for bad_fourcc in [*b"DIV3", *b"DIV4", *b"DIV5", *b"MP42", *b"MP43", *b"MPG4", *b"HEVC"] {
+        assert_eq!(
+            open(&SynthAviSpec { fourcc: bad_fourcc, ..spec() }).err(),
+            Some(DemuxError::UnsupportedCodec),
+            "fourcc {bad_fourcc:?} doit etre refuse"
+        );
+    }
     assert_eq!(open(&SynthAviSpec { width: 0, ..spec() }).err(), Some(DemuxError::InvalidDimensions));
     assert_eq!(open(&SynthAviSpec { width: i32::MIN, ..spec() }).err(), Some(DemuxError::InvalidDimensions));
     assert_eq!(open(&SynthAviSpec { rate: 0, ..spec() }).err(), Some(DemuxError::InvalidTimestamp));

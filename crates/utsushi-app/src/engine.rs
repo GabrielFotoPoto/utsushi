@@ -764,7 +764,7 @@ impl Worker {
     fn begin_decode(&mut self, analysis: Analysis, info: &ProbeInfo) -> Result<(), ErrorKind> {
         drop(analysis.child);
         let luid = self.ensure_renderer()?.luid();
-        let (child, packet_channel) = if matches!(info.container, Container::Mov | Container::Mkv) {
+        let (child, packet_channel) = if uses_packet_channel(info) {
             let hevc_store_dir = if info.video.as_ref().is_some_and(|v| v.codec == Codec::Hevc) {
                 let pkg = query_verified_hevc_appx_package().ok_or(ErrorKind::SystemExtensionMissing)?;
                 Some(pkg.install_dir)
@@ -1053,7 +1053,15 @@ fn decode_child_spec(exe: PathBuf, luid: u64) -> ChildSpec {
     }
 }
 
-/// Descripteur de lancement de `utsushi-decode --packet-ipc` pour MOV/MKV (F.2d.3),
+/// Indique si le flux doit emprunter le canal de paquets v2 (`utsushi-analyze-child --demux-stream`
+/// -> `utsushi-decode --packet-ipc`) : MOV, MKV et AVI MPEG-4 Part 2 (Xvid/DivX, F.6b.4).
+/// AVI H.264 et MP4 restent sur `IMFSourceReader` confine (F.6a / lot 1).
+fn uses_packet_channel(info: &ProbeInfo) -> bool {
+    matches!(info.container, Container::Mov | Container::Mkv)
+        || (info.container == Container::Avi && info.video.as_ref().is_some_and(|v| v.codec == Codec::Mpeg4Part2))
+}
+
+/// Descripteur de lancement de `utsushi-decode --packet-ipc` pour MOV/MKV/AVI MPEG-4 Part 2,
 /// toujours confiné sous `utsushi.decode` et `Policies::STRICT`.
 fn decode_packet_child_spec(
     exe: PathBuf,
@@ -2549,6 +2557,55 @@ mod recyclage_fils_tests {
         );
         let stop = crashed.step_once(&mut renderer, &sink, 2, origin, Duration::ZERO).expect_err("échec attendu");
         assert_eq!(stop.kind(), ErrorKind::DecoderStopped);
+    }
+
+    /// F.6b.4 : MOV, MKV et AVI MPEG-4 Part 2 empruntent le canal de paquets ; MP4 et AVI H.264 restent
+    /// sur `IMFSourceReader`.
+    #[test]
+    fn given_probe_info_when_routing_decode_path_then_avi_mpeg4_part2_uses_packet_channel_only() {
+        let probe_of = |container: Container, codec: Codec| ProbeInfo {
+            container,
+            duration_ms: 5_000,
+            video: Some(utsushi_ipc::VideoInfo {
+                width: 512,
+                height: 272,
+                codec,
+                pixel_format: utsushi_ipc::PixelFormat::Unknown,
+                sar: None,
+                rotation: utsushi_ipc::Rotation::Deg0,
+            }),
+            tracks: vec![utsushi_ipc::TrackInfo::basic(
+                utsushi_ipc::TrackKind::Video,
+                None,
+                utsushi_ipc::Title::default(),
+            )],
+            chapters: Vec::new(),
+        };
+        assert!(uses_packet_channel(&probe_of(Container::Avi, Codec::Mpeg4Part2)));
+        assert!(uses_packet_channel(&probe_of(Container::Mkv, Codec::H264)));
+        assert!(uses_packet_channel(&probe_of(Container::Mov, Codec::Hevc)));
+        assert!(!uses_packet_channel(&probe_of(Container::Avi, Codec::H264)));
+        assert!(!uses_packet_channel(&probe_of(Container::Mp4, Codec::H264)));
+        assert!(!uses_packet_channel(&probe_of(Container::Avi, Codec::Unknown)));
+    }
+
+    /// CF6b-4 (DLL `mp4sdecd.dll` absente, Windows N) : quand `utsushi-decode --packet-ipc` renvoie
+    /// `ErrorCode::DecoderFailed` avant `PoolInit`, `Play::step_once` remonte immediatement
+    /// `ErrorKind::DecoderFailed`, arrete le flux sans boucle de redemarrage ni blocage.
+    #[test]
+    fn given_missing_mp4sdecd_dll_when_decode_reports_decoder_failed_then_error_surfaces_without_retry() {
+        let sink: Sink = Box::new(|_| {});
+        let mut renderer = FakeRenderer::new([], false);
+        let origin = Instant::now();
+        let mut play = test_play_with_demux(
+            [ChildEvent::Failed(utsushi_process::Failure::Reported(utsushi_ipc::ErrorCode::DecoderFailed))],
+            FakeDemux { responses: VecDeque::new(), exited: false, exit_code: None, waits: Vec::new() },
+        );
+        let stop =
+            play.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO).expect_err("echec DecoderFailed attendu");
+        assert_eq!(stop.kind(), ErrorKind::DecoderFailed);
+        assert!(play.child.events.is_empty(), "aucune tentative supplementaire sur le fils");
+        assert!(play.child.sent.is_empty(), "aucune commande renvoyee au fils en echec");
     }
 
     /// Correctif 2b : `demux_finished` ne survit pas au recyclage et ne masque pas un crash du nouveau démultiplexeur.
