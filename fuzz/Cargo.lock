@@ -1062,6 +1062,7 @@ dependencies = [
  "symphonia",
  "utsushi-ipc",
  "utsushi-process",
+ "utsushi-riff",
  "windows",
 ]
 

@@ -12,8 +12,11 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::collections::VecDeque;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, SeekFrom};
+use std::sync::Arc;
+
+use utsushi_riff::RiffError;
 
 use symphonia::core::audio::Channels;
 use symphonia::core::codecs::CodecParameters;
@@ -72,9 +75,16 @@ struct RiffChunk {
 }
 
 #[derive(Clone, Copy)]
-struct AudioChunk {
-    data_offset: u64,
+struct CachedAudioChunk {
+    chunk_pos: u64,
     size: u32,
+}
+
+/// Index AVI audio conserve en cache pour reouvrir ou changer de piste sans re-parcourir `idx1`/`movi`.
+pub struct AviAudioIndex {
+    file_len: u64,
+    streams: Vec<AviAudioStream>,
+    chunks_by_track: BTreeMap<u32, Vec<CachedAudioChunk>>,
 }
 
 #[derive(Clone, Copy)]
@@ -107,19 +117,23 @@ struct StreamPos {
 /// Demultiplexeur AVI audio borne implementant `FormatReader` (Symphonia 0.6).
 pub struct AviAudioReader {
     source: Box<dyn MediaSource>,
+    index: Arc<AviAudioIndex>,
     tracks: Vec<Track>,
     media_info: MediaInfo,
     metadata: MetadataLog,
     track_id: u32,
+    chunk_id: [u8; 4],
     sample_rate: u32,
     channels: u8,
     stream_locked: bool,
     frames_read: u64,
-    chunks: Vec<AudioChunk>,
     /// Index du prochain chunk a lire (ou en cours de lecture partielle).
     chunk_idx: usize,
     /// Octets deja consommes dans `chunks[chunk_idx]`.
     chunk_offset: usize,
+    /// Chunk verifie en cours de consommation (evite de relire le fichier si > `MAX_RESYNC_BYTES`).
+    loaded_chunk_idx: Option<usize>,
+    loaded_chunk_data: Vec<u8>,
     /// Tampon de reassemblage inter-chunks pour trames MP3 a cheval sur deux `01wb`.
     buf: Vec<u8>,
     buf_pos: usize,
@@ -214,44 +228,113 @@ impl AviAudioReader {
             return Err(ErrorCode::CorruptMedia);
         };
 
-        let mut chosen = select_audio_stream(&streams, wanted_track)?;
+        // Valide la piste demandee avant de parcourir `idx1`/`movi`.
+        let _ = select_audio_stream(&streams, wanted_track)?;
 
+        let readable_ids: Vec<([u8; 4], u32)> =
+            streams.iter().filter(|s| s.rejection.is_none()).map(|s| (s.chunk_id, s.track_id)).collect();
         let movi_body_start = movi_base.checked_add(4).ok_or(ErrorCode::CorruptMedia)?;
-        let chunks = if let Some((idx_start, idx_len)) = idx1_span {
-            match parse_idx1(
-                &mut *source,
+        let movi_limit = movi_end.min(file_len);
+        let max_idx1_entries = usize::try_from(MAX_IDX1_BYTES / 16).unwrap_or(1_048_576);
+        let max_scan_entries = MAX_AUDIO_CHUNKS.saturating_mul(readable_ids.len().max(1)).min(MAX_MOVI_CHUNKS as usize);
+
+        let raw_chunks = if let Some((idx_start, idx_len)) = idx1_span {
+            match utsushi_riff::parse_idx1_with_chunk_limit(
+                &mut source,
                 idx_start,
                 idx_len,
-                movi_base,
                 movi_body_start,
-                movi_end,
-                file_len,
-                chosen.chunk_id,
-            )? {
+                movi_limit,
+                u32::try_from(max_idx1_entries).unwrap_or(u32::MAX),
+                max_scan_entries,
+                MAX_MOVI_CHUNKS,
+                MAX_CHUNK_BYTES,
+                |id| readable_ids.iter().any(|&(cid, _)| cid == id),
+            )
+            .map_err(map_riff_error)?
+            {
                 Some(indexed) => indexed,
-                None => scan_movi(&mut *source, movi_body_start, movi_end, file_len, chosen.chunk_id)?,
+                None => utsushi_riff::scan_movi(
+                    &mut source,
+                    movi_body_start,
+                    movi_limit,
+                    MAX_MOVI_CHUNKS,
+                    max_scan_entries,
+                    MAX_BOX_DEPTH,
+                    |id| readable_ids.iter().any(|&(cid, _)| cid == id),
+                )
+                .map_err(map_riff_error)?,
             }
         } else {
-            scan_movi(&mut *source, movi_body_start, movi_end, file_len, chosen.chunk_id)?
+            utsushi_riff::scan_movi(
+                &mut source,
+                movi_body_start,
+                movi_limit,
+                MAX_MOVI_CHUNKS,
+                max_scan_entries,
+                MAX_BOX_DEPTH,
+                |id| readable_ids.iter().any(|&(cid, _)| cid == id),
+            )
+            .map_err(map_riff_error)?
         };
 
-        if chunks.is_empty() {
+        let mut chunks_by_track: BTreeMap<u32, Vec<CachedAudioChunk>> = BTreeMap::new();
+        for chunk in raw_chunks {
+            if chunk.size > MAX_CHUNK_BYTES {
+                return Err(ErrorCode::LimitExceeded);
+            }
+            if chunk.size == 0 {
+                continue;
+            }
+            if let Some(&(_, tid)) = readable_ids.iter().find(|&&(cid, _)| cid == chunk.id) {
+                let entry = chunks_by_track.entry(tid).or_default();
+                if entry.len() >= MAX_AUDIO_CHUNKS {
+                    return Err(ErrorCode::LimitExceeded);
+                }
+                entry.push(CachedAudioChunk { chunk_pos: chunk.chunk_pos, size: chunk.size });
+            }
+        }
+
+        let index = Arc::new(AviAudioIndex { file_len, streams, chunks_by_track });
+        Self::open_with_index(source, index, wanted_track)
+    }
+
+    /// Ouvre un lecteur AVI audio sur une source en reutilisant un index deja calcule (sans re-parcourir `idx1`/`movi`).
+    /// Si la taille du fichier a change, l'index est ignore et un nouveau parcours complet est effectue.
+    /// La taille suffit comme garde d'invalidation : l'en-tete reel (`id` + `size`) est verifie a la lecture de chaque chunk.
+    pub fn open_with_index(
+        mut source: Box<dyn MediaSource>,
+        index: Arc<AviAudioIndex>,
+        wanted_track: Option<u32>,
+    ) -> Result<Self, ErrorCode> {
+        let current_len = match source.byte_len() {
+            Some(len) => len,
+            None => source.seek(SeekFrom::End(0)).map_err(|_| ErrorCode::OpenFailed)?,
+        };
+        if current_len != index.file_len {
+            return Self::open(source, wanted_track);
+        }
+        let mut chosen = select_audio_stream(&index.streams, wanted_track)?;
+        if index.chunks_by_track.get(&chosen.track_id).is_none_or(Vec::is_empty) {
             return Err(ErrorCode::CorruptMedia);
         }
 
         let mut reader = Self {
             source,
+            index,
             tracks: Vec::new(),
             media_info: MediaInfo::default(),
             metadata: MetadataLog::default(),
             track_id: chosen.track_id,
+            chunk_id: chosen.chunk_id,
             sample_rate: chosen.sample_rate,
             channels: chosen.channels,
             stream_locked: false,
             frames_read: 0,
-            chunks,
             chunk_idx: 0,
             chunk_offset: 0,
+            loaded_chunk_idx: None,
+            loaded_chunk_data: Vec::new(),
             buf: Vec::new(),
             buf_pos: 0,
             current_sample: 0,
@@ -275,7 +358,9 @@ impl AviAudioReader {
         reader.stream_locked = true;
         reader.reset_stream();
 
-        reader.tracks = streams
+        reader.tracks = reader
+            .index
+            .streams
             .iter()
             .copied()
             .filter(|s| s.rejection.is_none())
@@ -290,9 +375,20 @@ impl AviAudioReader {
         Ok(reader)
     }
 
+    /// Renvoie une reference partagee vers l'index AVI deja calcule (pour `reopen` / changement de piste).
+    pub fn index(&self) -> Arc<AviAudioIndex> {
+        Arc::clone(&self.index)
+    }
+
+    fn track_chunks(&self) -> &[CachedAudioChunk] {
+        self.index.chunks_by_track.get(&self.track_id).map_or(&[], Vec::as_slice)
+    }
+
     fn reset_stream(&mut self) {
         self.chunk_idx = 0;
         self.chunk_offset = 0;
+        self.loaded_chunk_idx = None;
+        self.loaded_chunk_data.clear();
         self.buf.clear();
         self.buf_pos = 0;
         self.current_sample = 0;
@@ -303,6 +399,8 @@ impl AviAudioReader {
     fn seek_to_pos(&mut self, pos: StreamPos) {
         self.chunk_idx = pos.chunk_idx;
         self.chunk_offset = pos.chunk_offset;
+        self.loaded_chunk_idx = None;
+        self.loaded_chunk_data.clear();
         self.buf.clear();
         self.buf_pos = 0;
         self.current_sample = pos.sample_ts;
@@ -342,7 +440,7 @@ impl AviAudioReader {
 
         let mut loaded = false;
         while self.buf.len().saturating_sub(self.buf_pos) < min_avail {
-            let Some(&chunk) = self.chunks.get(self.chunk_idx) else {
+            let Some(&chunk) = self.track_chunks().get(self.chunk_idx) else {
                 break;
             };
             let chunk_size = usize::try_from(chunk.size).map_err(|_| corrupt_io())?;
@@ -355,22 +453,30 @@ impl AviAudioReader {
             if avail_space == 0 {
                 return Err(SymphoniaError::DecodeError("avi mp3 resync buffer full"));
             }
+            if self.loaded_chunk_idx != Some(self.chunk_idx) {
+                let verified = utsushi_riff::read_verified_chunk(
+                    &mut self.source,
+                    chunk.chunk_pos,
+                    self.chunk_id,
+                    chunk.size,
+                    MAX_CHUNK_BYTES as usize,
+                )
+                .map_err(|_| corrupt_io())?;
+                self.loaded_chunk_data = verified;
+                self.loaded_chunk_idx = Some(self.chunk_idx);
+            }
             let remaining = chunk_size.saturating_sub(self.chunk_offset);
-            let to_read = remaining.min(avail_space);
-            let read_off = chunk
-                .data_offset
-                .checked_add(u64::try_from(self.chunk_offset).map_err(|_| corrupt_io())?)
-                .ok_or_else(corrupt_io)?;
-            self.source.seek(SeekFrom::Start(read_off)).map_err(|_| corrupt_io())?;
-            let old_len = self.buf.len();
-            self.buf.resize(old_len.saturating_add(to_read), 0);
-            let dst = self.buf.get_mut(old_len..).ok_or_else(corrupt_io)?;
-            self.source.read_exact(dst).map_err(|_| corrupt_io())?;
-            self.chunk_offset = self.chunk_offset.saturating_add(to_read);
+            let to_copy = remaining.min(avail_space);
+            let slice_end = self.chunk_offset.checked_add(to_copy).ok_or_else(corrupt_io)?;
+            let src = self.loaded_chunk_data.get(self.chunk_offset..slice_end).ok_or_else(corrupt_io)?;
+            self.buf.extend_from_slice(src);
+            self.chunk_offset = slice_end;
             self.buf_chunks.push((self.buf.len(), self.chunk_idx, self.chunk_offset));
             if self.chunk_offset >= chunk_size {
                 self.chunk_idx = self.chunk_idx.saturating_add(1);
                 self.chunk_offset = 0;
+                self.loaded_chunk_idx = None;
+                self.loaded_chunk_data.clear();
             }
             loaded = true;
         }
@@ -387,7 +493,7 @@ impl AviAudioReader {
                 self.fill_buf(4)?;
                 let avail_after = self.buf.len().saturating_sub(self.buf_pos);
                 if avail_after < 4 {
-                    if self.chunk_idx < self.chunks.len() {
+                    if self.chunk_idx < self.track_chunks().len() {
                         return Err(corrupt_io());
                     }
                     if avail_after == 0 {
@@ -418,7 +524,7 @@ impl AviAudioReader {
                     self.fill_buf(info.frame_len)?;
                     if self.buf.len().saturating_sub(self.buf_pos) < info.frame_len {
                         // Fin normale acceptee uniquement sur la derniere trame en toute fin de fichier (EOF reel).
-                        if self.chunk_idx >= self.chunks.len() && self.frames_read > 0 {
+                        if self.chunk_idx >= self.track_chunks().len() && self.frames_read > 0 {
                             return Ok(None);
                         }
                         return Err(corrupt_io());
@@ -437,7 +543,7 @@ impl AviAudioReader {
             // (sauf padding nul ou tag ID3v1 en toute fin de fichier reel).
             if strict_boundary {
                 self.fill_buf(129)?;
-                if self.chunk_idx >= self.chunks.len() {
+                if self.chunk_idx >= self.track_chunks().len() {
                     let tail = self.buf.get(self.buf_pos..).ok_or_else(corrupt_io)?;
                     let is_id3v1 = tail.len() == 128 && tail.get(0..3) == Some(b"TAG".as_slice());
                     if is_id3v1 || tail.iter().all(|&b| b == 0) {
@@ -756,271 +862,13 @@ fn stream_chunk_id(stream_index: usize, suffix: &[u8; 2]) -> Result<[u8; 4], Err
     Ok([b'0'.saturating_add(tens), b'0'.saturating_add(ones), suffix[0], suffix[1]])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_idx1(
-    source: &mut dyn MediaSource,
-    idx_start: u64,
-    idx_len: u64,
-    movi_base: u64,
-    movi_body_start: u64,
-    movi_end: u64,
-    file_len: u64,
-    wanted_id: [u8; 4],
-) -> Result<Option<Vec<AudioChunk>>, ErrorCode> {
-    let mut chunks = Vec::new();
-    let mut base_resolved: Option<u64> = None;
-    let mut cursor = movi_body_start;
-    let mut gap_chunks = 0u32;
-    let mut offset = 0u64;
-    let mut block = [0u8; 4096];
-    let movi_limit = movi_end.min(file_len);
-
-    while offset < idx_len {
-        let to_read =
-            usize::try_from((idx_len.saturating_sub(offset)).min(4096)).map_err(|_| ErrorCode::CorruptMedia)?;
-        let read_pos = idx_start.checked_add(offset).ok_or(ErrorCode::CorruptMedia)?;
-        source.seek(SeekFrom::Start(read_pos)).map_err(|_| ErrorCode::CorruptMedia)?;
-        let slice = block.get_mut(..to_read).ok_or(ErrorCode::CorruptMedia)?;
-        source.read_exact(slice).map_err(|_| ErrorCode::CorruptMedia)?;
-
-        let mut i = 0usize;
-        while i.saturating_add(16) <= to_read {
-            let entry_id = four_bytes_at(slice, i)?;
-            let flags = u32_le_at(slice, i.saturating_add(4))?;
-            let raw_off = u64::from(u32_le_at(slice, i.saturating_add(8))?);
-            let size = u32_le_at(slice, i.saturating_add(12))?;
-
-            // Les entrees de conteneur `LIST rec ` (`AVIIF_LIST` = 0x1) sont controlees dans le trou
-            // juste avant leur premier sous-chunk.
-            if entry_id == *b"rec " && (flags & 0x0000_0001) != 0 {
-                i = i.saturating_add(16);
-                continue;
-            }
-
-            if entry_id == wanted_id && size > MAX_CHUNK_BYTES {
-                return Err(ErrorCode::LimitExceeded);
-            }
-            let base = match base_resolved {
-                Some(b) => b,
-                None => match resolve_idx1_base(source, movi_base, movi_body_start, movi_limit, raw_off, entry_id) {
-                    Some(resolved) => {
-                        base_resolved = Some(resolved);
-                        resolved
-                    }
-                    None => return Ok(None),
-                },
-            };
-            let Some(chunk_pos) = base.checked_add(raw_off) else {
-                return Ok(None);
-            };
-            let Some(data_offset) = chunk_pos.checked_add(8) else {
-                return Ok(None);
-            };
-            let Some(data_end) = data_offset.checked_add(u64::from(size)) else {
-                return Ok(None);
-            };
-            // Entree hors movi, en double ou en desordre : abandonne idx1 au profit du parcours borne de movi.
-            if chunk_pos < movi_body_start || data_end > movi_limit || chunk_pos < cursor {
-                return Ok(None);
-            }
-            // Controle de couverture continue de `movi` : un trou n'est admis que s'il ne contient que
-            // `JUNK` ou des en-tetes `LIST rec `.
-            if chunk_pos > cursor && !verify_movi_gap(source, cursor, chunk_pos, movi_limit, file_len, &mut gap_chunks)?
-            {
-                return Ok(None);
-            }
-            // Recoupe FourCC et taille avec l'en-tete reel du chunk dans movi.
-            let Ok(real_hdr) = read_exact_at(source, chunk_pos, file_len, 8) else {
-                return Ok(None);
-            };
-            let Ok(real_id) = four_bytes_at(&real_hdr, 0) else {
-                return Ok(None);
-            };
-            let Ok(real_size) = u32_le_at(&real_hdr, 4) else {
-                return Ok(None);
-            };
-            if real_id != entry_id || real_size != size {
-                return Ok(None);
-            }
-            let padded_end = if !u64::from(size).is_multiple_of(2) && data_end < movi_limit {
-                data_end.checked_add(1).ok_or(ErrorCode::CorruptMedia)?
-            } else {
-                data_end
-            };
-            cursor = padded_end;
-
-            if entry_id == wanted_id {
-                if chunks.len() >= MAX_AUDIO_CHUNKS {
-                    return Err(ErrorCode::LimitExceeded);
-                }
-                if size > 0 {
-                    chunks.push(AudioChunk { data_offset, size });
-                }
-            }
-            i = i.saturating_add(16);
-        }
-        offset = offset.saturating_add(u64::try_from(to_read).map_err(|_| ErrorCode::CorruptMedia)?);
-    }
-
-    // Controle de fin de `movi` : aucun chunk non indexe apres la derniere entree, hors `JUNK` ou `LIST rec `.
-    if cursor < movi_limit && !verify_movi_gap(source, cursor, movi_limit, movi_limit, file_len, &mut gap_chunks)? {
-        return Ok(None);
-    }
-
-    if chunks.is_empty() { Ok(None) } else { Ok(Some(chunks)) }
-}
-
-/// Verifie de facon bornee que la plage `[pos, target)` dans `movi` ne contient que des chunks `JUNK`
-/// ou des en-tetes `LIST rec ` (12 octets).
-fn verify_movi_gap(
-    source: &mut dyn MediaSource,
-    mut pos: u64,
-    target: u64,
-    movi_limit: u64,
-    file_len: u64,
-    gap_chunks: &mut u32,
-) -> Result<bool, ErrorCode> {
-    while pos < target {
-        *gap_chunks = gap_chunks.saturating_add(1);
-        if *gap_chunks > MAX_MOVI_CHUNKS {
-            return Err(ErrorCode::LimitExceeded);
-        }
-        let Some(header_end) = pos.checked_add(8) else {
-            return Ok(false);
-        };
-        if header_end > movi_limit || header_end > target {
-            return Ok(false);
-        }
-        let Ok(head) = read_exact_at(source, pos, file_len, 8) else {
-            return Ok(false);
-        };
-        let Ok(id) = four_bytes_at(&head, 0) else {
-            return Ok(false);
-        };
-        let Ok(size_u32) = u32_le_at(&head, 4) else {
-            return Ok(false);
-        };
-        let size = u64::from(size_u32);
-        let Some(payload_end) = header_end.checked_add(size) else {
-            return Ok(false);
-        };
-        if payload_end > movi_limit {
-            return Ok(false);
-        }
-        if id == *b"JUNK" {
-            let padded_end = if !size.is_multiple_of(2) && payload_end < movi_limit {
-                let Some(p) = payload_end.checked_add(1) else {
-                    return Ok(false);
-                };
-                p
-            } else {
-                payload_end
-            };
-            if padded_end > target {
-                return Ok(false);
-            }
-            pos = padded_end;
-        } else if id == *b"LIST" {
-            if size < 4 {
-                return Ok(false);
-            }
-            let Some(list_hdr_end) = header_end.checked_add(4) else {
-                return Ok(false);
-            };
-            if list_hdr_end > target {
-                return Ok(false);
-            }
-            let Ok(list_type) = read_4_at(source, header_end, file_len) else {
-                return Ok(false);
-            };
-            if list_type != *b"rec " {
-                return Ok(false);
-            }
-            pos = list_hdr_end;
-        } else {
-            return Ok(false);
+fn map_riff_error(err: RiffError) -> ErrorCode {
+    match err {
+        RiffError::IndexTooLarge | RiffError::LimitExceeded | RiffError::NestingTooDeep => ErrorCode::LimitExceeded,
+        RiffError::Io(_) | RiffError::Truncated | RiffError::MalformedData | RiffError::HeaderMismatch => {
+            ErrorCode::CorruptMedia
         }
     }
-    Ok(pos == target)
-}
-
-fn resolve_idx1_base(
-    source: &mut dyn MediaSource,
-    movi_base: u64,
-    movi_body_start: u64,
-    movi_limit: u64,
-    raw_off: u64,
-    wanted_id: [u8; 4],
-) -> Option<u64> {
-    if let Some(rel_pos) = movi_base.checked_add(raw_off)
-        && rel_pos >= movi_body_start
-        && rel_pos.checked_add(8).is_some_and(|e| e <= movi_limit)
-        && read_4_at(source, rel_pos, movi_limit).is_ok_and(|id| id == wanted_id)
-    {
-        return Some(movi_base);
-    }
-    if raw_off >= movi_body_start
-        && raw_off.checked_add(8).is_some_and(|e| e <= movi_limit)
-        && read_4_at(source, raw_off, movi_limit).is_ok_and(|id| id == wanted_id)
-    {
-        return Some(0);
-    }
-    None
-}
-
-fn scan_movi(
-    source: &mut dyn MediaSource,
-    start: u64,
-    end: u64,
-    file_len: u64,
-    wanted_id: [u8; 4],
-) -> Result<Vec<AudioChunk>, ErrorCode> {
-    let mut chunks = Vec::new();
-    let mut count = 0u32;
-    walk_movi(source, start, end, file_len, 1, &mut count, wanted_id, &mut chunks)?;
-    Ok(chunks)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_movi(
-    source: &mut dyn MediaSource,
-    mut pos: u64,
-    end: u64,
-    file_len: u64,
-    depth: usize,
-    count: &mut u32,
-    wanted_id: [u8; 4],
-    out: &mut Vec<AudioChunk>,
-) -> Result<(), ErrorCode> {
-    if depth > MAX_BOX_DEPTH {
-        return Err(ErrorCode::LimitExceeded);
-    }
-    while let Some(chunk) = next_chunk(source, pos, end, file_len, count, MAX_MOVI_CHUNKS)? {
-        if chunk.id == *b"LIST" {
-            if chunk.payload_len < 4 {
-                return Err(ErrorCode::CorruptMedia);
-            }
-            let list_type = read_4_at(source, chunk.payload_start, file_len)?;
-            if list_type == *b"rec " {
-                let sub_start = chunk.payload_start.checked_add(4).ok_or(ErrorCode::CorruptMedia)?;
-                let sub_end = chunk.payload_start.checked_add(chunk.payload_len).ok_or(ErrorCode::CorruptMedia)?;
-                walk_movi(source, sub_start, sub_end, file_len, depth.saturating_add(1), count, wanted_id, out)?;
-            }
-        } else if chunk.id == wanted_id {
-            let size = u32::try_from(chunk.payload_len).map_err(|_| ErrorCode::LimitExceeded)?;
-            if size > MAX_CHUNK_BYTES {
-                return Err(ErrorCode::LimitExceeded);
-            }
-            if out.len() >= MAX_AUDIO_CHUNKS {
-                return Err(ErrorCode::LimitExceeded);
-            }
-            if size > 0 {
-                out.push(AudioChunk { data_offset: chunk.payload_start, size });
-            }
-        }
-        pos = chunk.next_pos;
-    }
-    Ok(())
 }
 
 /// Analyse un en-tete MPEG Audio Layer III de 4 octets (MPEG-1, MPEG-2, MPEG-2.5).
