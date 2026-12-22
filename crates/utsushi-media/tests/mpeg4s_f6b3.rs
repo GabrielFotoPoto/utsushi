@@ -1250,6 +1250,7 @@ fn given_process_input_failure_then_flush_and_trailing_zero_padding_then_stream_
 /// Verifie que `System32\mp4sdecd.dll` annonce la taille exacte (sans arrondi au multiple de 16)
 /// et que `PacketDecoder` (upload NV12 -> D3D11) decode toutes les images avec PTS monotones.
 #[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_non_mod16_and_mod16_xvid_dimensions_when_decoded_then_exact_nv12_and_monotonic_pts() {
     let _rt = Runtime::start().expect("MF runtime");
     let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
