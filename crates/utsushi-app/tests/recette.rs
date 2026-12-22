@@ -112,9 +112,11 @@ fn creation_time(pid: u32) -> Option<u64> {
 
 /// Le processus `root` et tous ses descendants (le principal et ses deux fils), d'après une liste déjà lue.
 fn tree_of(all: &[Proc], root: u32) -> Vec<Proc> {
-    let Some(top) = all.iter().find(|p| p.pid == root) else { return Vec::new() };
-    let mut found = vec![top.clone()];
-    let mut frontier = vec![top.clone()];
+    let top = all.iter().find(|p| p.pid == root).cloned();
+    // `root` peut avoir quitté l'instantané (le principal est mort) : on cherche alors ses fils présumés avec une date
+    // inconnue, comme pour une date illisible, pour ne jamais cacher un socket (C18).
+    let mut found: Vec<Proc> = top.iter().cloned().collect();
+    let mut frontier = vec![top.unwrap_or(Proc { pid: root, parent: 0, exe: String::new(), created: None })];
     while let Some(parent) = frontier.pop() {
         for child in all.iter().filter(|p| p.parent == parent.pid && p.pid != root) {
             if found.iter().any(|p| p.pid == child.pid) {
@@ -579,6 +581,19 @@ fn given_an_unreadable_creation_date_when_the_tree_is_computed_then_the_process_
     let mut other: Vec<u32> = tree_of(&all, 1001).iter().map(|p| p.pid).collect();
     other.sort_unstable();
     assert_eq!(other, vec![1001, 2003], "un parent dont la date est illisible doit garder ses fils présumés");
+}
+
+/// Le principal peut avoir quitté l'instantané : ses fils présumés restent cherchés (C18 ne doit jamais cacher un socket).
+#[test]
+fn given_a_root_absent_from_the_list_when_the_tree_is_computed_then_its_presumed_children_are_kept() {
+    let all = [
+        fake(2001, 1000, "fils.exe", Some(2_100)),
+        fake(2002, 2001, "petit-fils.exe", Some(2_500)),
+        fake(3000, 0, "etranger.exe", Some(2_600)),
+    ];
+    let mut family: Vec<u32> = tree_of(&all, 1000).iter().map(|p| p.pid).collect();
+    family.sort_unstable();
+    assert_eq!(family, vec![2001, 2002], "un principal absent de la liste ne doit pas faire perdre ses fils");
 }
 
 #[test]
