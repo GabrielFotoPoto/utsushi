@@ -2,7 +2,7 @@
 
 Date : 2026-12-21
 Branche : `spike/avi-mpeg4-asp`
-Verdict : **GO conditionnel** (MFT fonctionnelle en AppContainer `utsushi.decode`, mais CPU-only `NV12` sans D3D11 et piste audio MP3 en AVI non lue aujourd'hui).
+Verdict : **GO conditionnel** (MFT fonctionnelle en AppContainer `utsushi.decode`, mais CPU-only `NV12` sans D3D11 et piste audio MP3 en AVI non lue au 2026-12-21, depuis livree par F.6b.1, #288).
 
 ## 1. Flux de test synthetique
 
@@ -30,9 +30,9 @@ Chargement direct par `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` + `Dll
 2. **MFT purement logicielle (`MF_SA_D3D11_AWARE = 0`)** : `Mpeg4s Decoder MFT` ne supporte pas `IMFDXGIBuffer`. L'integration dans `utsushi-decode` exige un chemin dedie d'upload CPU `NV12 -> ID3D11Texture2D` (derogation ciblee a D2, uniquement pour ce decodeur).
 3. **Confinement AppContainer `utsushi.decode` valide** : le chargement direct de `System32\mp4sdecd.dll` et le decodage complet fonctionnent sans aucune capacite AppContainer ni acces au systeme de fichiers (octets AVI fournis par tube).
 
-## 3. Etat de l'audio MP3 ABR/VBR en AVI dans le depot
+## 3. Etat de l'audio MP3 ABR/VBR en AVI dans le depot au 2026-12-21
 
-**Constat : NON lu aujourd'hui.** Preuves verifiees dans le code :
+**Constat au 2026-12-21 : NON lu a cette date.** Preuves verifiees dans le code ; depuis, le lot F.6b.1 (#288) a livre le demultiplexeur AVI audio et le parsing `WAVEFORMATEX` `0x0055` (`crates/utsushi-audio/src/avi.rs`, `crates/utsushi-analyze/src/avi.rs:677`) :
 - `crates/utsushi-audio/Cargo.toml:18-28` : Symphonia 0.6.1 active `["wav", "pcm", "flac", "ogg", "vorbis", "mkv", "isomp4", "mp3"]` ; aucun demultiplexeur AVI (`symphonia-format-riff` ne lit que WAV).
 - `crates/utsushi-audio/src/decode.rs:110-135` : `AudioDecoderSession::open_track` delegue l'ouverture du conteneur uniquement a Symphonia (`open_source`).
 - `crates/utsushi-analyze/src/avi.rs:265-289` : `parse_strl` ne parse `strf` que pour `TrackKind::Video` ; pour `TrackKind::Audio` (`auds`), il ignore `WAVEFORMATEX` (`wFormatTag = 0x0055`) et renvoie `TrackInfo::basic(TrackKind::Audio, None, Title::default())` (`codec = Unknown`, `channels = 0`, `sample_rate = 0`).
