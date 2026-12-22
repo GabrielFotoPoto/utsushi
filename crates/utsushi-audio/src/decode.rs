@@ -26,8 +26,13 @@ use symphonia::core::units::{Time, TimeBase};
 use utsushi_ipc::limits::{MAX_AUDIO_BLOCK_FRAMES, MAX_AUDIO_CHANNELS, MAX_POSITION_US};
 use utsushi_ipc::{Codec, ErrorCode, Readability, Unreadable, audio_readability};
 
+#[cfg(target_os = "macos")]
+use crate::audio_toolbox_aac::{AudioToolboxAacDecoder as SystemAacDecoder, DECODER_NAME as SYSTEM_AAC_NAME};
 #[cfg(windows)]
-use crate::mft_aac::MftAacDecoder;
+use crate::mft_aac::MftAacDecoder as SystemAacDecoder;
+
+#[cfg(windows)]
+const SYSTEM_AAC_NAME: &str = "mft-aac";
 
 /// Taille maximale acceptée pour un paquet audio individuel (2 Mio, CS6).
 const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
@@ -44,8 +49,8 @@ pub const STREAM_BLOCK_FRAMES: u32 = 960;
 enum Backend {
     Symphonia(Box<dyn AudioDecoder>),
     Ac3(Ac3Decoder),
-    #[cfg(windows)]
-    MftAac(MftAacDecoder),
+    #[cfg(any(windows, target_os = "macos"))]
+    SystemAac(SystemAacDecoder),
 }
 
 /// Session de décodage audio streaming dans le processus fils confiné.
@@ -322,8 +327,8 @@ impl AudioDecoderSession {
         match &mut self.backend {
             Backend::Symphonia(dec) => dec.reset(),
             Backend::Ac3(dec) => dec.reset(),
-            #[cfg(windows)]
-            Backend::MftAac(mft) => mft.reset()?,
+            #[cfg(any(windows, target_os = "macos"))]
+            Backend::SystemAac(aac) => aac.reset()?,
         }
         self.pending.clear();
         self.emitted_frames = 0;
@@ -473,9 +478,9 @@ impl AudioDecoderSession {
                             Err(Ac3Error::StreamChanged) => return Err(ErrorCode::CorruptMedia),
                             Err(Ac3Error::Fatal(code)) => return Err(code),
                         },
-                        #[cfg(windows)]
-                        Backend::MftAac(mft) => {
-                            mft.decode_packet(&packet.data, &mut tmp)?;
+                        #[cfg(any(windows, target_os = "macos"))]
+                        Backend::SystemAac(aac) => {
+                            aac.decode_packet(&packet.data, &mut tmp)?;
                             local_consecutive_errors = 0;
                             self.decoded_any = true;
                         }
@@ -485,10 +490,10 @@ impl AudioDecoderSession {
                 }
                 Ok(None) => {
                     self.eof = true;
-                    #[cfg(windows)]
-                    if let Backend::MftAac(mft) = &mut self.backend {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if let Backend::SystemAac(aac) = &mut self.backend {
                         tmp.clear();
-                        mft.finish(&mut tmp)?;
+                        aac.finish(&mut tmp)?;
                         self.push_decoded_samples(&tmp, 0, 0)?;
                     }
                     break;
@@ -656,15 +661,15 @@ fn build_backend(track: &symphonia::core::formats::Track) -> Result<(Backend, St
     // Pour AAC raw via MFT, si aucun `trim_start` n'est indiqué, le décodeur MF retire déjà l'amorçage standard.
 
     let (backend, decoder_name, actual_rate, actual_channels) = if codec == CODEC_ID_AAC {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let asc = params.extra_data.as_deref().unwrap_or(&[]);
-            let mft = MftAacDecoder::new(sample_rate, channels, asc)?;
-            let r = mft.sample_rate();
-            let c = mft.channels();
-            (Backend::MftAac(mft), "mft-aac".to_string(), r, c)
+            let aac = SystemAacDecoder::new(sample_rate, channels, asc)?;
+            let r = aac.sample_rate();
+            let c = aac.channels();
+            (Backend::SystemAac(aac), SYSTEM_AAC_NAME.to_string(), r, c)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             return Err(ErrorCode::UnsupportedAudio);
         }

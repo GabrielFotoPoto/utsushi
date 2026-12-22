@@ -1,4 +1,5 @@
-//! Sortie audio WASAPI partagée côté processus principal (`cpal`, lot son S.2 / Q3).
+//! Sortie audio WASAPI partagée côté processus principal (`cpal`, lot son S.2 / Q3) ; CoreAudio sur macOS, par la même
+//! crate (M.10).
 //!
 //! - Tampon circulaire SPSC borné pré-alloué (aucune allocation ni verrou bloquant dans le rappel WASAPI).
 //! - Compteurs atomiques : `frames_played`, `underruns`, `device_lost` (détection de déconnexion ou changement
@@ -598,6 +599,12 @@ impl WasapiOutput {
     }
 }
 
+/// CoreAudio signale aussi par ce rappel chaque retard passager de la sortie, qui continue : ce n'est pas une perte du
+/// périphérique. Sous Windows, toute erreur reste une perte.
+fn is_mere_glitch(error: &cpal::Error) -> bool {
+    cfg!(target_os = "macos") && matches!(error.kind(), cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied)
+}
+
 fn build_default_stream(
     mut consumer: SpscConsumer,
     device_lost: Arc<AtomicBool>,
@@ -621,8 +628,10 @@ fn build_default_stream(
                 consumer.set_latency_us(u64::try_from(latency).unwrap_or(u64::MAX));
                 consumer.pop_into(data, ch_usize);
             },
-            move |_err| {
-                device_lost.store(true, Ordering::Release);
+            move |error| {
+                if !is_mere_glitch(&error) {
+                    device_lost.store(true, Ordering::Release);
+                }
             },
             None,
         )
@@ -1532,6 +1541,17 @@ mod tests {
             assert!(!res.expect("pas d'erreur"));
             assert!(state.stream.is_none(), "stream doit valoir None après play() interrompu par stop()");
             assert!(stream_dropped.load(Ordering::Acquire), "le flux doit être détruit dès le retour de play()");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_passing_delay_does_not_count_as_a_lost_device() {
+        assert!(is_mere_glitch(&cpal::Error::new(cpal::ErrorKind::Xrun)));
+        for lost in
+            [cpal::ErrorKind::DeviceNotAvailable, cpal::ErrorKind::DeviceChanged, cpal::ErrorKind::StreamInvalidated]
+        {
+            assert!(!is_mere_glitch(&cpal::Error::new(lost)), "{lost:?}");
         }
     }
 }

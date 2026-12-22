@@ -15,6 +15,12 @@ test-hooks = []
 name = "utsushi-audio"
 path = "src/main.rs"
 
+# Faucheur des tests macOS (test-hooks uniquement, absent du binaire livré) : lance le vrai fils audio confiné.
+[[bin]]
+name = "reaper-test-audio"
+path = "src/bin/reaper_test_audio.rs"
+required-features = ["test-hooks"]
+
 [dependencies]
 symphonia = { version = "0.6.1", default-features = false, features = [
   "wav",
@@ -49,6 +55,20 @@ windows = { version = "0.62", features = [
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal = "0.18.2"
+libc = "0.2"
+# Décodeur AAC du système ; déjà compilées par cpal.
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = [
+  "std", "AudioConverter", "AudioFormat", "objc2-core-audio-types",
+] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+rubato = "5.1.1"
+utsushi-process = { version = "0.3.0-rc.1", path = "../utsushi-process" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+utsushi-audio = { path = ".", version = "0.3.0-rc.1", features = ["test-hooks"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 utsushi-audio = { path = ".", version = "0.3.0-rc.1", features = ["test-hooks"] }

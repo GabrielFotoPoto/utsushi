@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use super::CONTROL_FD;
-use super::child_side::{EXIT_NOT_CONFINED, FILE, READY};
+use super::child_side::{EXIT_NOT_CONFINED, FILE, READY, RING};
 use super::images::{ImageReceiver, Rendezvous};
 use super::os::{self, End, ExitWatch, Identity, SessionOf};
 use super::packets::PacketEnd;
@@ -395,6 +395,12 @@ impl ConfinedChild {
         }
         let channel = self.channel.take().ok_or(SpawnError::FileRefused)?;
         os::send(channel.as_fd(), FILE, &[file.as_fd()]).map_err(|_| SpawnError::FileNotSent)
+    }
+
+    /// Remet au fils audio la mémoire partagée de son PCM, avant le fichier.
+    pub(super) fn send_ring(&mut self, ring: BorrowedFd<'_>) -> Result<(), SpawnError> {
+        let channel = self.channel.as_ref().ok_or(SpawnError::FileRefused)?;
+        os::send(channel.as_fd(), RING, &[ring]).map_err(|_| SpawnError::NotReady)
     }
 
     /// Remet au fils son extrémité de la liaison des paquets. Après elle, le fils d'analyse attend encore le fichier ; le
