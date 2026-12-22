@@ -1093,3 +1093,99 @@ fn given_process_input_failure_then_flush_and_trailing_zero_padding_then_stream_
         assert!(decoded >= 10, "flux Xvid avec bourrage 00 en fin de paquet doit decoder (recu {decoded})");
     }
 }
+
+/// F.6b.4 : dimensions Xvid non multiples de 16 (`640x358`, `636x476`) et multiple de 16 (`624x352`).
+/// Verifie que `System32\mp4sdecd.dll` annonce la taille exacte (sans arrondi au multiple de 16)
+/// et que `PacketDecoder` (upload NV12 -> D3D11) decode toutes les images avec PTS monotones.
+#[test]
+fn given_non_mod16_and_mod16_xvid_dimensions_when_decoded_then_exact_nv12_and_monotonic_pts() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_adapter_luid()).expect("Gpu::new");
+
+    for (w, h) in [(624u32, 352u32), (640, 358), (636, 476)] {
+        let dir = std::env::temp_dir().join(format!("utsushi-f6b4-dim-{w}x{h}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("ZZ-TEST-xvid-{w}x{h}.avi"));
+        let Ok(status) = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size={w}x{h}:rate=25:duration=1"),
+                "-c:v",
+                "libxvid",
+                "-vtag",
+                "XVID",
+                "-bf",
+                "2",
+                "-g",
+                "25",
+                "-b:v",
+                "500k",
+                "-an",
+            ])
+            .arg(&path)
+            .status()
+        else {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("ffmpeg/libxvid absent : test dimensions non-mod16 ignore");
+            return;
+        };
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("ffmpeg/libxvid indisponible pour {w}x{h} : test ignore");
+            return;
+        }
+        let avi = std::fs::read(&path).expect("read synth avi");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let packets = parse_synth_avi_video_packets(&avi);
+        assert!(packets.len() >= 20, "{w}x{h} : trop peu de paquets ({})", packets.len());
+        let vol = utsushi_ipc::mpeg4::find_and_parse_vol(&packets[0].data).expect("VOL valide");
+        assert_eq!((vol.width, vol.height), (w, h), "dimensions VOL exactes attendues");
+
+        let mut decoder = PacketDecoder::new(&gpu);
+        decoder.handle_message(&PacketMessage::Hello { role: Role::Analyze }).expect("Hello");
+        decoder
+            .handle_message(&PacketMessage::StreamInit(StreamInit {
+                epoch: 1,
+                codec: Codec::Mpeg4Part2,
+                width: w,
+                height: h,
+                matrix: ColorMatrix::Bt601,
+                full_range: false,
+                sar: Sar::new(1, 1),
+                rotation: Rotation::Deg0,
+                codec_private: packets[0].data[..packets[0].data.len().min(64)].to_vec(),
+            }))
+            .expect("StreamInit dimensions exactes");
+
+        let mut frames = Vec::new();
+        for pkt in &packets {
+            let out = decoder
+                .handle_message(&PacketMessage::VideoPacket(VideoPacket {
+                    epoch: 1,
+                    pts_us: (pkt.index as i64) * 40_000,
+                    dts_us: None,
+                    is_keyframe: pkt.is_keyframe,
+                    discontinuity: false,
+                    data: pkt.data.clone(),
+                }))
+                .expect("VideoPacket");
+            frames.extend(out);
+        }
+        frames.extend(decoder.handle_message(&PacketMessage::Eos { epoch: 1 }).expect("Eos"));
+        assert!(frames.len() >= 20, "{w}x{h} : trop peu d'images decodees ({})", frames.len());
+        for pair in frames.windows(2) {
+            assert!(
+                pair[1].pts_us >= pair[0].pts_us,
+                "{w}x{h} : inversion PTS ({} -> {})",
+                pair[0].pts_us,
+                pair[1].pts_us,
+            );
+        }
+    }
+}

@@ -491,3 +491,78 @@ fn cf6b5_given_refused_avi_variants_when_opened_in_engine_then_failed_cleanly_an
     harness.engine.send(Command::Close);
     assert!(wait_for_zero_children(Duration::from_secs(10)), "fils survivants apres Close");
 }
+
+/// F.6b.4 : lecture de bout en bout (fils confines AppContainer + GPU) de videos Xvid dont les dimensions
+/// ne sont pas multiples de 16 (`640x358`, `636x476`) ainsi qu'un multiple de 16 (`624x352`).
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn f6b4_given_non_mod16_and_mod16_xvid_avis_when_played_confined_then_exact_dimensions_and_eos() {
+    let _ = GPU;
+    let _guard = RECETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("ZZ-TEST-f6b4-non-mod16");
+    let mut harness = Harness::new();
+
+    for (w, h) in [(624u32, 352u32), (640, 358), (636, 476)] {
+        let name = format!("ZZ-TEST-xvid-{w}x{h}.avi");
+        let path = scratch.path(&name);
+        let status = ProcessCommand::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size={w}x{h}:rate=25:duration=1"),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+                "-c:v",
+                "libxvid",
+                "-vtag",
+                "XVID",
+                "-bf",
+                "2",
+                "-g",
+                "25",
+                "-b:v",
+                "500k",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "4",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg requis pour test non-mod16");
+        assert!(status.success(), "ffmpeg a echoue pour {w}x{h}");
+
+        harness.open(&path);
+        let startup = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+        assert!(startup.last().is_some_and(is_started), "{w}x{h} : demarrage echoue : {startup:?}");
+
+        let probed = startup
+            .iter()
+            .find_map(|e| if let Event::Probed { info, .. } = e { Some(info.as_ref()) } else { None })
+            .expect("Event::Probed attendu");
+        let vid = probed.video.as_ref().expect("piste video attendue");
+        assert_eq!((vid.width, vid.height), (w, h), "dimensions sondees exactes attendues pour {w}x{h}");
+        assert_eq!(vid.codec, Codec::Mpeg4Part2);
+
+        let eos_ev = harness.wait_for(Duration::from_secs(10), |e| matches!(e, Event::Ended) || is_failed(e));
+        assert!(matches!(eos_ev.last(), Some(Event::Ended)), "{w}x{h} : Event::Ended attendu : {eos_ev:?}");
+        assert!(audio_notices(&eos_ev).is_empty(), "{w}x{h} : aucun avis audio attendu");
+
+        harness.engine.send(Command::Close);
+        assert!(
+            wait_for_zero_children(Duration::from_secs(10)),
+            "{w}x{h} : processus restants : {:?}",
+            direct_children()
+        );
+    }
+}
