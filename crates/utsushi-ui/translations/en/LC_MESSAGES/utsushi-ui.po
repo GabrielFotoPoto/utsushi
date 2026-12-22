@@ -1110,6 +1110,27 @@ msgstr "No preference"
 msgid "Quand un fichier a une piste dans cette langue, elle est proposée en tête du menu Sous-titres. Elle n'est jamais affichée d'office."
 msgstr "When a file has a track in this language, it is offered at the top of the Subtitles menu. It is never shown automatically."
 
+msgid "Retenir mon choix de sous-titres d'un fichier à l'autre"
+msgstr "Remember my subtitle choice from one file to the next"
+
+msgid "La piste choisie dans le menu est retenue : au fichier suivant, celle de la même langue s'affiche seule."
+msgstr "The track chosen in the menu is remembered: on the next file, the one in the same language is shown automatically."
+
+msgid "Mode privé : votre choix vaut jusqu'à la fermeture du lecteur, rien n'est écrit."
+msgstr "Private mode: your choice lasts until the player is closed, nothing is written."
+
+msgid "Dernier choix : sous-titres désactivés."
+msgstr "Last choice: subtitles off."
+
+msgid "Dernier choix : sous-titres affichés, piste « Forcés »."
+msgstr "Last choice: subtitles shown, forced track."
+
+msgid "Dernier choix : sous-titres affichés, piste SDH."
+msgstr "Last choice: subtitles shown, SDH track."
+
+msgid "Dernier choix : sous-titres affichés, piste complète."
+msgstr "Last choice: subtitles shown, full track."
+
 msgid "{} %"
 msgstr "{}%"
 

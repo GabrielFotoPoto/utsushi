@@ -1110,6 +1110,27 @@ msgstr "Aucune préférence"
 msgid "Quand un fichier a une piste dans cette langue, elle est proposée en tête du menu Sous-titres. Elle n'est jamais affichée d'office."
 msgstr "Quand un fichier a une piste dans cette langue, elle est proposée en tête du menu Sous-titres. Elle n'est jamais affichée d'office."
 
+msgid "Retenir mon choix de sous-titres d'un fichier à l'autre"
+msgstr "Retenir mon choix de sous-titres d'un fichier à l'autre"
+
+msgid "La piste choisie dans le menu est retenue : au fichier suivant, celle de la même langue s'affiche seule."
+msgstr "La piste choisie dans le menu est retenue : au fichier suivant, celle de la même langue s'affiche seule."
+
+msgid "Mode privé : votre choix vaut jusqu'à la fermeture du lecteur, rien n'est écrit."
+msgstr "Mode privé : votre choix vaut jusqu'à la fermeture du lecteur, rien n'est écrit."
+
+msgid "Dernier choix : sous-titres désactivés."
+msgstr "Dernier choix : sous-titres désactivés."
+
+msgid "Dernier choix : sous-titres affichés, piste « Forcés »."
+msgstr "Dernier choix : sous-titres affichés, piste « Forcés »."
+
+msgid "Dernier choix : sous-titres affichés, piste SDH."
+msgstr "Dernier choix : sous-titres affichés, piste SDH."
+
+msgid "Dernier choix : sous-titres affichés, piste complète."
+msgstr "Dernier choix : sous-titres affichés, piste complète."
+
 msgid "{} %"
 msgstr "{} %"
 

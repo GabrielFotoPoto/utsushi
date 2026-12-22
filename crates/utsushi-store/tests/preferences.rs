@@ -279,7 +279,7 @@ fn c43_version_courante_lue_normalement() {
 fn c43_le_fichier_ecrit_porte_la_version_courante() {
     let text = prefs::render(&Preferences::default());
     assert!(text.lines().any(|l| l == format!("version = {}", prefs::CURRENT_VERSION)), "{text}");
-    assert_eq!(prefs::CURRENT_VERSION, 3);
+    assert_eq!(prefs::CURRENT_VERSION, 4);
 }
 
 #[test]
@@ -367,7 +367,7 @@ fn c43_migree_en_memoire_le_fichier_n_est_reecrit_qu_a_la_sauvegarde_voulue() {
 
     store.set_preferences(*store.preferences()).expect("sauvegarde voulue");
     let rewritten = dir.read("preferences.toml");
-    assert!(String::from_utf8_lossy(&rewritten).contains("version = 3"), "version écrite : celle du schéma");
+    assert!(String::from_utf8_lossy(&rewritten).contains("version = 4"), "version écrite : celle du schéma");
     let reread = Store::open_with_schema(dir.path(), NOW, FICTIVE);
     assert_eq!(*reread.preferences(), *store.preferences());
 }

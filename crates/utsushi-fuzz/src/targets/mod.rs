@@ -1164,7 +1164,9 @@ fn prefs_seeds() -> Vec<Vec<u8>> {
             margin: 12,
             respect_file_style: true,
         },
-        subtitle_language: Some(prefs::SubtitleLanguage::Japanese),
+        subtitle_language: Some(prefs::SubtitleLanguage::JAPANESE),
+        remember_subtitles: true,
+        subtitle_choice: Some(prefs::SubtitleChoice { kind: prefs::SubtitleKind::Sdh, shown: true }),
         ..Preferences::default()
     };
     let mut seeds: Vec<Vec<u8>> =
@@ -1202,6 +1204,16 @@ subtitle_language = \""
 ",
     );
     seeds.push(long_language);
+    // Sous-titres retenus (v4) : langue à normaliser, case et choix mal formés.
+    seeds.push(
+        b"version = 4
+subtitle_language = \"fre\"
+subtitle_remember = 3
+subtitle_kind = \"tout\"
+subtitle_shown = false
+"
+        .to_vec(),
+    );
     seeds
 }
 

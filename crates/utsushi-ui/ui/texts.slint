@@ -394,6 +394,16 @@ export global Texts {
         return @tr("" => "La piste active est {}.", name);
     }
     out property <string> sub-language-use-hint: @tr("" => "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue.");
+    // Sous-titres retenus d'un fichier à l'autre (lot S-b).
+    out property <string> sub-remember: @tr("" => "Retenir mon choix de sous-titres d'un fichier à l'autre");
+    out property <string> sub-remember-hint: @tr("" => "La piste choisie dans le menu est retenue : au fichier suivant, celle de la même langue s'affiche seule.");
+    out property <string> sub-remember-private: @tr("" => "Mode privé : votre choix vaut jusqu'à la fermeture du lecteur, rien n'est écrit.");
+    public pure function sub-last-choice(choice: int) -> string {
+        if (choice == 1) { return @tr("" => "Dernier choix : sous-titres désactivés."); }
+        if (choice == 3) { return @tr("" => "Dernier choix : sous-titres affichés, piste « Forcés »."); }
+        if (choice == 4) { return @tr("" => "Dernier choix : sous-titres affichés, piste SDH."); }
+        return @tr("" => "Dernier choix : sous-titres affichés, piste complète.");
+    }
     out property <string> sub-language-japanese: "日本語";
     out property <string> sub-language-german: "Deutsch";
     out property <string> sub-language-spanish: "Español";

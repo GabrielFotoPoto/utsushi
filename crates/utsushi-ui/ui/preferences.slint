@@ -311,6 +311,9 @@ export component PreferencesPanel inherits Rectangle {
     // Langue de la piste de sous-titres active, en rang de la liste fermee (0 : aucune piste, langue inconnue ou hors liste ;
     // 1 francais, 2 anglais, 3 japonais, 4 allemand, 5 espagnol, 6 italien) : sert au bouton « Utiliser X par defaut ».
     in property <int> subtitle-active-language: 0;
+    // La case « Retenir mon choix » n'existe que sur les systemes qui activent la piste retenue (Windows).
+    in property <bool> remember-available: false;
+    private property <bool> remembering: remember-available && subtitle.remember;
     // Nom d'une langue de la liste fermee des sous-titres (rang de 1 a 6).
     pure function language-name(index: int) -> string {
         index == 1 ? Texts.language-french
@@ -332,7 +335,7 @@ export component PreferencesPanel inherits Rectangle {
 
     // Un reglage change : nom ("language", "theme", "matrix", "resume", "recents", "private", "always-on-top",
     // "start-fullscreen", "magnetic-edges", puis pour les sous-titres "sub-size", "sub-color", "sub-fill", "sub-back",
-    // "sub-position", "sub-margin", "sub-respect", "sub-language", "sub-reset") et valeur (0 ou 1 pour les cases).
+    // "sub-position", "sub-margin", "sub-respect", "sub-language", "sub-remember", "sub-reset") et valeur (0 ou 1 pour les cases).
     callback set(string, int);
     callback clear-recents();
     callback add-excluded();
@@ -835,6 +838,12 @@ export component PreferencesPanel inherits Rectangle {
                                 focused(y, h) => { scroller.reveal(y, h); }
                             }
                         }
+                        if root.remember-available : Toggle {
+                            text: Texts.sub-remember;
+                            checked: root.subtitle.remember;
+                            toggled => { root.set("sub-remember", root.subtitle.remember ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
                         Text { text: Texts.sub-language; color: Theme.text-muted; font-size: Theme.font-size; accessible-role: none; }
                         HorizontalLayout {
                             spacing: Theme.spacing;
@@ -884,10 +893,21 @@ export component PreferencesPanel inherits Rectangle {
                                 focused(y, h) => { scroller.reveal(y, h); }
                             }
                         }
-                        Hint { text: Texts.sub-language-hint; }
+                        if root.subtitle.language == 7 : HorizontalLayout {
+                            Choice {
+                                text: root.subtitle.other-language;
+                                selected: true;
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                        Hint { text: root.remembering ? Texts.sub-remember-hint : Texts.sub-language-hint; }
+                        if root.remembering && root.subtitle.last-choice > 0 : Hint {
+                            text: Texts.sub-last-choice(root.subtitle.last-choice);
+                        }
+                        if root.remembering && root.private-mode : Hint { text: Texts.sub-remember-private; }
                         // La piste active a une langue de la liste : un bouton explicite l'enregistre comme langue preferee.
-                        // Choisir une piste dans le menu n'ecrit jamais rien ; seul ce bouton, ou la liste, le fait.
-                        if root.subtitle-active-language > 0 : VerticalLayout {
+                        // Case cochee, le bouton disparait : le choix fait dans le menu est deja retenu.
+                        if root.subtitle-active-language > 0 && !root.remembering : VerticalLayout {
                             spacing: Theme.spacing;
                             HorizontalLayout {
                                 alignment: start;

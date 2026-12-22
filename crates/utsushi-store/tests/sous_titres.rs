@@ -8,7 +8,8 @@ mod commun;
 use commun::{NOW, TempDir};
 use utsushi_store::prefs::{
     self, DEFAULT_SUBTITLE_MARGIN, DEFAULT_SUBTITLE_SIZE, MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE, MIN_SUBTITLE_SIZE,
-    SubtitleBackColor, SubtitleFill, SubtitleLanguage, SubtitlePosition, SubtitleStyle, SubtitleTextColor,
+    SubtitleBackColor, SubtitleChoice, SubtitleFill, SubtitleKind, SubtitleLanguage, SubtitlePosition, SubtitleStyle,
+    SubtitleTextColor,
 };
 use utsushi_store::{Preferences, Store, Theme};
 
@@ -33,11 +34,11 @@ fn custom_style() -> SubtitleStyle {
 fn given_a_custom_style_when_rendered_and_parsed_then_every_field_is_kept() {
     let wanted = Preferences {
         subtitle: custom_style(),
-        subtitle_language: Some(SubtitleLanguage::Japanese),
+        subtitle_language: Some(SubtitleLanguage::JAPANESE),
         ..Preferences::default()
     };
     let text = prefs::render(&wanted);
-    assert!(text.contains("version = 3\n"), "{text}");
+    assert!(text.contains("version = 4\n"), "{text}");
     for line in [
         "subtitle_size = 75\n",
         "subtitle_color = \"yellow\"\n",
@@ -58,7 +59,7 @@ fn given_a_custom_style_when_rendered_and_parsed_then_every_field_is_kept() {
 fn given_the_default_style_when_rendered_then_no_subtitle_key_is_written() {
     let text = prefs::render(&Preferences::default());
     assert!(!text.contains("subtitle_"), "{text}");
-    assert_eq!(prefs::CURRENT_VERSION, 3);
+    assert_eq!(prefs::CURRENT_VERSION, 4);
     assert_eq!(prefs::parse(text.as_bytes()), Ok(Preferences::default()));
     let defaults = SubtitleStyle::default();
     assert_eq!((defaults.size, defaults.margin), (DEFAULT_SUBTITLE_SIZE, DEFAULT_SUBTITLE_MARGIN));
@@ -117,7 +118,7 @@ fn given_hostile_subtitle_values_when_the_store_opens_then_each_falls_back_to_it
         ("respect en texte", "subtitle_respect_file_style = \"oui\"\n".into()),
         ("langue en majuscules", "subtitle_language = \"FR\"\n".into()),
         ("langue avec région", "subtitle_language = \"fr-FR\"\n".into()),
-        ("langue inconnue", "subtitle_language = \"xyz\"\n".into()),
+        ("langue indéterminée", "subtitle_language = \"und\"\n".into()),
         ("langue de 4 000 caractères", format!("subtitle_language = \"{long}\"\n")),
         ("langue avec surcharge BiDi", "subtitle_language = \"\u{202e}\"\n".into()),
         ("langue numérique", "subtitle_language = 42\n".into()),
@@ -146,7 +147,7 @@ fn given_boundary_values_when_parsed_then_they_are_kept_and_a_bad_key_spares_the
     )))
     .expect("bornes valides");
     assert_eq!((parsed.subtitle.size, parsed.subtitle.margin), (MIN_SUBTITLE_SIZE, MAX_SUBTITLE_MARGIN));
-    assert_eq!(parsed.subtitle_language, Some(SubtitleLanguage::German));
+    assert_eq!(parsed.subtitle_language, Some(SubtitleLanguage::GERMAN));
     let parsed =
         prefs::parse(&v3(&format!("subtitle_size = {MAX_SUBTITLE_SIZE}\nsubtitle_margin = 0\n"))).expect("bornes");
     assert_eq!((parsed.subtitle.size, parsed.subtitle.margin), (MAX_SUBTITLE_SIZE, 0));
@@ -155,24 +156,24 @@ fn given_boundary_values_when_parsed_then_they_are_kept_and_a_bad_key_spares_the
         .expect("une clé fautive");
     assert_eq!(mixed.subtitle.size, DEFAULT_SUBTITLE_SIZE);
     assert_eq!(mixed.subtitle.color, SubtitleTextColor::Cyan);
-    assert_eq!(mixed.subtitle_language, Some(SubtitleLanguage::English));
+    assert_eq!(mixed.subtitle_language, Some(SubtitleLanguage::ENGLISH));
 }
 
 /// Les six langues proposées et leur code de trois lettres ; rien d'autre.
 #[test]
 fn given_the_six_languages_when_coded_then_codes_round_trip_and_others_are_refused() {
     for (language, code) in [
-        (SubtitleLanguage::French, "fra"),
-        (SubtitleLanguage::English, "eng"),
-        (SubtitleLanguage::Japanese, "jpn"),
-        (SubtitleLanguage::German, "deu"),
-        (SubtitleLanguage::Spanish, "spa"),
-        (SubtitleLanguage::Italian, "ita"),
+        (SubtitleLanguage::FRENCH, "fra"),
+        (SubtitleLanguage::ENGLISH, "eng"),
+        (SubtitleLanguage::JAPANESE, "jpn"),
+        (SubtitleLanguage::GERMAN, "deu"),
+        (SubtitleLanguage::SPANISH, "spa"),
+        (SubtitleLanguage::ITALIAN, "ita"),
     ] {
         assert_eq!(language.code(), code);
         assert_eq!(SubtitleLanguage::from_code(code), Some(language));
     }
-    for bad in ["", "fr", "FRA", "fra ", "fre", "zho", "fra\n", "\u{202e}fra"] {
+    for bad in ["", "fr", "FRA", "fra ", "fra\n", "\u{202e}fra", "f1a", "und", "mul", "zxx", "mis"] {
         assert_eq!(SubtitleLanguage::from_code(bad), None, "{bad:?}");
     }
 }
@@ -184,11 +185,11 @@ fn given_a_style_change_when_saved_then_it_is_written_only_outside_private_mode(
     dir.put("preferences.toml", b"version = 2\ntheme = \"light\"\nvolume = 40\n");
     let mut store = Store::open(dir.path(), NOW);
     let mut prefs = *store.preferences();
-    prefs.subtitle_language = Some(SubtitleLanguage::English);
+    prefs.subtitle_language = Some(SubtitleLanguage::ENGLISH);
     store.set_preferences(prefs).expect("écriture");
     let text = String::from_utf8(dir.read("preferences.toml")).expect("texte");
     assert!(text.contains("subtitle_language = \"eng\"\n") && text.contains("theme = \"light\"\n"), "{text}");
-    assert!(text.contains("volume = 40\n") && text.contains("version = 3\n"), "{text}");
+    assert!(text.contains("volume = 40\n") && text.contains("version = 4\n"), "{text}");
     assert!(!text.contains("subtitle_size") && !text.contains("subtitle_color"), "aucun autre champ ajouté : {text}");
     drop(store);
 
@@ -198,7 +199,7 @@ fn given_a_style_change_when_saved_then_it_is_written_only_outside_private_mode(
     let mut store = Store::open(private_dir.path(), NOW);
     let mut prefs = *store.preferences();
     prefs.subtitle = custom_style();
-    prefs.subtitle_language = Some(SubtitleLanguage::Spanish);
+    prefs.subtitle_language = Some(SubtitleLanguage::SPANISH);
     let outcome = store.set_preferences(prefs).expect("accepté");
     assert_eq!(outcome, utsushi_store::SaveOutcome::NotWritten(utsushi_store::NotWritten::PrivateMode));
     assert_eq!(store.preferences().subtitle, custom_style(), "appliqué à la session");
@@ -265,4 +266,65 @@ subtitle_font = \"serif\"
     assert_eq!(*store.preferences(), Preferences::default(), "fichier refusé : valeurs par défaut");
     drop(store);
     assert_eq!(dir.read("preferences.toml"), text.as_bytes(), "le fichier refusé n'est pas réécrit");
+}
+
+/// Lot S-b : toute langue de trois lettres est retenue, et les codes « bibliographiques » des MKV sont normalisés.
+#[test]
+fn given_any_three_letter_code_when_read_then_it_is_normalized_and_kept() {
+    for (read, kept) in [("por", "por"), ("kor", "kor"), ("fre", "fra"), ("ger", "deu"), ("chi", "zho"), ("dut", "nld")]
+    {
+        let language = SubtitleLanguage::from_code(read).expect(read);
+        assert_eq!(language.code(), kept);
+        let parsed = prefs::parse(&v3(&format!("subtitle_language = \"{read}\"\n"))).expect("lu");
+        assert_eq!(parsed.subtitle_language, Some(language));
+    }
+}
+
+/// S16 : le dernier choix s'écrit en clés fermées (type, affichés, case), relues à l'identique ; ni nom ni chemin.
+#[test]
+fn given_a_remembered_choice_when_rendered_then_only_closed_keys_are_written_and_read_back() {
+    for (kind, name) in [(SubtitleKind::Full, "full"), (SubtitleKind::Forced, "forced"), (SubtitleKind::Sdh, "sdh")] {
+        for shown in [true, false] {
+            let wanted = Preferences {
+                subtitle_language: SubtitleLanguage::from_code("por"),
+                subtitle_choice: Some(SubtitleChoice { kind, shown }),
+                ..Preferences::default()
+            };
+            let text = prefs::render(&wanted);
+            assert!(text.contains(&format!("subtitle_kind = \"{name}\"\nsubtitle_shown = {shown}\n")), "{text}");
+            assert_eq!(prefs::parse(text.as_bytes()), Ok(wanted));
+        }
+    }
+    let unchecked = Preferences { remember_subtitles: false, ..Preferences::default() };
+    let text = prefs::render(&unchecked);
+    assert!(text.contains("subtitle_remember = false\n"), "{text}");
+    assert_eq!(prefs::parse(text.as_bytes()), Ok(unchecked));
+}
+
+/// Une valeur invalide de ces clés prend le défaut, sans refuser le fichier : case cochée, aucun choix.
+#[test]
+fn given_hostile_remember_values_when_parsed_then_the_defaults_apply() {
+    for extra in [
+        "subtitle_remember = \"non\"\n",
+        "subtitle_shown = \"oui\"\nsubtitle_kind = \"full\"\n",
+        "subtitle_kind = \"forced\"\n",
+        "subtitle_kind = \"\u{202e}\"\n",
+    ] {
+        assert_eq!(prefs::parse(&v3(extra)), Ok(Preferences::default()), "{extra}");
+    }
+    let odd_kind = prefs::parse(&v3("subtitle_kind = \"tout\"\nsubtitle_shown = true\n")).expect("lu");
+    assert_eq!(odd_kind.subtitle_choice, Some(SubtitleChoice { kind: SubtitleKind::Full, shown: true }));
+}
+
+/// S12 : des préférences 0.3.0 (version 3) avec une langue préférée restent sans choix, et le fichier n'est pas réécrit.
+#[test]
+fn given_a_v3_file_with_a_preferred_language_when_opened_then_nothing_is_to_be_shown() {
+    let dir = TempDir::new();
+    let text = "version = 3\nsubtitle_language = \"fra\"\n";
+    dir.put("preferences.toml", text.as_bytes());
+    let store = Store::open(dir.path(), NOW);
+    assert_eq!(store.preferences().subtitle_language, Some(SubtitleLanguage::FRENCH));
+    assert_eq!((store.preferences().remember_subtitles, store.preferences().subtitle_choice), (true, None));
+    drop(store);
+    assert_eq!(dir.read("preferences.toml"), text.as_bytes());
 }

@@ -13,6 +13,11 @@ export struct SubtitleStyleView {
     margin: int,
     respect: bool,
     language: int,
+    // Sous-titres retenus (lot S-b) : la case, le dernier choix (0 : aucun, 1 desactives, 2 piste complete, 3 forces,
+    // 4 SDH) et le code d'une langue retenue hors des six proposees (rang 7).
+    remember: bool,
+    last-choice: int,
+    other-language: string,
     // Contraste texte / fond en dixiemes, contre le pire fond possible (image toute blanche, toute noire).
     contrast-white: int,
     contrast-black: int,
