@@ -12,11 +12,15 @@ use std::io::{Read, Seek, SeekFrom};
 
 use utsushi_ipc::Codec;
 use utsushi_ipc::limits::{MAX_DIMENSION, MAX_TRACKS};
+use utsushi_ipc::mpeg4::{MAX_VOL_SCAN_BYTES, VolError, VolReject, find_and_parse_vol};
+use utsushi_riff::{IndexedChunk, RiffError};
 
 use super::nal::{NAL_IDR, NAL_PPS, NAL_SPS, NalFormat, annexb_nals, is_parameter_set, nal_type};
 use super::{DemuxError, FILLER_BYTES, Result};
 use crate::avi::video_codec_from_fourcc;
-use crate::limits::{MAX_AVI_CHUNKS, MAX_CODEC_PRIVATE_BYTES, MAX_LONG_INDEX_ENTRIES, MAX_VIDEO_PACKET_BYTES};
+use crate::limits::{
+    MAX_AVI_CHUNKS, MAX_BOX_DEPTH, MAX_CODEC_PRIVATE_BYTES, MAX_LONG_INDEX_ENTRIES, MAX_VIDEO_PACKET_BYTES,
+};
 
 /// Début d'une image lu sans la lire en entier : de quoi atteindre sa première tranche derrière un SEI ordinaire.
 const HEAD_BYTES: usize = 1024;
@@ -49,9 +53,11 @@ impl Chunk {
 /// Une image du fichier. Une taille nulle est une image répétée : elle compte dans le temps, sans paquet.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Sample {
-    offset: u64,
+    pub(super) chunk_id: [u8; 4],
+    pub(super) offset: u64,
     pub(super) size: u32,
     pub(super) keyframe: bool,
+    pub(super) keyframe_verified: bool,
 }
 
 impl Sample {
@@ -63,16 +69,21 @@ impl Sample {
     fn end(&self) -> u64 {
         self.offset.saturating_add(self.size.into())
     }
+
+    fn chunk_pos(&self) -> u64 {
+        self.offset.saturating_sub(8)
+    }
 }
 
 pub(super) struct Stream {
+    pub(super) codec: Codec,
     pub(super) number: usize,
     /// Durée d'une image : `scale / rate` seconde.
     pub(super) scale: u32,
     pub(super) rate: u32,
     pub(super) width: u32,
     pub(super) height: u32,
-    /// Ce qui suit l'en-tête d'image dans `strf` : `avcC`, Annex B, ou rien.
+    /// Ce qui suit l'en-tête d'image dans `strf` : `avcC`, Annex B, VOL MPEG-4, ou rien.
     pub(super) extra: Vec<u8>,
     /// Index OpenDML.
     index: Option<Chunk>,
@@ -85,6 +96,8 @@ pub(super) struct Layout {
     pub(super) data: Vec<(u64, u64)>,
     index: Option<Chunk>,
     segments: usize,
+    /// Indique la presence d'un segment OpenDML `RIFF....AVIX`.
+    pub(super) has_avix: bool,
 }
 
 /// Lecture bornée du fichier, bloc par bloc.
@@ -167,6 +180,9 @@ impl<R: Read + Seek> Source<R> {
                     return Err(DemuxError::UnsupportedContainer);
                 }
                 break;
+            }
+            if layout.segments > 0 {
+                layout.has_avix = true;
             }
             layout.segments = layout.segments.saturating_add(1);
             self.segment(&riff, &mut layout)?;
@@ -258,13 +274,23 @@ impl<R: Read + Seek> Source<R> {
                 }
                 let [w0, w1, w2, w3, h0, h1, h2, h3] = self.read_at::<8>(chunk.start.saturating_add(4))?;
                 let format = self.read_at::<4>(chunk.start.saturating_add(16))?;
-                if video_codec_from_fourcc(format).or_else(|| video_codec_from_fourcc(handler)) != Some(Codec::H264) {
-                    return Err(DemuxError::UnsupportedCodec);
+                let codec = if format == [0; 4] {
+                    demux_video_codec_from_fourcc(handler)
+                } else {
+                    demux_video_codec_from_fourcc(format)
                 }
+                .ok_or(DemuxError::UnsupportedCodec)?;
                 let or_main = |value: i32, main: u32| if value == 0 { main } else { value.unsigned_abs() };
                 let width = or_main(i32::from_le_bytes([w0, w1, w2, w3]), main.0);
                 let height = or_main(i32::from_le_bytes([h0, h1, h2, h3]), main.1);
-                if [width, height].iter().any(|side| *side == 0 || *side > MAX_DIMENSION) {
+                if codec == Codec::Mpeg4Part2 {
+                    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+                        return Err(DemuxError::LimitExceeded);
+                    }
+                    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+                        return Err(DemuxError::InvalidDimensions);
+                    }
+                } else if [width, height].iter().any(|side| *side == 0 || *side > MAX_DIMENSION) {
                     return Err(DemuxError::InvalidDimensions);
                 }
                 let extra = usize::try_from(chunk.size.saturating_sub(40)).map_err(|_| DemuxError::LimitExceeded)?;
@@ -272,7 +298,7 @@ impl<R: Read + Seek> Source<R> {
                     return Err(DemuxError::CodecPrivateTooLarge);
                 }
                 let extra = self.read_vec(chunk.start.saturating_add(40), extra)?;
-                found = Some(Stream { number, scale, rate, width, height, extra, index: None });
+                found = Some(Stream { codec, number, scale, rate, width, height, extra, index: None });
             } else if chunk.id == *b"indx"
                 && let Some(stream) = &mut found
             {
@@ -322,9 +348,11 @@ impl<R: Read + Seek> Source<R> {
                     }
                 };
                 let sample = Sample {
+                    chunk_id: [i0, i1, i2, i3],
                     offset: offset.saturating_add(base).saturating_add(8),
                     size: u32::from_le_bytes([s0, s1, s2, s3]),
                     keyframe: u32::from_le_bytes([f0, f1, f2, f3]) & AVIIF_KEYFRAME != 0,
+                    keyframe_verified: false,
                 };
                 push_sample(&mut samples, sample)?;
             }
@@ -352,9 +380,11 @@ impl<R: Read + Seek> Source<R> {
             for [o0, o1, o2, o3, s0, s1, s2, s3] in entries.as_chunks::<DML_ENTRY_BYTES>().0 {
                 let size = u32::from_le_bytes([*s0, *s1, *s2, *s3]);
                 let sample = Sample {
+                    chunk_id: [0; 4],
                     offset: base.saturating_add(u32::from_le_bytes([*o0, *o1, *o2, *o3]).into()),
                     size: size & !NOT_KEYFRAME,
                     keyframe: size & NOT_KEYFRAME == 0,
+                    keyframe_verified: false,
                 };
                 push_sample(&mut samples, sample)?;
             }
@@ -436,7 +466,13 @@ impl<R: Read + Seek> Source<R> {
         for part in data {
             self.walk(*part, stream, &mut |source, chunk| {
                 if chunk.size as usize > FILLER_BYTES {
-                    found = Some(source.sample(Sample { offset: chunk.start, size: chunk.size, keyframe: true })?);
+                    found = Some(source.sample(Sample {
+                        chunk_id: chunk.id,
+                        offset: chunk.start,
+                        size: chunk.size,
+                        keyframe: true,
+                        keyframe_verified: false,
+                    })?);
                 }
                 Ok(found.is_none())
             })?;
@@ -479,7 +515,13 @@ impl<R: Read + Seek> Source<R> {
         let mut samples = Vec::new();
         for part in data {
             self.walk(*part, stream, &mut |source, chunk| {
-                let sample = Sample { offset: chunk.start, size: chunk.size, keyframe: false };
+                let sample = Sample {
+                    chunk_id: chunk.id,
+                    offset: chunk.start,
+                    size: chunk.size,
+                    keyframe: false,
+                    keyframe_verified: false,
+                };
                 let head = source.head(sample)?;
                 let keyframe = format.nals(&head).iter().any(|nal| matches!(nal_type(nal), NAL_IDR | NAL_SPS));
                 push_sample(&mut samples, Sample { keyframe, ..sample })?;
@@ -515,6 +557,184 @@ impl<R: Read + Seek> Source<R> {
 
     pub(super) fn head(&mut self, sample: Sample) -> Result<Vec<u8>> {
         self.read_vec(sample.offset, usize::try_from(sample.size).unwrap_or(HEAD_BYTES).min(HEAD_BYTES))
+    }
+
+    /// Lit l'en-tete RIFF reel (8 octets) et la charge utile d'un paquet MPEG-4 Part 2 en une seule operation,
+    /// puis controle FourCC et taille contre l'index (`CorruptMedia` exact en cas d'ecart, sans repli).
+    pub(super) fn verified_sample(&mut self, sample: Sample) -> Result<Vec<u8>> {
+        utsushi_riff::read_verified_chunk(
+            &mut self.reader,
+            sample.chunk_pos(),
+            sample.chunk_id,
+            sample.size,
+            MAX_VIDEO_PACKET_BYTES,
+        )
+        .map_err(map_riff_error)
+    }
+
+    /// Lit le debut d'un paquet MPEG-4 Part 2 (borne a `MAX_VOL_SCAN_BYTES`) en verifiant son en-tete RIFF reel.
+    pub(super) fn head_for_vop(&mut self, sample: Sample) -> Result<Vec<u8>> {
+        utsushi_riff::read_verified_chunk_head(
+            &mut self.reader,
+            sample.chunk_pos(),
+            sample.chunk_id,
+            sample.size,
+            MAX_VOL_SCAN_BYTES,
+        )
+        .map_err(map_riff_error)
+    }
+
+    /// Extrait les echantillons video MPEG-4 Part 2 via `utsushi_riff::parse_idx1` (1 seek+read pour `base`
+    /// puis validation par calcul en lecture sequentielle 64 Kio, `verify_movi_gap` sur trous reels uniquement),
+    /// avec repli borne sur `utsushi_riff::scan_movi` a l'ouverture uniquement.
+    /// Renvoie `(samples, used_movi_scan)`.
+    pub(super) fn mpeg4_samples(&mut self, layout: &Layout, stream: &Stream) -> Result<(Vec<Sample>, bool)> {
+        if layout.has_avix || layout.data.len() > 1 {
+            return Err(DemuxError::UnsupportedContainer);
+        }
+        let Some(&part) = layout.data.first() else {
+            return Err(DemuxError::MalformedData);
+        };
+        if let Some(index) = &layout.index {
+            let indexed = utsushi_riff::parse_idx1(
+                &mut self.reader,
+                index.start,
+                u64::from(index.size),
+                part.0,
+                part.1,
+                MAX_AVI_CHUNKS,
+                MAX_LONG_INDEX_ENTRIES as usize,
+                MAX_AVI_CHUNKS,
+                |id| is_video_chunk(id, stream.number),
+            )
+            .map_err(map_riff_error);
+            if let Some(entries) = usable_riff(Some(indexed))? {
+                let samples = convert_riff_entries(entries)?;
+                return Ok((samples, false));
+            }
+        }
+        let entries = utsushi_riff::scan_movi(
+            &mut self.reader,
+            part.0,
+            part.1,
+            MAX_AVI_CHUNKS,
+            MAX_LONG_INDEX_ENTRIES as usize,
+            MAX_BOX_DEPTH,
+            |id| is_video_chunk(id, stream.number),
+        )
+        .map_err(map_riff_error)?;
+        let samples = convert_riff_entries(entries)?;
+        Ok((samples, true))
+    }
+
+    /// Recherche les octets bruts de l'en-tete VOL MPEG-4 Part 2 dans `strf` extradata ou les premiers chunks video.
+    pub(super) fn find_mpeg4_vol_bytes(&mut self, samples: &[Sample], extra: &[u8]) -> Result<Vec<u8>> {
+        if !extra.is_empty() {
+            match find_and_parse_vol(extra) {
+                Ok(_) => return Ok(extract_vol_prefix(extra)),
+                Err(VolError::NotFound) => {}
+                Err(err) => return Err(map_vol_error(err)),
+            }
+        }
+        let mut checked = 0u32;
+        for &sample in samples {
+            if sample.size == 0 {
+                continue;
+            }
+            if checked >= PARAMETER_SEARCH {
+                break;
+            }
+            checked = checked.saturating_add(1);
+            let buf = self.head_for_vop(sample)?;
+            match find_and_parse_vol(&buf) {
+                Ok(_) => return Ok(extract_vol_prefix(&buf)),
+                Err(VolError::NotFound) => {}
+                Err(err) => return Err(map_vol_error(err)),
+            }
+        }
+        Err(DemuxError::MalformedData)
+    }
+}
+
+fn convert_riff_entries(entries: Vec<IndexedChunk>) -> Result<Vec<Sample>> {
+    let mut samples = Vec::with_capacity(entries.len().min(MAX_LONG_INDEX_ENTRIES as usize));
+    for entry in entries {
+        push_sample(
+            &mut samples,
+            Sample {
+                chunk_id: entry.id,
+                offset: entry.data_offset,
+                size: entry.size,
+                keyframe: entry.flags & AVIIF_KEYFRAME != 0,
+                keyframe_verified: false,
+            },
+        )?;
+    }
+    Ok(samples)
+}
+
+fn usable_riff(index: Option<Result<Option<Vec<IndexedChunk>>>>) -> Result<Option<Vec<IndexedChunk>>> {
+    match index {
+        Some(Err(DemuxError::Truncated | DemuxError::MalformedData | DemuxError::PacketTooLarge)) | None => Ok(None),
+        Some(index) => index,
+    }
+}
+
+fn map_riff_error(err: RiffError) -> DemuxError {
+    match err {
+        RiffError::Io(kind) => DemuxError::Io(kind),
+        RiffError::Truncated => DemuxError::Truncated,
+        RiffError::MalformedData | RiffError::HeaderMismatch => DemuxError::MalformedData,
+        RiffError::IndexTooLarge => DemuxError::IndexTooLarge,
+        RiffError::LimitExceeded => DemuxError::LimitExceeded,
+        RiffError::NestingTooDeep => DemuxError::NestingTooDeep,
+    }
+}
+
+/// Coupe `data` juste avant le premier code de debut VOP (`00 00 01 B6`) et dans la borne `MAX_CODEC_PRIVATE_BYTES`.
+fn extract_vol_prefix(data: &[u8]) -> Vec<u8> {
+    let limit = data.len().min(MAX_CODEC_PRIVATE_BYTES);
+    let slice = data.get(..limit).unwrap_or_default();
+    let vop_pos = slice.windows(4).position(|w| w == [0x00, 0x00, 0x01, 0xB6]);
+    let end = vop_pos.unwrap_or(slice.len());
+    slice.get(..end).unwrap_or_default().to_vec()
+}
+
+pub(super) fn map_vol_reject(reject: VolReject) -> DemuxError {
+    match reject {
+        VolReject::DimensionsTooLarge => DemuxError::LimitExceeded,
+        VolReject::InvalidDimensions => DemuxError::InvalidDimensions,
+        VolReject::UnsupportedShape
+        | VolReject::UnsupportedChroma
+        | VolReject::UnsupportedBitDepth
+        | VolReject::UnsupportedInterlaced
+        | VolReject::UnsupportedQpel
+        | VolReject::UnsupportedGmc => DemuxError::UnsupportedProfile,
+    }
+}
+
+pub(super) fn map_vol_error(err: VolError) -> DemuxError {
+    match err {
+        VolError::Rejected(reject) => map_vol_reject(reject),
+        VolError::NotFound | VolError::Truncated | VolError::Malformed | VolError::Changed => DemuxError::MalformedData,
+    }
+}
+
+/// Codecs video reconnus par `AviDemuxer` : H.264 (M.5a) et MPEG-4 Part 2 Xvid/DivX (F.6b.2).
+/// Les codecs voisins MSMPEG4v1/v2/v3 (`DIV3`, `DIV4`, `DIV5`, `MP42`, `MP43`, `MPG4`) restent refuses.
+fn demux_video_codec_from_fourcc(fourcc: [u8; 4]) -> Option<Codec> {
+    if let Some(Codec::H264) = video_codec_from_fourcc(fourcc) {
+        return Some(Codec::H264);
+    }
+    let upper = [
+        fourcc.first().copied().unwrap_or(0).to_ascii_uppercase(),
+        fourcc.get(1).copied().unwrap_or(0).to_ascii_uppercase(),
+        fourcc.get(2).copied().unwrap_or(0).to_ascii_uppercase(),
+        fourcc.get(3).copied().unwrap_or(0).to_ascii_uppercase(),
+    ];
+    match &upper {
+        b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" => Some(Codec::Mpeg4Part2),
+        _ => None,
     }
 }
 
