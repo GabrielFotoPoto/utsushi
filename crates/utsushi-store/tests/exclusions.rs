@@ -173,6 +173,21 @@ fn c92_l_exclusion_vaut_au_redemarrage_et_sans_ecrire_dans_le_dossier_de_donnees
     assert_eq!(reopened.resume_position(&other), Some(90), "les autres fichiers gardent leur reprise");
 }
 
+/// macOS garde les `..` d'un chemin ; Windows les retire avant de comparer.
+#[cfg(target_os = "macos")]
+#[test]
+fn c92_un_dossier_exclu_seulement_traverse_par_un_chemin_n_exclut_pas_le_fichier() {
+    let tree = Tree::new();
+    let excluded = tree.dir(MARKER);
+    let outside = tree.file(&tree.dir("autre"), "film.mp4");
+    let inside = tree.file(&excluded, "film.mp4");
+    let dir = TempDir::new();
+    let store = store_excluding(&dir, &excluded);
+    assert!(!store.is_excluded(&excluded.join("../autre/film.mp4")), "{}", outside.display());
+    assert!(store.is_excluded(&tree.root.join("autre/..").join(MARKER).join("film.mp4")), "{}", inside.display());
+    assert!(store.is_excluded(&excluded.join("../autre/absent.mp4")), "introuvable : dans le doute, exclu");
+}
+
 #[test]
 fn c92_un_dossier_voisin_et_un_fichier_du_dossier_parent_restent_enregistres() {
     let tree = Tree::new();

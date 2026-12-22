@@ -13,7 +13,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use crate::recent;
 
@@ -168,7 +168,10 @@ impl ExclusionList {
         if self.entries.is_empty() {
             return false;
         }
-        let Ok(absolute) = std::path::absolute(path) else { return true };
+        // macOS garde les `..`, que Windows retire : un dossier seulement traversé ne contient pas le fichier.
+        let climbs = cfg!(target_os = "macos") && path.components().any(|part| part == Component::ParentDir);
+        let absolute = if climbs { fs::canonicalize(path) } else { std::path::absolute(path) };
+        let Ok(absolute) = absolute else { return true };
         let mut roots: Vec<String> = Vec::with_capacity(self.entries.len() * 2);
         for entry in &self.entries {
             roots.push(key_of(entry));

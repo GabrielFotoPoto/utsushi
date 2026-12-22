@@ -7,5 +7,6 @@ mod errors;
 pub mod engine;
 pub mod menu;
 pub mod osd;
+pub mod storage;
 pub mod system;
 pub mod window;

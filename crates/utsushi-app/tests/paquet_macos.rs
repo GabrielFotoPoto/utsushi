@@ -10,7 +10,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use macos_commun::{Scratch, film};
+use macos_commun::{Scratch, ScratchFolder, film, film_of};
+use objc2_app_kit::NSRunningApplication;
 use utsushi_app::macos::engine::{self, Engine, EngineConfig, Event};
 use utsushi_process::Timeouts;
 use utsushi_render::ColorSetting;
@@ -54,6 +55,34 @@ fn descendants(root: u32) -> Vec<(u32, String)> {
 /// Le lecteur lancé, arrêté quoi qu'il arrive.
 struct Running(Child);
 
+impl Running {
+    /// `home` remplace le dossier personnel : l'essai ne touche pas aux données de l'utilisateur.
+    fn open(film: &Path, home: &Path) -> Running {
+        let mut command = Command::new(package().join("Contents/MacOS/utsushi"));
+        let child = command
+            .arg(film)
+            .env("HOME", home)
+            .env("TMPDIR", home)
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("lancement");
+        Running(child)
+    }
+
+    fn wait_for_playback(&self) {
+        let limit = Instant::now() + Duration::from_secs(15);
+        while !self.is_playing() {
+            assert!(Instant::now() < limit, "la lecture ne commence pas : {:?}", descendants(self.0.id()));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn is_playing(&self) -> bool {
+        let family = descendants(self.0.id());
+        CHILDREN.iter().all(|name| family.iter().any(|(_, command)| command.ends_with(name)))
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -65,19 +94,10 @@ impl Drop for Running {
 #[ignore = "paquet, écran et décodeur matériel exigés"]
 fn le_vrai_paquet_lit_une_video_sans_aucun_socket_reseau() {
     let film = Scratch::new("paquet.mov", film());
-    let mut command = Command::new(package().join("Contents/MacOS/utsushi"));
-    let child = command.arg(&film.0).stderr(Stdio::inherit()).spawn().expect("lancement");
-    let mut player = Running(child);
+    let home = ScratchFolder::new("maison-reseau");
+    let mut player = Running::open(&film.0, &home.0);
     let pid = player.0.id();
-    let is_playing = || {
-        let family = descendants(pid);
-        CHILDREN.iter().all(|name| family.iter().any(|(_, command)| command.ends_with(name)))
-    };
-    let limit = Instant::now() + Duration::from_secs(15);
-    while !is_playing() {
-        assert!(Instant::now() < limit, "la lecture ne commence pas : {:?}", descendants(pid));
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    player.wait_for_playback();
     let end = Instant::now() + Duration::from_secs(8);
     while Instant::now() < end {
         let family = descendants(pid);
@@ -91,7 +111,7 @@ fn le_vrai_paquet_lit_une_video_sans_aucun_socket_reseau() {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    assert!(is_playing(), "la lecture s'est arrêtée : {:?}", descendants(pid));
+    assert!(player.is_playing(), "la lecture s'est arrêtée : {:?}", descendants(pid));
     assert_eq!(player.0.try_wait().expect("état"), None, "le lecteur s'est fermé");
 
     // Le lecteur tué, aucun fils ne survit.
@@ -102,6 +122,28 @@ fn le_vrai_paquet_lit_une_video_sans_aucun_socket_reseau() {
         let left = output("/bin/ps", &["-p", &pid.to_string(), "-o", "comm="]);
         assert!(!left.contains("utsushi"), "{name} survit au lecteur");
     }
+}
+
+/// « Quitter » du Dock ou l'extinction du Mac : macOS arrête l'application sans rendre la main à sa boucle d'événements.
+#[test]
+#[ignore = "paquet, écran et décodeur matériel exigés"]
+fn quitter_par_le_systeme_garde_la_position() {
+    let film = Scratch::new("quitter.mov", &film_of(500));
+    let home = ScratchFolder::new("maison-quitter");
+    let mut player = Running::open(&film.0, &home.0);
+    player.wait_for_playback();
+    std::thread::sleep(Duration::from_secs(7));
+    let pid = i32::try_from(player.0.id()).expect("pid");
+    let application = NSRunningApplication::runningApplicationWithProcessIdentifier(pid).expect("application");
+    assert!(application.terminate(), "demande refusée");
+    let limit = Instant::now() + Duration::from_secs(10);
+    while player.0.try_wait().expect("état").is_none() {
+        assert!(Instant::now() < limit, "le lecteur ne quitte pas");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let data = home.0.join("Library/Application Support/Utsushi");
+    let resume = std::fs::read_to_string(data.join("resume.dat")).expect("reprise gardée");
+    assert_eq!(resume.lines().count(), 2, "{resume}");
 }
 
 #[test]
