@@ -51,11 +51,20 @@ fn chaque_forme_d_index_donne_les_memes_images() {
         for (sound_first, records) in [(false, false), (true, false), (false, true), (true, true)] {
             for segment in [None, Some(5)] {
                 let spec = SynthAviSpec { index, sound_first, records, segment, ..Default::default() };
-                assert_eq!(
-                    packets(&mut open(&spec).expect("AVI")),
-                    reference,
-                    "{index:?} {sound_first} {records} {segment:?}"
-                );
+                if segment.is_some() && index != AviIndex::OpenDml {
+                    // Multi-segment OpenDML sans `indx` : refus explicite (jamais de repli `movi`).
+                    assert_eq!(
+                        open(&spec).err(),
+                        Some(DemuxError::UnsupportedContainer),
+                        "{index:?} {sound_first} {records} {segment:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        packets(&mut open(&spec).expect("AVI")),
+                        reference,
+                        "{index:?} {sound_first} {records} {segment:?}"
+                    );
+                }
             }
         }
     }

@@ -350,7 +350,161 @@ fn demux_avi_seeds() -> Vec<Vec<u8>> {
     }
     seeds.push(synth_avi_mpeg4_seed(true));
     seeds.push(synth_avi_mpeg4_seed(false));
+    seeds.push(synth_avi_mpeg4_opendml_2seg_seed());
     seeds
+}
+
+/// Construit une graine AVI OpenDML 2 segments (`RIFF AVI ` + `RIFF AVIX`, `indx` + `ix00`, `dmlh`,
+/// MPEG-4 Part 2 Xvid 320x240, donnees fictives `ZZ-TEST-*`).
+fn synth_avi_mpeg4_opendml_2seg_seed() -> Vec<u8> {
+    let push_chunk = |dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]| {
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        dst.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            dst.push(0);
+        }
+    };
+    let make_list = |kind: &[u8; 4], body: &[u8]| {
+        let mut p = Vec::with_capacity(4 + body.len());
+        p.extend_from_slice(kind);
+        p.extend_from_slice(body);
+        let mut out = Vec::new();
+        push_chunk(&mut out, b"LIST", &p);
+        out
+    };
+    let pack_bits = |pairs: &[(u32, u8)]| -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut cur, mut bits) = (0u8, 0u8);
+        for &(val, count) in pairs {
+            for i in (0..count).rev() {
+                cur = (cur << 1) | (((val >> i) & 1) as u8);
+                bits += 1;
+                if bits == 8 {
+                    out.push(cur);
+                    cur = 0;
+                    bits = 0;
+                }
+            }
+        }
+        if bits > 0 {
+            out.push(cur << (8 - bits));
+        }
+        out
+    };
+    let mut vol = vec![0x00, 0x00, 0x01, 0x20];
+    vol.extend_from_slice(&pack_bits(&[
+        (0, 1),
+        (1, 8),
+        (1, 1),
+        (2, 4),
+        (1, 3),
+        (1, 4),
+        (1, 1),
+        (1, 2),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (1, 1),
+        (25, 16),
+        (1, 1),
+        (0, 1),
+        (1, 1),
+        (320, 13),
+        (1, 1),
+        (240, 13),
+        (1, 1),
+        (0, 1),
+        (1, 1),
+        (0, 2),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (1, 1),
+        (1, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+    ]));
+    let make_vop = |is_key: bool, tag: &[u8]| {
+        let mut v = vec![0x00, 0x00, 0x01, 0xB6];
+        v.extend_from_slice(&pack_bits(&[(if is_key { 0 } else { 1 }, 2), (0, 1), (1, 1), (0, 5), (1, 1), (1, 1)]));
+        v.extend_from_slice(tag);
+        v
+    };
+    let k0 = make_vop(true, b"ZZ-TEST-odml-s0-k0");
+    let k1 = make_vop(true, b"ZZ-TEST-odml-s1-k1");
+    let dml_hdr = |longs: u16, idx_type: u8, count: u32, base: u64| {
+        let mut h = Vec::with_capacity(24);
+        h.extend_from_slice(&longs.to_le_bytes());
+        h.extend_from_slice(&[0u8, idx_type]);
+        h.extend_from_slice(&count.to_le_bytes());
+        h.extend_from_slice(b"00dc");
+        h.extend_from_slice(&base.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes());
+        h
+    };
+
+    let mut avih = [0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&320u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&240u32.to_le_bytes());
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"XVID");
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    strh[32..36].copy_from_slice(&2u32.to_le_bytes());
+    let mut strf = vec![0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&320i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&240i32.to_le_bytes());
+    strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+    strf[16..20].copy_from_slice(b"XVID");
+    strf.extend_from_slice(&vol);
+    let mut strl = Vec::new();
+    push_chunk(&mut strl, b"strh", &strh);
+    push_chunk(&mut strl, b"strf", &strf);
+    push_chunk(&mut strl, b"indx", &[0u8; 24 + 32]);
+    let mut odml = Vec::new();
+    push_chunk(&mut odml, b"dmlh", &2u32.to_le_bytes());
+    let mut hdrl = Vec::new();
+    push_chunk(&mut hdrl, b"avih", &avih);
+    hdrl.extend_from_slice(&make_list(b"strl", &strl));
+    hdrl.extend_from_slice(&make_list(b"odml", &odml));
+    let hdrl_list = make_list(b"hdrl", &hdrl);
+
+    let mut file = Vec::new();
+    let mut super_entries = Vec::new();
+    for (seg, frame) in [(&k0, 0usize), (&k1, 1usize)].iter().map(|&(f, i)| (i, f)) {
+        let mut body = if seg == 0 { b"AVI ".to_vec() } else { b"AVIX".to_vec() };
+        if seg == 0 {
+            body.extend_from_slice(&hdrl_list);
+        }
+        let movi_pos = (file.len() + 8 + body.len()) as u64;
+        let mut movi_body = Vec::new();
+        push_chunk(&mut movi_body, b"00dc", frame);
+        let ix_pos = movi_pos + 12 + movi_body.len() as u64;
+        let mut ix_payload = dml_hdr(2, 1, 1, movi_pos + 8);
+        ix_payload.extend_from_slice(&12u32.to_le_bytes());
+        ix_payload.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        push_chunk(&mut movi_body, b"ix00", &ix_payload);
+        super_entries.extend_from_slice(&ix_pos.to_le_bytes());
+        super_entries.extend_from_slice(&((ix_payload.len() + 8) as u32).to_le_bytes());
+        super_entries.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&make_list(b"movi", &movi_body));
+        push_chunk(&mut file, b"RIFF", &body);
+    }
+    let mut super_idx = dml_hdr(4, 0, 2, 0);
+    super_idx.extend_from_slice(&super_entries);
+    if let Some(at) = file.windows(4).position(|w| w == b"indx") {
+        file[at + 8..at + 8 + super_idx.len()].copy_from_slice(&super_idx);
+    }
+    file
 }
 
 /// Construit une graine AVI MPEG-4 Part 2 (Xvid, 320x240, VOL + I-VOP + N-VOP, donnees fictives `ZZ-TEST-*`).
@@ -1225,5 +1379,12 @@ mod tests {
                 .unwrap_or_else(|e| panic!("graine libFuzzer manquante ({}) : {e}", path.display()));
             assert_eq!(&actual, expected, "graine libFuzzer désynchronisée : {name}");
         }
+    }
+
+    #[test]
+    fn given_graine_avi_opendml_2_segments_when_verifiee_then_probe_et_demux_passent() {
+        let seed = synth_avi_mpeg4_opendml_2seg_seed();
+        assert_eq!(probe_check(&seed), Ok(()));
+        assert_eq!(demux_avi_check(&seed), Ok(()));
     }
 }
