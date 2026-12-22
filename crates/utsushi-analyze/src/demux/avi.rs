@@ -36,6 +36,8 @@ const FILLER_BYTES: usize = 8;
 const MAX_UNREADABLE: u32 = 1000;
 /// Nombre maximal de chunks inspectes a la suite pour trouver une vraie image cle VOP I (ouverture / seek).
 const MAX_KEYFRAME_SCAN: usize = 1000;
+/// Reserve du budget `MAX_KEYFRAME_SCAN` conservee pour la phase 2 du seek (verification des cles marquees).
+const PHASE2_KEYFRAME_RESERVE: usize = 100;
 /// Images qui peuvent suivre une image clé et s'afficher avant elle (H.264 A.3.1 : 16 images de référence).
 const MAX_LEADING: usize = 16;
 
@@ -309,7 +311,13 @@ impl<R: Read + Seek> AviDemuxer<R> {
                     .map_or(first_key, |rel| first_key.saturating_add(rel));
 
                 // 1. Depuis la cible, cherche en arriere une vraie image I dans la limite de `MAX_KEYFRAME_SCAN`,
-                // sans depasser la cle marquee la plus proche.
+                // sans depasser la cle marquee la plus proche et en gardant une reserve pour la phase 2
+                // s'il existe une cle marquee a verifier au-dela de `first_key`.
+                let phase1_limit = if nearest_marked > first_key {
+                    MAX_KEYFRAME_SCAN.saturating_sub(PHASE2_KEYFRAME_RESERVE)
+                } else {
+                    MAX_KEYFRAME_SCAN
+                };
                 let mut scanned = 0usize;
                 let mut hit_real = false;
                 let mut idx = search_end;
@@ -329,7 +337,7 @@ impl<R: Read + Seek> AviDemuxer<R> {
                         }
                         continue;
                     }
-                    if scanned >= MAX_KEYFRAME_SCAN {
+                    if scanned >= phase1_limit {
                         break;
                     }
                     scanned = scanned.saturating_add(1);
