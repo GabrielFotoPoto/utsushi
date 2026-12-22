@@ -1,8 +1,7 @@
 //! L'application sur macOS : la fenêtre du lecteur, ses menus et ses fenêtres filles, branchées sur le modèle de `utsushi-ui`
 //! et sur le moteur. Le modèle décide, ce module exécute ses effets.
 //!
-//! Rien n'est encore gardé d'une session à l'autre (M.9) et il n'y a pas de son (M.10) : l'interface ne propose ni l'un ni
-//! l'autre ([`Platform`]).
+//! Les sous-titres ne sont pas encore portés : l'interface n'en propose pas ([`Platform`]).
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -58,6 +57,8 @@ const SHORTCUTS_SIZE: NSSize = NSSize::new(600.0, 520.0);
 const FULLSCREEN_LIMIT: Duration = Duration::from_secs(3);
 /// Rythme du débit affiché (C74).
 const BITRATE_POLL: Duration = Duration::from_secs(1);
+/// Un volume qui ne bouge plus est écrit : pas une écriture par cran de molette.
+const VOLUME_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// Pas de la vérification d'inactivité en plein écran.
 const IDLE_POLL: Duration = Duration::from_millis(200);
 /// Un second fichier déposé presque en même temps que le premier est ignoré.
@@ -117,9 +118,10 @@ pub fn run(command: Command) -> Result<(), StartError> {
     let exe = std::env::current_exe().map_err(|error| StartError::Engine(error.kind().to_string()))?;
     // Lancé par un lien symbolique, macOS donne le chemin du lien.
     let exe = exe.canonicalize().unwrap_or(exe);
-    let data = Data::open_default(storage::now());
-    // Chaque lecteur réécrit ses fichiers en entier : un seul les tient, l'autre ne garde rien.
+    // Chaque lecteur réécrit ses fichiers en entier : un seul les tient, l'autre ne garde rien. Le verrou d'abord : un
+    // lecteur qui se ferme écrit encore les siens.
     let only = system::only_reader();
+    let data = Data::open_default(storage::now());
     system::forget_dialog_folder();
     let data = if only.is_some() { data } else { data.for_this_session() };
     launch(Launch { command, data, children: children_of(&exe), is_background: false, on_ready: None })
@@ -202,7 +204,7 @@ fn finish_when_ready(pending: Pending, failure: Rc<RefCell<Option<StartError>>>)
 
 fn announce_platform(platform: &Platform<'_>) {
     platform.set_macos(true);
-    platform.set_has_sound(false);
+    platform.set_has_sound(true);
     platform.set_has_subtitles(false);
     platform.set_has_storage(true);
 }
@@ -258,6 +260,8 @@ pub struct App {
     osd: RefCell<Osd>,
     osd_timer: Timer,
     bitrate_timer: Timer,
+    /// Court tant qu'un nouveau volume attend d'être écrit.
+    volume_timer: Timer,
     menus: RefCell<Option<Menus>>,
     bar: RefCell<Option<ChildWindow<BarWindow>>>,
     shortcuts: RefCell<Option<ChildWindow<ShortcutsWindow>>>,
@@ -294,6 +298,9 @@ impl App {
         let table = ActionTable::macos().map_err(window_error)?;
 
         let settings = storage.settings();
+        let volume = storage.volume();
+        let mut model = Model::new(table);
+        model.restore_volume(volume);
         if let Some(placement) = storage.window() {
             window::restore(&window, placement);
         }
@@ -308,8 +315,10 @@ impl App {
                 reaper_exe: children.join("utsushi-reaper"),
                 analyze_exe: children.join("utsushi-analyze-child"),
                 decode_exe: children.join("utsushi-decode"),
+                audio_exe: children.join("utsushi-audio"),
                 timeouts: utsushi_process::Timeouts::default(),
                 color: settings.color,
+                volume,
             },
             Some(video.target(size.width.max(1), size.height.max(1))),
             move |event| {
@@ -326,7 +335,7 @@ impl App {
             main,
             window,
             mtm,
-            model: RefCell::new(Model::new(table)),
+            model: RefCell::new(model),
             settings: Cell::new(settings),
             theme: RefCell::new(theme),
             engine: RefCell::new(Some(engine)),
@@ -337,6 +346,7 @@ impl App {
             osd: RefCell::new(Osd::new()),
             osd_timer: Timer::default(),
             bitrate_timer: Timer::default(),
+            volume_timer: Timer::default(),
             menus: RefCell::default(),
             bar: RefCell::default(),
             shortcuts: RefCell::default(),
@@ -465,6 +475,7 @@ impl App {
         main.on_reset_confirmed(button(|app| app.storage.reset()));
         main.on_replace_faulty(button(|app| app.storage.replace_faulty_file()));
         main.on_acknowledge_first_use(button(|app| app.storage.dismiss(Notice::FirstUse)));
+        main.on_dismiss_audio_notice(button(|app| app.main.set_audio_notice_id("".into())));
         main.on_dismiss_fault(button(|app| app.storage.dismiss(Notice::FaultyFile)));
         main.on_dismiss_storage_notice(button(|app| app.storage.dismiss(Notice::NoFolder)));
         main.on_add_excluded(button(App::exclude_folder));
@@ -644,7 +655,8 @@ impl App {
         let inputs = {
             let [vertical, with_shift, horizontal] = &mut *self.wheel.borrow_mut();
             // Deux doigts vers la droite avancent, que le défilement soit « naturel » ou non.
-            let x = if is_scroll_natural(self.mtm) { -x } else { x };
+            // Vers le haut, ils montent le volume.
+            let (x, y) = if is_scroll_natural(self.mtm) { (-x, -y) } else { (x, y) };
             scroll_inputs(vertical, with_shift, horizontal, x, y, shift)
         };
         inputs.into_iter().for_each(|input| self.on_input(input));
@@ -718,12 +730,14 @@ impl App {
                 }
                 Effect::SetShortcutsOpen(is_open) => self.set_shortcuts_open(is_open),
                 Effect::OpenProperties => self.open_properties(),
-                // Ni son ni sous-titres dans cette version, et aucune touche ni aucun menu n'y mène.
-                Effect::Volume(_)
-                | Effect::NextAudioTrack
-                | Effect::OpenSubtitleDialog
-                | Effect::SelectSubtitleTrack(_)
-                | Effect::NextSubtitleTrack => {}
+                Effect::Volume(percent) => {
+                    self.send(EngineCommand::Volume(percent));
+                    let save = self.callback(|app, ()| app.save_volume());
+                    self.volume_timer.start(TimerMode::SingleShot, VOLUME_SAVE_DELAY, move || save(()));
+                }
+                Effect::NextAudioTrack => self.send(EngineCommand::NextAudioTrack),
+                // Pas de sous-titres dans cette version, et aucune touche ni aucun menu n'y mène.
+                Effect::OpenSubtitleDialog | Effect::SelectSubtitleTrack(_) | Effect::NextSubtitleTrack => {}
             }
         }
         self.resume_playback();
@@ -808,6 +822,7 @@ impl App {
             resume_at: None,
         });
         self.show_matrix_notice(None);
+        self.forget_sound();
         self.show_properties();
         self.send(EngineCommand::Open { path, serial });
         self.apply(effects);
@@ -871,8 +886,20 @@ impl App {
 
     fn forget_file(&self) {
         *self.file.borrow_mut() = None;
+        self.forget_sound();
         self.show_matrix_notice(None);
         self.show_properties();
+    }
+
+    /// L'avis et la piste choisie ne valent que pour un fichier.
+    fn forget_sound(&self) {
+        self.main.set_audio_notice_id("".into());
+        self.main.set_audio_track_index(0);
+    }
+
+    fn save_volume(&self) {
+        self.volume_timer.stop();
+        self.storage.remember_volume(self.model.borrow().volume());
     }
 
     fn clear_playlist(&self) {
@@ -922,6 +949,24 @@ impl App {
                     self.on_presented();
                 }
                 self.change(|model| model.position(us, serial));
+            }
+            Event::AudioNotice { kind, serial } => {
+                if self.is_current(serial) {
+                    self.main.set_audio_notice_id(kind.id().into());
+                }
+            }
+            Event::AudioTrack { index, total, label, serial } => {
+                if self.is_current(serial) {
+                    self.main.set_audio_track_index(index.into());
+                    self.main.set_audio_track_total(total.into());
+                    self.main.set_audio_track_label(label.0.as_str().into());
+                    self.show_osd(OsdMessage::AudioTrack { index, total, label: label.0 });
+                }
+            }
+            Event::AudioTrackSingle { serial } => {
+                if self.is_current(serial) {
+                    self.show_osd(OsdMessage::SingleAudioTrack);
+                }
             }
             Event::Limited { percent, requested } => self.change(|model| model.limited(percent, requested)),
             Event::Bitrate(value) => {
@@ -1106,6 +1151,7 @@ impl App {
         let text = match message.kind() {
             "limited" => texts.invoke_limited(message.amount(), message.requested()),
             "chapter" => texts.invoke_chapter(message.amount(), message.requested(), message.detail().into()),
+            "audio-track" => texts.invoke_audio_track(message.detail().into(), message.amount(), message.requested()),
             kind => texts.invoke_osd(kind.into(), message.amount()),
         };
         self.osd.borrow_mut().show(message, self.now());
@@ -1494,6 +1540,7 @@ impl App {
             _ => has_file,
         };
         let is_checked = match action {
+            ActionId::ToggleMute => model.is_muted(),
             ActionId::ToggleFileLoop => model.file_loop(),
             ActionId::ToggleFullscreen => model.is_fullscreen(),
             ActionId::ToggleMinimal => model.is_minimal(),
@@ -1517,6 +1564,9 @@ impl App {
     fn save_session(&self) {
         self.leave_file();
         system::forget_dialog_folder();
+        if self.volume_timer.running() {
+            self.save_volume();
+        }
         if let Some(placement) = window::placement_of(&self.window) {
             self.storage.remember_window(placement);
         }

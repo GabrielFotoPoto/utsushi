@@ -9,9 +9,9 @@ sortie=${1:-target/macos}
 app=$sortie/Utsushi.app
 # Hors de Contents/MacOS : macOS y prendrait un fils pour l'application entiere et voudrait lire tout le paquet, ce que
 # leur confinement refuse.
-fils='utsushi-reaper utsushi-analyze-child utsushi-decode'
+fils='utsushi-reaper utsushi-analyze-child utsushi-decode utsushi-audio'
 
-cargo build --release --locked -p utsushi-app -p utsushi-process -p utsushi-analyze -p utsushi-media
+cargo build --release --locked -p utsushi-app -p utsushi-process -p utsushi-analyze -p utsushi-media -p utsushi-audio
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"

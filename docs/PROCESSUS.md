@@ -188,4 +188,4 @@ Limites connues :
 - La preuve porte sur les opérations que le système sait dire (services Mach, réseau, `fork`, lecture et écriture de quelques chemins : dossier personnel, `/Users`, `/Volumes`, `/private/tmp`, `/private/etc/hosts`). Elle ne voit pas un accès ajouté à un autre dossier, ni la règle IOKit, ni l'exécution ; cette dernière est éprouvée par un test. Elle repose donc aussi sur la confiance dans le binaire du fils, qui contient son profil.
 - `sandbox_check` et `posix_spawnattr_setjetsam_ext` sont des interfaces privées d'Apple : absentes, le fils est refusé.
 - `Child::open` rouvre le fichier par le chemin que donne son descripteur, puis exige le même fichier (volume et numéro) : un fichier supprimé ou remplacé entre-temps est refusé (`Handoff`), alors que Windows le lirait encore.
-- Le son sous ces profils n'est pas testé ici (éprouvé par le spike, à reprendre en M.10) ; le décodage matériel l'est dans `crates/utsushi-media/tests/decodage_macos.rs`.
+- Le son sous ces profils est testé dans `crates/utsushi-audio/tests/son_macos.rs` ; le décodage matériel l'est dans `crates/utsushi-media/tests/decodage_macos.rs`.

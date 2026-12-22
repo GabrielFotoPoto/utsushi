@@ -29,6 +29,7 @@ pub use images::{Image, surface_format};
 #[cfg(all(feature = "test-faults", debug_assertions))]
 pub use launcher::LaunchFault;
 pub use launcher::{ChildEnd, ChildSpec, ConfinedChild, LaunchStage, Launcher, SpawnError};
+pub use os::reopen_read_only;
 pub use packets::{PacketEnd, packet_link};
 pub use profile::{AUDIO_MEMORY_LIMIT_BYTES, ChildRole, Proof, SUBTITLE_MEMORY_LIMIT_BYTES};
 pub use reaper::reaper_main;

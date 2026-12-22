@@ -28,6 +28,7 @@ use utsushi_ui::seek::SeekGate;
 use utsushi_ui::{ErrorKind, UserError};
 
 use crate::audio::{AudioControl, AudioThread};
+use crate::audio_sync::AudioSyncState;
 use crate::map;
 use crate::piste_audio::{AudioRetry, AudioStart, AudioTracks, NextTrack, SKIPPED_NOTICE, plan_audio};
 
@@ -453,56 +454,6 @@ struct PacketPair<D = DemuxChild> {
     /// Dossier d'installation AppX HEVC pré-vérifié hors AppContainer (conservé pour le recyclage).
     hevc_store_dir: Option<PathBuf>,
 }
-
-#[derive(Default)]
-struct AudioSyncState {
-    /// Dernière position média publiée par l'horloge audio maître.
-    last_audio_position_us: Option<i64>,
-    /// Ancre du repli sans audio : `(position média, instant mural)` au moment de la bascule.
-    fallback_since: Option<(i64, u64)>,
-    /// Instant mural où la position audio a réellement progressé pour la dernière fois.
-    last_progress_wall_us: Option<u64>,
-    /// Instant mural de la mise en pause en cours : le repli ne doit pas avancer pendant ce temps.
-    paused_at_wall_us: Option<u64>,
-    /// Horloge audio silencieusement immobilisée : on utilise le repli tant qu'elle n'avance plus.
-    stalled: bool,
-    /// Dernière position publiée de l'époque : aucune bascule vers le repli ou retour audio ne la fait reculer.
-    /// Le repli repart de ce plancher, ce qui borne à 500 ms un gel pendant le rattrapage après reprise.
-    last_published_position_us: Option<i64>,
-}
-
-impl AudioSyncState {
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    fn observe_paused(&mut self, now_wall_us: u64) {
-        if self.paused_at_wall_us.is_none() {
-            self.paused_at_wall_us = Some(now_wall_us);
-        }
-    }
-
-    fn observe_unpaused(&mut self, now_wall_us: u64) {
-        if let Some(paused_at) = self.paused_at_wall_us.take() {
-            let paused_us = now_wall_us.saturating_sub(paused_at);
-            if let Some((_, base_wall)) = &mut self.fallback_since {
-                *base_wall = base_wall.saturating_add(paused_us);
-            }
-            if let Some(last_progress) = &mut self.last_progress_wall_us {
-                *last_progress = last_progress.saturating_add(paused_us);
-            }
-        }
-    }
-
-    fn publish(&mut self, position: i64) -> i64 {
-        let published = self.last_published_position_us.map_or(position, |last| last.max(position));
-        self.last_published_position_us = Some(published);
-        published
-    }
-}
-
-/// Délai maximal sans progrès de l'horloge audio pendant la lecture avant de passer au repli mural.
-const AUDIO_CLOCK_STALL_TIMEOUT_US: u64 = 500_000;
 
 struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     child: C,
@@ -1622,53 +1573,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// Horloge de référence : l'horloge audio maître à 1x quand elle est disponible, sinon son repli ancré
     /// sur la dernière position audio connue, sinon `None` (le Pacer garde son horloge murale ancrée).
     fn audio_master_clock_us(&mut self, now_wall_us: u64) -> Option<i64> {
-        if self.requested_rate != 100 {
-            return None;
-        }
-        if let Some(audio) = self.audio.as_mut() {
-            let position = audio.clock_position_us();
-            let finished = audio.clock_finished();
-            if let Some(position) = position {
-                let progressed = self.audio_sync.last_audio_position_us != Some(position);
-                if progressed {
-                    self.audio_sync.last_audio_position_us = Some(position);
-                    self.audio_sync.last_progress_wall_us = Some(now_wall_us);
-                    self.audio_sync.stalled = false;
-                    self.audio_sync.fallback_since = None;
-                } else if self.audio_sync.last_progress_wall_us.is_none() {
-                    self.audio_sync.last_progress_wall_us = Some(now_wall_us);
-                }
-                if !finished {
-                    let stalled = self
-                        .audio_sync
-                        .last_progress_wall_us
-                        .is_some_and(|last| now_wall_us.saturating_sub(last) >= AUDIO_CLOCK_STALL_TIMEOUT_US);
-                    if stalled {
-                        self.audio_sync.stalled = true;
-                        return self
-                            .audio_fallback_clock_us(now_wall_us)
-                            .map(|fallback| self.audio_sync.publish(fallback));
-                    }
-                    self.audio_sync.fallback_since = None;
-                    return Some(self.audio_sync.publish(position));
-                }
-            } else {
-                self.audio_sync.stalled = false;
-                self.audio_sync.last_progress_wall_us = None;
-            }
-        } else {
-            self.audio_sync.stalled = false;
-            self.audio_sync.last_progress_wall_us = None;
-        }
-        self.audio_fallback_clock_us(now_wall_us).map(|fallback| self.audio_sync.publish(fallback))
-    }
-
-    fn audio_fallback_clock_us(&mut self, now_wall_us: u64) -> Option<i64> {
-        let last = self.audio_sync.last_audio_position_us?;
-        let floor = self.audio_sync.last_published_position_us.map_or(last, |published| published.max(last));
-        let (base_position, base_wall) = *self.audio_sync.fallback_since.get_or_insert((floor, now_wall_us));
-        let elapsed = i64::try_from(now_wall_us.saturating_sub(base_wall)).unwrap_or(i64::MAX);
-        Some(base_position.saturating_add(elapsed))
+        self.audio_sync.master_clock_us(self.audio.as_ref(), self.requested_rate, now_wall_us)
     }
 
     fn emit_started(&mut self, sink: &Sink, serial: u32) {

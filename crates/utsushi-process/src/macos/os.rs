@@ -444,7 +444,7 @@ pub(super) fn is_pipe(fd: BorrowedFd<'_>, access: c_int) -> io::Result<bool> {
 /// Rouvre `file` en lecture seule, avec sa propre position de lecture : plusieurs fils lisent le même fichier à la
 /// fois. Le chemin vient du descripteur, et le fichier rouvert doit être le même, sinon c'est un refus. Un descripteur
 /// qui ne permet pas de lire est refusé : le rouvrir donnerait un droit de plus.
-pub(super) fn reopen_read_only(file: &File) -> io::Result<File> {
+pub fn reopen_read_only(file: &File) -> io::Result<File> {
     // SAFETY : lecture des drapeaux d'un descripteur emprunté.
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     if flags == -1 {

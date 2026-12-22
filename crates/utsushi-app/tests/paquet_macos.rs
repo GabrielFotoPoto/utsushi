@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use macos_commun::{Scratch, ScratchFolder, film, film_of};
+use macos_commun::{Scratch, ScratchFolder, film, film_of, fixture};
 use objc2_app_kit::NSRunningApplication;
 use utsushi_app::macos::engine::{self, Engine, EngineConfig, Event};
 use utsushi_process::Timeouts;
@@ -77,6 +77,10 @@ impl Running {
         }
     }
 
+    fn has_child(&self, name: &str) -> bool {
+        descendants(self.0.id()).iter().any(|(_, command)| command.ends_with(name))
+    }
+
     fn is_playing(&self) -> bool {
         let family = descendants(self.0.id());
         CHILDREN.iter().all(|name| family.iter().any(|(_, command)| command.ends_with(name)))
@@ -95,7 +99,12 @@ impl Drop for Running {
 fn le_vrai_paquet_lit_une_video_sans_aucun_socket_reseau() {
     let film = Scratch::new("paquet.mov", film());
     let home = ScratchFolder::new("maison-reseau");
-    let mut player = Running::open(&film.0, &home.0);
+    check_network(&film.0, &home.0, false);
+    check_network(&fixture("ZZ-TEST-s3-h264-aac.mp4"), &home.0, true);
+}
+
+fn check_network(film: &Path, home: &Path, has_sound: bool) {
+    let mut player = Running::open(film, home);
     let pid = player.0.id();
     player.wait_for_playback();
     let end = Instant::now() + Duration::from_secs(8);
@@ -111,6 +120,7 @@ fn le_vrai_paquet_lit_une_video_sans_aucun_socket_reseau() {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+    assert_eq!(player.has_child("utsushi-audio"), has_sound, "fils du son");
     assert!(player.is_playing(), "la lecture s'est arrêtée : {:?}", descendants(pid));
     assert_eq!(player.0.try_wait().expect("état"), None, "le lecteur s'est fermé");
 
@@ -177,6 +187,8 @@ fn un_fils_modifie_apres_signature_est_refuse_avec_une_erreur_lisible() {
         decode_exe: folder.join("utsushi-decode"),
         timeouts: Timeouts::default(),
         color: ColorSetting::default(),
+        audio_exe: folder.join("utsushi-audio"),
+        volume: 0,
     };
     let engine = Engine::start(config, None, move |event| drop(sender.send(event))).expect("moteur");
     engine.send(engine::Command::Open { path: film.0.clone(), serial: 1 });
