@@ -9,6 +9,7 @@ function Invoke-Step([string]$Name, [scriptblock]$Command) {
     if ($LASTEXITCODE -ne 0) { throw "Echec : $Name (code $LASTEXITCODE)" }
 }
 
+Invoke-Step 'fragments CHANGELOG' { & (Join-Path $PSScriptRoot 'tests\assembler-changelog.essai.ps1') }
 Invoke-Step 'cargo fmt'    { cargo fmt --all --check }
 Invoke-Step 'cargo clippy' { cargo clippy --workspace --all-targets --locked -- -D warnings }
 Invoke-Step 'cargo clippy (utsushi-app test-hooks)' { cargo clippy -p utsushi-app --all-targets --features test-hooks --locked -- -D warnings }

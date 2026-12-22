@@ -14,7 +14,7 @@ Une faille de sécurité ne s'ouvre **pas** en issue : voir [`SECURITY.md`](SECU
 1. Une **branche par sujet**, nommée `type/sujet` (par exemple `fix/notification`, `docs/maj-readme`), créée depuis `main` à jour. `main` est protégée : pas de poussée directe.
 2. Une **PR petite**, un seul sujet ; un correctif sans rapport est une PR séparée. Utilisez le modèle de PR : Intention, Hors périmètre, Critères, Vérifié, Non vérifié.
 3. La PR est **fusionnée en squash**, une fois la CI verte (travaux `windows`, `macos` et `deny`, voir `.github/workflows/ci.yml`).
-4. Mettez à jour le `CHANGELOG.md` (section « Non publié ») quand le changement se voit ou change un comportement.
+4. Ajoutez un **fragment de changelog** quand le changement se voit ou change un comportement : un petit fichier Markdown dans `changelog/<catégorie>/`, nommé `<numéro-PR>-<sujet>.md`, dont le contenu commence par `- `. Catégories et format : [`changelog/README.md`](changelog/README.md). Ne modifiez pas `CHANGELOG.md` pour cela : `scripts/assembler-changelog.ps1` rassemble les fragments dans la section « Non publié » au moment de la version ; une entrée déjà écrite directement dans `CHANGELOG.md` reste valide et est conservée.
 
 ## Contrôles à lancer avant de pousser
 
