@@ -4,6 +4,7 @@
 mod macos_commun;
 
 use std::fs::File;
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -14,6 +15,10 @@ use utsushi_process::{Launcher, Timeouts};
 use macos_commun::{executable, fixture};
 
 const LIMIT: Duration = Duration::from_secs(10);
+/// Un bloc du fils audio : 20 ms.
+const BLOCK_US: i64 = 20_000;
+/// Aucune sortie ordinaire ne descend sous 44 100 trames par seconde ; marge de 5 %.
+const SLOWEST_RATE: i64 = 41_900;
 
 fn until(what: &str, mut is_true: impl FnMut() -> bool) {
     let end = Instant::now() + LIMIT;
@@ -35,25 +40,24 @@ fn l_heure_du_son_avance_comme_le_temps_s_arrete_en_pause_et_suit_un_saut() {
         return println!("son_macos : NON VÉRIFIÉ, aucune sortie audio");
     }
     let clock = |sound: &AudioThread| sound.clock_position_us().unwrap_or(-1);
-    // Une sortie qui hoquette (machine virtuelle de la CI) retarde l'horloge à raison : une seconde juste sur trois
-    // suffit. Une horloge fausse l'est à chaque fois.
-    let one_second = |sound: &AudioThread| {
-        until("horloge", || clock(sound) > 100_000);
-        let (begin, from) = (Instant::now(), clock(sound));
-        std::thread::sleep(Duration::from_secs(1));
-        (clock(sound) - from, begin.elapsed().as_micros() as i64)
-    };
-    let mut measures = Vec::new();
-    for _ in 0..3 {
-        let (heard, elapsed) = one_second(&sound);
-        measures.push((heard, elapsed));
-        if (heard - elapsed).abs() < 60_000 {
-            break;
-        }
-        sound.seek(0).unwrap();
+    until("horloge", || clock(&sound) > 100_000);
+    let frames = sound.output_frames_played();
+    let (begin, from, frames_from) = (Instant::now(), clock(&sound), frames.load(Ordering::Acquire));
+    std::thread::sleep(Duration::from_secs(1));
+    let (heard, elapsed) = (clock(&sound) - from, begin.elapsed().as_micros() as i64);
+    let consumed = (frames.load(Ordering::Acquire) - frames_from) as i64 * 1_000_000 / elapsed;
+    let ahead_us = sound.blocks_received().load(Ordering::Acquire) as i64 * BLOCK_US - clock(&sound);
+    let measure =
+        format!("{heard} us entendues en {elapsed} us, {consumed} trames/s consommées, {ahead_us} us d'avance");
+    // La sortie virtuelle de la CI consomme moins que son débit annoncé : l'horloge la suit, à raison. Un fils du son trop
+    // lent (plus d'avance) ou une horloge mal calculée (débit normal) restent des échecs.
+    let is_output_slow = consumed < SLOWEST_RATE && ahead_us > 300_000;
+    if is_output_slow {
+        // Écrit sans `println!`, que `cargo test` cache quand l'essai réussit.
+        let _ = writeln!(std::io::stderr(), "son_macos : NON VÉRIFIÉ, l'heure du son face au temps réel ({measure})");
+    } else {
+        assert!((heard - elapsed).abs() < 60_000, "{measure}");
     }
-    let is_right = measures.iter().any(|(heard, elapsed)| (heard - elapsed).abs() < 60_000);
-    assert!(is_right, "(entendu, écoulé) en us : {measures:?}");
 
     sound.set_paused(true);
     std::thread::sleep(Duration::from_millis(150));
