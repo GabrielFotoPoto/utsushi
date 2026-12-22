@@ -4,6 +4,11 @@
 
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
+/// Mesuré cache froid : 8 Kio doublait la durée d'avant le tampon (lectures trop petites pour l'anticipation du
+/// système) ; 1 Mio est plus rapide mais lit presque tout un gros film, au risque de l'échéance du balayage. 64 Kio ne
+/// ralentit pas à froid et borne ce qui est lu pour chaque bloc sauté.
+const BUFFER_BYTES: usize = 64 * 1024;
+
 pub(crate) struct SeekBuffered<R> {
     inner: BufReader<R>,
     /// Position logique ; `None` après un échec (le saut suivant redevient absolu).
@@ -13,7 +18,7 @@ pub(crate) struct SeekBuffered<R> {
 impl<R: Read + Seek> SeekBuffered<R> {
     /// `reader` doit être au début.
     pub(crate) fn new(reader: R) -> Self {
-        Self { inner: BufReader::new(reader), position: Some(0) }
+        Self { inner: BufReader::with_capacity(BUFFER_BYTES, reader), position: Some(0) }
     }
 }
 
