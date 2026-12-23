@@ -418,14 +418,20 @@ impl Data {
         self.store.as_ref().map_or(self.memory, |store| *store.preferences())
     }
 
-    /// Retient le choix de sous-titres du fichier qu'on quitte. Case décochée : rien. `excluded` : le fichier est dans un
-    /// dossier exclu. Un choix identique à ce qui est déjà écrit n'écrit rien.
-    pub fn remember_subtitles(&mut self, pick: SubtitlePick, excluded: bool) {
+    /// Un choix de sous-titres fait maintenant ne doit jamais rejoindre le disque : mode privé (ou sans dossier de
+    /// données), préférences refusées, liste d'exclusion illisible (C102).
+    pub fn keeps_choice_off_disk(&self) -> bool {
+        self.is_private() || self.fault().is_some() || self.exclusions_unreadable()
+    }
+
+    /// Retient le choix de sous-titres du fichier qu'on quitte. Case décochée : rien. `off_disk` : le fichier est dans un
+    /// dossier exclu, ou rien ne devait être écrit quand le choix a été fait. Un choix identique à ce qui est déjà écrit n'écrit rien.
+    pub fn remember_subtitles(&mut self, pick: SubtitlePick, off_disk: bool) {
         let mut current = self.preferences();
         if !current.remember_subtitles {
             return;
         }
-        let writable = !excluded && !self.is_private() && self.fault().is_none() && self.store.is_some();
+        let writable = !off_disk && !self.keeps_choice_off_disk();
         if !writable {
             pick.apply_to(&mut current);
             self.session_subtitles = Some((current.subtitle_language, current.subtitle_choice));
@@ -689,7 +695,7 @@ fn saved(outcome: SaveOutcome) -> Saved {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -705,19 +711,19 @@ mod tests {
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             Self(std::env::temp_dir().join(format!("utsushi-data-test-{}-{n}", std::process::id())).join("Utsushi"))
         }
 
-        fn data(&self, now: u64) -> Data {
+        pub(crate) fn data(&self, now: u64) -> Data {
             Data::new(Store::open(self.0.clone(), now))
         }
 
-        fn names(&self) -> Vec<String> {
+        pub(crate) fn names(&self) -> Vec<String> {
             let mut names: Vec<String> = fs::read_dir(&self.0)
                 .map(|dir| dir.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
                 .unwrap_or_default();
@@ -725,11 +731,11 @@ mod tests {
             names
         }
 
-        fn read(&self, name: &str) -> Vec<u8> {
+        pub(crate) fn read(&self, name: &str) -> Vec<u8> {
             fs::read(self.0.join(name)).expect("lecture")
         }
 
-        fn put(&self, name: &str, bytes: &[u8]) {
+        pub(crate) fn put(&self, name: &str, bytes: &[u8]) {
             fs::create_dir_all(&self.0).expect("dossier");
             fs::write(self.0.join(name), bytes).expect("écriture");
         }

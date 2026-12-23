@@ -11,7 +11,7 @@ use utsushi_ipc::{Codec, TrackInfo, TrackKind};
 use utsushi_store::prefs::{SubtitleChoice, SubtitleKind, SubtitleLanguage};
 use utsushi_ui::menu::{SubtitleMenuReason, SubtitleTrackMenuEntry, display_label};
 
-use crate::data::SubtitlePick;
+use crate::data::{Change, Data, Saved, SubtitlePick};
 
 /// Pourquoi une piste n'est pas activable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,15 +306,59 @@ fn codec_name(codec: Codec) -> &'static str {
 #[derive(Debug, Default)]
 pub struct FileChoice {
     restore_due: bool,
-    /// Dernier choix à retenir et « le dossier était exclu quand il a été fait ».
+    /// Dernier choix à retenir et « rien ne devait être écrit quand il a été fait ».
     pick: Option<(SubtitlePick, bool)>,
-    /// Ce que `pick` valait avant le chargement demandé, pour le rendre s'il échoue.
+    /// Ce que `pick` valait avant les chargements en cours, pour le rendre si le dernier échoue.
     undo: Option<Option<(SubtitlePick, bool)>>,
 }
 
 impl FileChoice {
-    pub fn new_file() -> Self {
+    fn new_file() -> Self {
         Self { restore_due: true, ..Self::default() }
+    }
+
+    /// Un autre fichier est ouvert. `true` : le choix du fichier quitté a été transmis aux données.
+    pub fn next_file(&mut self, data: &mut Data, excluded: bool) -> bool {
+        let left = self.leave(data, excluded);
+        *self = Self::new_file();
+        left
+    }
+
+    /// Le fichier est quitté : seul le dernier choix est retenu, une seule fois. `excluded` : le dossier est exclu à cet
+    /// instant.
+    pub fn leave(&mut self, data: &mut Data, excluded: bool) -> bool {
+        let Some((pick, chosen_excluded)) = self.take() else { return false };
+        data.remember_subtitles(pick, chosen_excluded || excluded);
+        true
+    }
+
+    fn take(&mut self) -> Option<(SubtitlePick, bool)> {
+        self.undo = None;
+        self.pick.take()
+    }
+
+    /// Un réglage du panneau.
+    pub fn apply_setting(&mut self, data: &mut Data, change: Change) -> Saved {
+        // Le panneau a le dernier mot sur la langue et la case : le choix pas encore écrit ne doit pas le recouvrir.
+        if matches!(change, Change::SubtitleLanguage(_) | Change::SubtitleRemember(_)) {
+            self.forget_pick();
+        }
+        data.apply(change)
+    }
+
+    /// « Réinitialiser les réglages ».
+    pub fn reset_settings(&mut self, data: &mut Data, now: u64) -> bool {
+        self.forget_pick();
+        data.reset(now)
+    }
+
+    /// Vrai si demander la piste de rang `index` est un choix nouveau, et non la piste déjà demandée.
+    pub fn is_new_choice(index: usize, shown: Shown, loading: Option<usize>) -> bool {
+        loading.map_or(shown, Shown::Track) != Shown::Track(index)
+    }
+
+    fn forget_pick(&mut self) {
+        (self.pick, self.undo) = (None, None);
     }
 
     /// La piste retenue à activer, une seule fois par fichier, dès que la liste est connue.
@@ -339,24 +383,27 @@ impl FileChoice {
     }
 
     /// L'utilisateur a choisi une piste intégrée ; sans langue, rien ne sera modifié.
-    pub fn choose_track(&mut self, entry: &SubtitleTrackEntry, excluded: bool) {
+    pub fn choose_track(&mut self, entry: &SubtitleTrackEntry, data: &Data, excluded: bool) {
         self.keep_user_choice();
-        self.undo = Some(self.pick);
-        self.pick = entry.known_language().map(|language| (SubtitlePick::Track(language, entry.kind()), excluded));
+        // Tant qu'aucun chargement n'a abouti, on revient au dernier choix affiché, pas à la demande précédente.
+        self.undo.get_or_insert(self.pick);
+        let off_disk = excluded || data.keeps_choice_off_disk();
+        self.pick = entry.known_language().map(|language| (SubtitlePick::Track(language, entry.kind()), off_disk));
     }
 
     /// « Désactivés » ; `showing` : quelque chose s'affichait ou se chargeait (sinon la ligne était déjà cochée).
-    pub fn choose_off(&mut self, showing: bool, excluded: bool) {
+    pub fn choose_off(&mut self, showing: bool, data: &Data, excluded: bool) {
         self.keep_user_choice();
         if showing {
-            (self.pick, self.undo) = (Some((SubtitlePick::Off, excluded)), None);
+            let off_disk = excluded || data.keeps_choice_off_disk();
+            (self.pick, self.undo) = (Some((SubtitlePick::Off, off_disk)), None);
         }
     }
 
     /// Un fichier de sous-titres externe s'affiche : rien ne sera modifié.
     pub fn choose_external(&mut self) {
         self.keep_user_choice();
-        (self.pick, self.undo) = (None, None);
+        self.forget_pick();
     }
 
     pub fn loaded(&mut self) {
@@ -367,12 +414,6 @@ impl FileChoice {
         if let Some(previous) = self.undo.take() {
             self.pick = previous;
         }
-    }
-
-    /// Le choix à retenir, rendu une seule fois.
-    pub fn take(&mut self) -> Option<(SubtitlePick, bool)> {
-        self.undo = None;
-        self.pick.take()
     }
 }
 
@@ -400,9 +441,11 @@ fn label_of(track: &TrackInfo) -> String {
 #[cfg(test)]
 mod tests {
     use utsushi_ipc::Title;
+    use utsushi_store::Store;
     use utsushi_store::prefs::{SubtitleChoice, SubtitleKind, SubtitleLanguage};
 
     use super::*;
+    use crate::data::tests::TempDir;
 
     fn track(codec: Codec, track_id: u32, default: bool, forced: bool) -> TrackInfo {
         TrackInfo {
@@ -597,6 +640,136 @@ mod tests {
         SubtitleLanguage::from_code("fra")
     }
 
+    /// Des réglages par défaut, pour les essais qui n'écrivent rien.
+    fn data() -> Data {
+        Data::new(Store::open(std::env::temp_dir().join("ZZ-TEST-utsushi-choix-absent"), 0))
+    }
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn chosen_in(code: &[u8; 3], data: &Data) -> FileChoice {
+        let tracks = SubtitleTracks::from_probe(&[track_in(code, Codec::Srt, 3)]);
+        let mut file = FileChoice::new_file();
+        file.choose_track(&tracks.entries()[0], data, false);
+        file.loaded();
+        file
+    }
+
+    fn written_language(dir: &TempDir) -> Option<SubtitleLanguage> {
+        dir.data(NOW).preferences().subtitle_language
+    }
+
+    /// S1, S2 : ouvrir un autre fichier retient le choix fait sur celui qu'on quitte.
+    #[test]
+    fn given_a_choice_when_another_file_is_opened_then_it_is_written() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let mut file = chosen_in(b"fra", &data);
+        assert!(file.next_file(&mut data, false), "le choix est transmis");
+        assert_eq!(written_language(&dir), SubtitleLanguage::from_code("fra"));
+        assert!(!file.next_file(&mut data, false), "une seule fois");
+    }
+
+    /// S10 : un choix fait en mode privé n'est jamais écrit, même si le mode privé est coupé avant de quitter.
+    #[test]
+    fn given_a_choice_made_in_private_mode_when_private_is_turned_off_before_leaving_then_it_is_never_written() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.apply(Change::Private(true));
+        let mut file = chosen_in(b"fra", &data);
+        data.apply(Change::Private(false));
+        file.leave(&mut data, false);
+        assert_eq!(written_language(&dir), None);
+        data.apply(Change::Private(true));
+        let mut off = FileChoice::new_file();
+        off.choose_off(true, &data, false);
+        data.apply(Change::Private(false));
+        off.leave(&mut data, false);
+        assert_eq!(dir.data(NOW).preferences().subtitle_choice, None, "« Désactivés » non plus");
+    }
+
+    /// S10 : de même pour des préférences refusées puis remplacées.
+    #[test]
+    fn given_a_choice_made_with_refused_preferences_when_they_are_replaced_then_it_is_never_written() {
+        let dir = TempDir::new();
+        dir.put("preferences.toml", b"ZZ-TEST illisible");
+        let mut data = dir.data(NOW);
+        assert!(data.fault().is_some());
+        let mut file = chosen_in(b"fra", &data);
+        data.replace_faulty_file(NOW);
+        assert!(data.fault().is_none());
+        file.leave(&mut data, false);
+        assert_eq!(written_language(&dir), None);
+    }
+
+    /// C102 : liste d'exclusion illisible, rien n'est écrit, même après réparation.
+    #[test]
+    fn given_an_unreadable_exclusion_list_when_the_file_is_left_then_the_choice_is_not_written() {
+        let dir = TempDir::new();
+        dir.put("exclusions.dat", b"corrompu");
+        let mut data = dir.data(NOW);
+        assert!(data.exclusions_unreadable());
+        let mut file = chosen_in(b"fra", &data);
+        file.leave(&mut data, false);
+        assert_eq!(written_language(&dir), None);
+        assert!(!dir.names().contains(&"preferences.toml".to_owned()));
+    }
+
+    /// S16 : « Réinitialiser les réglages » efface aussi le choix pas encore écrit.
+    #[test]
+    fn given_a_pending_choice_when_settings_are_reset_then_it_is_not_written_afterwards() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let mut file = chosen_in(b"fra", &data);
+        assert!(file.reset_settings(&mut data, NOW));
+        file.leave(&mut data, false);
+        assert_eq!(written_language(&dir), None);
+    }
+
+    /// Le réglage fait dans le panneau après le choix du menu est le dernier : il n'est pas écrasé en quittant.
+    #[test]
+    fn given_a_pending_choice_when_the_panel_changes_the_language_or_the_box_then_the_panel_wins() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let french = SubtitleLanguage::from_code("fra");
+        let mut file = chosen_in(b"eng", &data);
+        file.apply_setting(&mut data, Change::SubtitleLanguage(french));
+        file.leave(&mut data, false);
+        assert_eq!(written_language(&dir), french);
+        let mut file = chosen_in(b"eng", &data);
+        file.apply_setting(&mut data, Change::SubtitleRemember(false));
+        file.apply_setting(&mut data, Change::SubtitleRemember(true));
+        file.leave(&mut data, false);
+        assert_eq!(written_language(&dir), french);
+    }
+
+    /// B demandée puis C, dont le chargement échoue : B n'a jamais été affichée, elle n'est pas retenue.
+    #[test]
+    fn given_two_pending_loads_when_the_last_fails_then_the_choice_returns_to_the_last_shown_track() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let tracks = SubtitleTracks::from_probe(&[
+            track_in(b"fra", Codec::Srt, 3),
+            track_in(b"eng", Codec::Srt, 4),
+            track_in(b"spa", Codec::Srt, 5),
+        ]);
+        let mut file = chosen_in(b"fra", &data);
+        file.choose_track(&tracks.entries()[1], &data, false);
+        file.choose_track(&tracks.entries()[2], &data, false);
+        file.load_failed();
+        file.leave(&mut data, false);
+        assert_eq!(written_language(&dir), SubtitleLanguage::from_code("fra"));
+    }
+
+    /// Revenir à la piste affichée pendant qu'une autre se charge est un choix ; redemander la même ne l'est pas.
+    #[test]
+    fn given_a_load_in_flight_when_the_shown_track_is_chosen_again_then_it_is_a_new_choice() {
+        assert!(FileChoice::is_new_choice(0, Shown::Track(0), Some(1)), "retour à la piste affichée");
+        assert!(!FileChoice::is_new_choice(1, Shown::Track(0), Some(1)), "déjà en chargement");
+        assert!(!FileChoice::is_new_choice(0, Shown::Track(0), None), "déjà affichée");
+        assert!(FileChoice::is_new_choice(0, Shown::Off, None));
+    }
+
     fn opened(tracks: &SubtitleTracks) -> (FileChoice, Option<u32>) {
         let mut file = FileChoice::new_file();
         let restored = file.restore(tracks, true, french(), shown_full());
@@ -625,9 +798,9 @@ mod tests {
     fn given_several_choices_when_the_file_is_left_then_only_the_last_one_is_kept() {
         let tracks = three_tracks();
         let mut file = FileChoice::new_file();
-        file.choose_track(&tracks.entries()[0], false);
-        file.choose_off(true, false);
-        file.choose_track(&tracks.entries()[1], false);
+        file.choose_track(&tracks.entries()[0], &data(), false);
+        file.choose_off(true, &data(), false);
+        file.choose_track(&tracks.entries()[1], &data(), false);
         assert_eq!(file.restore(&tracks, true, french(), shown_full()), None, "le choix fait l'emporte");
         let english = SubtitleLanguage::from_code("eng").expect("eng");
         assert_eq!(file.take(), Some((SubtitlePick::Track(english, SubtitleKind::Full), false)));
@@ -638,9 +811,9 @@ mod tests {
     #[test]
     fn given_off_when_nothing_was_shown_then_nothing_is_recorded() {
         let mut file = FileChoice::new_file();
-        file.choose_off(false, false);
+        file.choose_off(false, &data(), false);
         assert_eq!(file.take(), None);
-        file.choose_off(true, true);
+        file.choose_off(true, &data(), true);
         assert_eq!(file.take(), Some((SubtitlePick::Off, true)), "et le dossier exclu est retenu avec le choix");
     }
 
@@ -653,19 +826,19 @@ mod tests {
         file.load_failed();
         assert_eq!(file.take(), None, "échec de la piste retenue : le choix ne change pas");
 
-        file.choose_track(&tracks.entries()[0], false);
+        file.choose_track(&tracks.entries()[0], &data(), false);
         file.loaded();
-        file.choose_track(&tracks.entries()[1], false);
+        file.choose_track(&tracks.entries()[1], &data(), false);
         file.load_failed();
         assert!(matches!(file.take(), Some((SubtitlePick::Track(language, _), _)) if Some(language) == french()));
 
-        file.choose_track(&tracks.entries()[0], false);
+        file.choose_track(&tracks.entries()[0], &data(), false);
         file.choose_external();
         assert_eq!(file.take(), None, "externe : rien");
         let untagged =
             SubtitleTracks::from_probe(&[TrackInfo { language: None, ..track(Codec::Srt, 9, false, false) }]);
-        file.choose_track(&tracks.entries()[0], false);
-        file.choose_track(&untagged.entries()[0], false);
+        file.choose_track(&tracks.entries()[0], &data(), false);
+        file.choose_track(&untagged.entries()[0], &data(), false);
         assert_eq!(file.take(), None, "sans langue : rien");
     }
 

@@ -1114,14 +1114,17 @@ impl App {
         self.main.set_sandbox_repair_file("".into());
         self.main.set_sandbox_repair_rollback("".into());
         *self.sandbox_retry_path.borrow_mut() = None;
-        *self.file_choice.borrow_mut() = FileChoice::new_file();
         // Même contrôle que la ligne de commande (C42) : chemin vide ou trop long refusé, sans l'afficher.
         let Ok(path) = checked_path(path.into_os_string()) else {
             let effects = self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::OpenFailed));
             self.apply(effects);
             return;
         };
-        // Le fichier qu'on quitte garde sa position avant que le modèle ne l'oublie.
+        // Le fichier qu'on quitte garde son choix de sous-titres et sa position avant que le modèle ne l'oublie.
+        let excluded = self.file_excluded.get();
+        if self.file_choice.borrow_mut().next_file(&mut self.data.borrow_mut(), excluded) {
+            self.sync_data();
+        }
         self.leave_current();
         self.file.borrow_mut().opening();
         self.last_probe.borrow_mut().take();
@@ -1531,7 +1534,7 @@ impl App {
             let weak = weak.clone();
             move || {
                 if let Some(app) = with(&weak) {
-                    let done = app.data.borrow_mut().reset(unix_now());
+                    let done = app.file_choice.borrow_mut().reset_settings(&mut app.data.borrow_mut(), unix_now());
                     app.note.set(if done { PanelNote::Reset } else { PanelNote::SaveFailed });
                     app.apply_preferences();
                     app.sync_data();
@@ -1618,7 +1621,7 @@ impl App {
     /// Un réglage du panneau : appliqué tout de suite, enregistré si les règles le permettent (C31).
     fn on_pref_set(&self, name: &str, value: i32) {
         let Some(change) = Change::from_panel(name, value) else { return };
-        let saved = self.data.borrow_mut().apply(change);
+        let saved = self.file_choice.borrow_mut().apply_setting(&mut self.data.borrow_mut(), change);
         self.note.set(saved.into());
         self.excluded_note.set(ExclusionNote::None);
         self.apply_preferences();
@@ -2660,7 +2663,9 @@ impl App {
         };
         self.file_choice.borrow_mut().keep_user_choice();
         let serial = self.next_subtitle_job();
-        self.subtitle_loading.set(None);
+        if self.subtitle_loading.take().is_some() {
+            self.file_choice.borrow_mut().load_failed();
+        }
         let cancel = self.subtitle_jobs.token();
         let label = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let config = self.subtitle_config.clone();
@@ -2734,23 +2739,20 @@ impl App {
         self.subtitle_jobs.next()
     }
 
-    /// L'utilisateur choisit une piste (menu, raccourci) : le choix est noté, puis la piste chargée. Rechoisir la piste
-    /// affichée ne change rien.
+    /// L'utilisateur choisit une piste (menu, raccourci) : elle est chargée, et le choix noté si le chargement part.
+    /// Redemander la piste déjà demandée ne change rien.
     fn choose_subtitle_track(&self, track_id: u32) {
         let checked = self.subtitle_tracks.borrow().check(track_id);
-        if let Ok((index, _)) = checked
-            && self.shown_subtitles() != Shown::Track(index)
-        {
-            let entry = self.subtitle_tracks.borrow().entries()[index].clone();
-            self.file_choice.borrow_mut().choose_track(&entry, self.file_excluded.get());
-        }
-        self.select_subtitle_track(track_id);
+        let new_choice = matches!(checked, Ok((index, _))
+            if FileChoice::is_new_choice(index, self.shown_subtitles(), self.subtitle_loading.get()));
+        self.file_choice.borrow_mut().keep_user_choice();
+        self.select_subtitle_track(track_id, new_choice);
     }
 
     /// « Désactivés » choisi par l'utilisateur ; à appeler avant de désactiver.
     fn note_subtitles_off(&self) {
         let showing = self.subtitle_enabled.get() || self.subtitle_loading.get().is_some();
-        self.file_choice.borrow_mut().choose_off(showing, self.file_excluded.get());
+        self.file_choice.borrow_mut().choose_off(showing, &self.data.borrow(), self.file_excluded.get());
     }
 
     /// Lot S-b : la piste qui répond au choix retenu s'affiche seule, sans rien réécrire. Il faut le fichier ouvert et sa
@@ -2767,16 +2769,14 @@ impl App {
             prefs.subtitle_choice,
         );
         if let Some(track_id) = track {
-            self.select_subtitle_track(track_id);
+            self.select_subtitle_track(track_id, false);
         }
     }
 
     /// Le fichier est quitté : seul le dernier choix est retenu.
     fn commit_subtitle_choice(&self) {
-        let pick = self.file_choice.borrow_mut().take();
-        if let Some((pick, excluded)) = pick {
-            let excluded = excluded || self.file_excluded.get();
-            self.data.borrow_mut().remember_subtitles(pick, excluded);
+        let excluded = self.file_excluded.get();
+        if self.file_choice.borrow_mut().leave(&mut self.data.borrow_mut(), excluded) {
             self.sync_data();
         }
     }
@@ -2784,7 +2784,7 @@ impl App {
     /// Choisit une piste de sous-titres intégrée (lot ST.10) : refusée avec un avis si elle est inconnue ou illisible, la
     /// précédente restant active ; sinon le fils confiné la lit dans le fichier vidéo ouvert (poignée en lecture seule), hors
     /// du fil de l'interface. À l'ouverture d'un fichier, seule la piste retenue la fait appeler.
-    fn select_subtitle_track(&self, track_id: u32) {
+    fn select_subtitle_track(&self, track_id: u32, new_choice: bool) {
         self.main.set_subtitle_notice_id("".into());
         let (index, hint) = match self.subtitle_tracks.borrow().check(track_id) {
             Ok(checked) => checked,
@@ -2797,6 +2797,11 @@ impl App {
             Ok((file, meta)) if meta.is_file() => file,
             _ => return self.subtitle_notice(SubtitleError::Unreadable),
         };
+        // Noté seulement une fois le fichier ouvert : une ouverture qui échoue ne retient pas une piste jamais montrée.
+        if new_choice {
+            let entry = self.subtitle_tracks.borrow().entries()[index].clone();
+            self.file_choice.borrow_mut().choose_track(&entry, &self.data.borrow(), self.file_excluded.get());
+        }
         let serial = self.next_subtitle_job();
         self.subtitle_loading.set(Some(index));
         let labels: Vec<(u32, String)> = self
@@ -3288,26 +3293,12 @@ mod tests {
         }
     }
 
-    /// Lot S-b : le dernier choix est retenu quand le fichier est quitté, avant la position ; la piste retenue est
-    /// demandée à la sonde et au démarrage, dans l'ordre où ils arrivent ; seuls les gestes de l'utilisateur sont notés.
-    /// Garde de régression sur la source.
-    #[test]
-    fn given_the_remembered_subtitles_when_read_then_they_are_committed_on_leave_and_restored_on_open() {
-        let source = include_str!("app.rs");
-        let source = &source[..source.find("mod tests {").expect("module de tests")];
-        let from = |needle: &str| &source[source.find(needle).expect(needle)..];
-        let leave = from("fn leave_current(&self) {");
-        assert!(leave.find("commit_subtitle_choice").unwrap() < leave.find("current.borrow_mut().take()").unwrap());
-        assert_eq!(source.matches("self.restore_remembered_subtitles();").count(), 2, "sonde et démarrage");
-        assert_eq!(source.matches("self.choose_subtitle_track(track_id)").count(), 3, "effet, menu, raccourci");
-        assert_eq!(source.matches("self.note_subtitles_off();").count(), 3, "menu (deux lignes) et raccourci");
-    }
-
     /// 10.4 : changer de fichier, fermer ou refaire un choix annule le travail de sous-titres en cours (le fils est tué) ;
-    /// 10.2 : la sonde ne choisit pas elle-même de piste (seul le choix retenu en fait activer une, lot S-b). Gardes de régression sur la source (`App` n'est pas
+    /// 10.2 : la sonde n'appelle pas elle-même le chargement : seule la restauration du choix retenu (lot S-b) le fait. Gardes de régression sur la source (`App` n'est pas
     /// constructible sans fenêtre).
     #[test]
-    fn given_the_subtitle_jobs_when_read_then_each_new_job_cancels_the_previous_one_and_probing_never_selects() {
+    fn given_the_subtitle_jobs_when_read_then_each_new_job_cancels_the_previous_one_and_probing_only_restores_the_remembered_track()
+     {
         let source = include_str!("app.rs");
         let body_of = |needle: &str, len: usize| {
             let from = source.find(needle).expect(needle);
