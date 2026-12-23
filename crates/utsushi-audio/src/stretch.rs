@@ -28,9 +28,8 @@ pub struct TimeStretch {
     hop: usize,
     radius: usize,
     stride: usize,
-    /// Entrée retenue, entrelacée, et sa somme mono pour la recherche.
+    /// Entrée retenue, entrelacée.
     input: Vec<f32>,
-    mono: Vec<f32>,
     /// Trame du tampon qui prolonge sans coupure ce qui a été écrit.
     natural: usize,
     /// Trame visée pour le prochain pas, en millièmes pour que la durée ne dérive pas.
@@ -54,7 +53,6 @@ impl TimeStretch {
             radius,
             stride: (sample_rate as usize / COARSE_HZ).max(1),
             input: Vec::with_capacity(capacity * usize::from(channels)),
-            mono: Vec::with_capacity(capacity),
             natural: 0,
             nominal_milli: 0,
             fade_in,
@@ -68,13 +66,12 @@ impl TimeStretch {
 
     /// Octets réservés par les tampons internes, fixes après la création.
     pub fn buffer_bytes(&self) -> usize {
-        (self.input.capacity() + self.mono.capacity() + self.fade_in.capacity()) * size_of::<f32>()
+        (self.input.capacity() + self.fade_in.capacity()) * size_of::<f32>()
     }
 
     /// Oublie le signal retenu (saut, changement de piste) ; la vitesse reste.
     pub fn reset(&mut self) {
         self.input.clear();
-        self.mono.clear();
         self.natural = 0;
         self.nominal_milli = 0;
     }
@@ -83,7 +80,7 @@ impl TimeStretch {
     pub fn process(&mut self, interleaved: &[f32], out: &mut Vec<f32>) -> Result<(), PcmError> {
         let block = ValidatedPcmBlock::validate(self.format, interleaved)?;
         for chunk in block.samples().chunks(CHUNK_FRAMES * self.channels()) {
-            self.push(chunk);
+            self.input.extend_from_slice(chunk);
             if self.rate_permille == 1000 {
                 self.pass_through(out);
             } else {
@@ -101,10 +98,9 @@ impl TimeStretch {
         if self.rate_permille == 1000 {
             self.pass_through(out);
         } else {
-            let end = self.mono.len();
+            let end = self.frames();
             let silence = 2 * self.hop + self.radius;
             self.input.resize(self.input.len() + silence * self.channels(), 0.0);
-            self.mono.resize(end + silence, 0.0);
             while self.nominal() < end && self.has_next_step() {
                 self.step(out);
             }
@@ -120,20 +116,19 @@ impl TimeStretch {
         (self.nominal_milli / 1000) as usize
     }
 
-    fn push(&mut self, chunk: &[f32]) {
-        let channels = self.channels();
-        self.input.extend_from_slice(chunk);
-        self.mono.extend(chunk.chunks_exact(channels).map(|frame| frame.iter().sum::<f32>() / channels as f32));
+    /// Trames retenues.
+    fn frames(&self) -> usize {
+        self.input.len() / self.channels()
     }
 
     fn pass_through(&mut self, out: &mut Vec<f32>) {
         out.extend_from_slice(&self.input[self.natural * self.channels()..]);
-        self.natural = self.mono.len();
+        self.natural = self.frames();
         self.nominal_milli = self.natural as u64 * 1000;
     }
 
     fn has_next_step(&self) -> bool {
-        self.mono.len() >= (self.natural + self.hop).max(self.nominal() + self.radius + self.hop)
+        self.frames() >= (self.natural + self.hop).max(self.nominal() + self.radius + self.hop)
     }
 
     /// Fond la suite naturelle dans le segment le plus ressemblant autour de la trame visée.
@@ -158,14 +153,19 @@ impl TimeStretch {
         self.search(coarse, around, 1)
     }
 
-    /// Candidat dont la corrélation normalisée avec la suite naturelle est la plus forte, un échantillon sur `stride`.
+    /// Candidat dont la corrélation normalisée avec la suite naturelle est la plus forte, une trame sur `stride`. Les
+    /// canaux sont comparés un à un : deux canaux en opposition de phase ne s'annulent pas.
     fn search(&self, start: usize, candidates: impl Iterator<Item = usize>, stride: usize) -> usize {
-        let reference = &self.mono[self.natural..][..self.hop];
+        let channels = self.channels();
+        let reference = &self.input[self.natural * channels..][..self.hop * channels];
         let score = |at: usize| {
             let (mut dot, mut energy) = (0.0_f32, 1e-9_f32);
-            for (&r, &c) in reference.iter().zip(&self.mono[at..][..self.hop]).step_by(stride) {
-                dot += r * c;
-                energy += c * c;
+            let candidate = self.input[at * channels..][..self.hop * channels].chunks_exact(channels);
+            for (r, c) in reference.chunks_exact(channels).zip(candidate).step_by(stride) {
+                for (&r, &c) in r.iter().zip(c) {
+                    dot += r * c;
+                    energy += c * c;
+                }
             }
             dot / energy.sqrt()
         };
@@ -181,9 +181,8 @@ impl TimeStretch {
 
     /// Jette ce que plus aucun pas ne lira.
     fn compact(&mut self) {
-        let used = self.natural.min(self.nominal().saturating_sub(self.radius)).min(self.mono.len());
+        let used = self.natural.min(self.nominal().saturating_sub(self.radius)).min(self.frames());
         self.input.drain(..used * self.channels());
-        self.mono.drain(..used);
         self.natural -= used;
         self.nominal_milli -= used as u64 * 1000;
     }
@@ -282,6 +281,19 @@ mod tests {
         assert!(!out.is_empty() && out.len().is_multiple_of(2));
         for frame in out.as_chunks::<2>().0 {
             assert!((frame[1] + 0.5 * frame[0]).abs() < 1e-6, "{frame:?}");
+        }
+    }
+
+    /// La somme des deux canaux est nulle : la recherche de raccord ne doit pas pour autant s'aveugler.
+    #[test]
+    fn une_stereo_en_opposition_de_phase_garde_sa_hauteur_sans_claquement() {
+        let input: Vec<f32> = sine(440.0, 3 * RATE as usize).iter().flat_map(|&s| [s, -s]).collect();
+        for permille in [500_u16, 1500, 2000] {
+            let left: Vec<f32> = stretch(&input, 2, permille).iter().step_by(2).copied().collect();
+            let body = &left[BLOCK..left.len() - 2 * BLOCK];
+            let measured = frequency(body);
+            assert!((measured - 440.0).abs() <= 440.0 * 0.02, "{permille} : {measured} Hz");
+            assert!(largest_jump(body) <= largest_jump(&sine(440.0, BLOCK)) * 1.2, "{permille}");
         }
     }
 

@@ -487,17 +487,17 @@ fn muted_percents(events: &[Event]) -> Vec<i32> {
         .collect()
 }
 
-/// GIVEN une vidéo avec son WHEN la vitesse passe à 2x (ou 0,5x) THEN le son est coupé et dit une fois ; au retour à 1x
+/// GIVEN une vidéo avec son WHEN la vitesse passe à 3x (ou 0,25x) THEN le son est coupé et dit une fois ; au retour à 1x
 /// il reprend sans avis, et l'image ne gèle ni ne saute.
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn speed_mutes_the_sound_once_and_coming_back_neither_freezes_nor_jumps_the_picture() {
-    for rate in [200, 50] {
+    for rate in [300, 25] {
         let mut harness = Harness::new();
         open_and_start(&mut harness, "ZZ-TEST-s3-h264-aac.mp4");
         harness.collect(Duration::from_millis(400));
         harness.engine.send(Command::Rate(rate));
-        let off = harness.collect(Duration::from_millis(600));
+        let off = harness.collect(Duration::from_millis(400));
         assert_eq!(muted_percents(&off), [rate], "{off:?}");
         harness.engine.send(Command::Rate(100));
         let gaps = position_gaps(&mut harness, Duration::from_millis(900));
@@ -518,7 +518,7 @@ fn speed_muted_pause_seek_and_track_switch_then_back_to_normal() {
     let mut harness = Harness::new();
     open_and_start(&mut harness, "ZZ-TEST-m1-trois-pistes.mkv");
     harness.collect(Duration::from_millis(300));
-    harness.engine.send(Command::Rate(150));
+    harness.engine.send(Command::Rate(300));
     let mut events = harness.collect(Duration::from_millis(200));
     harness.engine.send(Command::Pause);
     harness.seek(1_000_000);
@@ -527,12 +527,55 @@ fn speed_muted_pause_seek_and_track_switch_then_back_to_normal() {
     harness.engine.send(Command::NextAudioTrack);
     let (switched, _) = wait_audio_track_event(&mut harness);
     assert!(matches!(switched, Event::AudioTrack { index: 3, total: 3, .. }), "{switched:?}");
-    assert_eq!(muted_percents(&events), [150], "{events:?}");
+    assert_eq!(muted_percents(&events), [300], "{events:?}");
     assert!(audio_notices(&events).is_empty(), "{events:?}");
     harness.engine.send(Command::Rate(100));
     let gaps = position_gaps(&mut harness, Duration::from_millis(900));
     assert!(gaps.iter().all(|&(ms, us)| ms < 390 && us <= 300_000), "{gaps:?}");
     assert_eq!(audio_children().len(), 1);
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+}
+
+/// CS24, vrais fils : de 0,5x à 2x le son reste actif, sans coupure annoncée, et la vidéo (calée sur lui) avance à la
+/// vitesse demandée à 5 % près.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn speed_from_0_5_to_2_keeps_the_sound_and_the_video_runs_at_that_speed() {
+    for rate in [50, 125, 150, 200] {
+        let mut harness = Harness::new();
+        open_and_start(&mut harness, "ZZ-TEST-s3-h264-aac.mp4");
+        harness.collect(Duration::from_millis(200));
+        harness.engine.send(Command::Rate(rate));
+        // Le temps que le son reparte à la nouvelle vitesse.
+        let before = harness.collect(Duration::from_millis(700));
+        assert!(muted_percents(&before).is_empty() && audio_notices(&before).is_empty(), "{before:?}");
+        let gaps = position_gaps(&mut harness, Duration::from_millis(1100));
+        // La première annonce ouvre la mesure : durée et film parcouru entre la première et la dernière.
+        let (ms, us) = gaps.iter().fold((0, 0), |(ms, us), &(a, b)| (ms + a, us + b));
+        let measured = us as f64 / (ms as f64 * 10.0);
+        eprintln!("{rate} % demandés, {measured:.1} % mesurés : {gaps:?}");
+        assert!((measured - f64::from(rate)).abs() <= f64::from(rate) * 0.07, "{rate} : {measured}");
+        assert_eq!(audio_children().len(), 1);
+        harness.engine.send(Command::Close);
+        assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    }
+}
+
+/// Fin du film en accéléré, son actif : la lecture se termine, sans avis, et les processus s'arrêtent.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn speed_double_until_the_end_of_the_file_ends_cleanly() {
+    let mut harness = Harness::new();
+    open_and_start(&mut harness, "ZZ-TEST-s3-h264-aac.mp4");
+    harness.engine.send(Command::Rate(200));
+    let start = Instant::now();
+    let events = harness.wait_for(WAIT, |e| matches!(e, Event::Ended) || is_failed(e));
+    let elapsed = start.elapsed();
+    assert!(matches!(events.last(), Some(Event::Ended)), "{events:?}");
+    assert!(audio_notices(&events).is_empty(), "{events:?}");
+    // 3 s de film à 2x.
+    assert!(elapsed > Duration::from_millis(1200) && elapsed < Duration::from_millis(1900), "{elapsed:?}");
     harness.engine.send(Command::Close);
     assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
 }
