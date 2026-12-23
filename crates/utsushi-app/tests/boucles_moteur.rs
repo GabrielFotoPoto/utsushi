@@ -182,6 +182,7 @@ fn one_file_loop(harness: &mut Harness, m: &mut Model) {
             | Event::AudioNotice { .. }
             | Event::AudioTrack { .. }
             | Event::AudioTrackSingle { .. }
+            | Event::SoundMuted { .. }
             | Event::AudioTracks { .. } => {}
         }
     }
