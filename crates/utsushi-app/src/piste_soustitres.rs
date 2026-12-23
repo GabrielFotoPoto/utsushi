@@ -333,7 +333,8 @@ impl FileChoice {
     }
 
     fn take(&mut self) -> Option<(SubtitlePick, bool)> {
-        self.undo = None;
+        // Une piste encore en chargement n'a jamais été affichée : elle n'est pas retenue.
+        self.load_failed();
         self.pick.take()
     }
 
@@ -702,7 +703,8 @@ mod tests {
         assert_eq!(written_language(&dir), None);
     }
 
-    /// C102 : liste d'exclusion illisible, rien n'est écrit, même après réparation.
+    /// C102 : un choix fait quand la liste d'exclusion est illisible n'est jamais écrit, même si elle est réparée avant qu'on
+    /// quitte le fichier ; un choix fait après la réparation l'est.
     #[test]
     fn given_an_unreadable_exclusion_list_when_the_file_is_left_then_the_choice_is_not_written() {
         let dir = TempDir::new();
@@ -710,9 +712,14 @@ mod tests {
         let mut data = dir.data(NOW);
         assert!(data.exclusions_unreadable());
         let mut file = chosen_in(b"fra", &data);
+        dir.put("exclusions.dat", b"utsushi-exclusions 1\n");
+        data.reload_exclusions();
+        assert!(!data.exclusions_unreadable(), "réparée");
         file.leave(&mut data, false);
         assert_eq!(written_language(&dir), None);
         assert!(!dir.names().contains(&"preferences.toml".to_owned()));
+        chosen_in(b"eng", &data).leave(&mut data, false);
+        assert_eq!(written_language(&dir), SubtitleLanguage::from_code("eng"));
     }
 
     /// S16 : « Réinitialiser les réglages » efface aussi le choix pas encore écrit.
@@ -761,6 +768,42 @@ mod tests {
         assert_eq!(written_language(&dir), SubtitleLanguage::from_code("fra"));
     }
 
+    /// Quitter le fichier pendant que B charge : B n'a jamais été affichée, le choix reste celui de la piste montrée.
+    #[test]
+    fn given_a_load_in_flight_when_the_file_is_left_then_the_track_never_shown_is_not_written() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let tracks = three_tracks();
+        let mut first = FileChoice::new_file();
+        first.choose_track(&tracks.entries()[1], &data, false);
+        assert!(!first.next_file(&mut data, false), "rien n'a été affiché");
+        assert_eq!(written_language(&dir), None);
+        let mut file = chosen_in(b"fra", &data);
+        file.choose_track(&tracks.entries()[1], &data, false);
+        file.next_file(&mut data, false);
+        assert_eq!(written_language(&dir), SubtitleLanguage::from_code("fra"));
+    }
+
+    /// Un fichier externe chargé pendant que B charge annule B : que l'externe échoue ou s'affiche, B n'est pas retenue.
+    #[test]
+    fn given_a_load_in_flight_when_an_external_load_cancels_it_then_the_cancelled_track_is_not_written() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let tracks = three_tracks();
+        let cancelled = |data: &Data| {
+            let mut file = chosen_in(b"fra", data);
+            file.choose_track(&tracks.entries()[1], data, false);
+            file.keep_user_choice();
+            file.load_failed();
+            file
+        };
+        cancelled(&data).leave(&mut data, false);
+        assert_eq!(written_language(&dir), SubtitleLanguage::from_code("fra"), "externe en échec : la piste montrée");
+        let mut shown = cancelled(&data);
+        shown.choose_external();
+        assert!(!shown.leave(&mut data, false), "externe affiché : rien à écrire");
+    }
+
     /// Revenir à la piste affichée pendant qu'une autre se charge est un choix ; redemander la même ne l'est pas.
     #[test]
     fn given_a_load_in_flight_when_the_shown_track_is_chosen_again_then_it_is_a_new_choice() {
@@ -801,6 +844,7 @@ mod tests {
         file.choose_track(&tracks.entries()[0], &data(), false);
         file.choose_off(true, &data(), false);
         file.choose_track(&tracks.entries()[1], &data(), false);
+        file.loaded();
         assert_eq!(file.restore(&tracks, true, french(), shown_full()), None, "le choix fait l'emporte");
         let english = SubtitleLanguage::from_code("eng").expect("eng");
         assert_eq!(file.take(), Some((SubtitlePick::Track(english, SubtitleKind::Full), false)));

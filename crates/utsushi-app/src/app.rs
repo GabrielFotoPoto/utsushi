@@ -3293,6 +3293,50 @@ mod tests {
         }
     }
 
+    /// Lot S-b : le dernier choix est retenu quand le fichier est quitté, avant d'ouvrir le suivant ou d'oublier la position ;
+    /// la piste retenue est demandée à la sonde et au démarrage, dans l'ordre où ils arrivent ; seuls les gestes de
+    /// l'utilisateur sont notés, « Désactivés » compris ; la réinitialisation abandonne le choix en attente ; un fichier
+    /// externe annule le chargement en vol. Garde de régression sur la source (`App` n'est pas constructible sans fenêtre).
+    #[test]
+    fn given_the_remembered_subtitles_when_read_then_they_are_committed_on_leave_and_restored_on_open() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let from = |needle: &str| &source[source.find(needle).expect(needle)..];
+        // Jusqu'à la fonction suivante : un appel déplacé ailleurs ne compte pas.
+        let body_of = |needle: &str| {
+            let rest = from(needle);
+            &rest[..rest[needle.len()..].find("\n    fn ").map_or(rest.len(), |end| end + needle.len())]
+        };
+        let position = |body: &str, needle: &str| body.find(needle).expect(needle);
+
+        let leave = body_of("fn leave_current(&self) {");
+        assert!(position(leave, "self.commit_subtitle_choice();") < position(leave, "current.borrow_mut().take()"));
+        assert!(body_of("fn commit_subtitle_choice").contains(".leave(&mut self.data.borrow_mut(), excluded)"));
+        let open = body_of("fn open_file_path");
+        assert!(
+            position(open, ".next_file(&mut self.data.borrow_mut(), excluded)")
+                < position(open, "self.leave_current();")
+        );
+
+        let probed = from("Event::Probed { serial, info, file_size } => {");
+        let probed = &probed[..position(probed, "Event::AudioTrack")];
+        assert!(probed.contains("self.restore_remembered_subtitles();"), "à la sonde");
+        assert!(body_of("fn on_file_started").contains("self.restore_remembered_subtitles();"), "au démarrage");
+
+        assert_eq!(source.matches("self.choose_subtitle_track(track_id)").count(), 3, "effet, menu, raccourci");
+        assert_eq!(source.matches("self.note_subtitles_off();").count(), 3, "menu (deux lignes) et raccourci");
+        assert!(body_of("fn note_subtitles_off").contains(".choose_off(showing,"));
+
+        let reset = from("on_reset_confirmed(");
+        let reset = &reset[..position(reset, "on_open_recent(")];
+        assert!(reset.contains(".reset_settings(&mut app.data.borrow_mut()"), "le choix en attente est abandonné");
+
+        let load = body_of("fn load_subtitles");
+        let cancelled = position(load, "if self.subtitle_loading.take().is_some() {");
+        assert!(cancelled < position(load, "self.file_choice.borrow_mut().load_failed();"));
+        assert!(position(load, "self.file_choice.borrow_mut().load_failed();") < position(load, "std::thread::spawn"));
+    }
+
     /// 10.4 : changer de fichier, fermer ou refaire un choix annule le travail de sous-titres en cours (le fils est tué) ;
     /// 10.2 : la sonde n'appelle pas elle-même le chargement : seule la restauration du choix retenu (lot S-b) le fait. Gardes de régression sur la source (`App` n'est pas
     /// constructible sans fenêtre).
