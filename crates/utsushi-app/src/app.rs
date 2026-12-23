@@ -3286,7 +3286,9 @@ mod tests {
         assert!(source[start..end].contains("self.clear_subtitles();"), "un sous-titre resterait après une erreur");
         for needle in ["fn open_file_path", "fn close_file"] {
             let from = source.find(needle).expect(needle);
-            assert!(source[from..from + 2500].contains("self.clear_subtitles();"), "{needle}");
+            let body = &source[from..];
+            let body = &body[..body[1..].find("\n    fn ").map_or(body.len(), |i| i + 1)];
+            assert!(body.contains("self.clear_subtitles();"), "{needle}");
         }
     }
 
