@@ -941,6 +941,9 @@ msgstr "Propriétés du fichier"
 msgid "Fermer les propriétés"
 msgstr "Fermer les propriétés"
 
+msgid "{}x - Son coupé à cette vitesse"
+msgstr "{}x - Son coupé à cette vitesse"
+
 msgid "Une seule piste audio lisible"
 msgstr "Une seule piste audio lisible"
 

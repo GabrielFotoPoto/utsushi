@@ -289,6 +289,7 @@ flowchart LR
 
 ### S.8 : Vitesse de lecture audio avec correction de hauteur (D17, ex-2.14)
 
+- **En attendant S.8 (0.3.0, Windows)** : hors de 1x le son est coupé, dit à l'écran une fois ; au retour il est préparé 400 ms en avance, en silence, et repart quand l'image l'atteint (`SpeedMute`, `crates/utsushi-app/src/audio_sync.rs`). macOS : à brancher.
 - **Résultat observable** : de 0,25x à 4x, le son reste synchronisé avec la vidéo (2.11) et conserve sa hauteur d'origine sans effet « voix de dessin animé » ni décrochage.
 - **Périmètre** :
   - **Micro-spike qualité préalable** (D17, `docs/LOT-2.md:51,295`) : comparer WSOLA maison (~300 lignes Rust pur, 0 dépendance, 0 `unsafe`) face à une alternative uniquement si la qualité s'avère insuffisante sur voix à 0,5x, 1,25x, 1,5x et 2x.

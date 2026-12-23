@@ -464,3 +464,75 @@ fn b2_mkv_h264_aac51_plays_video_and_audio_together_without_notice() {
     assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
     assert!(audio_children().is_empty());
 }
+
+/// Intervalles, en millisecondes et en position, entre les annonces de position reçues pendant `duration`.
+fn position_gaps(harness: &mut Harness, duration: Duration) -> Vec<(u128, i64)> {
+    let end = Instant::now() + duration;
+    let mut seen: Vec<(Instant, i64)> = Vec::new();
+    while let Some(event) = harness.next(end.saturating_duration_since(Instant::now())) {
+        match event {
+            Event::Position { us, .. } => seen.push((Instant::now(), us)),
+            Event::AudioNotice { error, .. } => panic!("avis audio inattendu : {:?}", error.kind),
+            Event::Failed { error, .. } => panic!("lecture en échec : {error:?}"),
+            _ => {}
+        }
+    }
+    seen.windows(2).map(|pair| ((pair[1].0 - pair[0].0).as_millis(), pair[1].1 - pair[0].1)).collect()
+}
+
+fn muted_percents(events: &[Event]) -> Vec<i32> {
+    events
+        .iter()
+        .filter_map(|e| if let Event::SoundMuted { percent, .. } = e { Some(*percent) } else { None })
+        .collect()
+}
+
+/// GIVEN une vidéo avec son WHEN la vitesse passe à 2x (ou 0,5x) THEN le son est coupé et dit une fois ; au retour à 1x
+/// il reprend sans avis, et l'image ne gèle ni ne saute.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn speed_mutes_the_sound_once_and_coming_back_neither_freezes_nor_jumps_the_picture() {
+    for rate in [200, 50] {
+        let mut harness = Harness::new();
+        open_and_start(&mut harness, "ZZ-TEST-s3-h264-aac.mp4");
+        harness.collect(Duration::from_millis(400));
+        harness.engine.send(Command::Rate(rate));
+        let off = harness.collect(Duration::from_millis(600));
+        assert_eq!(muted_percents(&off), [rate], "{off:?}");
+        harness.engine.send(Command::Rate(100));
+        let gaps = position_gaps(&mut harness, Duration::from_millis(900));
+        eprintln!("retour depuis {rate} % : (ms, µs de vidéo) {gaps:?}");
+        assert!(gaps.len() >= 2, "{gaps:?}");
+        // Une position toutes les 250 ms de vidéo : un gel l'espacerait, un saut l'élargirait.
+        assert!(gaps.iter().all(|&(ms, us)| ms < 390 && us <= 300_000), "{rate} % : {gaps:?}");
+        harness.engine.send(Command::Close);
+        assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    }
+}
+
+/// GIVEN la vitesse modifiée WHEN on met en pause, déplace, reprend et change de piste THEN le son reste coupé sans nouvelle
+/// annonce ; de retour à 1x la piste choisie joue, sans avis.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn speed_muted_pause_seek_and_track_switch_then_back_to_normal() {
+    let mut harness = Harness::new();
+    open_and_start(&mut harness, "ZZ-TEST-m1-trois-pistes.mkv");
+    harness.collect(Duration::from_millis(300));
+    harness.engine.send(Command::Rate(150));
+    let mut events = harness.collect(Duration::from_millis(200));
+    harness.engine.send(Command::Pause);
+    harness.seek(1_000_000);
+    harness.engine.send(Command::Resume);
+    events.extend(harness.collect(Duration::from_millis(300)));
+    harness.engine.send(Command::NextAudioTrack);
+    let (switched, _) = wait_audio_track_event(&mut harness);
+    assert!(matches!(switched, Event::AudioTrack { index: 3, total: 3, .. }), "{switched:?}");
+    assert_eq!(muted_percents(&events), [150], "{events:?}");
+    assert!(audio_notices(&events).is_empty(), "{events:?}");
+    harness.engine.send(Command::Rate(100));
+    let gaps = position_gaps(&mut harness, Duration::from_millis(900));
+    assert!(gaps.iter().all(|&(ms, us)| ms < 390 && us <= 300_000), "{gaps:?}");
+    assert_eq!(audio_children().len(), 1);
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+}
