@@ -4,6 +4,15 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.3.0-rc.5] - 2026-12-23
+
+Pré-version pour Windows (64 bits) et macOS (Apple Silicon), pour essayer la coupure du son hors de 1x (#324, #326). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 annoncé mais jamais essayé. Sous Windows, personne n'a encore écouté ce changement.
+
+### Corrigé
+
+- macOS : quand la vitesse de lecture n'est pas 1x, le son est coupé et l'écran le dit, comme sous Windows ; au retour à 1x il reprend calé sur l'image, sans la figer, y compris après une pause, un saut ou un changement de piste. Auparavant il continuait à 1x et se recalait mal. Le volume et le muet ne changent pas.
+- Windows : quand la vitesse de lecture n'est pas 1x, le son est coupé et l'écran le dit ; au retour à 1x il reprend calé sur l'image, sans la figer. Auparavant il continuait à 1x, puis l'image se figeait ou sautait au retour. Le volume et le muet ne changent pas. La vitesse avec le son viendra avec le lot S.8.
+
 ## [0.3.0-rc.4] - 2026-12-23
 
 Pré-version pour Windows (64 bits) et, pour la première fois, macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 annoncé mais jamais essayé.
