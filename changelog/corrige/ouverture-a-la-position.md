@@ -1,0 +1,1 @@
+- La reprise de lecture ouvre le fichier directement à la position gardée : plus d'image ni de son du début avant le saut.

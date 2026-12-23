@@ -518,7 +518,7 @@ fn cf2d3_3_given_decode_unreadable_after_demux_started_then_demux_killed_and_zer
     .expect("démarrage moteur");
 
     // 1er passage (chauffe du Renderer D3D11) : sonde réussit -> demux démarre -> decode refusé.
-    engine.send(Command::Open { path: mkv_path.clone(), serial: 1 });
+    engine.send(Command::Open { path: mkv_path.clone(), serial: 1, resume_secs: None });
     let ev1 = rx.recv_timeout(WAIT).expect("événement d'échec confinement decode (chauffe)");
     assert!(
         matches!(ev1, Event::Failed { ref error, serial: 1 } if error.kind == ErrorKind::SandboxFolderUnreadable),
@@ -529,7 +529,7 @@ fn cf2d3_3_given_decode_unreadable_after_demux_started_then_demux_killed_and_zer
     let baseline_handles = current_handle_count();
 
     // 2e passage (mesure stricte 0 fuite) : demux démarre -> decode refusé -> demux tué, tubes fermés.
-    engine.send(Command::Open { path: mkv_path, serial: 2 });
+    engine.send(Command::Open { path: mkv_path, serial: 2, resume_secs: None });
     let ev2 = rx.recv_timeout(WAIT).expect("événement d'échec confinement decode (mesure)");
     assert!(
         matches!(ev2, Event::Failed { ref error, serial: 2 } if error.kind == ErrorKind::SandboxFolderUnreadable),
@@ -569,7 +569,7 @@ fn cf2d3_3_given_unreadable_appcontainer_folder_then_sandbox_error_no_fallback_a
     })
     .expect("démarrage moteur");
 
-    engine.send(Command::Open { path: fake_media, serial: 1 });
+    engine.send(Command::Open { path: fake_media, serial: 1, resume_secs: None });
     let ev = rx.recv_timeout(Duration::from_secs(10)).expect("événement d'échec confinement");
     assert!(
         matches!(ev, Event::Failed { ref error, serial: 1 } if matches!(error.kind, ErrorKind::SandboxFolderUnreadable | ErrorKind::DecoderStopped)),

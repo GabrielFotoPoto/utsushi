@@ -607,8 +607,12 @@ impl Data {
 
     /// Position où reprendre ce fichier (C25), sans l'inscrire aux récents tant qu'aucune image n'a été présentée.
     pub fn resume_target(&self, path: &Path, duration_us: i64) -> Option<i64> {
-        let store = self.store.as_ref()?;
-        store.resume_position(path).and_then(|saved| resume_target_us(saved, duration_us))
+        self.saved_position(path).and_then(|saved| resume_target_us(saved, duration_us))
+    }
+
+    /// Position gardée pour ce fichier, en secondes : connue avant la sonde, pour l'ouvrir directement là (D1).
+    pub fn saved_position(&self, path: &Path) -> Option<u32> {
+        self.store.as_ref()?.resume_position(path)
     }
 
     /// La première image du fichier vient d'être présentée : il entre dans les récents (C25).

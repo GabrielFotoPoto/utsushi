@@ -43,7 +43,7 @@ fn seeks(effects: &[Effect]) -> Vec<i64> {
 /// Ouvre par le modèle (le numéro de seek est le sien, comme dans `app.rs`).
 fn open(harness: &mut Harness, m: &mut Model, path: &Path) {
     m.opening();
-    harness.engine.send(Command::Open { path: path.to_path_buf(), serial: m.seek_serial() });
+    harness.engine.send(Command::Open { path: path.to_path_buf(), serial: m.seek_serial(), resume_secs: None });
     let events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
     for event in &events {
         if let Event::Started(started) = event {

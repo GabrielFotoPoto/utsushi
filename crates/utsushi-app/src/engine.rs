@@ -29,6 +29,7 @@ use utsushi_ui::{ErrorKind, UserError};
 
 use crate::audio::{AudioControl, AudioThread};
 use crate::audio_sync::AudioSyncState;
+use crate::data::resume_target_us;
 use crate::map;
 use crate::piste_audio::{AudioRetry, AudioStart, AudioTracks, NextTrack, SKIPPED_NOTICE, plan_audio};
 
@@ -77,6 +78,8 @@ pub enum Command {
     Open {
         path: PathBuf,
         serial: u32,
+        /// Position de reprise gardée pour ce fichier, en secondes (C25).
+        resume_secs: Option<u32>,
     },
     Pause,
     Resume,
@@ -218,6 +221,8 @@ impl std::fmt::Debug for Event {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Started {
     pub serial: u32,
+    /// Position à laquelle le fichier a été ouvert (D1) ; 0 : depuis le début.
+    pub start_us: i64,
     pub duration_us: i64,
     pub width: u32,
     pub height: u32,
@@ -283,6 +288,7 @@ struct Analysis {
     child: Child,
     file: File,
     probe: Option<ProbeInfo>,
+    resume_secs: Option<u32>,
 }
 
 /// État des seeks vis-à-vis de la disponibilité du pool : mémorise un seek reçu pendant un recyclage
@@ -585,10 +591,10 @@ impl Worker {
     /// `false` : arrêt demandé.
     fn handle(&mut self, command: Command) -> bool {
         match command {
-            Command::Open { path, serial } => {
+            Command::Open { path, serial, resume_secs } => {
                 self.close_session();
                 self.serial = serial;
-                if let Err(kind) = self.begin_analysis(&path) {
+                if let Err(kind) = self.begin_analysis(&path, resume_secs) {
                     self.fail(kind);
                 }
             }
@@ -665,7 +671,7 @@ impl Worker {
 
     // --- Ouverture ---------------------------------------------------------------------------------------------
 
-    fn begin_analysis(&mut self, path: &std::path::Path) -> Result<(), ErrorKind> {
+    fn begin_analysis(&mut self, path: &std::path::Path, resume_secs: Option<u32>) -> Result<(), ErrorKind> {
         let file = open_file(path)?;
         let spec = ChildSpec {
             exe: self.config.analyze_exe.clone(),
@@ -678,7 +684,7 @@ impl Worker {
             .supervisor
             .spawn(&spec, Peer::Analyze, self.config.timeouts)
             .map_err(|error| map::kind_of_spawn(&error))?;
-        self.phase = Phase::Analyzing(Box::new(Analysis { child, file, probe: None }));
+        self.phase = Phase::Analyzing(Box::new(Analysis { child, file, probe: None, resume_secs }));
         Ok(())
     }
 
@@ -735,6 +741,7 @@ impl Worker {
         };
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
         let file_size = analysis.file.metadata().ok().map(|meta| meta.len());
+        let start_us = start_position(analysis.resume_secs, duration_us);
         (self.sink)(Event::Probed { serial: self.serial, info: Box::new(info.clone()), file_size });
         // R4 : la piste audio est choisie sur la sonde (règle « lisible » partagée) ; si le fils la refuse à l'ouverture,
         // les suivantes sont essayées (quatre essais au plus), un seul avis.
@@ -761,7 +768,7 @@ impl Worker {
                     start.track_id,
                 )
             };
-            match spawn(AudioStart { track_id: first.track_id, start_us: 0, paused: false, volume: self.volume }) {
+            match spawn(AudioStart { track_id: first.track_id, start_us, paused: false, volume: self.volume }) {
                 Ok(driver) => {
                     audio_tracks.set_active_rank(first.rank);
                     audio = Some(driver);
@@ -788,7 +795,7 @@ impl Worker {
             pending_audio_notice: None,
             demux_finished: false,
             _file: analysis.file,
-            open_start_us: 0,
+            open_start_us: start_us,
             epoch: 1,
             duration_us,
             queue: VecDeque::new(),
@@ -806,7 +813,7 @@ impl Worker {
             child_stepping: false,
             last_shown_pts: None,
             last_position_sent: None,
-            resume_target_us: 0,
+            resume_target_us: start_us,
             announce_position: false,
             confirmed_fence: 0,
             matrix: None,
@@ -1330,6 +1337,11 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     }
 
     fn on_eos(&mut self, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
+        // D2 : le contenu s'arrête avant la position d'ouverture (fichier tronqué) ; on repart du début.
+        if !self.started && self.open_start_us > 0 && self.queue.is_empty() && !self.seeking {
+            self.open_start_us = 0;
+            return self.request_seek(0, renderer);
+        }
         self.eos = true;
         if self.seeking {
             self.seeking = false;
@@ -1582,6 +1594,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             let (width, height, matrix, matrix_guessed) = self.matrix.unwrap_or((0, 0, Matrix::Bt709, false));
             sink(Event::Started(Started {
                 serial,
+                start_us: self.open_start_us,
                 duration_us: self.duration_us,
                 width,
                 height,
@@ -1612,6 +1625,11 @@ fn pace(pacer: &mut Pacer, requested: i32, pts_us: i64, now_us: u64, sink: &Sink
         sink(Event::Limited { percent: pacer.rate_percent() as i32, requested });
     }
     pacer.decide(pts_us, now_us)
+}
+
+/// Position à laquelle ouvrir (D1) : celle gardée si elle tient dans la durée lue par la sonde, sinon le début (D2).
+fn start_position(resume_secs: Option<u32>, duration_us: i64) -> i64 {
+    resume_secs.and_then(|secs| resume_target_us(secs, duration_us)).unwrap_or(0)
 }
 
 /// Ouvre le fichier en lecture (C11). Le chemin ne sort jamais de cette fonction : ni message, ni journal.
@@ -1653,7 +1671,8 @@ mod debug_tests {
 
     #[test]
     fn le_debug_d_une_commande_ne_montre_jamais_le_chemin_du_fichier() {
-        let command = Command::Open { path: PathBuf::from(r"C:\Exemple\ZZ-TEST-prive\film.mp4"), serial: 7 };
+        let command =
+            Command::Open { path: PathBuf::from(r"C:\Exemple\ZZ-TEST-prive\film.mp4"), serial: 7, resume_secs: None };
         let shown = format!("{command:?}");
         assert!(
             !shown.contains("ZZ-TEST-prive") && !shown.contains("film.mp4") && !shown.contains("Exemple"),
@@ -2207,6 +2226,7 @@ mod recyclage_fils_tests {
 
         let expected_started = Event::Started(Started {
             serial: 1,
+            start_us: 0,
             duration_us: 60_000_000,
             width: 640,
             height: 360,
@@ -2338,6 +2358,72 @@ mod recyclage_fils_tests {
         assert!(play.paused);
         assert!(play.eos);
         assert!(events.lock().expect("events").is_empty(), "aucune régression de Position ni doublon Ended");
+    }
+
+    #[test]
+    fn given_a_saved_position_when_the_duration_is_known_then_the_file_is_opened_there() {
+        assert_eq!(start_position(Some(720), 3_600_000_000), 720_000_000);
+    }
+
+    #[test]
+    fn given_no_saved_position_or_one_beyond_the_duration_then_the_file_is_opened_at_the_beginning() {
+        assert_eq!(start_position(None, 3_600_000_000), 0);
+        assert_eq!(start_position(Some(720), 60_000_000), 0);
+        assert_eq!(start_position(Some(720), 0), 0);
+    }
+
+    fn collecting_sink() -> (Sink, Arc<Mutex<Vec<Event>>>) {
+        let events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let collected = events.clone();
+        (Box::new(move |e| collected.lock().expect("events").push(e)), events)
+    }
+
+    fn opened_at(start_us: i64) -> Play<FakeChild> {
+        let mut play = test_play(FakeChild::default(), false);
+        play.started = false;
+        play.open_start_us = start_us;
+        play.resume_target_us = start_us;
+        play
+    }
+
+    #[test]
+    fn given_a_start_position_when_the_first_image_is_shown_then_started_and_position_report_it() {
+        let mut play = opened_at(8_000_000);
+        let (sink, events) = collecting_sink();
+        let mut renderer = FakeRenderer::new([Presented::Yes], false);
+
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+        let frame = Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 8_000_000 };
+        play.on_message(frame, &mut renderer, &sink, 1).expect("image");
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present");
+
+        let events = events.lock().expect("events");
+        assert!(matches!(&events[0], Event::Started(s) if s.start_us == 8_000_000), "{events:?}");
+        assert_eq!(events[1], Event::Position { us: 8_000_000, serial: 1 });
+    }
+
+    #[test]
+    fn given_a_start_position_past_the_real_content_when_no_image_comes_then_it_restarts_from_the_beginning() {
+        let mut play = opened_at(8_000_000);
+        let (sink, events) = collecting_sink();
+        let mut renderer = FakeRenderer::new([Presented::Yes], false);
+
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+        play.on_message(Message::Eos { epoch: 1 }, &mut renderer, &sink, 1).expect("Eos");
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present");
+
+        assert!(
+            play.child.sent.contains(&Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 0 }),
+            "{:?}",
+            play.child.sent
+        );
+        assert!(events.lock().expect("events").is_empty(), "ni fin ni erreur");
+
+        let frame = Message::FrameReady { epoch: 2, slot: 0, fence_val: 1, pts_us: 0 };
+        play.on_message(frame, &mut renderer, &sink, 1).expect("image");
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present");
+        let events = events.lock().expect("events");
+        assert!(matches!(&events[0], Event::Started(s) if s.start_us == 0), "{events:?}");
     }
 
     #[test]
