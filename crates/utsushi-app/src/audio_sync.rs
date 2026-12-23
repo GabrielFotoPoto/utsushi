@@ -106,8 +106,12 @@ impl AudioSyncState {
 pub const REJOIN_LEAD_US: i64 = 400_000;
 
 /// Délai entre la reprise demandée à la sortie et le premier son entendu : la reprise est demandée d'autant plus tôt.
-/// Mesuré à environ 80 ms sur un PC Windows ; l'écart avec ce délai est ce que l'image attend encore.
+/// L'écart avec ce délai est ce que l'image attend ou rattrape encore. Mesuré à environ 80 ms sur un PC Windows, et de 52
+/// à 63 ms sur un Mac Apple Silicon, où 80 ms mettaient l'image jusqu'à 48 ms en retard : assez pour en jeter une.
+#[cfg(not(target_os = "macos"))]
 pub const OUTPUT_START_US: i64 = 80_000;
+#[cfg(target_os = "macos")]
+pub const OUTPUT_START_US: i64 = 60_000;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum MuteState {
@@ -120,15 +124,12 @@ enum MuteState {
 }
 
 /// Jusqu'à ce que le son sache changer de vitesse (lot S.8), il se tait hors de 1x et repart calé sur l'image, sans
-/// l'arrêter. La pause demandée par l'utilisateur, son volume et son muet ne sont pas touchés. Commun aux deux moteurs ;
-/// le moteur macOS ne l'appelle pas encore.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+/// l'arrêter. La pause demandée par l'utilisateur, son volume et son muet ne sont pas touchés. Commun aux deux moteurs.
 #[derive(Debug, Default)]
 pub struct SpeedMute {
     state: MuteState,
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl SpeedMute {
     /// Vrai quand l'image ne doit pas suivre l'heure du son : il est coupé ou pas encore reparti.
     pub fn is_silent(&self) -> bool {
