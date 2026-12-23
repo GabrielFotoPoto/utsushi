@@ -357,8 +357,8 @@ Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au
 
 **M.10b, le lecteur** : `audio.rs` et `piste_audio.rs` servent aux deux systèmes ; `audio_sync.rs`, l'horloge du son, est sorti du moteur Windows sans changer ses règles ; `macos/sound.rs` relie le tout au moteur macOS.
 
-- **L'image suit le son** à 100 % ; sans son, ou s'il se fige, l'horloge du système prend le relais.
-- **Autre vitesse** : le son reste à 100 %, comme sous Windows (lot S.8). Sur macOS, il rejoint l'image au retour à 100 %.
+- **L'image suit le son**, à toutes les vitesses ; sans son, ou s'il se fige, l'horloge du système prend le relais.
+- **Autre vitesse** : le son suit, à la même hauteur (lot S.8, [LOT-SON.md](LOT-SON.md)). Il repart de l'image montrée à chaque changement.
 - **Interface** : menu « Son » de la maquette M.7, ↑ et ↓, M, ⇧⌘U, deux doigts vers le haut ou le bas. Le volume est gardé, pas le muet. Pas de liste des pistes dans un menu : la maquette n'en prévoit pas.
 - **Une faute du son n'arrête pas la vidéo** : un avis, et la piste suivante si la première n'a pas joué.
 - **Près de la fin**, le fils audio a déjà tout lu et refuse de changer de piste : le lecteur le relance par un saut sur place et redemande une fois. Limite : demandé après la dernière image, le changement échoue avec l'avis « son arrêté ».

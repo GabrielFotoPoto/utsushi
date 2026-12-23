@@ -289,6 +289,14 @@ flowchart LR
 
 ### S.8 : Vitesse de lecture audio avec correction de hauteur (D17, ex-2.14)
 
+**Réalisé le 2026-12-23**, autrement que prévu ci-dessous sur un point : l'étirement (`crates/utsushi-audio/src/stretch.rs`, WSOLA maison) se fait côté principal, juste après le rééchantillonnage. Le fils confiné et le protocole ne changent pas, `Message::Rate` reste réservé et CS25 est sans objet pour cette partie.
+
+- **Essai de qualité (Q7)**, de 0,25x à 4x sur un sinus de 440 Hz : 440,0 à 440,5 Hz, aucun clic, plusieurs centaines de fois le temps réel. Écouté et validé sur des voix de synthèse et une musique fabriquée : le son est gardé à toutes les vitesses.
+- **Heure du son** : les trames jouées comptent pour la vitesse demandée, donc l'image suit le son hors de 1x aussi. À 1x, aucun traitement.
+- **Changement de vitesse** : la sortie garde plus d'une seconde d'avance ; elle est vidée et le son repart de l'image montrée, comme pour un saut.
+- **Décodeur trop lent (C72)** : le son prend la vitesse réellement appliquée.
+- **Non mesuré** : écart entre l'image et le son à la caméra, CPU total, et tout ce qui touche à la sortie Windows réelle.
+
 - **Résultat observable** : de 0,25x à 4x, le son reste synchronisé avec la vidéo (2.11) et conserve sa hauteur d'origine sans effet « voix de dessin animé » ni décrochage.
 - **Périmètre** :
   - **Micro-spike qualité préalable** (D17, `docs/LOT-2.md:51,295`) : comparer WSOLA maison (~300 lignes Rust pur, 0 dépendance, 0 `unsafe`) face à une alternative uniquement si la qualité s'avère insuffisante sur voix à 0,5x, 1,25x, 1,5x et 2x.
@@ -377,5 +385,5 @@ Le 2026-12-14, l'utilisateur a validé l'ensemble des 8 recommandations (« ok p
 - **AAC stéréo / 5.1 via Media Foundation sous AppContainer D10** : non encore mesuré dans Utsushi (le décodage vidéo MF sous D10 est en cours de validation en PR #135/#137).
 - **MP3 via Symphonia** : non testé dans le spike S1 (tags ID3v2 complexes et faux en-têtes à couvrir par tests et fuzzing en S.2).
 - **AC-3 / E-AC-3** : cause de l'écart 22 dB sur bruit/voix non établie, fuzzing d'`oxideav-ac3` 0.0.12 non fait, avis juridique #15 non obtenu.
-- **Qualité WSOLA (S.8)** : non mesurée (objet du micro-spike D17).
+- **Qualité WSOLA (S.8)** : mesurée sur un sinus et validée à l'écoute (voir S.8) ; pas de mesure sur de vraies voix.
 - **Performances de la mesure `ebur128` en flux de fond** : mesurée en une passe en S1, pas encore en tâche de fond concurrente à une lecture vidéo 4K60.

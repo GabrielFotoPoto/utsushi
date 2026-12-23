@@ -17,6 +17,8 @@ use macos_commun::{executable, fixture};
 const LIMIT: Duration = Duration::from_secs(10);
 /// Un bloc du fils audio : 20 ms.
 const BLOCK_US: i64 = 20_000;
+/// Débit supposé de la sortie ; à 44 100, l'écart reste sous la tolérance.
+const OUTPUT_RATE: i64 = 48_000;
 /// Aucune sortie ordinaire ne descend sous 44 100 trames par seconde ; marge de 5 %.
 const SLOWEST_RATE: i64 = 41_900;
 
@@ -76,4 +78,43 @@ fn l_heure_du_son_avance_comme_le_temps_s_arrete_en_pause_et_suit_un_saut() {
     let is_over = sound.finished_flag();
     drop(sound);
     until("arrêt du fils", || is_over.load(Ordering::Acquire));
+}
+
+/// S.8 : le vrai fils et la vraie sortie, hors de la vitesse normale. L'heure du son avance à la vitesse demandée.
+#[test]
+fn l_heure_du_son_suit_la_vitesse_demandee() {
+    let launcher = Arc::new(Launcher::start(&executable("utsushi-reaper")).unwrap());
+    let file = File::open(fixture("ZZ-TEST-s3-h264-aac.mp4")).unwrap();
+    let exe = executable("utsushi-audio");
+    let mut sound =
+        AudioThread::spawn_with_track(launcher, exe, Timeouts::default(), &file, 0, false, 0, None).unwrap();
+    until("premier bloc", || sound.blocks_received().load(Ordering::Acquire) > 0);
+    if sound.output_state().load(Ordering::Acquire) != AudioOutputState::Active as u8 {
+        return println!("son_macos : NON VÉRIFIÉ, aucune sortie audio");
+    }
+    for percent in [200, 50, 400, 25, 100] {
+        sound.set_rate(percent, 500_000).unwrap();
+        assert_eq!(sound.clock_position_us(), None, "l'ancienne heure ne sert plus");
+        until("horloge", || sound.clock_position_us().is_some_and(|us| us > 520_000));
+        let frames = sound.output_frames_played();
+        let read = |sound: &AudioThread| (sound.clock_position_us().unwrap(), frames.load(Ordering::Acquire));
+        let (from, frames_from) = read(&sound);
+        std::thread::sleep(Duration::from_millis(400));
+        let (to, frames_to) = read(&sound);
+        // Comparée à ce que la sortie a joué, et non au temps : la sortie virtuelle de la CI est plus lente qu'annoncé.
+        let played_us = (frames_to - frames_from) as i64 * 1_000_000 / OUTPUT_RATE;
+        let expected = played_us * i64::from(percent) / 100;
+        let tolerance = 60_000 * i64::from(percent.max(100)) / 100;
+        assert!((to - from - expected).abs() < tolerance, "{percent} % : {} us au lieu de {expected} us", to - from);
+        assert!(played_us > 200_000, "{percent} % : le son manque, {played_us} us jouées en 400 ms");
+    }
+    for percent in [125, 150, 200, 300, 400] {
+        sound.set_rate(percent, 2_000_000).unwrap();
+        until("fin de piste", || {
+            assert_eq!(sound.poll(&file), Ok(()), "{percent} % : le son s'arrête avant la fin");
+            sound.clock_finished()
+        });
+        let end = sound.clock_position_us().unwrap();
+        assert!((2_900_000..3_200_000).contains(&end), "{percent} % : {end}");
+    }
 }

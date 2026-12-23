@@ -307,7 +307,10 @@ impl Worker {
             Command::Rate(percent) => {
                 play.requested_rate = percent.clamp(25, 400);
                 play.pacer.set_rate_percent(play.requested_rate as u32);
-                play.follow_rate();
+                let position_us = play.position_us();
+                if let Some(sound) = &mut play.sound {
+                    sound.set_rate(play.requested_rate, position_us);
+                }
             }
             Command::Volume(_) => {
                 if let Some(sound) = &mut play.sound {
@@ -564,14 +567,6 @@ impl Play {
         }
     }
 
-    /// Le son ne sait jouer qu'à 100 %.
-    fn follow_rate(&mut self) {
-        let position_us = self.position_us();
-        if let Some(sound) = &mut self.sound {
-            sound.set_rate(self.requested_rate, position_us);
-        }
-    }
-
     /// Prochain message du décodeur qui concerne la lecture.
     fn poll_decoder(&mut self) -> Result<Option<Message>, Stop> {
         let is_due = !self.paused && !self.queue.is_empty();
@@ -734,18 +729,24 @@ impl Play {
 
     fn present(&mut self, renderer: &mut Renderer, sink: &Sink, serial: u32, origin: Instant) -> Result<(), Stop> {
         let now_us = origin.elapsed().as_micros() as u64;
-        let heard_us = self.sound.as_mut().and_then(|sound| sound.clock_us(now_us));
+        let mut heard_us = self.sound.as_mut().and_then(|sound| sound.clock_us(now_us));
         while let (Some(&frame), Some(decoder)) = (self.queue.front(), &mut self.decoder) {
+            if !self.paused
+                && let Some(percent) = self.pacer.sustainable_rate(frame.pts_us, now_us)
+            {
+                self.pacer.set_rate_percent(percent);
+                let percent = self.pacer.rate_percent() as i32;
+                if let Some(sound) = &mut self.sound {
+                    sound.set_rate(percent, frame.pts_us);
+                }
+                heard_us = None;
+                sink(Event::Limited { percent, requested: self.requested_rate });
+            }
             let decision = if let Some(heard_us) = heard_us {
                 // Après une ouverture ou un saut, le son a pu partir devant : la première image se montre quand même.
                 let is_first = self.last_shown_us.is_none();
                 if is_first { Decision::Show } else { self.pacer.decide_master(frame.pts_us, heard_us) }
             } else if !self.paused {
-                if let Some(percent) = self.pacer.sustainable_rate(frame.pts_us, now_us) {
-                    self.pacer.set_rate_percent(percent);
-                    let percent = self.pacer.rate_percent() as i32;
-                    sink(Event::Limited { percent, requested: self.requested_rate });
-                }
                 self.pacer.decide(frame.pts_us, now_us)
             } else if self.show_one || self.pending_steps > 0 || self.announcement.is_some() {
                 Decision::Show
@@ -787,9 +788,6 @@ impl Play {
             // Un saut après la dernière image finit le film avant qu'une image ne soit montrée.
             if let Some(started) = self.announcement.take() {
                 sink(Event::Started(Started { serial, ..started }));
-            }
-            if let Some(sound) = &mut self.sound {
-                sound.finish();
             }
             sink(Event::Ended { serial });
         }

@@ -34,8 +34,6 @@ pub struct Sound<S = AudioThread> {
     is_switch_retried: bool,
     /// Le son vient de repartir de lui-même : son heure manque un instant.
     has_restarted: bool,
-    /// La vidéo est finie : le son se tait jusqu'au prochain saut.
-    is_finished: bool,
     clock: AudioSyncState,
     is_paused: bool,
     volume: i32,
@@ -61,7 +59,6 @@ impl<S: AudioControl> Sound<S> {
             pending_switch: None,
             is_switch_retried: false,
             has_restarted: false,
-            is_finished: false,
             clock: AudioSyncState::default(),
             is_paused,
             volume,
@@ -79,6 +76,11 @@ impl<S: AudioControl> Sound<S> {
     /// Lance la première piste restante qui démarre. `is_notice_due` : ce n'est pas la piste par défaut.
     fn start_next_track(&mut self, start_us: i64, is_notice_due: bool) -> bool {
         self.player = self.retry.next(start_us, self.is_paused, self.volume);
+        if let Some(player) = self.player.as_mut().filter(|_| self.rate != 100)
+            && player.set_rate(self.rate, start_us).is_err()
+        {
+            self.player = None;
+        }
         if !is_notice_due {
             self.retry.notice_given();
         }
@@ -175,18 +177,8 @@ impl<S: AudioControl> Sound<S> {
 
     pub fn set_paused(&mut self, is_paused: bool) {
         self.is_paused = is_paused;
-        if let Some(player) = self.player.as_mut().filter(|_| !self.is_finished) {
+        if let Some(player) = &mut self.player {
             player.set_paused(is_paused);
-        }
-    }
-
-    /// La dernière image est passée. En accéléré, le son en est encore loin : il ne continue pas seul.
-    pub fn finish(&mut self) {
-        if self.rate > 100
-            && let Some(player) = &mut self.player
-        {
-            self.is_finished = true;
-            player.set_paused(true);
         }
     }
 
@@ -199,23 +191,23 @@ impl<S: AudioControl> Sound<S> {
 
     pub fn seek(&mut self, target_us: i64) {
         self.clock.reset();
-        let was_finished = std::mem::take(&mut self.is_finished);
         let Some(player) = &mut self.player else { return };
         if let Err(kind) = player.seek(target_us) {
-            return self.on_failure(kind, true, target_us);
-        }
-        // Après le saut, qui vide la sortie : elle rejouerait sinon ce qu'elle gardait.
-        if was_finished {
-            player.set_paused(self.is_paused);
+            self.on_failure(kind, true, target_us);
         }
     }
 
-    /// Le son reste à sa vitesse (lot S.8) : hors de 100 % l'image ne le suit plus. Au retour, il la rejoint.
+    /// Le son prend la vitesse `percent`, à la même hauteur, et repart de l'image montrée.
     pub fn set_rate(&mut self, percent: i32, position_us: i64) {
-        if percent == 100 && self.rate != 100 && !self.is_finished {
-            self.seek(position_us);
+        if percent == self.rate {
+            return;
         }
         self.rate = percent;
+        self.clock.reset();
+        let Some(player) = &mut self.player else { return };
+        if let Err(kind) = player.set_rate(percent, position_us) {
+            self.on_failure(kind, true, position_us);
+        }
     }
 
     /// Vrai une fois après que le son est reparti de lui-même.
@@ -276,6 +268,10 @@ mod tests {
         }
         fn set_volume(&mut self, percent: i32) {
             self.log(format!("volume {percent}"));
+        }
+        fn set_rate(&mut self, percent: i32, position_us: i64) -> Result<(), ErrorKind> {
+            self.log(format!("vitesse {percent} à {position_us}"));
+            Ok(())
         }
         fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
             self.0.borrow_mut().failure.take().map_or(Ok(()), Err)
@@ -399,28 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn en_accelere_le_son_ne_continue_pas_apres_la_derniere_image() {
-        let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
-        fake.take_log();
-        sound.finish();
-        assert!(fake.take_log().is_empty(), "à la vitesse normale, il finit avec le film");
-        sound.set_rate(200, 0);
-        sound.finish();
-        sound.set_paused(true);
-        sound.set_paused(false);
-        assert_eq!(fake.take_log(), ["pause true"]);
-        sound.seek(0);
-        assert_eq!(fake.take_log(), ["saut 0", "pause false"]);
-        sound.finish();
-        fake.take_log();
-        sound.set_rate(100, 0);
-        assert!(fake.take_log().is_empty(), "le film fini, le son ne repart pas avec la vitesse normale");
-        sound.seek(0);
-        assert_eq!(fake.take_log(), ["saut 0", "pause false"]);
-    }
-
-    #[test]
-    fn l_image_suit_le_son_sauf_en_pause_ou_hors_de_la_vitesse_normale() {
+    fn le_son_prend_la_vitesse_depuis_l_image_montree_et_l_image_le_suit_sauf_en_pause() {
         let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
         fake.take_log();
         assert_eq!(sound.clock_us(0), None, "rien n'a encore joué");
@@ -430,12 +405,21 @@ mod tests {
         assert_eq!(sound.clock_us(20), None);
         sound.set_paused(false);
         sound.set_rate(200, 5_000);
-        assert_eq!(sound.clock_us(30), None);
-        sound.set_rate(150, 6_000);
-        sound.set_rate(100, 9_000);
-        sound.set_rate(100, 9_500);
-        assert_eq!(fake.take_log(), ["pause true", "pause false", "saut 9000"], "le son rejoint l'image une fois");
-        fake.0.borrow_mut().position = Some(9_000);
-        assert_eq!(sound.clock_us(40), Some(9_000));
+        sound.set_rate(200, 5_500);
+        assert_eq!(fake.take_log(), ["pause true", "pause false", "vitesse 200 à 5000"], "une seule fois par vitesse");
+        fake.0.borrow_mut().position = Some(5_100);
+        assert_eq!(sound.clock_us(30), Some(5_100));
+        assert_eq!(sound.clock_us(600_030), Some(5_100), "le son se fige");
+        assert_eq!(sound.clock_us(700_030), Some(205_100), "l'image continue seule, à la même vitesse");
+    }
+
+    #[test]
+    fn une_piste_de_secours_demarre_a_la_vitesse_en_cours() {
+        let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
+        sound.set_rate(150, 0);
+        fake.take_log();
+        fake.0.borrow_mut().failure = Some(ErrorKind::UnsupportedAudio);
+        assert_eq!(events(&mut sound), []);
+        assert_eq!(fake.take_log(), ["lance Some(2) à 700 volume 80", "vitesse 150 à 700"]);
     }
 }

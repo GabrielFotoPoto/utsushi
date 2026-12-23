@@ -66,7 +66,8 @@ impl Pacer {
     /// cent, mesurée sur la dernière fenêtre. Un à-coup isolé (une fenêtre lente entre deux bonnes) ne déclenche rien,
     /// et la mesure ne s'accumule pas depuis le début de la lecture.
     pub fn sustainable_rate(&mut self, pts: i64, now: u64) -> Option<u32> {
-        let (start_pts, start_now) = self.window?;
+        // Sur l'horloge du son, aucune ancre n'ouvre la mesure : la première image vue le fait.
+        let (start_pts, start_now) = *self.window.get_or_insert((pts, now));
         let elapsed = now.checked_sub(start_now)?;
         if elapsed < WINDOW_US || self.rate_percent <= 100 {
             return None;
@@ -111,14 +112,17 @@ impl Pacer {
     }
 
     /// Décision sur une horloge audio maître absolue (même échelle médias que `pts_us`) : la date visée est
-    /// directement `pts_us`, sans ancre ni dérive cumulative. La vitesse reste portée par `rate_percent` côté
-    /// appelant (l'horloge audio maître n'est utilisée qu'à 1x tant que S.8 n'ajuste pas le son).
+    /// directement `pts_us`, sans ancre ni dérive cumulative. Le son suit la vitesse (S.8) : l'horloge avance avec elle,
+    /// donc une même attente dure moins longtemps en accéléré, et un même retard y compte moins.
     pub fn decide_master(&mut self, pts_us: i64, clock_us: i64) -> Decision {
         let due = i128::from(pts_us);
         let now = i128::from(clock_us);
         if due > now {
-            Decision::Wait(Duration::from_micros(u64::try_from(due - now).unwrap_or(u64::MAX)))
-        } else if now - due > i128::from(self.max_late_us.min(MASTER_MAX_LATE_US)) {
+            let wait = (due - now) * 100 / i128::from(self.rate_percent);
+            Decision::Wait(Duration::from_micros(u64::try_from(wait).unwrap_or(u64::MAX)))
+        } else if (now - due) * 100
+            > i128::from(self.max_late_us.min(MASTER_MAX_LATE_US)) * i128::from(self.rate_percent.max(100))
+        {
             Decision::Drop
         } else {
             Decision::Show
@@ -337,6 +341,23 @@ mod tests {
             }
         }
         assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn given_audio_clock_master_at_double_speed_when_deciding_then_waits_and_lateness_are_in_real_time() {
+        let mut p = Pacer::new(50_000);
+        p.set_rate_percent(200);
+        assert_eq!(p.decide_master(100_000, 50_000), Decision::Wait(Duration::from_micros(25_000)));
+        assert_eq!(p.decide_master(100_000, 180_000), Decision::Show);
+        assert_eq!(p.decide_master(100_000, 180_001), Decision::Drop);
+    }
+
+    #[test]
+    fn given_audio_clock_master_when_the_decoder_only_holds_half_the_speed_then_that_speed_is_found() {
+        let mut p = Pacer::new(50_000);
+        p.set_rate_percent(400);
+        let held = (0..600_u64).find_map(|n| p.sustainable_rate((n * 16_667) as i64, n * 8_333));
+        assert!(held.is_some_and(|percent| (195..=205).contains(&percent)), "{held:?}");
     }
 
     #[test]

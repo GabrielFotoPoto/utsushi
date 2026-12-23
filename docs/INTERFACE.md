@@ -59,7 +59,7 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+virgule | ouvre le panneau des préférences (pause, plein écran quitté) | toujours |
 | Maj+Gauche, Maj+Droite | reculer, avancer de 30 s (sous-lot 2.3) | toujours |
 | Ctrl+Maj+Gauche, Ctrl+Maj+Droite | reculer, avancer de 5 min (2.3) | toujours |
-| Ctrl+Maj+Haut, Ctrl+Maj+Bas | vitesse vidéo suivante ou précédente, de 0,25x à 4x (sous-lot 2.11) | toujours |
+| Ctrl+Maj+Haut, Ctrl+Maj+Bas | vitesse suivante ou précédente, de 0,25x à 4x, image et son (2.11, S.8) | toujours |
 | Ctrl+Maj+Entrée | rétablit la vitesse 1x (2.11) | toujours |
 | Ctrl+T | ouvre la boîte « Aller à un temps » dans la barre (2.3) : la lecture continue ; sans effet sans vidéo, avec les préférences ou en plein écran | toujours |
 | Ctrl+Maj+T, clic sur le temps de droite | bascule durée et temps restant « -mm:ss » (2.3, affichage seulement, non mémorisé) | toujours |

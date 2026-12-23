@@ -7,6 +7,7 @@
 //!   (1, 2 ou 6 canaux, liste blanche stricte) dans le fils confiné AppContainer `utsushi.audio`.
 //! - [`ac3`] : AC-3 / E-AC-3 par `oxideav-ac3` (fork miroir figé), avec garde-fous (paquet, fréquence, canaux).
 //! - [`resample`] et [`output`] : rééchantillonnage `rubato` et sortie WASAPI partagée `cpal` côté principal.
+//! - [`stretch`] : vitesse du son sans changer sa hauteur, côté principal.
 //! - [`child_main`] : boucle du processus fils `utsushi-audio.exe` confiné sous AppContainer `utsushi.audio`.
 //!
 //! Sur macOS (`docs/LOT-MACOS.md`, M.10) : profil Seatbelt audio au lieu d'AppContainer, AAC par AudioToolbox
@@ -32,6 +33,7 @@ pub mod pcm;
 pub mod resample;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod ring;
+pub mod stretch;
 
 pub use decode::{AudioDecoderSession, STREAM_BLOCK_FRAMES};
 pub use downmix::{Downmixer, downmix_to_stereo, is_supported_channel_count, soft_clip};
@@ -42,3 +44,4 @@ pub use pcm::{PcmError, PcmFormat, ValidatedPcmBlock};
 pub use resample::{PcmResampler, ResampleError};
 #[cfg(any(windows, target_os = "macos"))]
 pub use ring::{PcmRingReader, PcmRingWriter, RingError};
+pub use stretch::TimeStretcher;

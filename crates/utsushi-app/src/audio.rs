@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use utsushi_audio::{
     AudioOutputError, MAX_OUTPUT_LATENCY_US, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate,
-    ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
+    TimeStretcher, ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
 };
 #[cfg(windows)]
 use utsushi_ipc::Peer;
@@ -109,6 +109,10 @@ const AUDIO_THREAD_POLL: Duration = Duration::from_millis(5);
 /// Attente du bloc suivant, au plus et par tour, une fois le précédent rendu : le fils n'en envoie qu'un à la fois. Sans
 /// elle, un tour ne prend qu'un bloc de 20 ms, et la sortie se vide si [`AUDIO_THREAD_POLL`] dure plus longtemps.
 const REFILL_WAIT: Duration = Duration::from_millis(5);
+/// Vitesses du son, en pour cent : la normale, sans traitement, et les bornes du lecteur (2.11).
+const NORMAL_RATE: i32 = 100;
+const MIN_RATE: i32 = 25;
+const MAX_RATE: i32 = 400;
 /// Délai entre deux tentatives de réouverture du périphérique après une perte.
 const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// Au-delà, une perte de périphérique qui ne se récupère pas devient une panne audio signalée.
@@ -119,6 +123,8 @@ pub trait AudioControl {
     fn set_paused(&mut self, paused: bool);
     fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind>;
     fn set_volume(&mut self, percent: i32);
+    /// Joue le son à `percent` de la vitesse normale, à la même hauteur, en repartant de `position_us`.
+    fn set_rate(&mut self, percent: i32, position_us: i64) -> Result<(), ErrorKind>;
     fn poll(&mut self, file: &File) -> Result<(), ErrorKind>;
     /// Position média courante de l'horloge audio maître, si elle est disponible.
     fn clock_position_us(&self) -> Option<i64> {
@@ -489,6 +495,9 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     open_output: OpenOutputFn<O>,
     stop_gate: Arc<StopGate>,
     resampler: Option<PcmResampler>,
+    /// Vitesse du son en pour cent, et ce qui l'applique : créé au premier bloc hors de 100 %, jeté avec l'horloge.
+    rate: i32,
+    stretcher: Option<TimeStretcher>,
     input_format: Option<PcmFormat>,
     /// Époque propre au fils audio : reste strictement croissante même si le décodeur vidéo est recyclé.
     epoch: u32,
@@ -539,6 +548,8 @@ struct AudioClockAnchor {
     base_pts_us: i64,
     sample_rate: u32,
     delay_frames: u64,
+    /// Vitesse du son poussé : une trame jouée vaut `rate` centièmes de trame du film.
+    rate: i32,
 }
 
 impl AudioClockAnchor {
@@ -546,8 +557,10 @@ impl AudioClockAnchor {
         let elapsed = i128::from(frames_played.saturating_sub(self.base_frames));
         let latency_frames =
             i128::from(sanitize_output_latency_us(latency_us)) * i128::from(self.sample_rate) / 1_000_000;
-        let advance = elapsed - i128::from(self.delay_frames) - latency_frames;
-        let position = i128::from(self.base_pts_us) + advance * 1_000_000 / i128::from(self.sample_rate);
+        let heard = (elapsed - latency_frames) * i128::from(self.rate);
+        let advance = heard - i128::from(self.delay_frames) * i128::from(NORMAL_RATE);
+        let frames_per_second = i128::from(self.sample_rate) * i128::from(NORMAL_RATE);
+        let position = i128::from(self.base_pts_us) + advance * 1_000_000 / frames_per_second;
         position.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 }
@@ -638,6 +651,8 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             open_output,
             stop_gate,
             resampler: None,
+            rate: NORMAL_RATE,
+            stretcher: None,
             input_format: None,
             epoch: 1,
             open_start_us: start_us.max(0),
@@ -740,7 +755,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         now >= deadline
     }
 
+    /// Le son qui suit n'est pas la suite de celui d'avant : l'heure et l'étirement repartent de zéro.
     fn reset_clock(&mut self) {
+        self.stretcher = None;
         self.clock_anchor = None;
         self.pending_clock_pts = None;
         self.resampler_first_pts = None;
@@ -767,6 +784,12 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
     /// Règle le volume, borné à [0, 100] pour cent : les blocs PCM suivants sont mis à l'échelle (2.13).
     pub fn set_volume(&mut self, percent: i32) {
         self.volume = percent.clamp(0, 100);
+    }
+
+    /// Change la vitesse du son : la sortie garde plus d'une seconde d'avance, donc tout repart de `position_us`.
+    pub fn set_rate(&mut self, percent: i32, position_us: i64) -> Result<(), ErrorKind> {
+        self.rate = percent.clamp(MIN_RATE, MAX_RATE);
+        self.seek(position_us)
     }
 
     /// Synchronise l'état pause/reprise de la sortie audio.
@@ -994,6 +1017,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                             self.send_seek(target_us)?;
                         } else {
                             self.eos = true;
+                            self.finish_stretch()?;
                         }
                     }
                 }
@@ -1173,6 +1197,15 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             } else {
                 (resampler.process_validated(block).map_err(|_| ErrorKind::AudioStopped)?, in_ch)
             };
+            let resampled = if self.rate == NORMAL_RATE {
+                resampled
+            } else {
+                self.stretcher
+                    .get_or_insert_with(|| {
+                        TimeStretcher::new(resampler.to_rate(), usize::from(resampled_ch), self.rate)
+                    })
+                    .process(&resampled)
+            };
             let block_clock_pts = if resampled.is_empty() { None } else { self.resampler_first_pts.take() };
             let out_ch = output.channels();
             if adapt_channels(&resampled, resampled_ch, out_ch, &mut self.pending_pcm).is_err() {
@@ -1197,13 +1230,28 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         Ok(())
     }
 
+    /// La piste est finie : le son que l'étirement gardait passe derrière celui qui attend.
+    fn finish_stretch(&mut self) -> Result<(), ErrorKind> {
+        let (Some(stretcher), Some(output)) = (self.stretcher.take(), &self.output) else { return Ok(()) };
+        let channels = u8::try_from(stretcher.channels()).map_err(|_| ErrorKind::AudioStopped)?;
+        let mut rest = Vec::new();
+        adapt_channels(&stretcher.finish(), channels, output.channels(), &mut rest)
+            .map_err(|_| ErrorKind::AudioStopped)?;
+        apply_gain(&mut rest, self.volume);
+        self.pending_pcm.append(&mut rest);
+        // Piste trop courte pour qu'un son soit déjà sorti : c'est ici que l'heure s'ancre.
+        self.pending_clock_pts = self.pending_clock_pts.or(self.resampler_first_pts.take());
+        if self.paused { Ok(()) } else { self.flush_pending() }
+    }
+
     fn flush_pending(&mut self) -> Result<(), ErrorKind> {
         if self.stop_gate.is_stopped() {
             return Ok(());
         }
-        let Some((offset_bytes, frames)) = self.pending_release else {
+        // La fin d'une piste étirée n'a pas de bloc à rendre.
+        if self.pending_release.is_none() && self.pending_pcm.is_empty() {
             return Ok(());
-        };
+        }
         if let Some(output) = &mut self.output {
             let mut pending_anchor = if self.clock_anchor.is_none() {
                 self.pending_clock_pts.map(|base_pts_us| AudioClockAnchor {
@@ -1211,6 +1259,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     base_pts_us,
                     sample_rate: output.sample_rate(),
                     delay_frames: self.resampler.as_ref().map_or(0, |r| r.output_delay_frames() as u64),
+                    rate: self.rate,
                 })
             } else {
                 None
@@ -1236,8 +1285,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         self.pending_pcm.clear();
         self.pending_pos = 0;
         self.pending_clock_pts = None;
-        self.pending_release = None;
-        self.release_block(offset_bytes, frames)
+        match self.pending_release.take() {
+            Some((offset_bytes, frames)) => self.release_block(offset_bytes, frames),
+            None => Ok(()),
+        }
     }
 
     fn release_block(&mut self, offset_bytes: u32, frames: u32) -> Result<(), ErrorKind> {
@@ -1264,6 +1315,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioControl for AudioPipeline<
         AudioPipeline::set_volume(self, percent);
     }
 
+    fn set_rate(&mut self, percent: i32, position_us: i64) -> Result<(), ErrorKind> {
+        AudioPipeline::set_rate(self, percent, position_us)
+    }
+
     fn poll(&mut self, file: &File) -> Result<(), ErrorKind> {
         AudioPipeline::poll(self, file)
     }
@@ -1288,8 +1343,17 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> Drop for AudioPipeline<A, R, O>
 
 enum AudioCmd {
     SetPaused(bool),
-    Seek { target_us: i64, generation: u64 },
+    Seek {
+        target_us: i64,
+        generation: u64,
+    },
     SetVolume(i32),
+    /// Vitesse et saut d'un seul tenant : aucun bloc ne passe à la nouvelle vitesse avant que la sortie soit vidée.
+    SetRate {
+        percent: i32,
+        target_us: i64,
+        generation: u64,
+    },
     SelectTrack(u32),
     Stop,
 }
@@ -1339,6 +1403,14 @@ impl AudioThreadTelemetry {
             clock_finished: Arc::clone(&self.clock_finished),
             track_results: Arc::clone(&self.track_results),
         }
+    }
+
+    /// L'heure connue ne vaut plus : rend le numéro que le pipeline devra atteindre pour en publier une autre.
+    fn start_clock_generation(&self) -> u64 {
+        let generation = self.clock_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.clock_position_us.store(AUDIO_CLOCK_INVALID, Ordering::Release);
+        self.clock_finished.store(false, Ordering::Release);
+        generation
     }
 
     fn record_pipeline<A: AudioPeer, R: AudioRing, O: AudioOutput>(&self, pipeline: &AudioPipeline<A, R, O>) {
@@ -1748,6 +1820,7 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
     first: Option<AudioCmd>,
 ) -> Result<bool, ErrorKind> {
     let mut pending_seek: Option<(i64, u64)> = None;
+    let mut pending_rate: Option<i32> = None;
     let mut next = first;
     loop {
         if stop_gate.is_stopped() {
@@ -1765,7 +1838,7 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
             AudioCmd::SetPaused(p) => {
                 // Preserver l'ordre des commandes : vider le tampon et envoyer le Seek avant toute reprise.
                 if let Some((target_us, generation)) = pending_seek.take() {
-                    pipeline.seek(target_us)?;
+                    seek_at_rate(pipeline, pending_rate.take(), target_us)?;
                     pipeline.set_clock_generation(generation);
                     if stop_gate.is_stopped() {
                         return Ok(false);
@@ -1775,6 +1848,10 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
             }
             AudioCmd::Seek { target_us, generation } => pending_seek = Some((target_us, generation)),
             AudioCmd::SetVolume(percent) => pipeline.set_volume(percent),
+            AudioCmd::SetRate { percent, target_us, generation } => {
+                pending_rate = Some(percent);
+                pending_seek = Some((target_us, generation));
+            }
             AudioCmd::SelectTrack(track_id) => pipeline.select_track(track_id),
             AudioCmd::Stop => return Ok(false),
         }
@@ -1783,10 +1860,22 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
         return Ok(false);
     }
     if let Some((target_us, generation)) = pending_seek {
-        pipeline.seek(target_us)?;
+        seek_at_rate(pipeline, pending_rate, target_us)?;
         pipeline.set_clock_generation(generation);
     }
     Ok(true)
+}
+
+/// Saut, avec la nouvelle vitesse s'il y en a une.
+fn seek_at_rate<A: AudioPeer, R: AudioRing, O: AudioOutput>(
+    pipeline: &mut AudioPipeline<A, R, O>,
+    percent: Option<i32>,
+    target_us: i64,
+) -> Result<(), ErrorKind> {
+    match percent {
+        Some(percent) => pipeline.set_rate(percent, target_us),
+        None => pipeline.seek(target_us),
+    }
 }
 
 fn run_audio_thread<A: AudioPeer, R: AudioRing, O: AudioOutput>(
@@ -1844,15 +1933,19 @@ impl AudioControl for AudioThread {
     }
 
     fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
-        let generation = self.telemetry.clock_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        self.telemetry.clock_position_us.store(AUDIO_CLOCK_INVALID, Ordering::Release);
-        self.telemetry.clock_finished.store(false, Ordering::Release);
+        let generation = self.telemetry.start_clock_generation();
         let _ = self.cmd_tx.send(AudioCmd::Seek { target_us, generation });
         Ok(())
     }
 
     fn set_volume(&mut self, percent: i32) {
         let _ = self.cmd_tx.send(AudioCmd::SetVolume(percent));
+    }
+
+    fn set_rate(&mut self, percent: i32, target_us: i64) -> Result<(), ErrorKind> {
+        let generation = self.telemetry.start_clock_generation();
+        let _ = self.cmd_tx.send(AudioCmd::SetRate { percent, target_us, generation });
+        Ok(())
     }
 
     fn select_track(&mut self, track_id: u32) {
@@ -4174,6 +4267,49 @@ mod tests {
         assert_eq!(pipeline.clock_position_us(), Some(1_040_000));
     }
 
+    /// S.8 GIVEN une vitesse WHEN la sortie joue des trames THEN l'heure avance d'autant plus vite, latence comprise, et le
+    /// nombre de trames poussées suit ; le retour à 100 % retire tout traitement.
+    #[test]
+    fn given_another_speed_when_output_consumes_frames_then_the_clock_and_the_sound_follow_it() {
+        let file = dummy_file();
+        for (percent, per_50_ms) in [(200, 100_000), (50, 25_000), (100, 50_000)] {
+            let state = install_clock_output();
+            state.frames_played.store(1_000, Ordering::Release);
+            state.latency_us.store(10_000, Ordering::Release);
+            let mut pipeline = clock_pipeline([ring_init(1)], open_clock_output);
+            pipeline.poll(&file).expect("poll");
+            pipeline.set_rate(percent, 1_000_000).expect("vitesse");
+            let blocks = (0..20).map(|n| block_ready(pipeline.epoch, 0, 960, 1_000_000 + n * 20_000));
+            pipeline.child.events.extend(blocks.collect::<Vec<_>>());
+            (0..5).for_each(|_| pipeline.poll(&file).expect("poll"));
+            assert_eq!(pipeline.stretcher.is_some(), percent != 100);
+            let start = pipeline.clock_position_us().expect("horloge");
+            assert_eq!(start, 1_000_000 - 10_000 * i64::from(percent) / 100, "{percent} %");
+            state.frames_played.store(1_000 + 2_400, Ordering::Release);
+            assert_eq!(pipeline.clock_position_us(), Some(start + per_50_ms), "{percent} %");
+            let pushed = state.pushed_samples.load(Ordering::Acquire);
+            pipeline.child.events.push_back(ChildEvent::Message(Message::Eos { epoch: pipeline.epoch }));
+            pipeline.poll(&file).expect("poll");
+            assert!(pipeline.is_eos() && pipeline.pending_pcm.is_empty(), "{percent} %");
+            let grew = state.pushed_samples.load(Ordering::Acquire) > pushed;
+            assert_eq!(grew, percent != 100, "{percent} % : le son en réserve sort à la fin de la piste");
+        }
+    }
+
+    /// GIVEN une vitesse et un saut dans la même rafale de commandes WHEN le fil du son les lit THEN un seul saut part, vers
+    /// la dernière cible, à la nouvelle vitesse.
+    #[test]
+    fn given_a_speed_then_a_seek_when_drained_together_then_only_the_last_target_is_sought_at_that_speed() {
+        install_clock_output();
+        let mut pipeline = clock_pipeline([ring_init(1)], open_clock_output);
+        pipeline.poll(&dummy_file()).expect("poll");
+        let (tx, rx) = mpsc::channel();
+        tx.send(AudioCmd::SetRate { percent: 9_999, target_us: 1_000, generation: 1 }).expect("envoi");
+        tx.send(AudioCmd::Seek { target_us: 2_000, generation: 2 }).expect("envoi");
+        assert_eq!(drain_audio_cmds(&mut pipeline, &rx, &StopGate::new(), None), Ok(true));
+        assert_eq!((pipeline.rate, pipeline.clock_generation(), pipeline.epoch), (MAX_RATE, 2, 2));
+    }
+
     #[test]
     fn given_latency_increase_without_new_frames_when_clock_queried_then_position_never_goes_backwards() {
         let state = install_clock_output();
@@ -4379,8 +4515,13 @@ mod tests {
 
     #[test]
     fn given_clock_anchor_when_position_requested_then_delay_and_latency_are_subtracted() {
-        let anchor =
-            AudioClockAnchor { base_frames: 100, base_pts_us: 1_000_000, sample_rate: 48_000, delay_frames: 96 };
+        let anchor = AudioClockAnchor {
+            base_frames: 100,
+            base_pts_us: 1_000_000,
+            sample_rate: 48_000,
+            delay_frames: 96,
+            rate: 100,
+        };
         // 4800 trames jouées (100 ms), 96 de délai de rééchantillonnage et 480 de latence (10 ms).
         assert_eq!(anchor.position_us(100 + 4_800 + 96 + 480, 10_000), 1_100_000);
     }

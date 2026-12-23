@@ -52,21 +52,13 @@ impl AudioSyncState {
         published
     }
 
-    /// Horloge de référence : l'horloge audio maître à 1x quand elle est disponible, sinon son repli ancré
+    /// Horloge de référence à la vitesse `rate`, en pour cent : l'horloge audio maître quand elle est disponible, sinon son repli ancré
     /// sur la dernière position audio connue, sinon `None` (le Pacer garde son horloge murale ancrée).
-    pub fn master_clock_us(
-        &mut self,
-        audio: Option<&impl AudioControl>,
-        requested_rate: i32,
-        now_wall_us: u64,
-    ) -> Option<i64> {
-        if requested_rate != 100 {
-            return None;
-        }
+    pub fn master_clock_us(&mut self, audio: Option<&impl AudioControl>, rate: i32, now_wall_us: u64) -> Option<i64> {
         let Some((audio, position)) = audio.and_then(|audio| Some((audio, audio.clock_position_us()?))) else {
             self.stalled = false;
             self.last_progress_wall_us = None;
-            return self.fallback_us(now_wall_us);
+            return self.fallback_us(rate, now_wall_us);
         };
         if self.last_audio_position_us != Some(position) {
             self.last_audio_position_us = Some(position);
@@ -77,24 +69,24 @@ impl AudioSyncState {
             self.last_progress_wall_us = Some(now_wall_us);
         }
         if audio.clock_finished() {
-            return self.fallback_us(now_wall_us);
+            return self.fallback_us(rate, now_wall_us);
         }
         let stalled = self
             .last_progress_wall_us
             .is_some_and(|last| now_wall_us.saturating_sub(last) >= AUDIO_CLOCK_STALL_TIMEOUT_US);
         if stalled {
             self.stalled = true;
-            return self.fallback_us(now_wall_us);
+            return self.fallback_us(rate, now_wall_us);
         }
         self.fallback_since = None;
         Some(self.publish(position))
     }
 
-    fn fallback_us(&mut self, now_wall_us: u64) -> Option<i64> {
+    fn fallback_us(&mut self, rate: i32, now_wall_us: u64) -> Option<i64> {
         let last = self.last_audio_position_us?;
         let floor = self.last_published_position_us.map_or(last, |published| published.max(last));
         let (base_position, base_wall) = *self.fallback_since.get_or_insert((floor, now_wall_us));
         let elapsed = i64::try_from(now_wall_us.saturating_sub(base_wall)).unwrap_or(i64::MAX);
-        Some(self.publish(base_position.saturating_add(elapsed)))
+        Some(self.publish(base_position.saturating_add(elapsed.saturating_mul(i64::from(rate)) / 100)))
     }
 }

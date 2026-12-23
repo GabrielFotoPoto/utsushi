@@ -1,0 +1,1 @@
+- **Son à la vitesse de lecture** (Windows et macOS, #69) : de 0,25x à 4x, le son accélère ou ralentit avec l'image, sans changer la hauteur des voix. Avant, seule l'image changeait de vitesse et le son se décalait. À 1x, rien ne change.

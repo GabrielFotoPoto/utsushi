@@ -610,7 +610,11 @@ impl Worker {
             Command::Rate(percent) => {
                 if let Phase::Playing(play) = &mut self.phase {
                     play.requested_rate = percent.clamp(25, 400);
+                    let previous = play.pacer.rate_percent();
                     play.pacer.set_rate_percent(play.requested_rate as u32);
+                    if play.pacer.rate_percent() != previous {
+                        play.set_audio_rate(play.resume_target_us);
+                    }
                 }
             }
             Command::Volume(percent) => {
@@ -1154,6 +1158,9 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                         self.audio_tracks.set_active_rank(rank);
                         sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
                     }
+                    if self.pacer.rate_percent() != 100 {
+                        self.set_audio_rate(self.resume_target_us);
+                    }
                     return;
                 }
                 sink(Event::AudioNotice { error: UserError::new(kind), serial });
@@ -1401,6 +1408,20 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
     }
 
+    /// Met le son à la vitesse appliquée à l'image, à la même hauteur (S.8) : il repart de `position_us`. Une faute du son
+    /// devient un avis, la vidéo continue.
+    fn set_audio_rate(&mut self, position_us: i64) {
+        self.audio_sync.reset();
+        let percent = self.pacer.rate_percent() as i32;
+        if let Some(audio) = self.audio.as_mut()
+            && let Err(kind) = audio.set_rate(percent, position_us)
+        {
+            self.audio = None;
+            self.pending_switch = None;
+            self.pending_audio_notice = Some(kind);
+        }
+    }
+
     /// Image par image (sous-lot 2.9, C66 à C69) : met en pause puis affiche **une** image suivante. Si la file tient
     /// déjà l'image suivante, elle est consommée tout de suite (et un premier `Step` fige le décodeur pour qu'il ne
     /// remplisse plus le pool en pause) ; sinon un `Step` demande au décodeur de livrer l'image suivante. Jamais de
@@ -1526,10 +1547,12 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             let decision = if self.paused {
                 Decision::Show
             } else {
-                if let Some(audio_us) = self.audio_master_clock_us(now_us) {
-                    self.pacer.decide_master(frame.pts_us, audio_us)
-                } else {
-                    pace(&mut self.pacer, self.requested_rate, frame.pts_us, now_us, sink)
+                if limit_rate(&mut self.pacer, self.requested_rate, frame.pts_us, now_us, sink) {
+                    self.set_audio_rate(frame.pts_us);
+                }
+                match self.audio_master_clock_us(now_us) {
+                    Some(audio_us) => self.pacer.decide_master(frame.pts_us, audio_us),
+                    None => self.pacer.decide(frame.pts_us, now_us),
                 }
             };
             match decision {
@@ -1570,10 +1593,10 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         Ok(())
     }
 
-    /// Horloge de référence : l'horloge audio maître à 1x quand elle est disponible, sinon son repli ancré
-    /// sur la dernière position audio connue, sinon `None` (le Pacer garde son horloge murale ancrée).
+    /// Horloge de référence : l'horloge audio maître, à la vitesse appliquée, quand elle est disponible, sinon son repli
+    /// ancré sur la dernière position audio connue, sinon `None` (le Pacer garde son horloge murale ancrée).
     fn audio_master_clock_us(&mut self, now_wall_us: u64) -> Option<i64> {
-        self.audio_sync.master_clock_us(self.audio.as_ref(), self.requested_rate, now_wall_us)
+        self.audio_sync.master_clock_us(self.audio.as_ref(), self.pacer.rate_percent() as i32, now_wall_us)
     }
 
     fn emit_started(&mut self, sink: &Sink, serial: u32) {
@@ -1604,14 +1627,13 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     }
 }
 
-/// Décision pour une image, avec le repli de vitesse de C72 : si le décodeur ne suit pas la vitesse demandée, le
-/// cadencement passe à la vitesse mesurée et `Event::Limited` le dit, une fois par changement de vitesse.
-fn pace(pacer: &mut Pacer, requested: i32, pts_us: i64, now_us: u64, sink: &Sink) -> Decision {
-    if let Some(percent) = pacer.sustainable_rate(pts_us, now_us) {
-        pacer.set_rate_percent(percent);
-        sink(Event::Limited { percent: pacer.rate_percent() as i32, requested });
-    }
-    pacer.decide(pts_us, now_us)
+/// Repli de vitesse de C72 : si le décodeur ne suit pas la vitesse demandée, le cadencement passe à la vitesse mesurée et
+/// `Event::Limited` le dit, une fois par changement de vitesse. Vrai quand la vitesse vient d'être ramenée.
+fn limit_rate(pacer: &mut Pacer, requested: i32, pts_us: i64, now_us: u64, sink: &Sink) -> bool {
+    let Some(percent) = pacer.sustainable_rate(pts_us, now_us) else { return false };
+    pacer.set_rate_percent(percent);
+    sink(Event::Limited { percent: pacer.rate_percent() as i32, requested });
+    true
 }
 
 /// Ouvre le fichier en lecture (C11). Le chemin ne sort jamais de cette fonction : ni message, ni journal.
@@ -1762,7 +1784,8 @@ mod repli_de_vitesse_tests {
             now = now.max(n as u64 * DECODER_FRAME_US);
             let pts = n * CONTENT_FRAME_US;
             loop {
-                match pace(&mut pacer, requested, pts, now, &sink) {
+                limit_rate(&mut pacer, requested, pts, now, &sink);
+                match pacer.decide(pts, now) {
                     Decision::Wait(wait) => now += wait.as_micros() as u64,
                     Decision::Show => {
                         shown.push((now, pts));
@@ -3034,6 +3057,7 @@ mod son_s3_tests {
         finished: bool,
         fail_poll: bool,
         seek_target: Option<i64>,
+        rate: Option<(i32, i64)>,
         blocks: u64,
         track_id: Option<u32>,
         selected: Vec<u32>,
@@ -3050,6 +3074,12 @@ mod son_s3_tests {
         }
 
         fn set_volume(&mut self, _percent: i32) {}
+
+        fn set_rate(&mut self, percent: i32, position_us: i64) -> Result<(), ErrorKind> {
+            self.rate = Some((percent, position_us));
+            self.position = None;
+            Ok(())
+        }
 
         fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
             if self.fail_poll { Err(ErrorKind::AudioStopped) } else { Ok(()) }
@@ -3173,6 +3203,21 @@ mod son_s3_tests {
         let later = origin.checked_sub(Duration::from_millis(700)).expect("origine reculée");
         play.present(&mut renderer, &sink, 1, later).expect("repli sur l'horloge murale");
         assert_eq!(renderer.shown, vec![0], "l'image n'est plus bloquée par une horloge audio figée");
+    }
+
+    /// S.8 GIVEN un son WHEN la vitesse passe à 2x THEN il la prend depuis l'image montrée et l'image suit son horloge ; s'il
+    /// se tait, le repli avance aussi à 2x.
+    #[test]
+    fn given_double_speed_when_the_sound_plays_then_it_takes_the_speed_and_the_image_follows_its_clock() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        play.pacer.set_rate_percent(200);
+        play.set_audio_rate(900_000);
+        assert_eq!(play.audio.as_ref().expect("audio").rate, Some((200, 900_000)));
+        assert_eq!(play.audio_master_clock_us(0), None, "l'ancienne heure ne sert plus");
+        play.audio.as_mut().expect("audio").position = Some(1_000_000);
+        assert_eq!(play.audio_master_clock_us(0), Some(1_000_000));
+        assert_eq!(play.audio_master_clock_us(600_000), Some(1_000_000), "gel détecté");
+        assert_eq!(play.audio_master_clock_us(700_000), Some(1_200_000), "le repli avance à 2x");
     }
 
     #[test]
