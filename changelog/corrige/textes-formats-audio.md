@@ -1,0 +1,1 @@
+- Textes des formats audio : les messages du lecteur (français et anglais) et le modèle des notes de release annoncent l'AC-3, l'E-AC-3 et l'AAC 5.1 comme lus, ce qui est le cas depuis la 0.2.0. Le message d'un format refusé précise que seul le son MP3 est lu dans un fichier AVI, et celui d'un flux AC-3 ou E-AC-3 brut parle d'un flux hors conteneur. Le décodage ne change pas.

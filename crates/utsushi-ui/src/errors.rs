@@ -47,9 +47,10 @@ pub enum ErrorKind {
     DecoderFailed,
     /// Dossier portable de l'application non lisible par le confinement Windows AppContainer (D10, CD11).
     SandboxFolderUnreadable,
-    /// Piste ou fichier audio AC-3 ou E-AC-3 (repoussé en S.2b par Q2, jamais de silence, CS5).
+    /// Flux AC-3 ou E-AC-3 brut, hors conteneur (en MKV et MP4 ces formats sont décodés ; jamais de silence, CS5).
     UnsupportedAudioAc3,
-    /// Autre format audio non pris en charge en S.2 (DTS, TrueHD, Opus, AAC > 2 canaux ; CS5).
+    /// Autre format audio non pris en charge (DTS, TrueHD, Opus, ALAC, AAC 7.1, PCE ou HE-AAC multicanal, dispositions à
+    /// 3, 4, 5 ou 7 canaux ; CS5).
     UnsupportedAudio,
     /// Vidéo de plus de 8 bits (10 bits) : le décodage système ne sort que du NV12 8 bits.
     UnsupportedBitDepth,
@@ -237,12 +238,12 @@ impl ErrorKind {
                 "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files.",
             ),
             ErrorKind::UnsupportedAudioAc3 => (
-                "Format audio non pris en charge (AC-3 et E-AC-3)",
-                "Cette version d'Utsushi ne décode pas encore les pistes audio AC-3 et E-AC-3. Aucun son ne peut être lu pour ce fichier. Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo.",
+                "Fichier AC-3 ou E-AC-3 brut non pris en charge",
+                "Ce fichier contient seulement un flux audio AC-3 ou E-AC-3, hors conteneur : cette version d'Utsushi ne peut pas le lire. Ces formats audio sont lus dans les vidéos MKV et MP4.",
             ),
             ErrorKind::UnsupportedAudio => (
                 "Format audio non pris en charge",
-                "Cette version d'Utsushi ne décode pas ce format audio (par exemple DTS, TrueHD, Opus ou AAC multicanal). Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo.",
+                "Cette version d'Utsushi ne décode pas ce format audio (par exemple DTS, TrueHD, Opus ou ALAC). Formats audio pris en charge : PCM, FLAC, Vorbis, MP3, AC-3, E-AC-3 et AAC (mono, stéréo ou 5.1). Dans un fichier AVI, seul le son MP3 est lu.",
             ),
             ErrorKind::UnsupportedBitDepth => (
                 "Vidéo 10 bits non prise en charge",
@@ -371,6 +372,7 @@ mod tests {
                     .replace("E-AC-3", "")
                     .replace("AC-3", "")
                     .replace("MP3", "")
+                    .replace("5.1", "")
                     .replace("10 bits", "")
                     .replace("8 bits", "")
                     .replace("4:2:0", "")

@@ -4,7 +4,7 @@
 //! - [`ring`] : tampon circulaire PCM f32 anonyme en mémoire partagée (lecture seule côté principal,
 //!   revalidation stricte des bornes, `NaN`/`Inf` et monotonicité des PTS).
 //! - [`decode`] et [`mft_aac`] : décodeurs Symphonia (FLAC, Vorbis, WAV/PCM, MP3) et MFT AAC Microsoft
-//!   (<= 2 canaux, liste blanche stricte) dans le fils confiné AppContainer `utsushi.audio`.
+//!   (1, 2 ou 6 canaux, liste blanche stricte) dans le fils confiné AppContainer `utsushi.audio`.
 //! - [`ac3`] : AC-3 / E-AC-3 par `oxideav-ac3` (fork miroir figé), avec garde-fous (paquet, fréquence, canaux).
 //! - [`resample`] et [`output`] : rééchantillonnage `rubato` et sortie WASAPI partagée `cpal` côté principal.
 //! - [`child_main`] : boucle du processus fils `utsushi-audio.exe` confiné sous AppContainer `utsushi.audio`.

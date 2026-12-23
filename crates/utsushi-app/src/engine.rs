@@ -156,7 +156,7 @@ pub enum Event {
     Ended,
     /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
     Failed { error: UserError, serial: u32 },
-    /// Avis audio non bloquant (AC-3, DTS, panne du fils audio) : la vidéo continue sans son (lot son S.3).
+    /// Avis audio non bloquant (Opus, DTS, panne du fils audio) : la vidéo continue sans son (lot son S.3).
     AudioNotice { error: UserError, serial: u32 },
     /// Réponse à [`Command::Stats`] (2.16) : débit vidéo en bits par seconde, `None` si le flux ne le déclare pas
     /// (C75).
@@ -1092,7 +1092,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.release_done(renderer)
     }
 
-    /// Fait avancer le fils audio confiné et isole toute panne ou format non pris en charge (AC-3, DTS, crash) :
+    /// Fait avancer le fils audio confiné et isole toute panne ou format non pris en charge (Opus, DTS, crash) :
     /// le fils audio est arrêté, la vidéo continue sans son et l'incident est attribué au son.
     fn poll_audio(&mut self, sink: &Sink, serial: u32) {
         if let Some(kind) = self.pending_audio_notice.take() {
@@ -3709,7 +3709,8 @@ mod son_s3_tests {
         assert!(events.lock().expect("ev").is_empty(), "aucun avis d'erreur attendu");
     }
 
-    /// Critère 2 : piste AC-3 (ou DTS) -> la vidéo continue sans plantage et un avis clair « non pris en charge » est émis.
+    /// Critère 2 : flux AC-3 brut (ou DTS) refusé -> la vidéo continue sans plantage et un avis clair « non pris en
+    /// charge » est émis.
     #[test]
     fn given_ac3_or_dts_audio_when_opened_then_video_continues_and_unsupported_notice_is_emitted() {
         for (code, expected_kind) in [

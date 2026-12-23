@@ -1,4 +1,5 @@
-//! Décodeur audio confiné S.2 (Symphonia FLAC/Vorbis/WAV-PCM/MP3, MFT AAC <= 2 ch, `oxideav-ac3` AC-3 / E-AC-3).
+//! Décodeur audio confiné S.2 (Symphonia FLAC/Vorbis/WAV-PCM/MP3, AAC système en 1, 2 ou 6 canaux, `oxideav-ac3`
+//! AC-3 / E-AC-3).
 //!
 //! Exécuté exclusivement dans le processus fils confiné AppContainer `utsushi.audio` (D10, 0 capacité).
 //! - Aucun accès par chemin : lit uniquement la poignée RO reçue dans `Open` (C14).
@@ -90,7 +91,7 @@ pub struct AudioDecoderSession {
 }
 
 /// Détecte les signatures d'en-tête de flux bruts non pris en charge (AC-3, E-AC-3, DTS, TrueHD)
-/// afin de renvoyer `UnsupportedFormat` (jamais `CorruptMedia` ni silence, CS5 / Q2).
+/// afin de renvoyer `UnsupportedAudioAc3` ou `UnsupportedAudio` (jamais `CorruptMedia` ni silence, CS5 / Q2).
 pub fn detect_unsupported_raw_header(head: &[u8]) -> Option<&'static str> {
     if head.len() >= 4 {
         // AC-3 / E-AC-3 syncword 0x0B77 (big-endian) ou 0x770B (little-endian).
