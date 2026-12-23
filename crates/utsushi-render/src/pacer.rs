@@ -82,6 +82,13 @@ impl Pacer {
         (self.slow_windows >= SLOW_WINDOWS_TO_LIMIT).then_some(measured)
     }
 
+    /// Position du média à `now_us` d'après l'origine et la vitesse ; `None` tant qu'aucune image ne l'a fixée.
+    pub fn media_time_us(&self, now_us: u64) -> Option<i64> {
+        let (anchor_pts, anchor_now) = self.anchor?;
+        let elapsed = i128::from(now_us.saturating_sub(anchor_now)) * i128::from(self.rate_percent) / 100;
+        i64::try_from(i128::from(anchor_pts) + elapsed).ok()
+    }
+
     /// Oublie l'origine : à appeler après un seek, une pause ou une reprise, pour que la prochaine
     /// image soit montrée aussitôt et devienne la nouvelle origine.
     pub fn reset(&mut self) {
@@ -192,6 +199,18 @@ mod tests {
             assert!(elapsed.abs_diff(expected) * 100 <= expected * RATE_TOLERANCE_PERCENT, "{rate} % : {elapsed} us");
             assert_eq!(dropped, 0, "{rate} %");
         }
+    }
+
+    #[test]
+    fn l_heure_du_media_suit_l_horloge_et_la_vitesse_depuis_la_premiere_image() {
+        let mut pacer = Pacer::default();
+        assert_eq!(pacer.media_time_us(0), None);
+        pacer.decide(5_000_000, 1_000);
+        assert_eq!(pacer.media_time_us(301_000), Some(5_300_000));
+        pacer.set_rate_percent(200);
+        assert_eq!(pacer.media_time_us(400_000), None, "la nouvelle vitesse attend son image");
+        pacer.decide(6_000_000, 400_000);
+        assert_eq!(pacer.media_time_us(500_000), Some(6_200_000));
     }
 
     #[test]

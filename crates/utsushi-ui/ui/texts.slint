@@ -127,6 +127,7 @@ export global Texts {
         if (kind == "debit-unknown") { return @tr("" => "Débit : -"); }
         if (kind == "volume") { return @tr("" => "Volume {} %", amount); }
         if (kind == "muted") { return @tr("" => "Muet"); }
+        if (kind == "sound-off") { return @tr("" => "{}x - Son coupé à cette vitesse", speed-number(amount)); }
         if (kind == "audio-single") { return @tr("" => "Une seule piste audio lisible"); }
         if (kind == "subtitle-off") { return @tr("" => "Sous-titres : désactivés"); }
         if (kind == "subtitle-none") { return @tr("" => "Aucun sous-titre dans ce fichier"); }
