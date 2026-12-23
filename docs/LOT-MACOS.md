@@ -358,11 +358,12 @@ Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au
 **M.10b, le lecteur** : `audio.rs` et `piste_audio.rs` servent aux deux systèmes ; `audio_sync.rs`, l'horloge du son, est sorti du moteur Windows sans changer ses règles ; `macos/sound.rs` relie le tout au moteur macOS.
 
 - **L'image suit le son** à 100 % ; sans son, ou s'il se fige, l'horloge du système prend le relais.
-- **Autre vitesse** : le son reste à 100 %, comme sous Windows (lot S.8). Sur macOS, il rejoint l'image au retour à 100 %.
+- **Autre vitesse** (2026-12-23, #69) : en attendant le lot S.8, le son est coupé hors de 1x et l'écran le dit une fois, comme sous Windows (`SpeedMute`, commun). La vitesse qui compte est celle appliquée : ramenée à 1x par le décodeur, elle rend le son. Au retour à 1x, il est préparé 400 ms devant l'image, en silence, et repart quand elle l'atteint. Le volume et le muet ne changent pas.
+- **Délais du retour, mesurés sur un Mac Apple Silicon** : son prêt 5 à 40 ms après le retour (les 400 ms communs suffisent) et entendu 52 à 63 ms après la reprise de la sortie. Le départ est donc demandé 60 ms avant, au lieu de 80 ms sous Windows ; l'image et le son restent alors à moins de 30 ms l'un de l'autre. Une sortie Bluetooth n'a pas été mesurée.
 - **Interface** : menu « Son » de la maquette M.7, ↑ et ↓, M, ⇧⌘U, deux doigts vers le haut ou le bas. Le volume est gardé, pas le muet. Pas de liste des pistes dans un menu : la maquette n'en prévoit pas.
 - **Une faute du son n'arrête pas la vidéo** : un avis, et la piste suivante si la première n'a pas joué.
 - **Près de la fin**, le fils audio a déjà tout lu et refuse de changer de piste : le lecteur le relance par un saut sur place et redemande une fois. Limite : demandé après la dernière image, le changement échoue avec l'avis « son arrêté ».
-- **Après la dernière image, en accéléré**, le son se tait : il en serait encore loin.
+- **Après la dernière image, hors de 1x**, le son reste coupé, même de retour à 1x, jusqu'au prochain saut.
 - **Essais** : `crates/utsushi-audio/tests/son_macos.rs` (vrai fils confiné : codecs, ordre des canaux, refus, sauts, pistes), `crates/utsushi-app/tests/son_macos.rs` (heure du son à volume nul), `moteur_macos.rs`, scénario de la fenêtre, recette du paquet (aucun socket réseau avec le fils audio).
 - **Non vérifié** : écoute par une personne ; débranchement réel d'un casque (CM20) ; Bluetooth et sa latence ; sortie à plus de deux canaux ; dérive entre l'image et le son sur un vrai film ; gestes du pavé tactile ; compilation Windows des fichiers communs déplacés (`ring/windows.rs`, `audio.rs`, `audio_sync.rs`, `engine.rs`), laissée à la CI de la PR.
 

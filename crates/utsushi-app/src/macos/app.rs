@@ -1004,6 +1004,12 @@ impl App {
                     self.show_osd(OsdMessage::SingleAudioTrack);
                 }
             }
+            // Après le retour « vitesse » du modèle, qu'il remplace : la vitesse y reste écrite.
+            Event::SoundMuted { percent, serial } => {
+                if self.is_current(serial) {
+                    self.show_osd(OsdMessage::SoundOff { percent });
+                }
+            }
             Event::Limited { percent, requested } => self.change(|model| model.limited(percent, requested)),
             Event::Bitrate(value) => {
                 let message = self.model.borrow().bitrate_message(value);

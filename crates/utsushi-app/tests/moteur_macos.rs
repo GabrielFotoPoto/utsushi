@@ -361,11 +361,124 @@ fn revenir_a_la_vitesse_normale_ne_fige_pas_l_image() {
     player.open(&fixture("ZZ-TEST-s3-h264-aac.mp4"));
     player.started();
     player.engine.send(Command::Rate(400));
-    while player.position() < 1_500_000 {}
+    let mut has_been_muted = false;
+    loop {
+        match player.next() {
+            Event::SoundMuted { percent: 400, .. } if !has_been_muted => has_been_muted = true,
+            Event::Position { us, .. } if us >= 1_500_000 => break,
+            Event::Position { .. } => {}
+            other => panic!("position attendue : {other:?}"),
+        }
+    }
+    assert!(has_been_muted);
     player.engine.send(Command::Rate(100));
     let begin = Instant::now();
     assert_eq!(notices(&player.until_end()), []);
     assert!(begin.elapsed() < Duration::from_millis(2_300), "{:?}", begin.elapsed());
+}
+
+fn muted_percents(events: &[Event]) -> Vec<i32> {
+    let percent = |event: &Event| match event {
+        Event::SoundMuted { percent, .. } => Some(*percent),
+        _ => None,
+    };
+    events.iter().filter_map(percent).collect()
+}
+
+/// Temps écoulé, en millisecondes, et vidéo parcourue, en microsecondes, entre les positions annoncées pendant `duration`.
+fn position_gaps(player: &Player, duration: Duration) -> Vec<(u128, i64)> {
+    let end = Instant::now() + duration;
+    let mut seen = Vec::new();
+    while let Ok(event) = player.events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        match event {
+            Event::Position { us, .. } => seen.push((Instant::now(), us)),
+            other => panic!("rien d'autre à dire : {other:?}"),
+        }
+    }
+    seen.windows(2).map(|pair| ((pair[1].0 - pair[0].0).as_millis(), pair[1].1 - pair[0].1)).collect()
+}
+
+/// Une position au moins toutes les 300 ms de vidéo (10 images par seconde) : un gel l'espacerait, un saut l'élargirait.
+fn assert_smooth(gaps: &[(u128, i64)], what: &str) {
+    println!("{what} : (ms, us de vidéo) {gaps:?}");
+    assert!(gaps.len() >= 2 && gaps.iter().all(|&(ms, us)| ms < 390 && us <= 300_000), "{what} : {gaps:?}");
+}
+
+/// Hors de 1x le son est coupé et dit une fois ; au retour, sans avis, l'image ne gèle ni ne saute.
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn hors_de_1x_le_son_est_coupe_une_fois_et_le_retour_ne_fige_ni_ne_saute() {
+    for rate in [200, 150, 50] {
+        let mut player = Player::new(config());
+        player.open(&fixture("ZZ-TEST-s3-h264-aac.mp4"));
+        player.started();
+        player.during(Duration::from_millis(400));
+        player.engine.send(Command::Rate(rate));
+        let off = player.during(Duration::from_millis(600));
+        assert_eq!(muted_percents(&off), [rate], "{off:?}");
+        player.engine.send(Command::Rate(100));
+        assert_smooth(&position_gaps(&player, Duration::from_millis(900)), &format!("retour depuis {rate} %"));
+    }
+}
+
+/// Pause, saut et changement de piste hors de 1x : le son reste coupé, sans nouvelle annonce, et revient à 1x sans avis.
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn hors_de_1x_pause_saut_et_piste_suivante_puis_retour_a_1x() {
+    let mut player = Player::new(config());
+    player.open(&fixture("ZZ-TEST-m1-trois-pistes.mkv"));
+    player.started();
+    player.during(Duration::from_millis(300));
+    player.engine.send(Command::Rate(150));
+    let mut events = player.during(Duration::from_millis(200));
+    player.engine.send(Command::Pause);
+    player.seek(1_000_000);
+    player.engine.send(Command::Resume);
+    events.extend(player.during(Duration::from_millis(300)));
+    assert_eq!((muted_percents(&events), notices(&events)), (vec![150], vec![]), "{events:?}");
+    player.engine.send(Command::NextAudioTrack);
+    loop {
+        match player.next() {
+            Event::Position { .. } => {}
+            Event::AudioTrack { index: 3, total: 3, .. } => break,
+            other => panic!("piste 3 attendue : {other:?}"),
+        }
+    }
+    player.engine.send(Command::Rate(100));
+    assert_smooth(&position_gaps(&player, Duration::from_millis(900)), "retour après pause, saut et piste");
+}
+
+/// Tout près de la fin, le son préparé en avance tomberait après le film : ni avis, ni arrêt, et le film se relit avec son.
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn revenir_a_1x_tout_pres_de_la_fin_finit_le_film_sans_avis() {
+    let mut player = Player::new(config());
+    player.open(&fixture("ZZ-TEST-s3-h264-aac.mp4"));
+    let end_us = player.started().duration_us;
+    player.engine.send(Command::Rate(200));
+    player.seek(end_us - 500_000);
+    player.during(Duration::from_millis(120));
+    player.engine.send(Command::Rate(100));
+    assert_eq!(notices(&player.until_end()), []);
+    assert_eq!(player.during(Duration::from_millis(500)), []);
+    player.seek(0);
+    let replayed = player.until_end();
+    assert_eq!((notices(&replayed), muted_percents(&replayed)), (vec![], vec![]), "{replayed:?}");
+}
+
+/// Sans piste audio, aucun son n'est coupé : rien à dire.
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn une_video_sans_son_change_de_vitesse_sans_message() {
+    let file = Scratch::new("sans-son.mov", film());
+    let mut player = Player::new(config());
+    player.open(&file.0);
+    player.started();
+    player.engine.send(Command::Rate(200));
+    let mut events = player.during(Duration::from_millis(500));
+    player.engine.send(Command::Rate(100));
+    events.extend(player.during(Duration::from_millis(500)));
+    assert!(events.iter().all(|event| matches!(event, Event::Position { .. })), "{events:?}");
 }
 
 /// Le son repart avant l'image : celle du saut se montre quand même, au lieu d'être jetée pour son retard.

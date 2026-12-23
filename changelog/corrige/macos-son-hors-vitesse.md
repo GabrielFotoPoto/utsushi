@@ -1,0 +1,1 @@
+- macOS : quand la vitesse de lecture n'est pas 1x, le son est coupé et l'écran le dit, comme sous Windows ; au retour à 1x il reprend calé sur l'image, sans la figer, y compris après une pause, un saut ou un changement de piste. Auparavant il continuait à 1x et se recalait mal. Le volume et le muet ne changent pas.
