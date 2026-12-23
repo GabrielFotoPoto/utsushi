@@ -12,7 +12,7 @@ publish.workspace = true
 test-faults = []
 
 [target.'cfg(windows)'.dependencies]
-utsushi-ipc = { version = "0.3.0-rc.3", path = "../utsushi-ipc" }
+utsushi-ipc = { version = "0.3.0-rc.4", path = "../utsushi-ipc" }
 windows = { version = "0.62", features = [
   "ApplicationModel",
   "Foundation_Collections",
@@ -31,7 +31,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-utsushi-ipc = { version = "0.3.0-rc.3", path = "../utsushi-ipc" }
+utsushi-ipc = { version = "0.3.0-rc.4", path = "../utsushi-ipc" }
 libc = "0.2.191"
 # Images decodees (sous-lot M.5b de docs/LOT-MACOS.md) : API C d'IOSurface seulement, sans Objective-C.
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFDictionary"] }
@@ -39,10 +39,10 @@ objc2-io-surface = { version = "0.3.2", default-features = false, features = ["s
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFArray", "CFNumber", "CFString"] }
-utsushi-process = { path = ".", version = "0.3.0-rc.3", features = ["test-faults"] }
+utsushi-process = { path = ".", version = "0.3.0-rc.4", features = ["test-faults"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-utsushi-process = { path = ".", version = "0.3.0-rc.3", features = ["test-faults"] }
+utsushi-process = { path = ".", version = "0.3.0-rc.4", features = ["test-faults"] }
 windows = { version = "0.62", features = [
   "Win32_NetworkManagement_WindowsFirewall",
   "Win32_Networking_WinSock",

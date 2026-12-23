@@ -4,6 +4,16 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.3.0-rc.4] - 2026-12-23
+
+Pré-version pour Windows (64 bits) et, pour la première fois, macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 annoncé mais jamais essayé.
+
+Le lecteur macOS réunit les sous-lots M.0 à M.12, décrits aussi dans les sections 0.3.0-rc.2 et antérieures. Limites sur macOS : voir `docs/PREVERSION-MACOS.md`.
+
+### Ajouté
+
+- Portage macOS, préparation de M.12 (`scripts/archive-macos.sh`, `.github/workflows/release-macos.yml`, `docs/PREVERSION-MACOS.md`) : archive à diffuser avec licences et notice, construction et attestation par GitHub lancées à la main, ajout au brouillon seulement. Le paquet ne contient plus les chemins de la machine de construction. Rien n'est publié.
+
 ## [0.3.0-rc.3] - 2026-12-23
 
 Pré-version pour **Windows seulement** (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.
