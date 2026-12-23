@@ -1,0 +1,1 @@
+- Portage macOS, préparation de M.12 (`scripts/archive-macos.sh`, `.github/workflows/release-macos.yml`, `docs/PREVERSION-MACOS.md`) : archive à diffuser avec licences et notice, construction et attestation par GitHub lancées à la main, ajout au brouillon seulement. Le paquet ne contient plus les chemins de la machine de construction. Rien n'est publié.

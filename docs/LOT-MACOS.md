@@ -1,6 +1,6 @@
 # Lot macOS : cadrage du portage sur macOS (Apple Silicon)
 
-Statut : **sous-lots M.0 (PR #172), M.1 (PR #197) et M.2 (PR #192) fusionnés**, GO sur les deux spikes ; **M.3 accepté le 2026-12-21**, en deux PR (section 7) ; M.4 est codé et vérifié sur un Mac ; les sous-lots M.5 à M.12 restent à l'état de proposition de cadrage (le lecteur macOS n'est pas disponible). Texte de cadrage rédigé le 2026-12-16 à partir de `main` (`7e0b191`). Document vivant, mis à jour par pull request ; rien n'est codé pour M.5 à M.12 avant l'accord de l'utilisateur sur le périmètre, les dépendances et les questions de la section 11.
+Statut : **sous-lots M.0 (PR #172), M.1 (PR #197) et M.2 (PR #192) fusionnés**, GO sur les deux spikes ; **M.3 accepté le 2026-12-21**, en deux PR (section 7) ; les sous-lots M.4 à M.11 sont fusionnés, vérifiés sur un Mac ; M.12 est préparé, rien n'est publié. Texte de cadrage rédigé le 2026-12-16 à partir de `main` (`7e0b191`). Document vivant, mis à jour par pull request.
 
 Ordre des systèmes : Windows d'abord, puis macOS, puis Linux (décision #14 du 2026-12-10, `docs/CADRAGE.md:68`). Méthode (`docs/METHODE.md`) : intention, hors périmètre, critères GIVEN / WHEN / THEN (au moins un cas d'erreur ou de droits par brique, chacun deviendra un test), alternatives écartées en une ligne, petits sous-lots vérifiés, précédés de spikes pour lever les inconnues bloquantes.
 
@@ -376,6 +376,15 @@ Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au
 - **Plein écran vérifié à la main** le 2026-12-21, avec le paquet ouvert par `open`, sur un écran externe 4K : la fenêtre le couvre, la barre se montre à sa place puis disparaît sans activité.
 - **Écarts** : lancé depuis le terminal, le programme ouvre toujours un nouveau lecteur, avec ou sans `--new-window`.
 - **Non vérifié** : vraies touches d'un clavier ou d'un casque, bloc « À l'écoute » vu à l'écran, double clic et dépôt sur l'icône du Dock à la souris ; compilation Windows de `smtc.rs`, laissée à la CI.
+
+### M.12 : diffusion, préparée (2026-12-21)
+
+- **Paquet** : `scripts/paquet-macos.sh` retire les chemins de la machine de construction (ils contenaient le nom de son utilisateur) et refuse un programme qui en garde.
+- **Archive** : `scripts/archive-macos.sh` produit `utsushi-<version>-macos-arm64.zip` et `SHA256SUMS-macos`, puis relit l'archive : même contenu, signature intacte. Notice : `docs/PREVERSION-MACOS.md`.
+- **GitHub** : `.github/workflows/release-macos.yml`, lancé à la main sur un tag, construit, atteste la provenance et ajoute l'archive au brouillon créé par `release.yml` ; jamais à une release publiée. La CI construit aussi le paquet sur macOS 15.
+- **Essayé ici** : une copie marquée comme téléchargée garde sa signature et Gatekeeper la refuse, comme prévu sans compte Apple ; une copie modifiée est détectée.
+- **Non vérifié** : le workflow n'a jamais tourné, ni `cargo-about` pour macOS ; ouverture après « Ouvrir quand même » ; vraie archive téléchargée ; attestation ; macOS 15.
+- **À décider par l'utilisateur** : identifiant `fr.utsushi.lecteur`, compte Apple Developer (Developer ID et notarisation), publication.
 
 Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
 
