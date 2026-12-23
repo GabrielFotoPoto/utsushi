@@ -4,6 +4,18 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.3.0-rc.3] - 2026-12-23
+
+Pré-version pour **Windows seulement** (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.
+Corrections depuis la 0.3.0-rc.2 : menu contextuel tronqué (#315), position de la fenêtre (#316) et textes des formats audio (#319).
+Non vérifié : AVI de plus de 2 Go essayé seulement sur un fichier fabriqué.
+
+### Corrigé
+
+- Menu contextuel : la première réouverture après un choix dans un sous-menu (audio, sous-titres) n'est plus tronquée à une ligne ; le menu et ses sous-menus prennent leur hauteur dès l'ouverture.
+- Position de la fenêtre : une fenêtre collée à un bord (second écran compris) n'est plus recentrée sur l'écran principal au lancement suivant, et une fermeture en plein écran, agrandie ou réduite rouvre sur le même écran.
+- Textes des formats audio : les messages du lecteur (français et anglais) et le modèle des notes de release annoncent l'AC-3, l'E-AC-3 et l'AAC 5.1 comme lus, ce qui est le cas depuis la 0.2.0. Le message d'un format refusé précise que seul le son MP3 est lu dans un fichier AVI, et celui d'un flux AC-3 ou E-AC-3 brut parle d'un flux hors conteneur. Le décodage ne change pas.
+
 ## [0.3.0-rc.2] - 2026-12-22
 
 Pré-version pour **Windows seulement** (64 bits), binaire non signé. Windows 11 testé, Windows 10 non testé.

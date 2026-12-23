@@ -1,10 +1,10 @@
 # Notice Windows (x64)
 
-Cette release fournit Utsushi pour **Windows 11 (64 bits)** sous deux formes : l'installateur `utsushi-<version>-windows-x64-setup.exe` (installation par utilisateur, sans droits administrateur) et l'archive portable `utsushi-<version>-windows-x64.zip`, ou `<version>` vaut par exemple `0.3.0-rc.2`.
+Cette release fournit Utsushi pour **Windows 11 (64 bits)** sous deux formes : l'installateur `utsushi-<version>-windows-x64-setup.exe` (installation par utilisateur, sans droits administrateur) et l'archive portable `utsushi-<version>-windows-x64.zip`, ou `<version>` vaut par exemple `0.3.0-rc.3`.
 **Windows 10 est non teste.**
 
-- **Portee de cette pre-version (`0.3.0-rc.2`)** : les fichiers publies sont pour **Windows seulement** (aucun paquet macOS ni Linux publie ici).
-- **Nouveaute principale pour Windows** : lecture des fichiers AVI MPEG-4 Part 2 (Xvid / DivX) avec son MP3 et des gros AVI OpenDML multi-segments (#295, #299), essayee sur un vrai fichier.
+- **Portee de cette pre-version (`0.3.0-rc.3`)** : les fichiers publies sont pour **Windows seulement** (aucun paquet macOS ni Linux publie ici).
+- **Corrections depuis la `0.3.0-rc.2`** : le menu contextuel n'est plus tronque a une ligne a la reouverture (#315), la position de la fenetre est retenue (bord colle, plein ecran, second ecran, #316) et les messages sur les formats audio sont justes (#319).
 - **Non verifie** : AVI de plus de 2 Go essaye seulement sur un fichier fabrique.
 
 ## 1. Contenu du paquet
