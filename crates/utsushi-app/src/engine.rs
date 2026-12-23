@@ -3627,6 +3627,48 @@ mod son_s3_tests {
         assert_eq!(renderer.shown, vec![0, 1], "la cible du seek n'est pas jugée en retard face à l'ancienne horloge");
     }
 
+    /// Lot S.8, défaut constaté (étape 1) : la commande de vitesse ne règle que le cadencement, le son continue à 1x.
+    /// Au retour à 1x, l'image se recale sur un son resté en arrière (après 2x) ou parti en avant (après 0,5x).
+    /// Ces deux tests décrivent le défaut : l'étape 2 les remplacera par le comportement attendu (CS24).
+    fn play_after_rate(rate: i32, audio_after_us: i64, video_after_us: i64) -> (Vec<u32>, usize, Option<i64>) {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let origin = Instant::now();
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_000_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("1x");
+
+        // Même effet que `Command::Rate` : le cadencement seul change.
+        play.requested_rate = rate;
+        play.pacer.set_rate_percent(rate as u32);
+        play.audio.as_mut().expect("audio").position = Some(audio_after_us);
+        play.queue.push_back(Frame { slot: 1, fence_val: 2, pts_us: video_after_us });
+        play.present(&mut renderer, &sink, 1, origin).expect("autre vitesse");
+
+        play.requested_rate = 100;
+        play.pacer.set_rate_percent(100);
+        play.queue.push_back(Frame { slot: 2, fence_val: 3, pts_us: video_after_us + 40_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("retour à 1x");
+        let seek_target = play.audio.as_ref().expect("audio").seek_target;
+        (renderer.shown, play.queue.len(), seek_target)
+    }
+
+    #[test]
+    fn defaut_s8_apres_2x_l_image_gele_en_attendant_le_son_reste_en_arriere() {
+        // 10 s réelles à 2x : l'image a avancé de 20 s, le son de 10 s.
+        let (shown, waiting, seek_target) = play_after_rate(200, 11_000_000, 21_000_000);
+        assert_eq!((shown, waiting), (vec![0, 1], 1), "l'image suivante attend près de 10 s");
+        assert_eq!(seek_target, None, "le son n'est pas recalé");
+    }
+
+    #[test]
+    fn defaut_s8_apres_0_5x_les_images_sont_jetees_pour_rattraper_le_son_parti_en_avant() {
+        // 10 s réelles à 0,5x : l'image a avancé de 5 s, le son de 10 s.
+        let (shown, waiting, seek_target) = play_after_rate(50, 11_000_000, 6_000_000);
+        assert_eq!((shown, waiting), (vec![0, 1], 0), "l'image suivante est jetée");
+        assert_eq!(seek_target, None, "le son n'est pas recalé");
+    }
+
     fn make_play_with_audio(
         video_events: impl IntoIterator<Item = ChildEvent>,
         audio: AudioPipeline<FakeAudioChild, FakeRing, FakeOutput>,
