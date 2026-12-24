@@ -60,7 +60,7 @@ impl SubtitleTrackEntry {
     }
 
     fn kind(&self) -> SubtitleKind {
-        if self.forced {
+        if self.forced || says_forced(&self.label) {
             SubtitleKind::Forced
         } else if self.hearing_impaired {
             SubtitleKind::Sdh
@@ -68,6 +68,22 @@ impl SubtitleTrackEntry {
             SubtitleKind::Full
         }
     }
+}
+
+/// L'intitulé dit « forcé » : bien des fichiers l'écrivent sans marquer la piste. « Non forcé » ou « not-forced » le
+/// nient. Ne sert qu'au choix retenu ; le texte n'est ni gardé ni journalisé.
+fn says_forced(label: &str) -> bool {
+    let label = label.to_lowercase();
+    let is_word_break = |c: char| !c.is_alphanumeric();
+    let mut start = 0;
+    label.split(is_word_break).any(|word| {
+        let before = &label[..start];
+        start += word.len() + label[start + word.len()..].chars().next().map_or(0, char::len_utf8);
+        let is_negated = before
+            .strip_suffix([' ', '-'])
+            .is_some_and(|rest| matches!(rest.rsplit(is_word_break).next(), Some("non" | "not")));
+        matches!(word, "forced" | "forcé" | "forcés" | "forcée" | "forcées") && !is_negated
+    })
 }
 
 /// Pourquoi un choix de piste est refusé.
@@ -467,6 +483,44 @@ mod tests {
         TrackInfo { kind: TrackKind::Video, ..track(Codec::H264, 1, true, false) }
     }
 
+    fn titled(track_id: u32, title: &str) -> TrackInfo {
+        TrackInfo { title: Title::sanitized(title), ..track(Codec::Srt, track_id, false, false) }
+    }
+
+    /// Une piste non marquée dont le titre dit « Forced » n'est pas prise pour une piste complète.
+    #[test]
+    fn given_an_unmarked_track_titled_forced_when_full_is_remembered_then_the_full_one_is_chosen() {
+        for title in ["Forced", "FORCÉ", "Français forcés", "Forcée", "forcées (ZZ-TEST)", "forced."] {
+            let tracks = [titled(3, title), titled(4, "ZZ-TEST")];
+            assert_eq!(pick(&tracks, SubtitleKind::Full), Some(4), "{title}");
+            assert_eq!(pick(&tracks, SubtitleKind::Forced), Some(3), "{title}");
+        }
+    }
+
+    #[test]
+    fn given_a_title_that_denies_or_only_contains_the_word_then_the_track_stays_full() {
+        for title in ["Non forcé", "Not forced", "non-forced", "NOT-FORCED", "reinforced", "forces", "Forcedly"] {
+            let tracks = [titled(3, title), titled(4, "ZZ-TEST")];
+            assert_eq!(pick(&tracks, SubtitleKind::Full), Some(3), "{title}");
+            assert_eq!(pick(&tracks, SubtitleKind::Forced), None, "{title}");
+        }
+    }
+
+    /// Le titre sert le temps du choix : il n'entre pas dans le fichier de préférences.
+    #[test]
+    fn given_a_track_chosen_by_its_title_when_the_choice_is_saved_then_the_title_is_not_written() {
+        let tracks = SubtitleTracks::from_probe(&[titled(3, "ZZ-TITRE-PRIVE Forced")]);
+        let entry = &tracks.entries()[0];
+        let dir = TempDir::new();
+        let mut data = dir.data(1_800_000_000);
+        data.acknowledge_first_use();
+        data.remember_subtitles(SubtitlePick::Track(entry.known_language().expect("langue"), entry.kind()), false);
+        let written = String::from_utf8(dir.read("preferences.toml")).expect("texte").to_lowercase();
+        let kind = dir.data(1_800_000_000).preferences().subtitle_choice.map(|choice| choice.kind);
+        assert_eq!(kind, Some(SubtitleKind::Forced));
+        assert!(!written.contains("zz-titre"), "le titre ne l'est pas");
+    }
+
     /// 10.2 : une piste SRT forcée et par défaut est seulement listée, aucune n'est active à l'ouverture.
     #[test]
     fn given_a_forced_and_default_srt_track_when_the_file_opens_then_it_is_listed_and_nothing_is_active() {
@@ -665,6 +719,7 @@ mod tests {
     fn given_a_choice_when_another_file_is_opened_then_it_is_written() {
         let dir = TempDir::new();
         let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
         let mut file = chosen_in(b"fra", &data);
         assert!(file.next_file(&mut data, false), "le choix est transmis");
         assert_eq!(written_language(&dir), SubtitleLanguage::from_code("fra"));
@@ -677,6 +732,7 @@ mod tests {
     fn given_a_kept_track_chosen_while_another_loads_when_the_file_is_left_then_the_kept_one_is_written() {
         let dir = TempDir::new();
         let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
         let tracks = SubtitleTracks::from_probe(&[track_in(b"fra", Codec::Srt, 3), track_in(b"jpn", Codec::Srt, 4)]);
         let mut file = FileChoice::new_file();
         file.choose_track(&tracks.entries()[0], &data, false);
@@ -727,6 +783,8 @@ mod tests {
         let dir = TempDir::new();
         dir.put("exclusions.dat", b"corrompu");
         let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        let acknowledged = dir.read("preferences.toml");
         assert!(data.exclusions_unreadable());
         let mut file = chosen_in(b"fra", &data);
         dir.put("exclusions.dat", b"utsushi-exclusions 1\n");
@@ -734,7 +792,7 @@ mod tests {
         assert!(!data.exclusions_unreadable(), "réparée");
         file.leave(&mut data, false);
         assert_eq!(written_language(&dir), None);
-        assert!(!dir.names().contains(&"preferences.toml".to_owned()));
+        assert_eq!(dir.read("preferences.toml"), acknowledged, "le fichier n'a pas bougé");
         chosen_in(b"eng", &data).leave(&mut data, false);
         assert_eq!(written_language(&dir), SubtitleLanguage::from_code("eng"));
     }
@@ -772,6 +830,7 @@ mod tests {
     fn given_two_pending_loads_when_the_last_fails_then_the_choice_returns_to_the_last_shown_track() {
         let dir = TempDir::new();
         let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
         let tracks = SubtitleTracks::from_probe(&[
             track_in(b"fra", Codec::Srt, 3),
             track_in(b"eng", Codec::Srt, 4),
@@ -790,6 +849,7 @@ mod tests {
     fn given_a_load_in_flight_when_the_file_is_left_then_the_track_never_shown_is_not_written() {
         let dir = TempDir::new();
         let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
         let tracks = three_tracks();
         let mut first = FileChoice::new_file();
         first.choose_track(&tracks.entries()[1], &data, false);
@@ -806,6 +866,7 @@ mod tests {
     fn given_a_load_in_flight_when_an_external_load_cancels_it_then_the_cancelled_track_is_not_written() {
         let dir = TempDir::new();
         let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
         let tracks = three_tracks();
         let cancelled = |data: &Data| {
             let mut file = chosen_in(b"fra", data);
