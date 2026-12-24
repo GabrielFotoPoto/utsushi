@@ -9,7 +9,7 @@ use utsushi_ipc::ProbeInfo;
 use utsushi_ui::ErrorKind;
 
 use crate::audio::{AudioControl, AudioThread};
-use crate::audio_sync::{AudioSyncState, SpeedMute};
+use crate::audio_sync::{AUDIBLE_RATES, AudioSyncState, SpeedMute};
 use crate::piste_audio::{AudioRetry, AudioStart, AudioTracks, NextTrack, SKIPPED_NOTICE, plan_audio};
 
 /// Ce que le son annonce à l'interface.
@@ -188,9 +188,9 @@ impl<S: AudioControl> Sound<S> {
         }
     }
 
-    /// La dernière image est passée. Hors de 1x, le son coupé ne revient plus avant un saut.
+    /// La dernière image est passée. Coupé par la vitesse, le son ne revient plus avant un saut.
     pub fn finish(&mut self) {
-        self.is_finished = self.rate != 100;
+        self.is_finished = !AUDIBLE_RATES.contains(&self.rate.unsigned_abs());
     }
 
     pub fn set_volume(&mut self, percent: i32) {
@@ -214,8 +214,8 @@ impl<S: AudioControl> Sound<S> {
         }
     }
 
-    /// Suit la vitesse appliquée : hors de 1x le son est coupé, et [`SoundEvent::Muted`] le dit une fois. Au retour il se
-    /// prépare devant l'image, à `position_us`, et attend [`Sound::rejoin`].
+    /// Suit la vitesse appliquée : hors de [`AUDIBLE_RATES`] le son est coupé, et [`SoundEvent::Muted`] le dit une fois.
+    /// Dans la plage, il se prépare à cette vitesse devant l'image, à `position_us`, et attend [`Sound::rejoin`].
     pub fn set_rate(&mut self, percent: i32, position_us: i64) {
         self.rate = percent;
         let is_held = self.is_paused || self.is_finished;
@@ -265,7 +265,7 @@ mod tests {
 
     use utsushi_ipc::{Codec, Container, Title, TrackInfo, TrackKind};
 
-    use crate::audio_sync::REJOIN_LEAD_US;
+    use crate::audio_sync::{OUTPUT_START_US, REJOIN_LEAD_US};
 
     use super::*;
 
@@ -277,6 +277,8 @@ mod tests {
         answer: Option<Result<u32, ErrorKind>>,
         blocks: u64,
         position: Option<i64>,
+        /// Vitesse reçue par le lecteur en cours, en pour cent ; `None` : 1x.
+        rate: Option<i32>,
     }
 
     #[derive(Clone, Default)]
@@ -302,6 +304,13 @@ mod tests {
         }
         fn set_volume(&mut self, percent: i32) {
             self.log(format!("volume {percent}"));
+        }
+        fn set_rate(&mut self, percent: i32) {
+            self.log(format!("vitesse {percent}"));
+            self.0.borrow_mut().rate = Some(percent);
+        }
+        fn rate_percent(&self) -> i32 {
+            self.0.borrow().rate.unwrap_or(100)
         }
         fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
             self.0.borrow_mut().failure.take().map_or(Ok(()), Err)
@@ -337,6 +346,8 @@ mod tests {
         let player = fake.clone();
         let file = Arc::new(File::open(std::env::current_exe().unwrap()).unwrap());
         let sound = Sound::start(file, &info, 80, false, move |start: AudioStart| {
+            // Un nouveau lecteur part à 1x.
+            player.0.borrow_mut().rate = None;
             let paused = if start.paused { " en pause" } else { "" };
             player.log(format!("lance {:?} à {} volume {}{paused}", start.track_id, start.start_us, start.volume));
             Ok(player.clone())
@@ -425,31 +436,54 @@ mod tests {
         assert_eq!((sound.pending_switch, sound.tracks.active()), (None, Some(1)));
     }
 
-    /// Hors de 1x le son est déjà coupé ; le film fini, il ne doit pas repartir au retour à 1x, seulement après un saut.
+    /// Ce que reçoit le lecteur quand le son doit repartir à `percent`, l'image étant à `position_us` : la pause, puis le
+    /// saut, avant toute reprise.
+    fn resync(percent: i32, position_us: i64) -> Vec<String> {
+        let at_us = position_us + REJOIN_LEAD_US * i64::from(percent) / 100;
+        vec!["pause true".into(), format!("vitesse {percent}"), format!("saut {at_us}")]
+    }
+
+    /// Une vitesse sans son : le film fini, il ne doit pas repartir au retour à 1x, seulement après un saut.
     #[test]
     fn en_accelere_le_son_ne_continue_pas_apres_la_derniere_image() {
         let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
         fake.take_log();
         sound.finish();
         assert!(fake.take_log().is_empty(), "à la vitesse normale, il finit avec le film");
-        sound.set_rate(200, 0);
+        sound.set_rate(400, 0);
         sound.finish();
         sound.set_paused(true);
         sound.set_paused(false);
         assert_eq!(fake.take_log(), ["pause true"]);
         sound.seek(0);
-        assert_eq!(fake.take_log(), ["saut 0", "pause true"], "toujours hors de 1x : il reste coupé");
+        assert_eq!(fake.take_log(), ["saut 0", "pause true"], "toujours à 4x : il reste coupé");
         sound.finish();
         sound.set_rate(100, 0);
         sound.rejoin(i64::MAX);
-        assert_eq!(fake.take_log(), ["saut 0", "pause true"], "le film fini, il ne repart pas avec la vitesse normale");
+        let held = ["pause true", "vitesse 100", "saut 0", "pause true"];
+        assert_eq!(fake.take_log(), held, "le film fini, il ne repart pas avec la vitesse normale");
         sound.seek(0);
         assert_eq!(fake.take_log(), ["saut 0", "pause false"]);
     }
 
+    /// De 0,5x à 2x le son finit avec le film, comme à 1x, et obéit encore à la pause.
+    #[test]
+    fn a_une_vitesse_audible_le_son_finit_avec_le_film() {
+        for rate in [50, 200] {
+            let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
+            sound.set_rate(rate, 0);
+            sound.rejoin(i64::MAX);
+            fake.take_log();
+            sound.finish();
+            assert!(fake.take_log().is_empty(), "{rate}");
+            sound.set_paused(true);
+            assert_eq!(fake.take_log(), ["pause true"], "{rate}");
+        }
+    }
+
     /// Au retour à 1x, le son est préparé en avance ; l'image garde l'horloge du système jusqu'à l'avoir rejoint.
     #[test]
-    fn l_image_suit_le_son_sauf_en_pause_ou_hors_de_la_vitesse_normale() {
+    fn l_image_suit_le_son_sauf_en_pause_ou_quand_il_est_coupe() {
         let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
         fake.take_log();
         assert_eq!(sound.clock_us(0), None, "rien n'a encore joué");
@@ -458,14 +492,15 @@ mod tests {
         sound.set_paused(true);
         assert_eq!(sound.clock_us(20), None);
         sound.set_paused(false);
-        sound.set_rate(200, 5_000);
+        sound.set_rate(300, 5_000);
         assert_eq!(sound.clock_us(30), None);
-        sound.set_rate(150, 6_000);
+        sound.set_rate(400, 6_000);
         sound.set_rate(100, 9_000);
         sound.set_rate(100, 9_500);
-        let target = 9_000 + REJOIN_LEAD_US;
-        let expected = ["pause true".into(), "pause false".into(), "pause true".into(), format!("saut {target}")];
+        let mut expected = vec!["pause true".to_string(), "pause false".into(), "pause true".into()];
+        expected.extend(resync(100, 9_000));
         assert_eq!(fake.take_log(), expected, "préparé une seule fois");
+        let target = 9_000 + REJOIN_LEAD_US;
         fake.0.borrow_mut().position = Some(target);
         assert_eq!(sound.clock_us(40), None, "pas encore rejoint");
         sound.rejoin(9_000);
@@ -475,26 +510,49 @@ mod tests {
         assert_eq!(sound.clock_us(50), Some(target));
     }
 
-    // --- Le son coupé hors de 1x (#69) ------------------------------------------------------------------------------
+    /// De 0,5x à 2x : le son repart à la vitesse, sans rien dire, et l'image suit son heure dès qu'elle l'a rejoint.
+    #[test]
+    fn de_0_5x_a_2x_le_son_prend_la_vitesse_et_l_image_le_suit() {
+        for rate in [50, 125, 150, 200] {
+            let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
+            fake.take_log();
+            sound.set_rate(rate, 9_000);
+            sound.set_rate(rate, 9_500);
+            assert_eq!(fake.take_log(), resync(rate, 9_000), "{rate} : préparé une seule fois");
+            fake.0.borrow_mut().position = Some(700_000);
+            assert_eq!(sound.clock_us(0), None, "{rate} : pas encore rejoint");
+            let due_us = 9_000 + (REJOIN_LEAD_US - OUTPUT_START_US) * i64::from(rate) / 100;
+            sound.rejoin(due_us - 1);
+            assert!(fake.take_log().is_empty(), "{rate}");
+            sound.rejoin(due_us);
+            assert_eq!(fake.take_log(), ["pause false"], "{rate}");
+            assert_eq!(sound.clock_us(10), Some(700_000), "{rate}");
+            assert_eq!(events(&mut sound), [], "{rate} : aucun message");
+        }
+    }
+
+    // --- Le son coupé en dehors de 0,5x à 2x (#69) ------------------------------------------------------------------
 
     fn muted(percent: i32) -> SoundEvent {
         SoundEvent::Muted { percent }
     }
 
     #[test]
-    fn hors_de_1x_le_son_est_coupe_et_dit_une_fois_sans_toucher_au_volume() {
-        let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
-        fake.take_log();
-        sound.set_rate(200, 0);
-        sound.set_rate(150, 0);
-        assert_eq!(fake.take_log(), ["pause true"]);
-        assert_eq!(events(&mut sound), [muted(200)]);
+    fn hors_de_la_plage_le_son_est_coupe_et_dit_une_fois_sans_toucher_au_volume() {
+        for (first, second) in [(300, 400), (25, 300)] {
+            let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
+            fake.take_log();
+            sound.set_rate(first, 0);
+            sound.set_rate(second, 0);
+            assert_eq!(fake.take_log(), ["pause true"]);
+            assert_eq!(events(&mut sound), [muted(first)]);
+        }
     }
 
     #[test]
-    fn hors_de_1x_une_pause_une_reprise_ou_un_saut_ne_reveillent_pas_le_son() {
+    fn coupe_une_pause_une_reprise_ou_un_saut_ne_reveillent_pas_le_son() {
         let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
-        sound.set_rate(200, 0);
+        sound.set_rate(300, 0);
         fake.take_log();
         sound.hold(0);
         sound.set_paused(true);
@@ -502,44 +560,67 @@ mod tests {
         sound.seek(5_000_000);
         sound.set_paused(true);
         assert_eq!(fake.take_log(), ["pause true", "pause true", "saut 5000000", "pause true"]);
-        assert_eq!(events(&mut sound), [muted(200)], "une seule annonce");
+        assert_eq!(events(&mut sound), [muted(300)], "une seule annonce");
 
         sound.set_rate(100, 5_000_000);
-        assert_eq!(fake.take_log(), ["saut 5000000", "pause true"], "en pause, il attend sur l'image");
+        let held = ["pause true", "vitesse 100", "saut 5000000", "pause true"];
+        assert_eq!(fake.take_log(), held, "en pause, il attend sur l'image");
         sound.set_paused(false);
         assert_eq!(fake.take_log(), ["pause false"]);
+    }
+
+    /// La vitesse audible ne change rien à la pause ni au saut : le son les suit comme à 1x.
+    #[test]
+    fn a_une_vitesse_audible_le_son_suit_la_pause_la_reprise_et_le_saut() {
+        let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
+        sound.set_rate(150, 0);
+        sound.rejoin(i64::MAX);
+        fake.take_log();
+        sound.hold(0);
+        sound.set_paused(true);
+        sound.set_paused(false);
+        sound.seek(5_000_000);
+        assert_eq!(fake.take_log(), ["pause true", "pause false", "saut 5000000"]);
+        sound.set_paused(true);
+        sound.set_rate(200, 5_000_000);
+        sound.set_paused(false);
+        let expected = ["pause true", "pause true", "vitesse 200", "saut 5000000", "pause true", "pause false"];
+        assert_eq!(fake.take_log(), expected, "changée en pause, elle vaut à la reprise");
+        assert_eq!(events(&mut sound), []);
     }
 
     #[test]
     fn un_son_pret_a_repartir_suit_l_image_apres_une_pause_ou_un_saut() {
-        let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
-        let prepare = |sound: &mut Sound<Fake>| {
-            sound.set_rate(200, 3_000_000);
-            sound.set_rate(100, 3_000_000);
-            fake.take_log();
-        };
-        prepare(&mut sound);
-        sound.hold(3_100_000);
-        sound.set_paused(true);
-        assert_eq!(fake.take_log(), ["saut 3100000", "pause true"]);
-        sound.set_paused(false);
-        assert_eq!(fake.take_log(), ["pause false"]);
+        for (from, to) in [(300, 100), (25, 100), (100, 150), (200, 50)] {
+            let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
+            let prepare = |sound: &mut Sound<Fake>| {
+                sound.set_rate(from, 3_000_000);
+                sound.set_rate(to, 3_000_000);
+                fake.take_log();
+            };
+            prepare(&mut sound);
+            sound.hold(3_100_000);
+            sound.set_paused(true);
+            assert_eq!(fake.take_log(), ["saut 3100000", "pause true"], "{from} puis {to}");
+            sound.set_paused(false);
+            assert_eq!(fake.take_log(), ["pause false"], "{from} puis {to}");
 
-        prepare(&mut sound);
-        sound.seek(5_000_000);
-        assert_eq!(fake.take_log(), ["saut 5000000", "pause false"]);
-        sound.rejoin(i64::MAX);
-        assert!(fake.take_log().is_empty(), "plus rien à attendre");
+            prepare(&mut sound);
+            sound.seek(5_000_000);
+            assert_eq!(fake.take_log(), ["saut 5000000", "pause false"], "{from} puis {to}");
+            sound.rejoin(i64::MAX);
+            assert!(fake.take_log().is_empty(), "plus rien à attendre");
+        }
     }
 
     #[test]
-    fn hors_de_1x_la_piste_de_secours_demarre_coupee_au_meme_volume() {
+    fn coupe_la_piste_de_secours_demarre_coupee_au_meme_volume() {
         let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
         sound.set_volume(40);
-        sound.set_rate(200, 0);
+        sound.set_rate(300, 0);
         fake.take_log();
         fake.0.borrow_mut().failure = Some(ErrorKind::UnsupportedAudio);
-        assert_eq!(events(&mut sound), [muted(200)]);
+        assert_eq!(events(&mut sound), [muted(300)]);
         assert_eq!(fake.take_log(), ["lance Some(2) à 700 volume 40 en pause"]);
     }
 
@@ -547,7 +628,7 @@ mod tests {
     #[test]
     fn une_piste_de_secours_lancee_pendant_le_retour_a_1x_joue_tout_de_suite() {
         let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
-        sound.set_rate(200, 0);
+        sound.set_rate(300, 0);
         sound.set_rate(100, 0);
         fake.take_log();
         fake.0.borrow_mut().failure = Some(ErrorKind::UnsupportedAudio);
@@ -557,21 +638,41 @@ mod tests {
         assert!(fake.take_log().is_empty());
     }
 
+    /// Un nouveau lecteur part à 1x : le moteur redonne la vitesse à chaque image, ce qui le recale.
     #[test]
-    fn pres_de_la_fin_changer_de_piste_hors_de_1x_ne_reveille_pas_le_son() {
+    fn a_une_vitesse_audible_la_piste_de_secours_prend_la_vitesse() {
         let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
-        fake.0.borrow_mut().blocks = 1;
         sound.set_rate(150, 0);
-        sound.next_track();
+        sound.rejoin(i64::MAX);
         fake.take_log();
-        fake.0.borrow_mut().answer = Some(Err(ErrorKind::AudioStopped));
-        assert_eq!(events(&mut sound), [muted(150)]);
-        assert_eq!(fake.take_log(), ["saut 700", "pause true", "piste 2"]);
+        fake.0.borrow_mut().failure = Some(ErrorKind::UnsupportedAudio);
+        assert_eq!(events(&mut sound), []);
+        fake.0.borrow_mut().position = Some(1_000);
+        assert_eq!(sound.clock_us(0), None, "encore à 1x : l'image ne le suit pas");
+        sound.set_rate(150, 700);
+        let mut expected = vec!["lance Some(2) à 700 volume 80".to_string()];
+        expected.extend(resync(150, 700));
+        assert_eq!(fake.take_log(), expected);
     }
 
     #[test]
-    fn une_vitesse_ramenee_par_le_decodeur_ne_dit_rien_de_plus_et_rend_le_son_a_1x() {
-        for (limited, expected) in [(150, vec![]), (100, vec![format!("saut {REJOIN_LEAD_US}")])] {
+    fn pres_de_la_fin_changer_de_piste_ne_reveille_pas_un_son_coupe() {
+        for (rate, paused, said) in [(300, true, vec![muted(300)]), (150, false, vec![])] {
+            let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
+            fake.0.borrow_mut().blocks = 1;
+            sound.set_rate(rate, 0);
+            sound.rejoin(i64::MAX);
+            sound.next_track();
+            fake.take_log();
+            fake.0.borrow_mut().answer = Some(Err(ErrorKind::AudioStopped));
+            assert_eq!(events(&mut sound), said, "{rate}");
+            assert_eq!(fake.take_log(), ["saut 700", &format!("pause {paused}"), "piste 2"], "{rate}");
+        }
+    }
+
+    #[test]
+    fn une_vitesse_ramenee_par_le_decodeur_ne_dit_rien_de_plus_et_rend_le_son_dans_la_plage() {
+        for (limited, expected) in [(300, vec![]), (150, resync(150, 0)), (100, resync(100, 0))] {
             let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
             sound.set_rate(400, 0);
             events(&mut sound);
@@ -584,9 +685,28 @@ mod tests {
     #[test]
     fn sans_son_changer_de_vitesse_ne_dit_rien() {
         let (mut sound, _) = sound(&[]);
-        sound.set_rate(200, 0);
-        sound.set_rate(100, 0);
-        sound.rejoin(i64::MAX);
-        assert_eq!(events(&mut sound), []);
+        for rate in [400, 200, 25, 100] {
+            sound.set_rate(rate, 0);
+            sound.rejoin(i64::MAX);
+            assert_eq!(events(&mut sound), [], "{rate}");
+        }
+    }
+
+    /// Son perdu, puis une autre vitesse : son ancienne heure ne doit plus retenir l'image au retour à 1x (#329).
+    #[test]
+    fn un_son_perdu_ne_retient_pas_l_image_au_retour_a_1x() {
+        for rate in [25, 150, 200, 400] {
+            let (mut sound, fake) = sound(&[track(1, Codec::Aac)]);
+            fake.0.borrow_mut().blocks = 1;
+            fake.0.borrow_mut().position = Some(1_000_000);
+            assert_eq!(sound.clock_us(0), Some(1_000_000));
+            fake.0.borrow_mut().failure = Some(ErrorKind::AudioStopped);
+            assert_eq!(events(&mut sound), [SoundEvent::Notice(ErrorKind::AudioStopped)]);
+            assert_eq!(sound.clock_us(40_000), Some(1_000_000), "à 1x, l'heure continue sans le son");
+            sound.set_rate(rate, 1_040_000);
+            sound.clock_us(50_000);
+            sound.set_rate(100, 121_040_000);
+            assert_eq!(sound.clock_us(60_000_000), None, "{rate}");
+        }
     }
 }

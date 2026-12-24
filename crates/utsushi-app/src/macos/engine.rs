@@ -394,6 +394,26 @@ fn coalesce_resizes(first: Command, inbox: &Receiver<Command>) -> (Command, Opti
     (current, None)
 }
 
+/// Le sort d'une image calée sur l'heure du son. En retard, elle dit peut-être que le décodeur ne tient pas la vitesse :
+/// celle-ci est alors ramenée à ce qu'il tient (C72).
+fn follow_sound(
+    pacer: &mut Pacer,
+    pts_us: i64,
+    heard_us: i64,
+    now_us: u64,
+    requested: i32,
+    sink: &dyn Fn(Event),
+) -> Decision {
+    let decision = pacer.decide_master(pts_us, heard_us);
+    if decision == Decision::Drop
+        && let Some(percent) = pacer.late_rate(pts_us, now_us)
+    {
+        pacer.set_rate_percent(percent);
+        sink(Event::Limited { percent: pacer.rate_percent() as i32, requested });
+    }
+    decision
+}
+
 /// Ouvre le fichier en lecture (C11). Le chemin ne sort jamais de cette fonction.
 fn open_file(path: &Path) -> Result<File, ErrorKind> {
     // Regardé avant d'ouvrir : ouvrir un tube sans écrivain attendrait sans fin.
@@ -571,7 +591,7 @@ impl Play {
         }
     }
 
-    /// Le son ne sait jouer qu'à 1x : il suit la vitesse appliquée, que le décodeur peut avoir ramenée (C72).
+    /// Le son suit la vitesse appliquée, que le décodeur peut avoir ramenée (C72), pas celle demandée.
     fn follow_rate(&mut self) {
         let position_us = self.position_us();
         if let Some(sound) = &mut self.sound {
@@ -579,7 +599,7 @@ impl Play {
         }
     }
 
-    /// Relance le son préparé au retour à 1x, dès que l'image l'a rejoint ou que le film est fini.
+    /// Relance le son préparé à un changement de vitesse, dès que l'image l'a rejoint ou que le film est fini.
     fn rejoin_sound(&mut self, now_us: u64) {
         let media_us = if self.end != End::NotYet && self.queue.is_empty() {
             Some(i64::MAX)
@@ -760,7 +780,11 @@ impl Play {
             let decision = if let Some(heard_us) = heard_us {
                 // Après une ouverture ou un saut, le son a pu partir devant : la première image se montre quand même.
                 let is_first = self.last_shown_us.is_none();
-                if is_first { Decision::Show } else { self.pacer.decide_master(frame.pts_us, heard_us) }
+                if is_first {
+                    Decision::Show
+                } else {
+                    follow_sound(&mut self.pacer, frame.pts_us, heard_us, now_us, self.requested_rate, sink)
+                }
             } else if !self.paused {
                 if let Some(percent) = self.pacer.sustainable_rate(frame.pts_us, now_us) {
                     self.pacer.set_rate_percent(percent);
@@ -827,5 +851,41 @@ impl Play {
             decoder.send(Message::FrameRelease { epoch: self.epoch, slot, fence_val })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// Présente une image par seconde, qui avance de `step_us` pendant que le son avance de 2 s : (vitesse appliquée,
+    /// annonces, sorts).
+    fn at_double_speed(step_us: i64) -> (u32, Vec<Event>, Vec<Decision>) {
+        let mut pacer = Pacer::default();
+        pacer.set_rate_percent(200);
+        let events = RefCell::new(Vec::new());
+        let decisions = (0..3_i64)
+            .map(|second| {
+                let (pts_us, heard_us) = (step_us * second, 2_000_000 * second + 500_000);
+                let sink = |event| events.borrow_mut().push(event);
+                follow_sound(&mut pacer, pts_us, heard_us, second as u64 * 1_000_000, 200, &sink)
+            })
+            .collect();
+        (pacer.rate_percent(), events.into_inner(), decisions)
+    }
+
+    /// C72 sur l'heure du son : des images toujours en retard, qui n'avancent que de 1,2 s par seconde.
+    #[test]
+    fn un_decodeur_trop_lent_pour_le_son_ramene_la_vitesse_et_le_dit_une_fois() {
+        let (rate, events, decisions) = at_double_speed(1_200_000);
+        assert_eq!((rate, events), (120, vec![Event::Limited { percent: 120, requested: 200 }]));
+        assert_eq!(decisions, [Decision::Drop; 3]);
+    }
+
+    #[test]
+    fn un_retard_constant_sur_le_son_ne_change_pas_la_vitesse() {
+        assert_eq!(at_double_speed(2_000_000), (200, vec![], vec![Decision::Drop; 3]));
     }
 }

@@ -7,11 +7,7 @@ use crate::audio::AudioControl;
 
 /// Vitesses, en pour cent, où le son est joué. Au-delà la qualité ne tient plus : à 0,25x chaque fragment est rejoué
 /// quatre fois, à 4x les trois quarts du signal sont sautés.
-#[cfg(not(target_os = "macos"))]
 pub const AUDIBLE_RATES: std::ops::RangeInclusive<u32> = 50..=200;
-/// macOS : le son à la vitesse n'y est pas encore essayé, il reste coupé hors de 1x.
-#[cfg(target_os = "macos")]
-pub const AUDIBLE_RATES: std::ops::RangeInclusive<u32> = 100..=100;
 
 /// Délai maximal sans progrès de l'horloge audio pendant la lecture avant de passer au repli mural.
 const AUDIO_CLOCK_STALL_TIMEOUT_US: u64 = 500_000;
@@ -197,10 +193,7 @@ impl SpeedMute {
         // Sans cet oubli, l'image attendrait l'heure du son d'avant le changement.
         clock.reset();
         // La pause puis le saut avant toute reprise : le son gardé dans la sortie ne doit plus se faire entendre.
-        // Sur macOS, on n'arrive ici que depuis la coupure, où le son est déjà en pause.
-        if cfg!(not(target_os = "macos")) || !was_muted {
-            audio.set_paused(true);
-        }
+        audio.set_paused(true);
         audio.set_rate(rate);
         if user_paused {
             audio.seek(position_us)?;
@@ -291,18 +284,15 @@ mod tests {
         (is_newly_muted, std::mem::take(&mut audio.0))
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn rejoin(mute: &mut SpeedMute, media_us: i64, audio: &mut Log) -> Vec<String> {
         mute.rejoin(media_us, Some(audio), &mut AudioSyncState::default());
         std::mem::take(&mut audio.0)
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn target(percent: i64) -> i64 {
         7_000 + REJOIN_LEAD_US * percent / 100
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn resync(percent: i64) -> Vec<String> {
         vec!["pause true".into(), format!("vitesse {percent}"), format!("saut {}", target(percent))]
     }
@@ -340,7 +330,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn de_0_5x_a_2x_le_son_repart_a_la_vitesse_sans_annonce_et_quand_l_image_l_atteint() {
         for percent in [50_i64, 125, 150, 200] {
@@ -354,7 +343,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn hors_de_0_5x_a_2x_le_son_est_coupe_une_fois_et_reste_coupe() {
         for percent in [25_u32, 49, 201, 400] {
@@ -365,7 +353,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn revenu_dans_la_plage_le_son_repart_meme_a_la_vitesse_qu_il_avait() {
         let (mut mute, mut audio) = (SpeedMute::default(), Log::default());
@@ -376,7 +363,6 @@ mod tests {
         assert_eq!(follow(&mut mute, 100, false, &mut audio), (false, resync(100)));
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn en_pause_le_son_saute_sur_l_image_a_la_nouvelle_vitesse_et_reste_en_pause() {
         let (mut mute, mut audio) = (SpeedMute::default(), Log::default());
@@ -385,7 +371,6 @@ mod tests {
         assert!(!mute.paused(false) && mute.paused(true));
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn la_coupure_n_est_redite_qu_apres_un_son_reellement_revenu() {
         let (mut mute, mut audio) = (SpeedMute::default(), Log::default());
@@ -397,7 +382,6 @@ mod tests {
         assert!(follow(&mut mute, 400, false, &mut audio).0);
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn une_pause_avant_la_reprise_ramene_le_son_sur_l_image_et_un_saut_annule_l_attente() {
         let (mut mute, mut audio) = (SpeedMute::default(), Log::default());
@@ -411,18 +395,6 @@ mod tests {
         assert!(!mute.is_silent() && !mute.seeked());
     }
 
-    /// macOS : hors de 1x le son est coupé une fois ; à 1x il revient calé sur l'image (comportement de la 0.3.0).
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn sur_macos_le_son_reste_coupe_hors_de_1x() {
-        let (mut mute, mut audio) = (SpeedMute::default(), Log::default());
-        assert_eq!(follow(&mut mute, 150, false, &mut audio), (true, vec!["pause true".into()]));
-        assert_eq!(follow(&mut mute, 50, false, &mut audio), (false, vec![]));
-        let (said, log) = follow(&mut mute, 100, false, &mut audio);
-        assert!(!said && mute.is_silent());
-        assert_eq!(log, ["vitesse 100".to_string(), format!("saut {}", 7_000 + REJOIN_LEAD_US)]);
-    }
-
     #[test]
     fn sans_son_il_n_y_a_rien_a_dire() {
         let mut mute = SpeedMute::default();
@@ -433,7 +405,6 @@ mod tests {
         assert!(!mute.is_silent());
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn un_changement_de_vitesse_oublie_l_ancienne_horloge_du_son() {
         let (mut mute, mut audio) = (SpeedMute::default(), Log::default());

@@ -33,7 +33,7 @@ Ne desactivez pas Gatekeeper pour tout le Mac.
 - Son : AAC (decode par macOS), AC-3, E-AC-3, MP3, FLAC, Vorbis et PCM. Une piste non prise en charge donne un avis, la video continue.
 - Dans un AVI, seul le son MP3 est lu ; sinon la video se joue sans son, avec un avis.
 - **Pas encore de sous-titres** sur macOS.
-- **Vitesse de lecture** : hors de 1x le son est coupe et l'ecran le dit ; il revient cale sur l'image a 1x. Le son a la vitesse viendra plus tard.
+- **Vitesse de lecture** (apres la 0.3.0) : de 0,5x a 2x le son suit la vitesse sans changer de hauteur, avec environ 0,3 s de silence a chaque changement ; en dehors il est coupe et l'ecran le dit. Dans la 0.3.0, il est coupe hors de 1x.
 - L'utilisation de certains formats peut relever de brevets dans certains pays ; ce logiciel n'est pas un avis juridique.
 
 ## 5. Vie privee et donnees
