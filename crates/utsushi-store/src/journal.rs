@@ -20,6 +20,7 @@ pub enum Event {
     ResumeCacheDiscarded,
     RecentsDiscarded,
     KeyDiscarded,
+    IntroDiscarded,
     WriteFailed(&'static str, ErrorKind),
     CryptoFailed,
     /// Une opération du programme a échoué sans autre trace : seul son nom fixe est écrit (jamais le chemin).
@@ -43,6 +44,7 @@ impl Event {
             Self::ResumeCacheDiscarded => "resume-discarded".to_owned(),
             Self::RecentsDiscarded => "recents-discarded".to_owned(),
             Self::KeyDiscarded => "key-discarded".to_owned(),
+            Self::IntroDiscarded => "intro-discarded".to_owned(),
             Self::WriteFailed(what, kind) => format!("write-failed {what} {kind:?}"),
             Self::CryptoFailed => "crypto-failed".to_owned(),
             Self::OperationFailed(what) => format!("operation-failed {what}"),
