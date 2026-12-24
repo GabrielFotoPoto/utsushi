@@ -40,20 +40,20 @@ required-features = ["test-child"]
 
 [dependencies]
 # Crate du même espace de travail : la sonde produit directement le type du contrat (C19).
-utsushi-ipc = { path = "../utsushi-ipc", version = "0.3.0-rc.4" }
+utsushi-ipc = { path = "../utsushi-ipc", version = "0.3.0" }
 # Crate interne 0 unsafe / 0 dependance externe : lecture bornee idx1/movi et verification d'en-tete (F.6b.2).
-utsushi-riff = { path = "../utsushi-riff", version = "0.3.0-rc.4" }
+utsushi-riff = { path = "../utsushi-riff", version = "0.3.0" }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # Crate du même espace de travail : recherche de DLL fermée (Windows) ou confinement (macOS), et prise du fichier (C14, C17).
-utsushi-process = { path = "../utsushi-process", version = "0.3.0-rc.4" }
+utsushi-process = { path = "../utsushi-process", version = "0.3.0" }
 
 [dev-dependencies]
 # Active le générateur de corpus et les binaires dev/test pour les tests d'intégration sans les exposer par défaut.
-utsushi-analyze = { path = ".", version = "0.3.0-rc.4", features = ["corpus", "dev-cli", "test-child"] }
+utsushi-analyze = { path = ".", version = "0.3.0", features = ["corpus", "dev-cli", "test-child"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-utsushi-process = { path = "../utsushi-process", version = "0.3.0-rc.4", features = ["test-faults"] }
+utsushi-process = { path = "../utsushi-process", version = "0.3.0", features = ["test-faults"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-utsushi-process = { path = "../utsushi-process", version = "0.3.0-rc.4", features = ["test-faults"] }
+utsushi-process = { path = "../utsushi-process", version = "0.3.0", features = ["test-faults"] }

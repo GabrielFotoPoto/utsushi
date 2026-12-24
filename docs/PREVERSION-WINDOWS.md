@@ -1,10 +1,10 @@
 # Notice Windows (x64)
 
-Cette release fournit Utsushi pour **Windows 11 (64 bits)** sous deux formes : l'installateur `utsushi-<version>-windows-x64-setup.exe` (installation par utilisateur, sans droits administrateur) et l'archive portable `utsushi-<version>-windows-x64.zip`, ou `<version>` vaut par exemple `0.3.0-rc.4`.
+Cette release fournit Utsushi pour **Windows 11 (64 bits)** sous deux formes : l'installateur `utsushi-<version>-windows-x64-setup.exe` (installation par utilisateur, sans droits administrateur) et l'archive portable `utsushi-<version>-windows-x64.zip`, ou `<version>` vaut par exemple `0.3.0`.
 **Windows 10 est non teste.**
 
-- **Portee de cette pre-version (`0.3.0-rc.4`)** : le lecteur Windows est le meme que celui de la `0.3.0-rc.3`. Cette pre-version ajoute un paquet macOS, decrit dans sa propre notice (`docs/PREVERSION-MACOS.md`) ; aucun paquet Linux.
-- **Corrections depuis la `0.3.0-rc.2`** : le menu contextuel n'est plus tronque a une ligne a la reouverture (#315), la position de la fenetre est retenue (bord colle, plein ecran, second ecran, #316) et les messages sur les formats audio sont justes (#319).
+- **Version `0.3.0`** : version finale. Depuis la `0.2.0` : sous-titres, choix de la piste audio, AVI Xvid/DivX, chapitres, et un paquet macOS decrit dans sa propre notice (`docs/PREVERSION-MACOS.md`) ; le detail est dans le journal des changements. Aucun paquet Linux.
+- **Preferences** : la version 0.3.0 reprend les reglages de la 0.2.0, qui ne sait plus relire le fichier une fois reecrit.
 - **Non verifie** : AVI de plus de 2 Go essaye seulement sur un fichier fabrique.
 
 ## 1. Contenu du paquet
@@ -90,6 +90,8 @@ L'utilisation de certains formats peut relever de brevets dans certains pays ; c
 
 ## 7. Limites connues et vie privee
 
+- **Vitesse de lecture** (apres la 0.3.0) : de 0,5x a 2x le son suit la vitesse sans changer de hauteur, avec environ 0,3 s de silence a chaque changement ; en dehors il est coupe et l'ecran le dit. Dans la 0.3.0, il est coupe hors de 1x.
+- **Sous-titres** : texte simple seulement ; les sous-titres en image (PGS, VobSub) ne sont pas affiches.
 - **Perte du GPU en lecture (TDR)** : une reinitialisation du pilote graphique pendant la lecture n'est pas recuperee automatiquement ; la lecture s'arrete avec un message lisible et rouvrir le fichier recree le rendu sans fermer le lecteur.
 - **Systeme** : Windows 11 64 bits officiellement ; Windows 10 non teste ; prerequis sur un poste neuf sans Visual Studio (runtime Visual C++) non encore verifie sur machine vierge.
 - **Vie privee** : aucune connexion reseau n'est ouverte par Utsushi, aucune telemetrie, aucun chemin de fichier ni donnee personnelle dans les journaux.

@@ -1,1 +1,0 @@
-- Windows : quand la vitesse de lecture n'est pas 1x, le son est coupé et l'écran le dit ; au retour à 1x il reprend calé sur l'image, sans la figer. Auparavant il continuait à 1x, puis l'image se figeait ou sautait au retour. Le volume et le muet ne changent pas. La vitesse avec le son viendra avec le lot S.8.

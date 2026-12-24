@@ -1,1 +1,0 @@
-- Windows : de 0,5x à 2x, le son suit la vitesse de lecture et garde sa hauteur ; chaque changement de vitesse donne environ 0,3 s de silence. En dehors de ces vitesses il est coupé et l'écran le dit.

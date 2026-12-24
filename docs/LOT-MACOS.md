@@ -1,6 +1,6 @@
 # Lot macOS : cadrage du portage sur macOS (Apple Silicon)
 
-Statut : **sous-lots M.0 (PR #172), M.1 (PR #197) et M.2 (PR #192) fusionnés**, GO sur les deux spikes ; **M.3 accepté le 2026-12-21**, en deux PR (section 7) ; les sous-lots M.4 à M.12 sont fusionnés, vérifiés sur un Mac ; première version macOS prévue : la pré-version `0.3.0-rc.4`. Texte de cadrage rédigé le 2026-12-16 à partir de `main` (`7e0b191`). Document vivant, mis à jour par pull request.
+Statut : **sous-lots M.0 (PR #172), M.1 (PR #197) et M.2 (PR #192) fusionnés**, GO sur les deux spikes ; **M.3 accepté le 2026-12-21**, en deux PR (section 7) ; les sous-lots M.4 à M.12 sont fusionnés, vérifiés sur un Mac ; première version macOS publiée le 2026-12-23 : la pré-version `0.3.0-rc.4`. Texte de cadrage rédigé le 2026-12-16 à partir de `main` (`7e0b191`). Document vivant, mis à jour par pull request.
 
 Ordre des systèmes : Windows d'abord, puis macOS, puis Linux (décision #14 du 2026-12-10, `docs/CADRAGE.md:68`). Méthode (`docs/METHODE.md`) : intention, hors périmètre, critères GIVEN / WHEN / THEN (au moins un cas d'erreur ou de droits par brique, chacun deviendra un test), alternatives écartées en une ligne, petits sous-lots vérifiés, précédés de spikes pour lever les inconnues bloquantes.
 
@@ -358,11 +358,12 @@ Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au
 **M.10b, le lecteur** : `audio.rs` et `piste_audio.rs` servent aux deux systèmes ; `audio_sync.rs`, l'horloge du son, est sorti du moteur Windows sans changer ses règles ; `macos/sound.rs` relie le tout au moteur macOS.
 
 - **L'image suit le son** à 100 % ; sans son, ou s'il se fige, l'horloge du système prend le relais.
-- **Autre vitesse** : le son reste à 100 %, comme sous Windows (lot S.8). Sur macOS, il rejoint l'image au retour à 100 %.
+- **Autre vitesse** (2026-12-23, #69) : en attendant le lot S.8, le son est coupé hors de 1x et l'écran le dit une fois (`SpeedMute`, commun). Sous Windows, le lot S.8 le fait désormais jouer de 0,5x à 2x ; sur macOS la plage audible (`AUDIBLE_RATES`) reste 1x seul. La vitesse qui compte est celle appliquée : ramenée à 1x par le décodeur, elle rend le son. Au retour à 1x, il est préparé 400 ms devant l'image, en silence, et repart quand elle l'atteint. Le volume et le muet ne changent pas.
+- **Délais du retour, mesurés sur un Mac Apple Silicon** : son prêt 5 à 40 ms après le retour (les 400 ms communs suffisent) et entendu 52 à 63 ms après la reprise de la sortie. Le départ est donc demandé 60 ms avant, au lieu de 80 ms sous Windows ; l'image et le son restent alors à moins de 30 ms l'un de l'autre. Une sortie Bluetooth n'a pas été mesurée.
 - **Interface** : menu « Son » de la maquette M.7, ↑ et ↓, M, ⇧⌘U, deux doigts vers le haut ou le bas. Le volume est gardé, pas le muet. Pas de liste des pistes dans un menu : la maquette n'en prévoit pas.
 - **Une faute du son n'arrête pas la vidéo** : un avis, et la piste suivante si la première n'a pas joué.
 - **Près de la fin**, le fils audio a déjà tout lu et refuse de changer de piste : le lecteur le relance par un saut sur place et redemande une fois. Limite : demandé après la dernière image, le changement échoue avec l'avis « son arrêté ».
-- **Après la dernière image, en accéléré**, le son se tait : il en serait encore loin.
+- **Après la dernière image, hors de 1x**, le son reste coupé, même de retour à 1x, jusqu'au prochain saut.
 - **Essais** : `crates/utsushi-audio/tests/son_macos.rs` (vrai fils confiné : codecs, ordre des canaux, refus, sauts, pistes), `crates/utsushi-app/tests/son_macos.rs` (heure du son à volume nul), `moteur_macos.rs`, scénario de la fenêtre, recette du paquet (aucun socket réseau avec le fils audio).
 - **Non vérifié** : écoute par une personne ; débranchement réel d'un casque (CM20) ; Bluetooth et sa latence ; sortie à plus de deux canaux ; dérive entre l'image et le son sur un vrai film ; gestes du pavé tactile ; compilation Windows des fichiers communs déplacés (`ring/windows.rs`, `audio.rs`, `audio_sync.rs`, `engine.rs`), laissée à la CI de la PR.
 
@@ -378,15 +379,16 @@ Tests : `crates/utsushi-app/tests/fenetre_macos.rs` conduit la vraie fenêtre au
 - **Vérifié à la main** le 2026-12-22 : touches multimédia du clavier, bloc « À l'écoute » sans nom de fichier, « Ouvrir avec » du Finder dans la fenêtre déjà ouverte. Compilation Windows de `smtc.rs` vérifiée par la CI.
 - **Non vérifié** : touches d'un casque, double clic et dépôt sur l'icône du Dock à la souris.
 
-### M.12 : diffusion, préparée (2026-12-21)
+### M.12 : diffusion (préparée le 2026-12-21, publiée le 2026-12-23)
 
 - **Paquet** : `scripts/paquet-macos.sh` retire les chemins de la machine de construction (ils contenaient le nom de son utilisateur) et refuse un programme qui en garde.
 - **Archive** : `scripts/archive-macos.sh` produit `utsushi-<version>-macos-arm64.zip` et `SHA256SUMS-macos`, puis relit l'archive : même contenu, signature intacte. Notice : `docs/PREVERSION-MACOS.md`.
 - **GitHub** : `.github/workflows/release-macos.yml`, lancé à la main sur un tag, construit, atteste la provenance et ajoute l'archive au brouillon créé par `release.yml` ; jamais à une release publiée. La CI construit aussi le paquet sur macOS 15.
 - **Essayé ici** : une copie marquée comme téléchargée garde sa signature et Gatekeeper la refuse, comme prévu sans compte Apple ; une copie modifiée est détectée.
 - **Essai à blanc** le 2026-12-22 : `cargo-about` liste les 325 dépendances macOS, l'archive est relue et son empreinte est juste.
-- **Non vérifié** : le workflow n'a jamais tourné ; ouverture après « Ouvrir quand même » ; vraie archive téléchargée ; attestation ; macOS 15.
-- **Décidé** le 2026-12-22 : identifiant `fr.utsushi.lecteur` ; pas de compte Apple Developer pour la pré-version, à revoir avant la version finale. **À décider** : publication.
+- **Publié** le 2026-12-23 : le workflow a tourné sur le tag `v0.3.0-rc.4` et l'archive macOS est dans la pré-version.
+- **Non vérifié** : ouverture après « Ouvrir quand même » ; vraie archive téléchargée ; vérification de l'attestation ; macOS 15.
+- **Décidé** le 2026-12-22 : identifiant `fr.utsushi.lecteur` ; pas de compte Apple Developer pour la pré-version, à revoir avant la version finale.
 
 Ordre proposé : M.0 tout de suite (petit, sans risque, utile même si le portage attend), puis M.1 et M.2, puis la décision GO, puis M.3 à M.12. M.7 peut avancer en parallèle de M.3 à M.6.
 
