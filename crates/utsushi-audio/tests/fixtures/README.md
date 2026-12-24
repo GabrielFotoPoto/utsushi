@@ -15,6 +15,8 @@ Ces fichiers sont versionnés pour que les tests d'intégration S.2 (`CS4`, `CS5
 - `ZZ-TEST-s2-aac71.mp4` : sinus 440 Hz 7.1 48 kHz, 0.1 s, MP4 AAC 7.1 (`-c:a aac -b:a 192k -movflags +faststart`)
 - `ZZ-TEST-lotac3-ac3-51.mkv`, `ZZ-TEST-lotac3-eac3-51.mkv` : 5.1 48 kHz, 0,5 s, sinus 440 Hz sur FL et 880 Hz sur FC (autres canaux muets), MKV AC-3 (`-c:a ac3 -b:a 384k`) et E-AC-3 (`-c:a eac3 -b:a 384k`) ; `ZZ-TEST-lotac3-eac3-stereo.mkv` : stéréo 440 Hz (0,5) et 880 Hz (0,25), E-AC-3 128 kbit/s (lot AC-3, `tests/ac3_eac3.rs`).
 
+- `ZZ-TEST-saut-*` (`tests/saut_mp4.rs`) : sinus AAC de 12 s avec une image ou un sous-titre fictif de 3 s (MP4, MOV, M4A, MP4 fragmenté), un MP4 à deux pistes son (12 s et 5 s) et un MP4 de moins de 1 s pour les essais de fichiers abîmés.
+
 Les autres cas de `son_s2.rs` sont générés en Rust pur dans le test : WAV PCM (48 kHz et 44,1 kHz), signatures brutes DTS et TrueHD, FLAC tronqué (dérivé de `ZZ-TEST-s2-sine.flac`) et corpus malformé CS6.
 
 ## Régénération

@@ -28,14 +28,13 @@ fn given_a_position_past_the_end_of_the_sound_when_opened_then_it_ends_and_seeki
     }
 }
 
-/// GIVEN un sous-titre intégré fini à 3 s WHEN on ouvre au-delà puis revient en arrière THEN le son joue.
+/// GIVEN un sous-titre intégré fini à 3 s WHEN on ouvre à 30 s THEN le son est rendu à cette position.
 #[test]
 fn given_an_embedded_subtitle_ending_early_when_opened_past_it_then_the_sound_plays() {
     let mut session = open("ZZ-TEST-sous-titre-court.mp4", 30_000_000).expect("ouverture");
     let mut block = Vec::new();
-    // Le démultiplexeur MP4 refuse de se placer après la fin d'une autre piste : silence ici, comme pour un
-    // déplacement en cours de lecture, mais le fil du son reste vivant.
-    assert_eq!(session.next_block(&mut block), Ok(None));
+    let (_, pts) = session.next_block(&mut block).expect("bloc").expect("son");
+    assert!((pts - 30_000_000).abs() < 100_000, "{pts}");
     session.seek(2_000_000).expect("retour");
     let (_, pts) = session.next_block(&mut block).expect("bloc").expect("son");
     assert!((pts - 2_000_000).abs() < 100_000, "{pts}");
