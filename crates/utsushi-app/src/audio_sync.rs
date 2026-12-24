@@ -12,6 +12,10 @@ pub const AUDIBLE_RATES: std::ops::RangeInclusive<u32> = 50..=200;
 /// Délai maximal sans progrès de l'horloge audio pendant la lecture avant de passer au repli mural.
 const AUDIO_CLOCK_STALL_TIMEOUT_US: u64 = 500_000;
 
+/// L'horloge du son avance par paliers (jusqu'à 60 ms à 2x), plus que le retard toléré d'une image : entre deux mesures
+/// elle est estimée, sans dépasser la dernière de plus de ceci.
+const AUDIO_CLOCK_MAX_ESTIMATE_US: i64 = 40_000;
+
 #[derive(Default)]
 pub struct AudioSyncState {
     /// Dernière position média publiée par l'horloge audio maître.
@@ -29,6 +33,10 @@ pub struct AudioSyncState {
     last_published_position_us: Option<i64>,
     /// Vitesse, en pour cent, de la dernière position audio suivie ; `None` : 1x.
     followed_rate: Option<i32>,
+    /// Une mesure a été lue depuis la dernière coupure (remise à zéro, pause, son absent).
+    has_measure: bool,
+    /// L'horloge a avancé depuis : on peut estimer la suite. Sinon la mesure date peut-être d'avant la coupure.
+    is_advancing: bool,
 }
 
 impl AudioSyncState {
@@ -44,6 +52,7 @@ impl AudioSyncState {
 
     pub fn observe_unpaused(&mut self, now_wall_us: u64) {
         if let Some(paused_at) = self.paused_at_wall_us.take() {
+            (self.has_measure, self.is_advancing) = (false, false);
             let paused_us = now_wall_us.saturating_sub(paused_at);
             if let Some((_, base_wall)) = &mut self.fallback_since {
                 *base_wall = base_wall.saturating_add(paused_us);
@@ -76,10 +85,12 @@ impl AudioSyncState {
         let Some((audio, position)) = audio.and_then(|audio| Some((audio, audio.clock_position_us()?))) else {
             self.stalled = false;
             self.last_progress_wall_us = None;
+            (self.has_measure, self.is_advancing) = (false, false);
             return self.fallback_us(now_wall_us);
         };
         self.followed_rate = Some(requested_rate);
         if self.last_audio_position_us != Some(position) {
+            self.is_advancing = self.has_measure;
             self.last_audio_position_us = Some(position);
             self.last_progress_wall_us = Some(now_wall_us);
             self.stalled = false;
@@ -87,6 +98,7 @@ impl AudioSyncState {
         } else if self.last_progress_wall_us.is_none() {
             self.last_progress_wall_us = Some(now_wall_us);
         }
+        self.has_measure = true;
         if audio.clock_finished() {
             return self.fallback_us(now_wall_us);
         }
@@ -98,7 +110,17 @@ impl AudioSyncState {
             return self.fallback_us(now_wall_us);
         }
         self.fallback_since = None;
-        Some(self.publish(position))
+        Some(self.publish(position.saturating_add(self.since_measure_us(requested_rate, now_wall_us))))
+    }
+
+    /// Temps média écoulé depuis la dernière mesure, estimé et borné. Seulement au-dessus de 1x : à 1x et au ralenti, les
+    /// paliers restent sous le retard toléré pour une image, et estimer rendait la cadence moins régulière.
+    fn since_measure_us(&self, rate: i32, now_wall_us: u64) -> i64 {
+        let Some(measured) = self.last_progress_wall_us.filter(|_| self.is_advancing && rate > 100) else {
+            return 0;
+        };
+        let wall = i64::try_from(now_wall_us.saturating_sub(measured)).unwrap_or(i64::MAX);
+        (wall.saturating_mul(i64::from(rate)) / 100).min(AUDIO_CLOCK_MAX_ESTIMATE_US)
     }
 
     fn fallback_us(&mut self, now_wall_us: u64) -> Option<i64> {
@@ -446,5 +468,120 @@ mod tests {
             None,
             "le repli d'une autre vitesse ne vaut plus"
         );
+    }
+
+    /// Position estimée à `wall_us`, l'horloge du son valant `position_us` (`None` : sortie perdue).
+    fn estimate(clock: &mut AudioSyncState, position_us: Option<i64>, rate: i32, wall_us: u64) -> Option<i64> {
+        clock.master_clock_us(Some(&Heard(position_us, rate)), rate, wall_us)
+    }
+
+    /// Une horloge par paliers de 60 ms (2x) : l'estimation avance entre deux mesures, sans reculer ni dépasser la
+    /// dernière de plus de 40 ms.
+    #[test]
+    fn given_a_stepping_sound_clock_then_the_estimate_advances_without_going_back_or_past_40_ms() {
+        for rate in [150, 200] {
+            let mut clock = AudioSyncState::default();
+            let step_us = 30_000_u64;
+            let (mut last, mut seen) = (0, Vec::new());
+            for tick in 0..60_u64 {
+                let wall = tick * 5_000;
+                let measure = i64::try_from(wall / step_us * step_us).expect("mesure") * i64::from(rate) / 100;
+                let shown = estimate(&mut clock, Some(measure), rate, wall).expect("horloge");
+                assert!(shown >= last, "{rate} : recul");
+                assert!((0..=40_000).contains(&(shown - measure)), "{rate} : {shown} pour {measure}");
+                last = shown;
+                seen.push(shown);
+            }
+            seen.dedup();
+            assert!(seen.len() > 30, "{rate} : l'estimation doit avancer entre les paliers, {}", seen.len());
+        }
+    }
+
+    /// À 1x et au ralenti, rien n'est estimé : l'horloge est la mesure elle-même, par paliers.
+    #[test]
+    fn given_normal_speed_or_slower_then_the_clock_is_the_measure_itself() {
+        for rate in [50, 100] {
+            let mut clock = AudioSyncState::default();
+            for tick in 0..60_u64 {
+                let wall = tick * 5_000;
+                let measure = i64::try_from(wall / 30_000 * 30_000).expect("mesure") * i64::from(rate) / 100;
+                assert_eq!(estimate(&mut clock, Some(measure), rate, wall), Some(measure), "{rate} à {wall}");
+            }
+        }
+    }
+
+    /// 2x puis 0,5x sans remise à zéro : ni recul, ni saut de plus d'une mesure et de l'estimation.
+    #[test]
+    fn given_2x_then_half_speed_then_the_clock_never_goes_back_nor_jumps() {
+        let mut clock = AudioSyncState::default();
+        let (mut measure, mut last) = (0_i64, 0_i64);
+        for tick in 0..90_u64 {
+            let rate = if tick < 45 { 200 } else { 50 };
+            if tick % 6 == 0 && tick > 0 {
+                measure += 30_000 * i64::from(rate) / 100;
+            }
+            let shown = estimate(&mut clock, Some(measure), rate, tick * 5_000).expect("horloge");
+            assert!(shown >= last, "recul au tour {tick}");
+            assert!(shown - last <= 60_000, "saut au tour {tick} : {}", shown - last);
+            assert!((0..=40_000).contains(&(shown - measure)), "tour {tick} : {shown} pour {measure}");
+            last = shown;
+        }
+        assert_eq!(last, measure, "au ralenti, l'horloge a rejoint la mesure");
+    }
+
+    /// 1x, 2x puis 1x sans remise à zéro : ni recul, ni saut de plus d'une mesure et de l'estimation.
+    #[test]
+    fn given_1x_2x_1x_then_the_clock_never_goes_back_nor_jumps() {
+        let mut clock = AudioSyncState::default();
+        let (mut measure, mut last) = (0_i64, 0_i64);
+        for tick in 0..90_u64 {
+            let rate = if (30..60).contains(&tick) { 200 } else { 100 };
+            if tick % 6 == 0 && tick > 0 {
+                measure += 30_000 * i64::from(rate) / 100;
+            }
+            let shown = estimate(&mut clock, Some(measure), rate, tick * 5_000).expect("horloge");
+            assert!(shown >= last, "recul au tour {tick}");
+            assert!(shown - last <= 60_000, "saut au tour {tick} : {}", shown - last);
+            assert!((0..=40_000).contains(&(shown - measure)), "tour {tick} : {shown} pour {measure}");
+            last = shown;
+        }
+        assert_eq!(last, measure, "de retour à 1x, l'horloge a rejoint la mesure");
+    }
+
+    /// Une mesure qui tarde : l'estimation s'arrête à 40 ms de la dernière.
+    #[test]
+    fn given_a_late_measure_then_the_estimate_stops_40_ms_after_the_last_one() {
+        let mut clock = AudioSyncState::default();
+        estimate(&mut clock, Some(1_000_000), 200, 0);
+        estimate(&mut clock, Some(1_060_000), 200, 30_000);
+        assert_eq!(estimate(&mut clock, Some(1_060_000), 200, 40_000), Some(1_080_000));
+        assert_eq!(estimate(&mut clock, Some(1_060_000), 200, 200_000), Some(1_100_000));
+    }
+
+    /// Pause, saut ou changement (horloge remise à zéro), sortie perdue : aucune estimation sur l'ancienne base.
+    #[test]
+    fn given_a_pause_a_reset_or_a_lost_output_then_nothing_is_estimated_from_the_old_base() {
+        let playing = || {
+            let mut clock = AudioSyncState::default();
+            estimate(&mut clock, Some(1_000_000), 200, 0);
+            estimate(&mut clock, Some(1_060_000), 200, 30_000);
+            clock
+        };
+        let mut clock = playing();
+        clock.observe_paused(30_000);
+        clock.observe_unpaused(5_000_000);
+        assert_eq!(estimate(&mut clock, Some(1_060_000), 200, 5_020_000), Some(1_060_000), "après la pause");
+        assert_eq!(estimate(&mut clock, Some(1_060_000), 200, 5_030_000), Some(1_060_000));
+
+        let mut clock = playing();
+        clock.reset();
+        assert_eq!(estimate(&mut clock, Some(9_000_000), 200, 40_000), Some(9_000_000), "après un saut");
+        assert_eq!(estimate(&mut clock, Some(9_000_000), 200, 60_000), Some(9_000_000));
+
+        let mut clock = playing();
+        let lost = estimate(&mut clock, None, 200, 40_000).expect("repli");
+        let back = estimate(&mut clock, Some(2_000_000), 200, 50_000).expect("son revenu");
+        assert!(lost <= 1_100_000);
+        assert_eq!((back, estimate(&mut clock, Some(2_000_000), 200, 70_000)), (2_000_000, Some(2_000_000)));
     }
 }
