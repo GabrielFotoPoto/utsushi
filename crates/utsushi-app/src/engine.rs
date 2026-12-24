@@ -3846,6 +3846,49 @@ mod son_s3_tests {
         }
     }
 
+    /// 60 s à 2x puis retour à 1x, le temps étant simulé. Rend les images montrées et les ordres reçus au retour.
+    fn a_minute_at_double_speed(is_sound_lost: bool) -> (Vec<u32>, Vec<String>) {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let start = Instant::now();
+        let mut show = |play: &mut Play<ScriptedChild, DemuxChild, ScriptedAudio>, slot, pts_us, elapsed| {
+            play.queue.push_back(Frame { slot, fence_val: u64::from(slot) + 1, pts_us });
+            let origin = start.checked_sub(elapsed).expect("origine reculée");
+            play.present(&mut renderer, &sink, 1, origin).expect("image");
+        };
+        show(&mut play, 0, 1_000_000, Duration::ZERO);
+        if is_sound_lost {
+            play.audio = None;
+        }
+        show(&mut play, 1, 1_000_000, Duration::from_millis(20));
+        play.set_rate(200, &sink, 1);
+        show(&mut play, 2, 121_040_000, MINUTE + Duration::from_millis(40));
+        if !is_sound_lost {
+            calls(&mut play);
+        }
+        play.set_rate(100, &sink, 1);
+        show(&mut play, 3, 121_080_000, MINUTE + Duration::from_millis(130));
+        show(&mut play, 4, 121_120_000, MINUTE + Duration::from_millis(170));
+        let calls = if is_sound_lost { Vec::new() } else { calls(&mut play) };
+        (renderer.shown, calls)
+    }
+
+    /// GIVEN un son perdu en cours de film WHEN 60 s à 2x puis retour à 1x THEN l'image continue sans se figer.
+    #[test]
+    fn given_lost_sound_when_a_minute_at_2x_then_back_to_1x_then_the_picture_does_not_freeze() {
+        assert_eq!(a_minute_at_double_speed(true).0, vec![0, 1, 2, 3, 4]);
+    }
+
+    /// GIVEN un son présent, même scénario THEN rien ne change : préparé devant l'image, qui continue.
+    #[test]
+    fn given_sound_when_a_minute_at_2x_then_back_to_1x_then_it_rejoins_the_picture() {
+        let (shown, calls) = a_minute_at_double_speed(false);
+        assert_eq!(shown, vec![0, 1, 2, 3, 4]);
+        assert_eq!(calls, [format!("saut {}", 121_040_000 + REJOIN_LEAD_US)]);
+    }
+
     fn make_play_with_audio(
         video_events: impl IntoIterator<Item = ChildEvent>,
         audio: AudioPipeline<FakeAudioChild, FakeRing, FakeOutput>,
