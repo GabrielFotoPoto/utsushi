@@ -1,0 +1,1 @@
+- Changement de piste audio : la nouvelle piste repart de ce qu'on entend, l'image ne saute plus en avant (jusqu'à 1,4 s à la vitesse 2x).

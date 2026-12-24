@@ -1162,9 +1162,12 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
     }
 
     /// Adopte le format de la nouvelle piste : le tampon est relu sous ce format (fréquence et canaux), les échantillons
-    /// de l'ancienne piste encore en attente sont jetés et le rééchantillonneur est refait pour la sortie courante.
+    /// de l'ancienne piste encore en attente sont jetés et le rééchantillonneur est refait pour la sortie courante. Le son
+    /// repart de la position entendue.
     fn adopt_track_format(&mut self, sample_rate: u32, channels: u8) -> Result<(), ErrorKind> {
         let Some(mut init) = self.ring_init.clone() else { return Err(ErrorKind::AudioStopped) };
+        // Ce qu'on entend, lu avant de vider la sortie : le fils, lui, a décodé plus loin.
+        let heard_us = self.clock_position_us();
         (init.sample_rate, init.channels) = (sample_rate, channels);
         let format = match self.ring.accept_init(&init, self.expected_handle) {
             Ok(format) => format,
@@ -1192,8 +1195,13 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     .map_err(|_| ErrorKind::AudioStopped)?,
             );
         }
-        self.reset_clock();
-        Ok(())
+        match heard_us {
+            Some(position_us) => self.seek(position_us),
+            None => {
+                self.reset_clock();
+                Ok(())
+            }
+        }
     }
 
     fn on_block_ready(&mut self, offset_bytes: u32, frames: u32, pts_us: i64) -> Result<(), ErrorKind> {
@@ -2519,6 +2527,53 @@ mod tests {
         assert_eq!(pipeline.input_format.expect("format").channels(), 1);
         pipeline.select_track(4);
         assert_eq!(pipeline.take_track_result(), None, "nouvelle demande acceptée, pas de refus immédiat");
+    }
+
+    /// Un pipeline qui joue : bloc au PTS 10 s, dont 50 ms sont sortis du haut-parleur.
+    fn playing_at_ten_seconds() -> (AudioPipeline<MockAudioPeer, MockRing, ClockOutput>, File) {
+        let state = install_clock_output();
+        let mut pipeline = clock_pipeline([ring_init(1), block_ready(1, 0, 480, 10_000_000)], open_clock_output);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        state.frames_played.store(2_400, Ordering::Release);
+        (pipeline, file)
+    }
+
+    fn sought(pipeline: &AudioPipeline<MockAudioPeer, MockRing, ClockOutput>) -> Vec<(u32, i64)> {
+        pipeline.child.seeks.lock().expect("seeks").iter().map(|&(epoch, _, target)| (epoch, target)).collect()
+    }
+
+    /// Le fils a décodé plus loin que ce qu'on entend : la nouvelle piste est ramenée à la position entendue, sinon
+    /// l'horloge saute en avant et l'image avec elle.
+    #[test]
+    fn given_a_track_switch_while_playing_when_the_child_agrees_then_the_sound_restarts_where_it_was_heard() {
+        let (mut pipeline, file) = playing_at_ten_seconds();
+        pipeline.select_track(3);
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.take_track_result(), Some(Ok(3)));
+        assert_eq!(sought(&pipeline), [(2, 10_050_000)]);
+    }
+
+    /// Piste refusée : rien ne bouge.
+    #[test]
+    fn given_a_track_switch_while_playing_when_the_child_refuses_then_the_sound_is_not_moved() {
+        let (mut pipeline, file) = playing_at_ten_seconds();
+        pipeline.select_track(3);
+        pipeline.child.events.push_back(track_reply(1, 3, Some(ErrorCode::UnsupportedAudio), 0, 0));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(sought(&pipeline), []);
+    }
+
+    /// Un saut demandé entre la bascule et sa réponse l'emporte : pas de second saut vers l'ancienne position.
+    #[test]
+    fn given_a_seek_during_a_track_switch_when_the_reply_arrives_then_the_seek_target_is_kept() {
+        let (mut pipeline, file) = playing_at_ten_seconds();
+        pipeline.select_track(3);
+        pipeline.seek(5_000_000).expect("seek");
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(sought(&pipeline), [(2, 5_000_000)]);
     }
 
     /// GIVEN un seek vers l'époque 2
