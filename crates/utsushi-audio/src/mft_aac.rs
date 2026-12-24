@@ -1,4 +1,4 @@
-//! Decodeur AAC (1 ou 2 canaux) via Media Foundation par chargement direct (issue #168, menace 6).
+//! Decodeur AAC (1, 2 ou 6 canaux) via Media Foundation par chargement direct (issue #168, menace 6).
 //!
 //! Execute exclusivement dans le processus audio confine AppContainer `utsushi.audio` (D10, 0 capacite).
 //! Charge directement `System32\MSAudDecMFT.dll` par chemin absolu canonique (`GetSystemDirectoryW` +

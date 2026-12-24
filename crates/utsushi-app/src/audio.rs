@@ -4,7 +4,7 @@
 //! - Section mémoire partagée PCM anonyme créée par le principal (`PcmRingReader`, lecture seule) et
 //!   accordée au fils en écriture seule via `Supervisor::spawn_with_section`.
 //! - Rééchantillonnage `rubato` (`PcmResampler`) et sortie WASAPI partagée (`WasapiOutput`) côté principal.
-//! - Isolation complète : toute erreur ou panne du fils audio (AC-3, DTS, crash, trame invalide,
+//! - Isolation complète : toute erreur ou panne du fils audio (Opus, DTS, crash, trame invalide,
 //!   `NaN`/`Inf`) arrête proprement le fils audio et remonte un `ErrorKind` attribué au son, sans jamais
 //!   interrompre la lecture vidéo.
 
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use utsushi_audio::{
     AudioOutputError, MAX_OUTPUT_LATENCY_US, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate,
-    ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
+    TimeStretch, ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
 };
 #[cfg(windows)]
 use utsushi_ipc::Peer;
@@ -119,6 +119,12 @@ pub trait AudioControl {
     fn set_paused(&mut self, paused: bool);
     fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind>;
     fn set_volume(&mut self, percent: i32);
+    /// Vitesse à laquelle le son est joué désormais, en pour cent. Toujours suivie d'un saut : ce qui attendait dans la
+    /// sortie avait été préparé à l'ancienne vitesse.
+    fn set_rate(&mut self, _percent: i32) {}
+    fn rate_percent(&self) -> i32 {
+        100
+    }
     fn poll(&mut self, file: &File) -> Result<(), ErrorKind>;
     /// Position média courante de l'horloge audio maître, si elle est disponible.
     fn clock_position_us(&self) -> Option<i64> {
@@ -244,6 +250,35 @@ pub fn adapt_channels(samples: &[f32], in_ch: u8, out_ch: u8, dst: &mut Vec<f32>
 /// Nombre de canaux traités par `rubato` après downmix BS.775 éventuel (1 pour mono, 2 pour stéréo/5.1/7.1).
 fn resampler_channels(input_channels: u8) -> u8 {
     if input_channels > 2 { 2 } else { input_channels }
+}
+
+/// Vitesse en pour cent en millièmes, comme l'attend [`TimeStretch`].
+fn permille(percent: i32) -> u16 {
+    u16::try_from(percent.clamp(25, 400) * 10).unwrap_or(1000)
+}
+
+/// Étire le bloc (1 ou 2 canaux, déjà validé) à la vitesse voulue, puis le rééchantillonne pour la sortie. À 1x
+/// l'étirement rend les échantillons au bit près.
+fn stretch_then_resample(
+    block: ValidatedPcmBlock<'_>,
+    rate_percent: i32,
+    stretch: &mut Option<TimeStretch>,
+    stretch_format: &mut Option<(u32, u8)>,
+    stretched: &mut Vec<f32>,
+    resampler: &mut PcmResampler,
+) -> Result<Vec<f32>, ErrorKind> {
+    let format = block.format();
+    let wanted = (format.sample_rate(), format.channels());
+    if *stretch_format != Some(wanted) {
+        let mut new = TimeStretch::new(wanted.0, wanted.1).map_err(|_| ErrorKind::AudioStopped)?;
+        new.set_rate_permille(permille(rate_percent));
+        (*stretch, *stretch_format) = (Some(new), Some(wanted));
+    }
+    let Some(stretch) = stretch else { return Err(ErrorKind::AudioStopped) };
+    stretched.clear();
+    stretch.process(block.samples(), stretched).map_err(|_| ErrorKind::AudioStopped)?;
+    let stretched = ValidatedPcmBlock::validate(format, stretched).map_err(|_| ErrorKind::AudioStopped)?;
+    resampler.process_validated(stretched).map_err(|_| ErrorKind::AudioStopped)
 }
 
 /// Applique le volume (0 à 100 pour cent) aux échantillons PCM déjà adaptés au format de sortie (2.13).
@@ -515,6 +550,11 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     output_state: AudioOutputState,
     /// Volume courant en pour cent, borné à [0, 100] ; conservé après un saut ou une pause (2.13).
     volume: i32,
+    /// Vitesse du son en pour cent, et son étirement, refait quand le format change (S.8).
+    rate_percent: i32,
+    stretch: Option<TimeStretch>,
+    stretch_format: Option<(u32, u8)>,
+    stretched: Vec<f32>,
     /// Ancre de l'horloge audio maître : position média du premier échantillon poussé et compteur de sortie associé.
     clock_anchor: Option<AudioClockAnchor>,
     /// Position média du premier échantillon du bloc en attente de poussée vers la sortie.
@@ -539,6 +579,8 @@ struct AudioClockAnchor {
     base_pts_us: i64,
     sample_rate: u32,
     delay_frames: u64,
+    /// Vitesse du son entendu depuis ce repère : une trame de sortie vaut `rate_percent` / 100 trame de film.
+    rate_percent: i32,
 }
 
 impl AudioClockAnchor {
@@ -547,7 +589,8 @@ impl AudioClockAnchor {
         let latency_frames =
             i128::from(sanitize_output_latency_us(latency_us)) * i128::from(self.sample_rate) / 1_000_000;
         let advance = elapsed - i128::from(self.delay_frames) - latency_frames;
-        let position = i128::from(self.base_pts_us) + advance * 1_000_000 / i128::from(self.sample_rate);
+        let media_us = advance * 1_000_000 / i128::from(self.sample_rate) * i128::from(self.rate_percent) / 100;
+        let position = i128::from(self.base_pts_us) + media_us;
         position.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 }
@@ -658,6 +701,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             blocks_received: 0,
             output_state: AudioOutputState::Pending,
             volume: initial_volume.clamp(0, 100),
+            rate_percent: 100,
+            stretch: None,
+            stretch_format: None,
+            stretched: Vec::new(),
             clock_anchor: None,
             pending_clock_pts: None,
             resampler_first_pts: None,
@@ -744,6 +791,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         self.clock_anchor = None;
         self.pending_clock_pts = None;
         self.resampler_first_pts = None;
+        if let Some(stretch) = &mut self.stretch {
+            stretch.reset();
+        }
         self.last_clock_position_us.set(None);
         self.finish_deadline.set(None);
     }
@@ -762,6 +812,15 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
 
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// Change la vitesse, en pour cent, bornée à 25 - 400 : les blocs suivants sont étirés à hauteur constante (S.8).
+    /// L'appelant saute ensuite, pour que rien d'ancien ne reste dans la sortie.
+    pub fn set_rate(&mut self, percent: i32) {
+        self.rate_percent = percent.clamp(25, 400);
+        if let Some(stretch) = &mut self.stretch {
+            stretch.set_rate_permille(permille(self.rate_percent));
+        }
     }
 
     /// Règle le volume, borné à [0, 100] pour cent : les blocs PCM suivants sont mis à l'échelle (2.13).
@@ -1156,6 +1215,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         }
 
         if let (Some(output), Some(resampler)) = (&mut self.output, &mut self.resampler) {
+            // Le premier échantillon étiré est le premier échantillon reçu : son heure vaut pour le repère.
             if self.resampler_first_pts.is_none() {
                 self.resampler_first_pts = Some(pts_us);
             }
@@ -1169,9 +1229,25 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     PcmFormat::new(block.format().sample_rate(), 2).map_err(|_| ErrorKind::AudioStopped)?;
                 let stereo_block = ValidatedPcmBlock::validate(stereo_fmt, &self.downmix_scratch)
                     .map_err(|_| ErrorKind::AudioStopped)?;
-                (resampler.process_validated(stereo_block).map_err(|_| ErrorKind::AudioStopped)?, 2u8)
+                let resampled = stretch_then_resample(
+                    stereo_block,
+                    self.rate_percent,
+                    &mut self.stretch,
+                    &mut self.stretch_format,
+                    &mut self.stretched,
+                    resampler,
+                )?;
+                (resampled, 2u8)
             } else {
-                (resampler.process_validated(block).map_err(|_| ErrorKind::AudioStopped)?, in_ch)
+                let resampled = stretch_then_resample(
+                    block,
+                    self.rate_percent,
+                    &mut self.stretch,
+                    &mut self.stretch_format,
+                    &mut self.stretched,
+                    resampler,
+                )?;
+                (resampled, in_ch)
             };
             let block_clock_pts = if resampled.is_empty() { None } else { self.resampler_first_pts.take() };
             let out_ch = output.channels();
@@ -1211,6 +1287,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     base_pts_us,
                     sample_rate: output.sample_rate(),
                     delay_frames: self.resampler.as_ref().map_or(0, |r| r.output_delay_frames() as u64),
+                    rate_percent: self.rate_percent,
                 })
             } else {
                 None
@@ -1252,6 +1329,14 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
 }
 
 impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioControl for AudioPipeline<A, R, O> {
+    fn set_rate(&mut self, percent: i32) {
+        AudioPipeline::set_rate(self, percent);
+    }
+
+    fn rate_percent(&self) -> i32 {
+        self.rate_percent
+    }
+
     fn set_paused(&mut self, paused: bool) {
         AudioPipeline::set_paused(self, paused);
     }
@@ -1290,6 +1375,7 @@ enum AudioCmd {
     SetPaused(bool),
     Seek { target_us: i64, generation: u64 },
     SetVolume(i32),
+    SetRate(i32),
     SelectTrack(u32),
     Stop,
 }
@@ -1379,6 +1465,8 @@ pub struct AudioThread {
     stop_gate: Arc<StopGate>,
     finished_flag: Arc<AtomicBool>,
     telemetry: AudioThreadTelemetry,
+    /// Dernière vitesse demandée au fil du son, en pour cent.
+    rate_percent: i32,
 }
 
 impl AudioThread {
@@ -1579,7 +1667,7 @@ impl AudioThread {
                 drop(notice_tx);
             })
             .map_err(|_| ErrorKind::AudioStopped)?;
-        Ok(Self { cmd_tx, notice_rx, stop_gate, finished_flag, telemetry })
+        Ok(Self { cmd_tx, notice_rx, stop_gate, finished_flag, telemetry, rate_percent: 100 })
     }
 
     /// Lance le fil audio dédié en exécutant `starter` en arrière-plan (utile aux tests d'échec `Hello`).
@@ -1712,7 +1800,7 @@ impl AudioThread {
                 }
             })
             .map_err(|_| ErrorKind::AudioStopped)?;
-        Ok(Self { cmd_tx, notice_rx, stop_gate, finished_flag, telemetry })
+        Ok(Self { cmd_tx, notice_rx, stop_gate, finished_flag, telemetry, rate_percent: 100 })
     }
 
     /// Barrière d'arrêt prioritaire partagée avec le fil audio.
@@ -1775,6 +1863,7 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
             }
             AudioCmd::Seek { target_us, generation } => pending_seek = Some((target_us, generation)),
             AudioCmd::SetVolume(percent) => pipeline.set_volume(percent),
+            AudioCmd::SetRate(percent) => pipeline.set_rate(percent),
             AudioCmd::SelectTrack(track_id) => pipeline.select_track(track_id),
             AudioCmd::Stop => return Ok(false),
         }
@@ -1853,6 +1942,15 @@ impl AudioControl for AudioThread {
 
     fn set_volume(&mut self, percent: i32) {
         let _ = self.cmd_tx.send(AudioCmd::SetVolume(percent));
+    }
+
+    fn set_rate(&mut self, percent: i32) {
+        self.rate_percent = percent.clamp(25, 400);
+        let _ = self.cmd_tx.send(AudioCmd::SetRate(self.rate_percent));
+    }
+
+    fn rate_percent(&self) -> i32 {
+        self.rate_percent
     }
 
     fn select_track(&mut self, track_id: u32) {
@@ -2049,6 +2147,171 @@ mod tests {
             channels: 2,
             decoder: "test".to_string(),
         }))
+    }
+
+    // --- Vitesse (lot S.8) -----------------------------------------------------------------------------------
+
+    /// Anneau qui rend un 440 Hz continu (l'horodatage du bloc donne sa phase).
+    struct SineRing(MockRing);
+
+    impl AudioRing for SineRing {
+        fn accept_init(&mut self, ring: &AudioRingInit, expected: u64) -> Result<PcmFormat, RingError> {
+            self.0.accept_init(ring, expected)
+        }
+
+        fn read_block<'a>(
+            &mut self,
+            _offset_bytes: u32,
+            frames: u32,
+            pts_us: i64,
+            out: &'a mut Vec<f32>,
+        ) -> Result<ValidatedPcmBlock<'a>, RingError> {
+            let first = pts_us * 48 / 1_000;
+            out.clear();
+            out.extend((0..i64::from(frames)).flat_map(|n| {
+                let value = (0.5 * (std::f64::consts::TAU * 440.0 * (first + n) as f64 / 48_000.0).sin()) as f32;
+                [value, value]
+            }));
+            ValidatedPcmBlock::validate(self.0.format.expect("init"), out.as_slice())
+                .map_err(|_| RingError::OutOfBounds)
+        }
+
+        fn reset_pts(&mut self) {}
+    }
+
+    /// Un seul événement par tour : la vitesse peut changer entre deux blocs.
+    struct OneByOne(MockAudioPeer, bool);
+
+    impl AudioPeer for OneByOne {
+        fn next_event(&mut self, wait: Duration) -> Option<ChildEvent> {
+            self.1 = !self.1;
+            if self.1 { self.0.next_event(wait) } else { None }
+        }
+        fn open(&mut self, file: &File, epoch: u32, start_us: i64) -> Result<(), SendError> {
+            self.0.open(file, epoch, start_us)
+        }
+        fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), SendError> {
+            self.0.seek(epoch, mode, target_us)
+        }
+        fn send(&mut self, message: Message) -> Result<(), SendError> {
+            self.0.send(message)
+        }
+        fn stop(&mut self) {
+            self.0.stop();
+        }
+    }
+
+    thread_local! {
+        static CAPTURED: std::cell::RefCell<Arc<Mutex<Vec<f32>>>> = std::cell::RefCell::default();
+    }
+
+    struct CaptureOutput(Arc<Mutex<Vec<f32>>>);
+
+    impl AudioOutput for CaptureOutput {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn channels(&self) -> u8 {
+            2
+        }
+        fn push_interleaved(&mut self, samples: &[f32]) -> Result<usize, PcmError> {
+            self.0.lock().expect("capture").extend_from_slice(samples);
+            Ok(samples.len())
+        }
+        fn play(&mut self) -> Result<(), AudioOutputError> {
+            Ok(())
+        }
+        fn pause(&mut self) -> Result<(), AudioOutputError> {
+            Ok(())
+        }
+        fn clear(&mut self) {}
+        fn stop(&mut self) {}
+        fn is_device_lost(&self) -> bool {
+            false
+        }
+        fn check_and_recover(&mut self) -> Result<bool, AudioOutputError> {
+            Ok(true)
+        }
+    }
+
+    /// Joue `blocks` blocs de 20 ms, la vitesse de chacun donnée par `rate`, et rend le canal gauche entendu.
+    fn play_blocks(blocks: u32, rate: impl Fn(u32) -> i32) -> Vec<f32> {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        CAPTURED.with(|c| *c.borrow_mut() = Arc::clone(&captured));
+        let open: fn() -> Result<CaptureOutput, AudioOutputError> =
+            || Ok(CaptureOutput(CAPTURED.with(|c| Arc::clone(&c.borrow()))));
+        let events =
+            std::iter::once(ring_init(1)).chain((0..blocks).map(|n| block_ready(1, 0, 960, i64::from(n) * 20_000)));
+        let peer = OneByOne(MockAudioPeer::new(events), false);
+        let mut pipeline = AudioPipeline::from_parts(peer, SineRing(MockRing::new()), 42, open, 0, false);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("tampon");
+        for n in 0..blocks {
+            pipeline.set_rate(rate(n));
+            pipeline.poll(&file).expect("bloc");
+        }
+        let heard = captured.lock().expect("capture");
+        heard.iter().step_by(2).copied().collect()
+    }
+
+    fn frequency_hz(signal: &[f32]) -> f64 {
+        let crossings: Vec<usize> = (1..signal.len()).filter(|&n| signal[n - 1] < 0.0 && signal[n] >= 0.0).collect();
+        (crossings.len() - 1) as f64 * 48_000.0 / (crossings[crossings.len() - 1] - crossings[0]) as f64
+    }
+
+    /// CS24 : la durée suit la vitesse à 5 % près, la hauteur reste à 440 Hz à 2 % près.
+    #[test]
+    fn given_a_rate_from_0_5_to_2_when_playing_then_duration_follows_and_pitch_stays() {
+        for rate in [50, 100, 150, 200] {
+            let heard = play_blocks(250, |_| rate);
+            let expected = 250 * 960 * 100 / rate as usize;
+            assert!(heard.len().abs_diff(expected) * 20 <= expected, "{rate} : {} au lieu de {expected}", heard.len());
+            let measured = frequency_hz(&heard[960..heard.len() - 960]);
+            assert!((measured - 440.0).abs() <= 8.8, "{rate} : {measured} Hz");
+        }
+    }
+
+    /// CS26 : une rafale de changements de vitesse ne fait ni panique ni son invalide.
+    #[test]
+    fn given_a_burst_of_rate_changes_when_playing_then_no_panic_and_only_finite_samples() {
+        let heard = play_blocks(600, |n| [25, 50, 400, 100, 200, 0, -5, 10_000][n as usize % 8]);
+        assert!(!heard.is_empty() && heard.iter().all(|s| s.is_finite() && s.abs() <= 0.6));
+    }
+
+    #[test]
+    fn given_double_speed_when_output_consumes_frames_then_the_clock_advances_twice_as_fast() {
+        let state = install_clock_output();
+        state.frames_played.store(1_000, Ordering::Release);
+        let events = [ring_init(1), block_ready(1, 0, 960, 1_000_000), block_ready(1, 0, 960, 1_020_000)];
+        let mut pipeline = clock_pipeline(events, open_clock_output);
+        pipeline.set_rate(200);
+        assert_eq!(AudioControl::rate_percent(&pipeline), 200);
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.clock_position_us(), Some(1_000_000));
+        state.frames_played.store(1_000 + 2_400, Ordering::Release);
+        assert_eq!(pipeline.clock_position_us(), Some(1_100_000), "50 ms entendus valent 100 ms de film");
+    }
+
+    /// Fin du film en accéléré : la piste finie, l'horloge le dit comme à 1x.
+    #[test]
+    fn given_eos_at_double_speed_when_output_is_drained_then_the_clock_is_finished() {
+        let state = install_clock_output();
+        let events = [
+            ring_init(1),
+            block_ready(1, 0, 960, 0),
+            block_ready(1, 0, 960, 20_000),
+            ChildEvent::Message(Message::Eos { epoch: 1 }),
+        ];
+        let mut pipeline = clock_pipeline(events, open_clock_output);
+        pipeline.set_rate(200);
+        let file = dummy_file();
+        for _ in 0..3 {
+            pipeline.poll(&file).expect("poll");
+        }
+        assert_eq!(state.queued_samples.load(Ordering::Acquire), 0);
+        assert!(pipeline.clock_finished());
     }
 
     /// GIVEN le pipeline audio en pause qui retient un bloc PCM
@@ -4379,8 +4642,13 @@ mod tests {
 
     #[test]
     fn given_clock_anchor_when_position_requested_then_delay_and_latency_are_subtracted() {
-        let anchor =
-            AudioClockAnchor { base_frames: 100, base_pts_us: 1_000_000, sample_rate: 48_000, delay_frames: 96 };
+        let anchor = AudioClockAnchor {
+            base_frames: 100,
+            base_pts_us: 1_000_000,
+            sample_rate: 48_000,
+            delay_frames: 96,
+            rate_percent: 100,
+        };
         // 4800 trames jouées (100 ms), 96 de délai de rééchantillonnage et 480 de latence (10 ms).
         assert_eq!(anchor.position_us(100 + 4_800 + 96 + 480, 10_000), 1_100_000);
     }

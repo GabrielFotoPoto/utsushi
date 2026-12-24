@@ -1,0 +1,47 @@
+# Notice macOS (Apple Silicon)
+
+Utsushi 0.3.0 pour les Mac Apple Silicon, premiere version finale sur Mac, non signee par Apple. Version minimale annoncee : macOS 15, **jamais essayee** ; essaye seulement sur macOS 27.
+
+## 1. Contenu
+
+- `Utsushi.app` : le lecteur et ses quatre modules separes (analyse, decodage video, son, surveillance)
+- `LICENSE`, `THIRD-PARTY-LICENSES` et cette notice
+
+## 2. Verifier avant le premier lancement
+
+Une empreinte seule ne prouve rien si le fichier et l'empreinte sont remplaces ensemble. Verifiez la provenance, avec l'outil `gh` de GitHub :
+
+```sh
+gh attestation verify utsushi-<version>-macos-arm64.zip --repo GabrielFotoPoto/utsushi
+shasum -a 256 -c SHA256SUMS-macos
+```
+
+**En cas d'echec, n'ouvrez pas l'application** et signalez-le selon `SECURITY.md` sur le depot `GabrielFotoPoto/utsushi`.
+
+## 3. Premier lancement
+
+L'application n'est **pas signee par un compte Apple** et n'est pas notarisee : macOS bloque sa premiere ouverture. Apres la verification ci-dessus :
+
+1. Glissez `Utsushi.app` dans le dossier Applications, puis ouvrez-la : macOS refuse.
+2. Ouvrez Reglages Systeme, Confidentialite et securite, puis « Ouvrir quand meme » en bas de la page.
+
+Ne desactivez pas Gatekeeper pour tout le Mac.
+
+## 4. Formats
+
+- Video, decodee par macOS : H.264 dans des MP4, MOV, MKV et AVI ; HEVC dans des MOV et MKV (un MP4 en HEVC est refuse avec un message).
+- Son : AAC (decode par macOS), AC-3, E-AC-3, MP3, FLAC, Vorbis et PCM. Une piste non prise en charge donne un avis, la video continue.
+- Dans un AVI, seul le son MP3 est lu ; sinon la video se joue sans son, avec un avis.
+- **Pas encore de sous-titres** sur macOS.
+- **Vitesse de lecture** : hors de 1x le son est coupe et l'ecran le dit ; il revient cale sur l'image a 1x. Le son a la vitesse viendra plus tard.
+- L'utilisation de certains formats peut relever de brevets dans certains pays ; ce logiciel n'est pas un avis juridique.
+
+## 5. Vie privee et donnees
+
+- Aucune connexion reseau, aucune telemetrie, aucune mise a jour automatique.
+- Reglages, reprise de lecture et recents : `~/Library/Application Support/Utsushi`. « Effacer l'historique » est dans les preferences.
+- Desinstaller : mettez a la corbeille `Utsushi.app`, puis ce dossier si vous ne voulez rien garder.
+
+## 6. Licences et sources
+
+Utsushi est sous GPL-3.0-or-later ; Slint y est utilise sous GPL-3.0-only. Les sources de cette version (code, `Cargo.lock`, scripts de construction) sont sur la page de la release. Les licences des dependances sont dans `THIRD-PARTY-LICENSES`.

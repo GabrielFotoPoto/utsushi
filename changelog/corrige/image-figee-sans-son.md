@@ -1,0 +1,1 @@
+- Si le son est perdu en cours de film, l'image ne se fige plus au retour à la vitesse normale après un passage à une autre vitesse.

@@ -599,17 +599,17 @@ msgstr "Failed to update permissions on {} and to restore permissions on {}. Che
 msgid "Erreur système lors de la réparation de {}. Les autorisations précédentes ont été restaurées : déplacez Utsushi dans Program Files."
 msgstr "System error while repairing {}. Previous permissions were restored: move Utsushi to Program Files."
 
-msgid "Format audio non pris en charge (AC-3 et E-AC-3)"
-msgstr "Unsupported audio format (AC-3 and E-AC-3)"
+msgid "Fichier AC-3 ou E-AC-3 brut non pris en charge"
+msgstr "Unsupported raw AC-3 or E-AC-3 file"
 
-msgid "Cette version d'Utsushi ne décode pas encore les pistes audio AC-3 et E-AC-3. Aucun son ne peut être lu pour ce fichier. Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo."
-msgstr "This version of Utsushi does not decode AC-3 or E-AC-3 audio tracks yet. No sound can be played for this file. Supported audio formats: FLAC, Vorbis, WAV, PCM, MP3 and stereo AAC."
+msgid "Ce fichier contient seulement un flux audio AC-3 ou E-AC-3, hors conteneur : cette version d'Utsushi ne peut pas le lire. Ces formats audio sont lus dans les vidéos MKV et MP4."
+msgstr "This file contains only an AC-3 or E-AC-3 audio stream, outside any container: this version of Utsushi cannot play it. These audio formats are played in MKV and MP4 videos."
 
 msgid "Format audio non pris en charge"
 msgstr "Unsupported audio format"
 
-msgid "Cette version d'Utsushi ne décode pas ce format audio (par exemple DTS, TrueHD, Opus ou AAC multicanal). Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo."
-msgstr "This version of Utsushi does not decode this audio format (for example DTS, TrueHD, Opus or multichannel AAC). Supported audio formats: FLAC, Vorbis, WAV, PCM, MP3 and stereo AAC."
+msgid "Cette version d'Utsushi ne décode pas ce format audio (par exemple DTS, TrueHD, Opus ou ALAC). Formats audio pris en charge : PCM, FLAC, Vorbis, MP3, AC-3, E-AC-3 et AAC (mono, stéréo ou 5.1). Dans un fichier AVI, seul le son MP3 est lu."
+msgstr "This version of Utsushi does not decode this audio format (for example DTS, TrueHD, Opus or ALAC). Supported audio formats: PCM, FLAC, Vorbis, MP3, AC-3, E-AC-3 and AAC (mono, stereo or 5.1). In an AVI file, only MP3 audio is played."
 
 msgid "Vidéo 10 bits non prise en charge"
 msgstr "10-bit video not supported"
@@ -940,6 +940,9 @@ msgstr "File properties"
 
 msgid "Fermer les propriétés"
 msgstr "Close properties"
+
+msgid "{}x - Son coupé à cette vitesse"
+msgstr "{}x - Sound off at this speed"
 
 msgid "Une seule piste audio lisible"
 msgstr "One audio track only"

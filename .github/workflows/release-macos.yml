@@ -1,0 +1,145 @@
+name: release-macos
+
+# Paquet macOS (docs/LOT-MACOS.md, M.12). Lance a la main sur un tag deja publie en brouillon par release.yml : ajoute
+# l'archive macOS a ce brouillon, jamais a une release publiee. Trois jobs separes, comme pour Windows : construction
+# (lecture seule), attestation, depot dans le brouillon.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  EXPECTED_REPO: GabrielFotoPoto/utsushi
+
+jobs:
+  audit:
+    name: Audit des dependances au moment de la release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: Cargo.toml
+          command: check
+          arguments: --all-features
+
+  build:
+    name: Construction et archive
+    needs: audit
+    runs-on: macos-15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      name: ${{ steps.archive.outputs.name }}
+      sha256: ${{ steps.archive.outputs.sha256 }}
+      sums_sha256: ${{ steps.archive.outputs.sums_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verifier le depot, le tag et la CI de ce commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [ "$REPO" = "$EXPECTED_REPO" ] || { echo "Depot inattendu : $REPO" >&2; exit 1; }
+          [ "$REF_TYPE" = tag ] || { echo "A lancer sur un tag, pas sur une branche." >&2; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "Tag refuse : $TAG" >&2; exit 1; }
+          version=$(cargo pkgid --locked -p utsushi-app)
+          [ "v${version##*[#@]}" = "$TAG" ] || { echo "Le tag $TAG n'est pas la version de l'application." >&2; exit 1; }
+          git merge-base --is-ancestor "$SHA" origin/main || { echo "Commit absent de main." >&2; exit 1; }
+          vertes=$(gh api "repos/$EXPECTED_REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&branch=main&event=push&status=success" \
+            --jq '[.workflow_runs[] | select(.head_repository.full_name == env.EXPECTED_REPO)] | length')
+          [ "$vertes" -ge 1 ] || { echo "Aucune CI verte sur main pour ce commit." >&2; exit 1; }
+
+      - name: Licences des dependances
+        run: |
+          cargo install --locked cargo-about@0.9.3 --features cli
+          cargo about generate --locked --config about-macos.toml about.hbs -o THIRD-PARTY-LICENSES
+
+      - name: Paquet et archive
+        id: archive
+        run: |
+          set -euo pipefail
+          sh scripts/paquet-macos.sh
+          sh scripts/archive-macos.sh THIRD-PARTY-LICENSES
+          read -r sha256 name < target/macos/SHA256SUMS-macos
+          sums_sha256=$(shasum -a 256 target/macos/SHA256SUMS-macos | cut -d ' ' -f 1)
+          { echo "name=$name"; echo "sha256=$sha256"; echo "sums_sha256=$sums_sha256"; } >> "$GITHUB_OUTPUT"
+          rustc --version
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos
+          path: |
+            target/macos/${{ steps.archive.outputs.name }}
+            target/macos/SHA256SUMS-macos
+          retention-days: 7
+          if-no-files-found: error
+
+  attest:
+    name: Attestation de provenance
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos
+          path: dist
+      - name: Verifier l'archive
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+          SUMS_SHA256: ${{ needs.build.outputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$NAME" =~ ^utsushi-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?-macos-arm64\.zip$ ]]
+          printf '%s\n' "$SHA256  dist/$NAME" "$SUMS_SHA256  dist/SHA256SUMS-macos" | sha256sum --check --strict
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/${{ needs.build.outputs.name }}
+            dist/SHA256SUMS-macos
+
+  draft:
+    name: Depot dans le brouillon
+    needs: [build, attest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos
+          path: dist
+      - name: Ajouter l'archive au brouillon, sans rien remplacer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          NAME: ${{ needs.build.outputs.name }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+          SUMS_SHA256: ${{ needs.build.outputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$SHA256  dist/$NAME" "$SUMS_SHA256  dist/SHA256SUMS-macos" | sha256sum --check --strict
+          brouillon=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          [ "$brouillon" = true ] || { echo "Aucun brouillon pour $TAG." >&2; exit 1; }
+          gh release upload "$TAG" "dist/$NAME" dist/SHA256SUMS-macos

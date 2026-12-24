@@ -1340,7 +1340,7 @@ impl App {
                 self.main.set_audio_notice_id("".into());
                 self.clear_subtitles();
             }
-            // Avis audio non bloquant (AC-3, DTS, panne du module audio) : la vidéo continue sans son (lot son S.3).
+            // Avis audio non bloquant (Opus, DTS, panne du module audio) : la vidéo continue sans son (lot son S.3).
             Event::AudioNotice { error, serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     self.main.set_audio_notice_id(error.kind.id().into());
@@ -1376,6 +1376,12 @@ impl App {
             Event::AudioTrackSingle { serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     self.show_osd(OsdMessage::SingleAudioTrack);
+                }
+            }
+            // Après le retour « vitesse » du modèle, qu'il remplace : la vitesse y reste écrite.
+            Event::SoundMuted { percent, serial } => {
+                if self.opening.borrow().accepts_failure(serial) {
+                    self.show_osd(OsdMessage::SoundOff { percent });
                 }
             }
             Event::Bitrate(value) => {

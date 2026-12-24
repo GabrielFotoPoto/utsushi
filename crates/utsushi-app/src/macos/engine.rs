@@ -128,6 +128,8 @@ pub enum Event {
     AudioTrack { index: u8, total: u8, label: HiddenText, serial: u32 },
     /// Le fichier n'a pas d'autre piste audio lisible.
     AudioTrackSingle { serial: u32 },
+    /// Le son vient d'être coupé : la vitesse appliquée, `percent`, n'est pas 1x.
+    SoundMuted { percent: i32, serial: u32 },
     /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
     Failed { error: UserError, serial: u32 },
 }
@@ -530,7 +532,7 @@ impl Play {
             )
         };
         let mut sound = Sound::start(self.file.clone(), info, config.volume, self.paused, spawn);
-        sound.set_rate(self.requested_rate, 0);
+        sound.set_rate(self.pacer.rate_percent() as i32, 0);
         sound
     }
 
@@ -544,6 +546,7 @@ impl Play {
                     Event::AudioTrack { index, total, label: HiddenText(label), serial }
                 }
                 SoundEvent::SingleTrack => Event::AudioTrackSingle { serial },
+                SoundEvent::Muted { percent } => Event::SoundMuted { percent, serial },
             });
         }
         if sound.take_restart() {
@@ -559,16 +562,34 @@ impl Play {
 
     fn set_paused(&mut self, is_paused: bool) {
         self.paused = is_paused;
+        let position_us = self.position_us();
         if let Some(sound) = &mut self.sound {
+            if is_paused {
+                sound.hold(position_us);
+            }
             sound.set_paused(is_paused);
         }
     }
 
-    /// Le son ne sait jouer qu'à 100 %.
+    /// Le son ne sait jouer qu'à 1x : il suit la vitesse appliquée, que le décodeur peut avoir ramenée (C72).
     fn follow_rate(&mut self) {
         let position_us = self.position_us();
         if let Some(sound) = &mut self.sound {
-            sound.set_rate(self.requested_rate, position_us);
+            sound.set_rate(self.pacer.rate_percent() as i32, position_us);
+        }
+    }
+
+    /// Relance le son préparé au retour à 1x, dès que l'image l'a rejoint ou que le film est fini.
+    fn rejoin_sound(&mut self, now_us: u64) {
+        let media_us = if self.end != End::NotYet && self.queue.is_empty() {
+            Some(i64::MAX)
+        } else if self.paused {
+            None
+        } else {
+            self.pacer.media_time_us(now_us)
+        };
+        if let (Some(media_us), Some(sound)) = (media_us, &mut self.sound) {
+            sound.rejoin(media_us);
         }
     }
 
@@ -781,6 +802,8 @@ impl Play {
                 }
             }
         }
+        self.follow_rate();
+        self.rejoin_sound(now_us);
         if self.end == End::Received && self.queue.is_empty() && !self.seeking {
             self.end = End::Announced;
             self.pending_steps = 0;
