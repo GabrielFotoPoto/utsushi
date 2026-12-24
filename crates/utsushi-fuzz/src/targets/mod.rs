@@ -28,6 +28,7 @@ use utsushi_ipc::{
     SubtitleCue, SubtitleImageHeader, SubtitleLine, SubtitleSpan, Title, TrackInfo, TrackKind,
 };
 use utsushi_ipc::{decode_frame, encode_frame, read_message};
+#[cfg(any(windows, target_os = "macos"))]
 use utsushi_store::intro::IntroCache;
 use utsushi_store::prefs::{self, Preferences, Theme, WindowPlacement};
 use utsushi_store::recent::RecentList;
@@ -60,6 +61,8 @@ pub const ALL: &[Target] = &[
     IPC,
     PREFERENCES,
     RECENT,
+    // Le module n'existe que là où le lecteur existe (le fuzzing guidé, sous Linux, ne l'a pas).
+    #[cfg(any(windows, target_os = "macos"))]
     INTRO,
     SPS,
     HVCC,
@@ -84,6 +87,7 @@ const DECODE_AC3: Target =
 const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check, skeleton: false };
 const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check, skeleton: false };
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check, skeleton: false };
+#[cfg(any(windows, target_os = "macos"))]
 const INTRO: Target = Target { name: "intro", seeds: intro_seeds, check: intro_check, skeleton: false };
 const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check, skeleton: false };
 const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check, skeleton: false };
@@ -1262,12 +1266,14 @@ pub fn recent_check(bytes: &[u8]) -> Result<(), String> {
 
 // --- Débuts par dossier ----------------------------------------------------------------------------
 
+#[cfg(any(windows, target_os = "macos"))]
 fn intro_seeds() -> Vec<Vec<u8>> {
     let id = "ab".repeat(32);
     let filled = format!("utsushi-intro 1\n{id} 42 1800000000\n");
     vec![filled.into_bytes(), IntroCache::default().render().into_bytes()]
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 pub fn intro_check(bytes: &[u8]) -> Result<(), String> {
     let Ok(parsed) = IntroCache::parse(bytes) else { return Ok(()) };
     match IntroCache::parse(parsed.render().as_bytes()) {
@@ -1318,6 +1324,7 @@ mod tests {
             assert_eq!(ipc_check(input), Ok(()));
             assert_eq!(prefs_check(input), Ok(()));
             assert_eq!(recent_check(input), Ok(()));
+            #[cfg(any(windows, target_os = "macos"))]
             assert_eq!(intro_check(input), Ok(()));
             assert_eq!(hvcc_check(input), Ok(()));
             assert_eq!(srt_check(input), Ok(()));
