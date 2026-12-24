@@ -674,6 +674,7 @@ fn demux_mkv_seeds() -> Vec<Vec<u8>> {
     const MAX_SEED_LEN: usize = 64 * 1024;
     let mut seeds =
         vec![reference_mkv_h264(), reference_mkv_hevc(), reference_mkv_header_strip(), reference_mkv_with_chapters()];
+    seeds.push(utsushi_analyze::corpus_subtitles::reference_mkv_all_subtitles());
     seeds.extend(mkv_samples().into_iter().map(|s| s.bytes).filter(|bytes| bytes.len() <= MAX_SEED_LEN));
     seeds
 }
@@ -705,6 +706,32 @@ pub fn demux_mkv_check(bytes: &[u8]) -> Result<(), String> {
     }
     if chapters.iter().any(|c| c.start_ms > utsushi_ipc::limits::MAX_DURATION_MS) {
         return Err("chapitre MKV au-delà de MAX_DURATION_MS".to_owned());
+    }
+    // Lecture des sous-titres en un passage (v10) : la piste choisie puis les autres, sous les plafonds d'ensemble.
+    let numbers: Vec<u64> = demux.subtitle_tracks().iter().map(|track| track.track_number).take(4).collect();
+    for number in numbers {
+        let Ok(tracks) = demux.read_subtitle_blocks_with_others(number) else { continue };
+        let blocks = tracks.iter().flat_map(|(_, scan)| &scan.blocks);
+        let (count, size) = blocks.fold((0usize, 0usize), |(count, size), block| (count + 1, size + block.data.len()));
+        if tracks.first().is_none_or(|(first, _)| *first != number)
+            || tracks.len() > 1 + utsushi_ipc::limits::MAX_SUBTITLE_EXTRA_TRACKS
+            || (tracks.len() > 1
+                && (count > utsushi_ipc::limits::MAX_SUBTITLE_SET_CUES
+                    || size > utsushi_ipc::limits::MAX_SUBTITLE_SET_BYTES))
+        {
+            return Err("lecture des pistes de sous-titres hors bornes".to_owned());
+        }
+        // Le chemin du fils sur le même fichier.
+        let Ok(track_id) = u32::try_from(number) else { continue };
+        let Ok(set) = utsushi_analyze::read_container_subtitle_tracks(Cursor::new(bytes), track_id) else {
+            return Err("piste lue directement mais refusée par le chemin du fils".to_owned());
+        };
+        let direct = tracks.iter().map(|(_, scan)| scan.blocks.len()).sum::<usize>();
+        let served = set.primary.blocks.len() + set.others.iter().map(|(_, data)| data.blocks.len()).sum::<usize>();
+        // Un horodatage négatif est écarté à la conversion : jamais plus de blocs qu'en lecture directe.
+        if set.others.len() + 1 != tracks.len() || served > direct {
+            return Err("le chemin du fils diffère de la lecture directe".to_owned());
+        }
     }
     for _ in 0..64 {
         match demux.next_packet() {
@@ -1041,6 +1068,8 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
         }),
         Message::SubtitleImageData { epoch: 1, index: 0, bytes: vec![0xAB; 40] },
         Message::SubtitleWindowDone { epoch: 1, from_ms: 0 },
+        Message::SubtitleNextTrack { track_id: 4 },
+        Message::SubtitleTracksDone,
     ];
     if let Ok(info) = utsushi_analyze::probe(Cursor::new(reference_file())) {
         messages.push(Message::Probe(info));

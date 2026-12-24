@@ -63,6 +63,22 @@ fn signed(ms: u64) -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
+/// Les mêmes plafonds que [`check_wire_limits`], comptés sur les cues **avant** toute recopie en messages : un fichier
+/// hostile sous les bornes de l'analyseur mais au-delà du contrat ne coûte que sa forme analysée.
+pub fn check_cue_limits(cues: &[Cue]) -> Result<(), ErrorCode> {
+    let (mut spans, mut bytes) = (0usize, 0usize);
+    for cue in cues {
+        let texts = cue.lines.iter().flat_map(|line| &line.spans).map(|span| span.text.len()).filter(|len| *len > 0);
+        let (count, len) = texts.fold((0, 0), |(count, total), len| (count + 1, total + len));
+        spans += count.min(MAX_CUE_SPANS);
+        bytes += len;
+    }
+    if cues.len() > MAX_SUBTITLE_CUES || spans > MAX_SUBTITLE_SPANS || bytes > MAX_SUBTITLE_BYTES {
+        return Err(ErrorCode::LimitExceeded);
+    }
+    Ok(())
+}
+
 /// Les plafonds **globaux** d'une session de cues que le principal fait respecter en fermant la session (lots, fragments,
 /// octets de texte, cues) : contrôlés avant l'envoi pour répondre une erreur typée plutôt que de se faire couper.
 pub fn check_wire_limits(messages: &[Message]) -> Result<(), ErrorCode> {

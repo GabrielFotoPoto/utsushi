@@ -184,7 +184,12 @@ impl Watchdog {
             Trigger::Received(Message::Hello { .. } | Message::Probe(_)) => self.phase = None,
             // Lots de cues : l'échéance est **globale** (posée à l'`Open`, jamais réarmée par un lot : un fils qui envoie des
             // lots au compte-gouttes ne la prolonge pas) ; elle est levée au dernier lot.
-            Trigger::Received(Message::SubtitleCues { last: true, .. }) => self.phase = None,
+            // v10 : pour une piste intégrée, les autres pistes suivent sous la même échéance, levée par
+            // `SubtitleTracksDone`.
+            Trigger::Received(Message::SubtitleCues { last: true, .. }) if session.state() == State::Done => {
+                self.phase = None;
+            }
+            Trigger::Received(Message::SubtitleTracksDone) => self.phase = None,
             Trigger::Received(Message::Error { .. }) => {
                 self.windows = 0;
                 self.window_deadline = None;
@@ -383,6 +388,31 @@ mod tests {
         rig.receive(lot(false), secs(5));
         rig.receive(lot(true), secs(9));
         assert_eq!(rig.failure_at(secs(3600)), None);
+    }
+
+    // GIVEN une piste intégrée (v10) WHEN la piste choisie est arrivée THEN l'échéance couvre encore les autres pistes, et
+    // `SubtitleTracksDone` la lève.
+    #[test]
+    fn subtitle_extra_tracks_stay_under_the_deadline_until_done() {
+        let lot = || Message::SubtitleCues { last: true, cues: vec![] };
+        let open = Message::OpenSubtitles {
+            epoch: 1,
+            file_handle: 77,
+            aux_handle: 0,
+            track_id: 3,
+            format_hint: utsushi_ipc::Codec::Srt,
+        };
+        for done in [false, true] {
+            let mut rig = Rig::new(Peer::Subtitles);
+            rig.send(Message::Hello { role: Role::Main }, secs(0));
+            rig.receive(Message::Hello { role: Role::Analyze }, secs(0));
+            rig.send(open.clone(), secs(1));
+            rig.receive(lot(), secs(5));
+            if done {
+                rig.receive(Message::SubtitleTracksDone, secs(6));
+            }
+            assert_eq!(rig.failure_at(secs(3600)).is_none(), done);
+        }
     }
 
     // GIVEN un Open d'analyse sans sonde WHEN 10 s passent THEN ProbeTimeout ; avec la sonde, plus rien.

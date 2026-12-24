@@ -133,6 +133,8 @@ pub fn encode_frame(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
             out.extend_from_slice(&frames.to_le_bytes());
         }
         Message::SubtitleCues { last, cues } => encode_cues(*last, cues, out),
+        Message::SubtitleNextTrack { track_id } => out.extend_from_slice(&track_id.to_le_bytes()),
+        Message::SubtitleTracksDone => {}
         Message::OpenSubtitles { epoch, file_handle, aux_handle, track_id, format_hint } => {
             out.extend_from_slice(&epoch.to_le_bytes());
             out.extend_from_slice(&file_handle.to_le_bytes());
@@ -314,6 +316,8 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
             Message::AudioBlockRelease { epoch: r.u32()?, offset_bytes: r.u32()?, frames: r.u32()? }
         }
         Kind::SubtitleCues => decode_cues(&mut r)?,
+        Kind::SubtitleNextTrack => Message::SubtitleNextTrack { track_id: r.u32()? },
+        Kind::SubtitleTracksDone => Message::SubtitleTracksDone,
         Kind::OpenSubtitles => Message::OpenSubtitles {
             epoch: r.u32()?,
             file_handle: r.u64()?,

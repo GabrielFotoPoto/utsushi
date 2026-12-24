@@ -74,7 +74,7 @@ fn main() -> std::process::ExitCode {
             io::stdin(),
             &mut io::stdout().lock(),
             child_side::take_handed_file,
-            utsushi_analyze::read_container_subtitle_track,
+            utsushi_analyze::read_container_subtitle_tracks,
         ),
         Some(Mode::Demux(Some(pipe_handle))) => match child_side::take_handed_pipe_duplex(pipe_handle) {
             Ok((pkt_in, pkt_out)) => utsushi_analyze::serve_demux_stream(
@@ -131,7 +131,7 @@ fn main() -> std::process::ExitCode {
             io::stdin(),
             &mut io::stdout().lock(),
             open,
-            utsushi_analyze::read_container_subtitle_track,
+            utsushi_analyze::read_container_subtitle_tracks,
         )
     } else if let Some((from_decoder, to_decoder)) = packets {
         let config = utsushi_analyze::DemuxStreamConfig::default();

@@ -52,6 +52,7 @@ pub use error::ProbeError;
 pub use probe::{probe, reply};
 pub use serve::{ServeError, serve};
 pub use serve_subtitles::{
-    read_container_subtitle_track, serve_subtitles, serve_subtitles_session, serve_subtitles_tracks,
+    TrackSet, read_container_subtitle_track, read_container_subtitle_tracks, serve_subtitles, serve_subtitles_session,
+    serve_subtitles_tracks,
 };
 pub use subtitles::srt::{Cue, CueLine, CueSpan, SrtError, parse_srt};

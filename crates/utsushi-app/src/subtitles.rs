@@ -77,6 +77,8 @@ impl std::error::Error for SubtitleError {}
 pub struct SubtitleJobs {
     serial: std::cell::Cell<u32>,
     cancel: std::cell::RefCell<std::sync::Arc<AtomicBool>>,
+    /// Le dernier travail qui lit les pistes du fichier.
+    reading: std::cell::Cell<Option<u32>>,
 }
 
 impl SubtitleJobs {
@@ -87,6 +89,22 @@ impl SubtitleJobs {
         let previous = self.cancel.replace(std::sync::Arc::default());
         previous.store(true, Ordering::Release);
         serial
+    }
+
+    /// Comme [`Self::next`], pour un travail qui lit les pistes du fichier.
+    pub fn next_reading(&self) -> u32 {
+        let serial = self.next();
+        self.reading.set(Some(serial));
+        serial
+    }
+
+    /// Numéro sous lequel afficher une piste déjà gardée : la lecture des pistes en cours continue ; tout autre travail
+    /// en vol (fichier externe) est annulé.
+    pub fn for_kept(&self) -> u32 {
+        match self.reading.get() {
+            Some(serial) if self.is_current(serial) => serial,
+            _ => self.next(),
+        }
     }
 
     /// Annule tout travail en vol sans en démarrer un autre (désactivation, fermeture).
@@ -164,6 +182,78 @@ pub fn analyse_track(
     track: Option<(u32, Codec)>,
     cancel: &AtomicBool,
 ) -> Result<Vec<SubtitleCue>, SubtitleError> {
+    let mut primary = Vec::new();
+    analyse_tracks(config, file, track, cancel, |id, cues| {
+        if id.is_none() {
+            primary = cues;
+        }
+    })?;
+    Ok(primary)
+}
+
+/// Comme [`analyse_track`], avec les autres pistes texte lues par le fils au même passage (v10) : `deliver(None, cues)`
+/// pour la piste demandée, dès qu'elle est là, puis `deliver(Some(track_id), cues)` pour chacune des autres. Un échec
+/// **après** la piste demandée n'est pas une erreur : les pistes manquantes seront lues à la demande.
+///
+/// `deliver` tourne sur un fil à part : la file de réception du fils est courte et son débordement le tue, la boucle de
+/// réception ne doit donc jamais attendre le traitement d'une piste. La mémoire en attente reste bornée par les plafonds
+/// d'ensemble de la session.
+pub fn analyse_tracks(
+    config: &SubtitleConfig,
+    file: &File,
+    track: Option<(u32, Codec)>,
+    cancel: &AtomicBool,
+    mut deliver: impl FnMut(Option<u32>, Vec<SubtitleCue>) + Send,
+) -> Result<(), SubtitleError> {
+    let mut delivered = false;
+    let outcome = std::thread::scope(|scope| {
+        let (sender, tracks) = std::sync::mpsc::channel::<(Option<u32>, Vec<SubtitleCue>)>();
+        scope.spawn(move || deliver_queued(tracks, cancel, |id, cues| deliver(id, revalidate_cues(cues))));
+        run_session(config, file, track, cancel, |id, cues| {
+            delivered = true;
+            // Le récepteur vit aussi longtemps que l'émetteur : l'envoi ne peut échouer que si `deliver` a paniqué.
+            let _ = sender.send((id, cues));
+        })
+    });
+    settle(outcome, delivered && !cancel.load(Ordering::Acquire), |line| eprintln!("{line}"))
+}
+
+/// Un échec survenu après la piste demandée n'est pas rendu à l'interface : il est journalisé, par son type seulement.
+fn settle(
+    outcome: Result<(), SubtitleError>,
+    is_primary_delivered: bool,
+    log: impl FnOnce(&str),
+) -> Result<(), SubtitleError> {
+    match outcome {
+        Err(error) if is_primary_delivered => {
+            log(&format!("Utsushi : lecture des autres pistes de sous-titres interrompue ({})", error.id()));
+            Ok(())
+        }
+        outcome => outcome,
+    }
+}
+
+/// Traite les pistes en file tant que le travail n'est pas annulé : après une annulation, plus aucune n'est convertie.
+fn deliver_queued(
+    queue: impl IntoIterator<Item = (Option<u32>, Vec<SubtitleCue>)>,
+    cancel: &AtomicBool,
+    mut deliver: impl FnMut(Option<u32>, Vec<SubtitleCue>),
+) {
+    for (id, cues) in queue {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        deliver(id, cues);
+    }
+}
+
+fn run_session(
+    config: &SubtitleConfig,
+    file: &File,
+    track: Option<(u32, Codec)>,
+    cancel: &AtomicBool,
+    mut deliver: impl FnMut(Option<u32>, Vec<SubtitleCue>),
+) -> Result<(), SubtitleError> {
     if cancel.load(Ordering::Acquire) {
         return Err(SubtitleError::Failed);
     }
@@ -183,6 +273,8 @@ pub fn analyse_track(
     };
     let mut child = supervisor.spawn(&spec, Peer::Subtitles, config.timeouts).map_err(|_| SubtitleError::Failed)?;
     let mut cues: Vec<SubtitleCue> = Vec::new();
+    // La piste en cours de réception : `None` pour la piste demandée.
+    let mut current: Option<u32> = None;
     loop {
         if cancel.load(Ordering::Acquire) {
             return Err(SubtitleError::Failed);
@@ -202,10 +294,17 @@ pub fn analyse_track(
             }
             Some(Event::Message(Message::SubtitleCues { last, cues: batch })) => {
                 cues.extend(batch);
+                // Pour une piste intégrée, la session continue jusqu'à `SubtitleTracksDone` (la suite est vérifiée par
+                // l'automate) ; un fichier externe finit au dernier lot.
                 if last {
-                    return Ok(revalidate_cues(cues));
+                    deliver(current, std::mem::take(&mut cues));
+                    if track.is_none() {
+                        return Ok(());
+                    }
                 }
             }
+            Some(Event::Message(Message::SubtitleNextTrack { track_id })) => current = Some(track_id),
+            Some(Event::Message(Message::SubtitleTracksDone)) => return Ok(()),
             Some(Event::Message(_)) => return Err(SubtitleError::Failed),
             Some(Event::Failed(failure)) => return Err(error_of(&failure)),
         }
@@ -246,6 +345,52 @@ fn error_of(failure: &Failure) -> SubtitleError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_a_reading_under_way_when_a_kept_track_is_chosen_then_the_reading_goes_on() {
+        let jobs = SubtitleJobs::default();
+        let reading = jobs.next_reading();
+        let token = jobs.token();
+        let shown = jobs.for_kept();
+        assert!(!token.load(Ordering::Acquire), "la lecture des autres pistes continue");
+        assert!(jobs.is_current(shown) && jobs.is_current(reading));
+        // Un autre travail (fichier externe) reste annulé par le choix d'une piste gardée.
+        jobs.next();
+        let external = jobs.token();
+        let shown = jobs.for_kept();
+        assert!(external.load(Ordering::Acquire) && jobs.is_current(shown));
+        // Une nouvelle lecture annule la précédente.
+        jobs.next_reading();
+        let first = jobs.token();
+        jobs.next_reading();
+        assert!(first.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn given_a_failure_after_the_chosen_track_when_settled_then_only_its_type_is_logged() {
+        let mut lines = Vec::new();
+        let settled = settle(Err(SubtitleError::TooLarge), true, |line| lines.push(line.to_owned()));
+        assert_eq!(settled, Ok(()));
+        assert_eq!(lines, ["Utsushi : lecture des autres pistes de sous-titres interrompue (too-large)"]);
+        lines.clear();
+        let settled = settle(Err(SubtitleError::Failed), false, |line| lines.push(line.to_owned()));
+        assert_eq!(settled, Err(SubtitleError::Failed));
+        assert_eq!(settle(Ok(()), true, |line| lines.push(line.to_owned())), Ok(()));
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// Une annulation arrivée pendant le traitement d'une piste arrête la file avant la suivante.
+    #[test]
+    fn given_a_cancellation_between_two_queued_tracks_when_delivered_then_the_next_one_is_dropped() {
+        let cancel = AtomicBool::new(false);
+        let queue: Vec<(Option<u32>, Vec<SubtitleCue>)> = vec![(None, Vec::new()), (Some(2), Vec::new())];
+        let mut seen = Vec::new();
+        deliver_queued(queue, &cancel, |id, _| {
+            seen.push(id);
+            cancel.store(true, Ordering::Release);
+        });
+        assert_eq!(seen, [None]);
+    }
 
     #[test]
     fn given_every_child_failure_when_mapped_then_a_notice_without_detail_comes_out() {
