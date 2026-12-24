@@ -173,6 +173,7 @@ impl SpeedMute {
     }
 
     /// Où le son préparé attend l'image, s'il n'est pas encore reparti.
+    #[cfg(target_os = "macos")]
     pub fn waiting_at_us(&self) -> Option<i64> {
         match self.state {
             MuteState::Rejoining { at_us, .. } => Some(at_us),
