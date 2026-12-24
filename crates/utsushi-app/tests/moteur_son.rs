@@ -583,3 +583,123 @@ fn speed_double_until_the_end_of_the_file_ends_cleanly() {
     harness.engine.send(Command::Close);
     assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
 }
+
+// --- Lot D-a : ouverture à la position de reprise, pistes de longueurs différentes --------------------------------
+
+/// GIVEN image 40 s et son 10 s WHEN on ouvre à 30 s puis revient à 2 s THEN aucun avis, et la lecture avance.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn resuming_past_the_end_of_the_sound_keeps_the_sound_alive() {
+    for name in ["ZZ-TEST-son-court.mp4", "ZZ-TEST-son-court.mkv"] {
+        let mut harness = Harness::new();
+        harness.open_resuming(&fixture(name), Some(30));
+        let mut events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+        assert!(matches!(events.last(), Some(Event::Started(s)) if s.start_us == 30_000_000), "{name} : {events:?}");
+        events.extend(harness.collect(Duration::from_millis(1500)));
+        harness.seek(2_000_000);
+        events.extend(harness.collect(Duration::from_secs(2)));
+        assert!(audio_notices(&events).is_empty(), "{name} : {events:?}");
+        let last = *positions(&events).last().expect("position");
+        assert!((3_000_000..5_000_000).contains(&last), "{name} : {last}");
+        assert_eq!(audio_children().len(), 1, "{name}");
+        harness.engine.send(Command::Close);
+        assert!(wait_for_zero_children(Duration::from_secs(10)));
+    }
+}
+
+/// GIVEN image 10 s et son 40 s WHEN la position gardée est 30 s THEN départ à 0:00, image et son ensemble.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn resuming_past_the_end_of_the_picture_starts_over_with_the_sound() {
+    for name in ["ZZ-TEST-image-courte.mp4", "ZZ-TEST-image-courte.mov"] {
+        let mut harness = Harness::new();
+        harness.open_resuming(&fixture(name), Some(30));
+        let mut events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+        assert!(matches!(events.last(), Some(Event::Started(s)) if s.start_us == 0), "{name} : {events:?}");
+        events.extend(harness.collect(Duration::from_secs(3)));
+        assert!(audio_notices(&events).is_empty(), "{name} : {events:?}");
+        let shown = positions(&events);
+        // À 2 images par seconde, la première peut être jetée comme en retard sur le son : la suivante est à 0,5 s.
+        assert!(shown.first().is_some_and(|&us| us <= 500_000), "{name} : {shown:?}");
+        // Le son mène l'image : resté à 30 s, elle filerait à la fin.
+        let last = *shown.last().expect("position");
+        assert!((1_500_000..4_000_000).contains(&last), "{name} : {shown:?}");
+        harness.engine.send(Command::Close);
+        assert!(wait_for_zero_children(Duration::from_secs(10)));
+    }
+}
+
+/// GIVEN une pause demandée avant la première image THEN l'image est quand même montrée, et la pause tient.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn pausing_before_the_first_image_still_shows_it() {
+    for resume in [None, Some(30)] {
+        let mut harness = Harness::new();
+        harness.open_resuming(&fixture("ZZ-TEST-son-court.mp4"), resume);
+        let mut events = harness.wait_for(WAIT, |e| matches!(e, Event::Probed { .. }) || is_failed(e));
+        harness.engine.send(Command::Pause);
+        events.extend(harness.collect(Duration::from_secs(3)));
+        // Une image montrée (la première, ou la suivante si la lecture avait commencé), puis plus rien : la pause tient.
+        assert!(failure_kind(&events).is_none(), "{resume:?} : {events:?}");
+        let start = i64::from(resume.unwrap_or(0)) * 1_000_000;
+        let shown = positions(&events);
+        assert!(!shown.is_empty() && shown.iter().all(|&us| (start..=start + 500_000).contains(&us)), "{shown:?}");
+        assert!(positions(&harness.collect(Duration::from_secs(1))).is_empty(), "{resume:?}");
+        harness.engine.send(Command::Close);
+        assert!(wait_for_zero_children(Duration::from_secs(10)));
+    }
+}
+
+// --- Changement de piste quand une piste finit avant le film -------------------------------------------------------
+
+/// Passe à la piste suivante, attend son annonce puis rend les événements des deux secondes suivantes.
+fn switch_and_play(harness: &mut Harness, index: u8) -> Vec<Event> {
+    harness.engine.send(Command::NextAudioTrack);
+    let (event, _) = wait_audio_track_event(harness);
+    assert!(matches!(event, Event::AudioTrack { index: got, .. } if got == index), "{event:?}");
+    harness.collect(Duration::from_secs(2))
+}
+
+/// Le son reçu est celui de l'image montrée, et l'image avance.
+fn assert_sound_follows_the_picture(events: &[Event]) {
+    assert!(audio_notices(events).is_empty(), "{events:?}");
+    let shown = positions(events);
+    let (first, last) = (*shown.first().expect("position"), *shown.last().expect("position"));
+    assert!(last - first > 1_000_000, "image figée : {first} -> {last}");
+    let sound = utsushi_app::audio::last_audio_block_telemetry().2;
+    assert!((sound - last).abs() < 1_500_000, "son à {sound}, image à {last}");
+}
+
+/// GIVEN trois pistes dont la 2 dure 10 s, lecture à 23 s WHEN on passe sur la 2 puis sur la 3 THEN la 3 joue à la
+/// position entendue.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn switching_from_a_track_over_before_the_position_to_a_longer_one_plays_it() {
+    let mut harness = Harness::new();
+    open_and_start(&mut harness, "ZZ-TEST-piste-finie-au-milieu.mkv");
+    harness.seek(23_000_000);
+    harness.collect(Duration::from_millis(1500));
+    let on_the_short_one = switch_and_play(&mut harness, 2);
+    assert!(audio_notices(&on_the_short_one).is_empty(), "{on_the_short_one:?}");
+    utsushi_app::audio::reset_audio_block_telemetry();
+    let events = switch_and_play(&mut harness, 3);
+    assert_sound_follows_the_picture(&events);
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)));
+}
+
+/// GIVEN une piste par défaut de 10 s et une reprise à 30 s WHEN on change de piste THEN la nouvelle joue.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn switching_after_resuming_past_the_end_of_the_default_track_plays_the_new_one() {
+    let mut harness = Harness::new();
+    harness.open_resuming(&fixture("ZZ-TEST-piste-defaut-courte.mkv"), Some(30));
+    let events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(is_started(events.last().expect("événement")), "{events:?}");
+    harness.collect(Duration::from_millis(1000));
+    utsushi_app::audio::reset_audio_block_telemetry();
+    let events = switch_and_play(&mut harness, 2);
+    assert_sound_follows_the_picture(&events);
+    harness.engine.send(Command::Close);
+    assert!(wait_for_zero_children(Duration::from_secs(10)));
+}

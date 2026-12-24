@@ -98,6 +98,22 @@ fn given_a_playing_track_when_selecting_a_bad_track_then_typed_refusal_and_playb
     assert!((tone_hz(&samples, 2, 48_000) - 440.0).abs() < 30.0);
 }
 
+/// GIVEN une position au-delà de la fin d'une piste plus courte que le fichier WHEN elle est choisie THEN la bascule
+/// réussit et la piste se termine, sans erreur.
+#[test]
+fn given_a_shorter_track_when_selected_past_its_end_then_it_is_selected_and_ends_cleanly() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ZZ-TEST-piste-courte.mkv");
+    let mut s = AudioDecoderSession::open(File::open(path).expect("fixture"), 0).expect("ouverture");
+    s.seek(1_500_000).expect("saut");
+    assert_eq!(s.select_track(3), Ok(()));
+    assert_eq!(s.track_id(), 3);
+    let mut block = Vec::new();
+    assert_eq!(s.next_block(&mut block).expect("fin propre"), None);
+    s.seek(0).expect("retour au début");
+    let (samples, _) = read_blocks(&mut s, 10);
+    assert!(!samples.is_empty(), "la piste rejoue avant sa fin");
+}
+
 #[cfg(windows)]
 /// Le compteur de poignées est celui du processus : les autres essais de ce fichier, lancés en parallèle, le
 /// déplacent. La mesure se fait donc dans un processus qui ne joue que cet essai : vrai s'il y a été lancé et a réussi.

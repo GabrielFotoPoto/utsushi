@@ -607,8 +607,12 @@ impl Data {
 
     /// Position où reprendre ce fichier (C25), sans l'inscrire aux récents tant qu'aucune image n'a été présentée.
     pub fn resume_target(&self, path: &Path, duration_us: i64) -> Option<i64> {
-        let store = self.store.as_ref()?;
-        store.resume_position(path).and_then(|saved| resume_target_us(saved, duration_us))
+        self.saved_position(path).and_then(|saved| resume_target_us(saved, duration_us))
+    }
+
+    /// Position gardée pour ce fichier, en secondes : connue avant la sonde, pour l'ouvrir directement là (D1).
+    pub fn saved_position(&self, path: &Path) -> Option<u32> {
+        self.store.as_ref()?.resume_position(path)
     }
 
     /// La première image du fichier vient d'être présentée : il entre dans les récents (C25).
@@ -1302,6 +1306,27 @@ pub(crate) mod tests {
         let again = dir.data(NOW + DAY);
         assert!(!again.first_use_pending());
         assert!(!again.preferences().resume && !again.preferences().recents);
+    }
+
+    /// Ouvert à la reprise et quitté avant toute position annoncée : la position gardée reste ; rien en mode privé.
+    #[test]
+    fn given_a_resumed_file_left_before_its_first_position_then_the_saved_position_stays_and_nothing_in_private_mode() {
+        let mut model = utsushi_ui::Model::new(utsushi_ui::ActionTable::standard().expect("actions"));
+        model.opening();
+        model.started_at(DURATION, 30 * SECOND);
+
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.on_leave(&film(), model.position_us(), model.duration_us(), model.is_ended(), NOW);
+        assert_eq!(data.on_started(&film(), DURATION, NOW + 1), Some(30 * SECOND));
+
+        let quiet = TempDir::new();
+        let mut private = quiet.data(NOW);
+        private.apply(Change::Private(true));
+        let before = quiet.names();
+        private.on_leave(&film(), model.position_us(), model.duration_us(), model.is_ended(), NOW);
+        assert_eq!(quiet.names(), before);
+        assert!(!before.contains(&"resume.dat".to_owned()));
     }
 
     #[test]

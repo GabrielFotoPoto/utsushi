@@ -210,7 +210,13 @@ fn serve(take_file: impl FnOnce(u64) -> Option<File>, take_ring: impl FnOnce() -
                 if write_message(&mut stdout, &Message::Eos { epoch }).is_err() {
                     return ExitCode::from(2);
                 }
-                match wait_after_eos(&mut stdin, &mut stdout, epoch, session.bitrate_bps()) {
+                let bitrate_bps = session.bitrate_bps();
+                // Sur macOS le principal ne donne pas encore la position de l'image : après la fin, la bascule y reste
+                // refusée, et son moteur saute puis la redemande.
+                match wait_after_eos(&mut stdin, &mut stdout, epoch, bitrate_bps, cfg!(windows).then_some(&mut session))
+                {
+                    // La nouvelle piste est lue à la suite, à la même époque : le principal saute s'il le veut.
+                    AfterEos::Switched => {}
                     AfterEos::Seek { new_epoch, target_us } => {
                         if let Err(code) = session.seek(target_us) {
                             let _ = write_message(&mut stdout, &Message::Error { code });
@@ -246,6 +252,7 @@ enum StreamOutcome {
 }
 
 enum AfterEos {
+    Switched,
     Seek { new_epoch: u32, target_us: i64 },
     Done,
     Error,
@@ -372,7 +379,8 @@ fn run_synth_hook() -> ExitCode {
                 if write_message(&mut stdout, &Message::Eos { epoch }).is_err() {
                     return ExitCode::from(2);
                 }
-                match wait_after_eos(&mut stdin, &mut stdout, epoch, 1_536_000) {
+                match wait_after_eos(&mut stdin, &mut stdout, epoch, 1_536_000, None) {
+                    AfterEos::Switched => {}
                     AfterEos::Seek { new_epoch, target_us } => {
                         epoch = new_epoch;
                         start_us = target_us;
@@ -431,7 +439,13 @@ fn stream_synth_epoch(
     StreamOutcome::Eos
 }
 
-fn wait_after_eos(stdin: &mut impl io::Read, stdout: &mut impl Write, epoch: u32, bitrate_bps: u32) -> AfterEos {
+fn wait_after_eos(
+    stdin: &mut impl io::Read,
+    stdout: &mut impl Write,
+    epoch: u32,
+    bitrate_bps: u32,
+    mut session: Option<&mut AudioDecoderSession>,
+) -> AfterEos {
     loop {
         match read_message(stdin) {
             Ok(None) => return AfterEos::Done,
@@ -444,17 +458,25 @@ fn wait_after_eos(stdin: &mut impl io::Read, stdout: &mut impl Write, epoch: u32
                     return AfterEos::Error;
                 }
             }
-            // Plus rien à lire après la fin du flux : la bascule est refusée (typé), le fils reste vivant.
+            // La piste finie n'empêche pas d'en changer : le fichier est relu pour la nouvelle. Sans session (macOS, banc
+            // de test à une piste), la bascule est refusée.
             Ok(Some(Message::SelectAudioTrack { epoch: tr_ep, track_id })) if tr_ep == epoch => {
-                let reply = Message::AudioTrackReply {
-                    epoch,
-                    track_id,
-                    code: Some(ErrorCode::NotSupported),
-                    sample_rate: 0,
-                    channels: 0,
+                let reply = match session.as_deref_mut() {
+                    Some(session) => select_track_reply(session, epoch, track_id),
+                    None => Message::AudioTrackReply {
+                        epoch,
+                        track_id,
+                        code: Some(ErrorCode::NotSupported),
+                        sample_rate: 0,
+                        channels: 0,
+                    },
                 };
+                let is_switched = matches!(reply, Message::AudioTrackReply { code: None, .. });
                 if write_message(stdout, &reply).is_err() {
                     return AfterEos::Error;
+                }
+                if is_switched {
+                    return AfterEos::Switched;
                 }
             }
             Ok(Some(Message::SelectAudioTrack { epoch: tr_ep, .. })) if tr_ep < epoch => {}
