@@ -721,16 +721,16 @@ pub fn demux_mkv_check(bytes: &[u8]) -> Result<(), String> {
         {
             return Err("lecture des pistes de sous-titres hors bornes".to_owned());
         }
-        // Le chemin du fils : le même fichier lu à travers `SeekBuffered` (tampon gardé d'un saut à l'autre).
+        // Le chemin du fils sur le même fichier.
         let Ok(track_id) = u32::try_from(number) else { continue };
         let Ok(set) = utsushi_analyze::read_container_subtitle_tracks(Cursor::new(bytes), track_id) else {
-            return Err("piste lue directement mais refusée avec le tampon".to_owned());
+            return Err("piste lue directement mais refusée par le chemin du fils".to_owned());
         };
         let direct = tracks.iter().map(|(_, scan)| scan.blocks.len()).sum::<usize>();
-        let buffered = set.primary.blocks.len() + set.others.iter().map(|(_, data)| data.blocks.len()).sum::<usize>();
+        let served = set.primary.blocks.len() + set.others.iter().map(|(_, data)| data.blocks.len()).sum::<usize>();
         // Un horodatage négatif est écarté à la conversion : jamais plus de blocs qu'en lecture directe.
-        if set.others.len() + 1 != tracks.len() || buffered > direct {
-            return Err("la lecture avec tampon diffère de la lecture directe".to_owned());
+        if set.others.len() + 1 != tracks.len() || served > direct {
+            return Err("le chemin du fils diffère de la lecture directe".to_owned());
         }
     }
     for _ in 0..64 {

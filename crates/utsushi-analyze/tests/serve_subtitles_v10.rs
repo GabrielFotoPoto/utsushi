@@ -152,13 +152,14 @@ fn given_more_tracks_than_the_bound_when_read_then_the_extra_tracks_are_capped()
     assert_eq!(served_tracks(&replies).len(), 1 + MAX_SUBTITLE_EXTRA_TRACKS);
 }
 
-/// Compte les appels de lecture reçus par le fichier.
+/// Compte les octets reçus du fichier.
 struct Counting(Cursor<Vec<u8>>, Rc<Cell<usize>>);
 
 impl Read for Counting {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.1.set(self.1.get() + 1);
-        self.0.read(buf)
+        let read = self.0.read(buf)?;
+        self.1.set(self.1.get() + read);
+        Ok(read)
     }
 }
 
@@ -168,7 +169,6 @@ impl Seek for Counting {
     }
 }
 
-/// Un MKV où la vidéo et l'audio dominent, comme un vrai film : par seconde une image de 16 Kio, quatre petits blocs.
 fn long_mkv(seconds: u64) -> Vec<u8> {
     let avcc = avcc_high_8_bit();
     let mut tracks = make_video_track_entry(&SynthVideoTrack {
@@ -179,10 +179,12 @@ fn long_mkv(seconds: u64) -> Vec<u8> {
         height: 720,
         content_encodings: None,
     });
-    let mut entry = ebml_uint(0xD7, 2);
-    entry.extend_from_slice(&ebml_uint(0x83, 17));
-    entry.extend_from_slice(&ebml_elem(0x86, b"S_TEXT/UTF8"));
-    tracks.extend_from_slice(&ebml_elem(0xAE, &entry));
+    for number in [2, 3] {
+        let mut entry = ebml_uint(0xD7, number);
+        entry.extend_from_slice(&ebml_uint(0x83, 17));
+        entry.extend_from_slice(&ebml_elem(0x86, b"S_TEXT/UTF8"));
+        tracks.extend_from_slice(&ebml_elem(0xAE, &entry));
+    }
     let mut segment = make_info(1_000_000, seconds as f64 * 1_000.0);
     segment.extend_from_slice(&ebml_elem(0x1654_AE6B, &tracks));
     for second in 0..seconds {
@@ -191,7 +193,9 @@ fn long_mkv(seconds: u64) -> Vec<u8> {
         for i in 0..4 {
             cluster.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(1, i * 40, 0x80, &[0; 200])));
         }
-        cluster.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(2, 500, 0x80, b"ZZ-TEST")));
+        for number in [2, 3] {
+            cluster.extend_from_slice(&ebml_elem(0xA3, &make_block_payload(number, 500, 0x80, b"ZZ-TEST")));
+        }
         segment.extend_from_slice(&ebml_elem(0x1F43_B675, &cluster));
     }
     let mut file = ebml_header("matroska");
@@ -199,16 +203,19 @@ fn long_mkv(seconds: u64) -> Vec<u8> {
     file
 }
 
-/// S18 : GIVEN un MKV fictif long WHEN la première piste est lue THEN le fichier reçoit au moins quatre fois moins de
-/// lectures qu'avec le démultiplexeur sans tampon, et les blocs sont les mêmes.
+/// GIVEN un MKV fictif WHEN toutes les pistes texte sont lues THEN les octets lus ne dépassent pas ceux d'une lecture
+/// d'une seule piste par l'ancien chemin, au texte des autres pistes près.
 #[test]
-fn given_a_long_mkv_when_the_first_track_is_read_then_the_file_gets_four_times_fewer_reads() {
+fn given_a_long_mkv_when_all_text_tracks_are_read_then_no_more_bytes_are_read_than_for_one() {
     let file = long_mkv(300);
-    let plain = Rc::new(Cell::new(0));
-    let mut demux = MkvDemuxer::open(Counting(Cursor::new(file.clone()), Rc::clone(&plain))).unwrap();
-    let direct = demux.read_subtitle_blocks(2).unwrap();
-    let buffered = Rc::new(Cell::new(0));
-    let set = read_container_subtitle_tracks(Counting(Cursor::new(file), Rc::clone(&buffered)), 2).unwrap();
-    assert_eq!(set.primary.blocks.len(), direct.blocks.len());
-    assert!(buffered.get() * 4 <= plain.get(), "{} lectures avec tampon, {} sans", buffered.get(), plain.get());
+    let single = Rc::new(Cell::new(0));
+    let mut demux = MkvDemuxer::open(Counting(Cursor::new(file.clone()), Rc::clone(&single))).unwrap();
+    demux.read_subtitle_blocks(2).unwrap();
+    let all = Rc::new(Cell::new(0));
+    let set = read_container_subtitle_tracks(Counting(Cursor::new(file), Rc::clone(&all)), 2).unwrap();
+    assert_eq!(set.others.len(), 1);
+    let others: usize = set.others.iter().flat_map(|(_, data)| &data.blocks).map(|block| block.data.len()).sum();
+    // L'ancien chemin lisait aussi les 8 octets qui reconnaissent le conteneur.
+    let bound = single.get() + 8 + others;
+    assert!(all.get() <= bound, "{} octets lus, {bound} au plus", all.get());
 }

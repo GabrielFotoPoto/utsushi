@@ -42,7 +42,6 @@ mod error;
 mod isobmff;
 pub mod limits;
 mod probe;
-mod seek_buffered;
 mod serve;
 mod serve_subtitles;
 pub mod subtitles;

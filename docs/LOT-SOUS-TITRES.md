@@ -186,7 +186,7 @@ Ne sont **pas** stockés : le chemin du fichier de sous-titres, la piste choisie
 
 ## Latence au changement de piste (lot S-a)
 
-- Le balayage des pistes MKV lit avec un tampon de 256 Kio jusqu'à 8 Gio de fichier (les sauts le gardent ; au-delà, accès sans tampon) et lit **en un passage** la piste choisie puis les autres pistes texte (`docs/IPC.md`, v10). Le principal les garde en mémoire jusqu'à la fermeture du fichier : un changement suivant ne relance aucun fils.
+- Le balayage des pistes MKV lit sans tampon (un tampon de 256 Kio relisait 1,7 à 1,9 fois le fichier, au risque de dépasser les 10 s sur un disque lent) et lit **en un passage** la piste choisie puis les autres pistes texte (`docs/IPC.md`, v10). Le principal les garde en mémoire jusqu'à la fermeture du fichier : un changement suivant ne relance aucun fils.
 - Bornes : 32 autres pistes, 100 000 cues et 16 Mio de texte pour l'ensemble ; au-delà, lecture à la demande.
 - Vie privée : **donnée** texte des sous-titres du fichier ouvert ; **pourquoi** l'afficher sans relecture ; **qui la voit** le processus du lecteur seul ; **durée** jusqu'à la fermeture ou au changement de fichier ; **effacement** automatique, rien n'est écrit ni journalisé.
 
