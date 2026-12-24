@@ -259,7 +259,10 @@ impl AudioDecoderSession {
         self.format = None;
         self.pending.clear();
         let cached_avi_index = self.avi_index.clone();
-        match Self::open_source(Box::new(file), Hint::new(), position_us, reopen, Some(track_id), cached_avi_index) {
+        // Ouverte au début puis placée : une piste plus courte que la position est alors finie, et non « abîmée ».
+        let opened = Self::open_source(Box::new(file), Hint::new(), 0, reopen, Some(track_id), cached_avi_index)
+            .and_then(|mut fresh| fresh.seek(position_us).map(|()| fresh));
+        match opened {
             Ok(fresh) => {
                 *self = fresh;
                 Ok(())

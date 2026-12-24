@@ -66,6 +66,8 @@ try {
     Invoke-Ffmpeg @("-f", "lavfi", "-i", $SrcAc3, "-map_metadata", "-1", "-c:a", "ac3", "-b:a", "384k", (Join-Path $Dir "ZZ-TEST-lotac3-ac3-51.mkv"))
     Invoke-Ffmpeg @("-f", "lavfi", "-i", $SrcAc3, "-map_metadata", "-1", "-c:a", "eac3", "-b:a", "384k", (Join-Path $Dir "ZZ-TEST-lotac3-eac3-51.mkv"))
     Invoke-Ffmpeg @("-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*440*t)|0.25*sin(2*PI*880*t):s=48000:d=0.5:c=stereo", "-map_metadata", "-1", "-c:a", "eac3", "-b:a", "128k", (Join-Path $Dir "ZZ-TEST-lotac3-eac3-stereo.mkv"))
+    # Changement de piste (tests/piste_audio.rs) : une seconde piste audio plus courte que le fichier.
+    Invoke-Ffmpeg @("-f", "lavfi", "-i", "color=c=black:s=64x64:r=10:d=2", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=0.5", "-map", "0", "-map", "1", "-map", "2", "-map_metadata", "-1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "flac", "-sample_fmt", "s16", (Join-Path $Dir "ZZ-TEST-piste-courte.mkv"))
 }
 finally {
     if (Test-Path $TempWav) {

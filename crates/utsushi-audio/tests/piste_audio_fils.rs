@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use utsushi_audio::PcmRingReader;
-use utsushi_ipc::{ErrorCode, Message, Peer, Role};
+use utsushi_ipc::{ErrorCode, Message, Peer, Role, SeekMode};
 use utsushi_process::{
     AppContainerProfile, Child, ChildSpec, Confinement, Event, Failure, Policies, Supervisor, Timeouts,
     ensure_appcontainer_profile, profile_ac_dir,
@@ -176,9 +176,10 @@ fn given_a_playing_track_when_selecting_another_then_reply_with_the_new_format_a
     s.child.stop();
 }
 
-/// Après la fin du flux, une bascule est refusée (`NotSupported`), sans arrêter le fils.
+/// Après la fin du flux, le changement de piste reste possible : le fils relit la nouvelle piste. C'est ce qui permet
+/// de revenir d'une piste finie avant le film à une piste plus longue.
 #[test]
-fn given_the_end_of_stream_when_selecting_a_track_then_not_supported_and_the_child_survives() {
+fn given_the_end_of_stream_when_selecting_a_track_then_it_switches_and_plays_again() {
     let exe = StagedExe::stage("apres-eos");
     let mut s = start(&exe);
     s.child.open(&fixture(), 1, 0).expect("Open");
@@ -192,20 +193,19 @@ fn given_the_end_of_stream_when_selecting_a_track_then_not_supported_and_the_chi
             other => panic!("bloc ou Eos attendu, reçu {other:?}"),
         }
     }
+    // Une piste illisible est refusée et le fils reste à l'écoute.
+    s.child.send(Message::SelectAudioTrack { epoch: 1, track_id: 4 }).expect("sélection");
+    assert!(matches!(s.reply(), Message::AudioTrackReply { code: Some(ErrorCode::UnsupportedAudio), .. }));
     s.child.send(Message::SelectAudioTrack { epoch: 1, track_id: 3 }).expect("sélection");
     assert_eq!(
         s.reply(),
-        Message::AudioTrackReply {
-            epoch: 1,
-            track_id: 3,
-            code: Some(ErrorCode::NotSupported),
-            sample_rate: 0,
-            channels: 0
-        }
+        Message::AudioTrackReply { epoch: 1, track_id: 3, code: None, sample_rate: 44_100, channels: 1 }
     );
-    // Le fils reste à l'écoute : une seconde sélection reçoit aussi sa réponse.
-    s.child.send(Message::SelectAudioTrack { epoch: 1, track_id: 2 }).expect("sélection");
-    assert!(matches!(s.reply(), Message::AudioTrackReply { code: Some(ErrorCode::NotSupported), .. }));
+    let mut init = s.ring_init.clone().expect("init");
+    (init.sample_rate, init.channels) = (44_100, 1);
+    s.reader.accept_init(&init, s.expected_handle).expect("nouveau format");
+    s.child.seek(2, SeekMode::Precise, 0).expect("saut");
+    assert!(s.next_block_frames() > 0);
     s.child.stop();
 }
 
