@@ -495,6 +495,8 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     pending_switch: Option<usize>,
     /// Relances d'un fils audio au décodeur coincé.
     relaunches: Relaunches,
+    /// Piste choisie après la fin de l'image : le son reste en pause jusqu'au prochain saut.
+    held_after_end: bool,
     /// Dernier volume demandé, pour relancer le son sur une autre piste.
     audio_volume: i32,
     pending_audio_notice: Option<ErrorKind>,
@@ -816,6 +818,7 @@ impl Worker {
             audio_tracks,
             pending_switch: None,
             relaunches: Relaunches::default(),
+            held_after_end: false,
             audio_volume: self.volume,
             pending_audio_notice: None,
             demux_finished: false,
@@ -1146,6 +1149,9 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     match result {
                         Ok(_) => announce_track(&mut self.audio_tracks, index, sink, serial),
                         Err(kind) => {
+                            if std::mem::take(&mut self.held_after_end) {
+                                audio.set_paused(self.speed_mute.paused(self.paused));
+                            }
                             // Refus typé du décodeur : la piste précédente continue, celle-ci n'est plus proposée (4.4).
                             // Un échec de transport (`AudioStopped`) ne dit rien de la piste : elle reste proposée.
                             if kind == ErrorKind::UnsupportedAudio {
@@ -1184,8 +1190,11 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 // Refus à l'ouverture (rien n'a joué) : piste suivante à la position courante, sans boucle.
                 if !played
                     && let Some(retry) = self.audio_retry.as_mut()
-                    && let Some(next) =
-                        retry.next(self.resume_target_us, self.speed_mute.paused(self.paused), self.audio_volume)
+                    && let Some(next) = retry.next(
+                        self.resume_target_us,
+                        self.speed_mute.paused(self.paused || self.held_after_end),
+                        self.audio_volume,
+                    )
                 {
                     self.audio = Some(next);
                     if let Some(rank) = retry.last_rank() {
@@ -1489,6 +1498,11 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if let (Some(audio), Some(track_id)) = (self.audio.as_mut(), track_id)
             && (audio.blocks_received() > 0 || audio.has_ended())
         {
+            // Image finie : la piste est retenue sans se faire entendre sur la dernière image.
+            if self.ended_sent {
+                audio.set_paused(true);
+                self.held_after_end = true;
+            }
             audio.select_track_at(track_id, shown_us);
             self.pending_switch = Some(index);
         }
@@ -1544,7 +1558,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         match self.speed_mute.follow(
             percent,
             self.resume_target_us,
-            self.paused,
+            self.paused || self.held_after_end,
             self.audio.as_mut(),
             &mut self.audio_sync,
         ) {
@@ -1586,7 +1600,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     fn request_resume(&mut self, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
         self.paused = false;
         if let Some(audio) = self.audio.as_mut() {
-            audio.set_paused(self.speed_mute.paused(false));
+            audio.set_paused(self.speed_mute.paused(self.held_after_end));
         }
         self.pending_steps = 0;
         self.show_one = false;
@@ -1616,10 +1630,12 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if let Some(pending) = self.relaunches.pending.as_mut() {
             pending.start_us = None;
         }
-        if self.speed_mute.seeked()
+        // Après le saut du son : sa sortie est vidée avant qu'il reprenne.
+        let was_held = std::mem::take(&mut self.held_after_end);
+        if (self.speed_mute.seeked() || was_held)
             && let Some(audio) = self.audio.as_mut()
         {
-            audio.set_paused(self.paused);
+            audio.set_paused(self.speed_mute.paused(self.paused));
         }
         self.queue.clear();
         self.eos = false;
@@ -2128,7 +2144,7 @@ mod recyclage_fils_tests {
         }
     }
 
-    struct FakeRenderer {
+    pub(super) struct FakeRenderer {
         completed: Option<u64>,
         outcomes: VecDeque<Presented>,
         preserved: bool,
@@ -2140,7 +2156,7 @@ mod recyclage_fils_tests {
     }
 
     impl FakeRenderer {
-        fn new(outcomes: impl IntoIterator<Item = Presented>, preserved: bool) -> Self {
+        pub(super) fn new(outcomes: impl IntoIterator<Item = Presented>, preserved: bool) -> Self {
             Self {
                 completed: None,
                 outcomes: outcomes.into_iter().collect(),
@@ -2218,6 +2234,7 @@ mod recyclage_fils_tests {
             audio_tracks: AudioTracks::default(),
             pending_switch: None,
             relaunches: Relaunches::default(),
+            held_after_end: false,
             audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
@@ -2684,6 +2701,7 @@ mod recyclage_fils_tests {
             audio_tracks: AudioTracks::default(),
             pending_switch: None,
             relaunches: Relaunches::default(),
+            held_after_end: false,
             audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
@@ -3420,6 +3438,7 @@ mod son_s3_tests {
             audio_tracks: AudioTracks::default(),
             pending_switch: None,
             relaunches: Relaunches::default(),
+            held_after_end: false,
             audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
@@ -3625,6 +3644,88 @@ mod son_s3_tests {
             .filter(|e| matches!(e, Event::AudioTrack { .. } | Event::AudioTrackSingle { .. }))
             .cloned()
             .collect()
+    }
+
+    /// Trois pistes, l'image est finie.
+    fn play_ended_with_three_tracks() -> Play<ScriptedChild, DemuxChild, ScriptedAudio> {
+        let mut play = play_with_three_tracks();
+        (play.eos, play.ended_sent) = (true, true);
+        play
+    }
+
+    fn seek_back(play: &mut Play<ScriptedChild, DemuxChild, ScriptedAudio>) {
+        let mut renderer = super::recyclage_fils_tests::FakeRenderer::new([], true);
+        play.begin_seek(10_000_000, &mut renderer).expect("saut");
+    }
+
+    #[test]
+    fn given_the_picture_ended_when_another_track_is_chosen_then_it_is_kept_silent_until_the_next_seek() {
+        let mut play = play_ended_with_three_tracks();
+        let (sink, events) = test_sink();
+        play.request_next_audio_track(&sink, 1);
+        assert_eq!(
+            calls(&mut play),
+            ["pause true"],
+            "en pause avant la demande : la nouvelle piste ne se fait pas entendre"
+        );
+        assert_eq!(play.audio.as_ref().expect("audio").selected, [4]);
+        play.audio.as_mut().expect("audio").results.push_back(Ok(4));
+        play.poll_audio(&sink, 1);
+        assert_eq!(play.audio_tracks.active(), Some(2));
+        assert!(audio_notices(&events).is_empty());
+        // Changer la vitesse après la fin ne relance pas le son, une reprise non plus.
+        play.set_rate(150, &sink, 1);
+        play.rejoin_sound(0);
+        let mut renderer = super::recyclage_fils_tests::FakeRenderer::new([], true);
+        play.request_resume(&mut renderer).expect("reprise");
+        let after_end = calls(&mut play);
+        assert!(!after_end.contains(&"pause false".to_owned()), "{after_end:?}");
+        seek_back(&mut play);
+        let after_seek = calls(&mut play);
+        assert_eq!(after_seek.first().map(String::as_str), Some("saut 10000000"));
+        assert_eq!(after_seek.last().map(String::as_str), Some("pause false"));
+    }
+
+    #[test]
+    fn given_the_picture_ended_at_4x_when_another_track_is_chosen_then_it_stays_cut_until_back_to_1x() {
+        let mut play = play_ended_with_three_tracks();
+        let (sink, _events) = test_sink();
+        play.set_rate(400, &sink, 1);
+        play.request_next_audio_track(&sink, 1);
+        play.audio.as_mut().expect("audio").results.push_back(Ok(4));
+        play.poll_audio(&sink, 1);
+        calls(&mut play);
+        seek_back(&mut play);
+        assert_eq!(calls(&mut play).last().map(String::as_str), Some("pause true"), "à 4x le son reste coupé");
+        play.set_rate(100, &sink, 1);
+        play.speed_mute.rejoin(i64::MAX, play.audio.as_mut(), &mut play.audio_sync);
+        assert_eq!(calls(&mut play).last().map(String::as_str), Some("pause false"));
+    }
+
+    /// Fils tombé sans un bloc pendant que la piste est retenue : la suivante ne se fait pas entendre non plus.
+    #[test]
+    fn given_a_held_track_when_its_child_fails_without_a_block_then_the_next_one_starts_paused() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_retry(&[7], false, Arc::clone(&starts));
+        (play.eos, play.ended_sent, play.held_after_end) = (true, true, true);
+        let (sink, _events) = test_sink();
+        play.poll_audio(&sink, 1);
+        let started = starts.lock().expect("starts").clone();
+        assert_eq!((started.len(), started[0].paused), (1, true));
+        seek_back(&mut play);
+        assert_eq!(calls(&mut play).last().map(String::as_str), Some("pause false"));
+    }
+
+    #[test]
+    fn given_the_picture_ended_when_an_unreadable_track_is_chosen_then_it_is_refused_and_the_sound_is_as_before() {
+        let mut play = play_ended_with_three_tracks();
+        let (sink, events) = test_sink();
+        play.request_next_audio_track(&sink, 1);
+        play.audio.as_mut().expect("audio").results.push_back(Err(ErrorKind::UnsupportedAudio));
+        play.poll_audio(&sink, 1);
+        assert_eq!(audio_notices(&events), [ErrorKind::UnsupportedAudio]);
+        assert_eq!(play.audio_tracks.active(), Some(0));
+        assert_eq!(calls(&mut play), ["pause true", "pause false"]);
     }
 
     /// 4.1/4.2 GIVEN trois pistes dont la 2 est illisible WHEN piste suivante THEN la piste 3 est demandée (la 2 sautée),
@@ -4421,6 +4522,7 @@ mod son_s3_tests {
             audio_tracks: AudioTracks::default(),
             pending_switch: None,
             relaunches: Relaunches::default(),
+            held_after_end: false,
             audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
@@ -4625,6 +4727,7 @@ mod son_s3_tests {
             audio_tracks: AudioTracks::default(),
             pending_switch: None,
             relaunches: Relaunches::default(),
+            held_after_end: false,
             audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
@@ -4704,6 +4807,7 @@ mod son_s3_tests {
             audio_tracks: AudioTracks::default(),
             pending_switch: None,
             relaunches: Relaunches::default(),
+            held_after_end: false,
             audio_volume: 100,
             pending_audio_notice: None,
             demux_finished: false,
