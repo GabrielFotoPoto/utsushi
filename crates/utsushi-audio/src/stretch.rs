@@ -138,7 +138,11 @@ impl TimeStretch {
         let from = &self.input[self.natural * channels..][..self.hop * channels];
         let to = &self.input[best * channels..][..self.hop * channels];
         for ((a, b), &weight) in from.chunks_exact(channels).zip(to.chunks_exact(channels)).zip(&self.fade_in) {
-            out.extend(a.iter().zip(b).map(|(&a, &b)| a + (b - a) * weight));
+            // Bornés comme à la sortie : des flottants finis mais énormes donneraient l'infini au fondu.
+            out.extend(a.iter().zip(b).map(|(&a, &b)| {
+                let (a, b) = (a.clamp(-1.0, 1.0), b.clamp(-1.0, 1.0));
+                a + (b - a) * weight
+            }));
         }
         self.natural = best + self.hop;
         self.nominal_milli += self.hop as u64 * u64::from(self.rate_permille);
@@ -316,6 +320,20 @@ mod tests {
             assert!(out.len() <= frames * 2 * 4 + 16_384, "sortie {} pour {frames} trames", out.len());
         }
         assert_eq!(stretcher.buffer_bytes(), reserved);
+    }
+
+    /// Des flottants finis mais énormes ne doivent pas devenir infinis au fondu.
+    #[test]
+    fn des_echantillons_enormes_restent_finis() {
+        let input: Vec<f32> =
+            sine(440.0, RATE as usize).iter().flat_map(|&s| [s * f32::MAX * 2.0, -s * f32::MAX * 2.0]).collect();
+        assert!(input.iter().all(|s| s.is_finite()));
+        for permille in [500_u16, 1500, 2000] {
+            let out = stretch(&input, 2, permille);
+            assert!(!out.is_empty());
+            let bad = out.iter().filter(|s| !(s.is_finite() && s.abs() <= 1.0)).count();
+            assert_eq!(bad, 0, "{permille} : {bad} échantillons hors bornes");
+        }
     }
 
     #[test]

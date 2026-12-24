@@ -4,10 +4,6 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
-### Ajouté
-
-- Windows : de 0,5x à 2x, le son suit la vitesse de lecture et garde sa hauteur ; chaque changement de vitesse donne environ 0,3 s de silence. En dehors de ces vitesses il est coupé et l'écran le dit. Sur macOS, rien ne change : le son y reste coupé hors de 1x.
-
 ## [0.3.0] - 2026-12-23
 
 Version finale pour Windows (64 bits) et, pour la première fois, macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 (minimum annoncé) jamais essayé. Elle reprend le code de la 0.3.0-rc.5 et regroupe ici, vus depuis la 0.2.0, les apports des pré-versions 0.3.0-rc.1 à 0.3.0-rc.5 ; le détail de chacune reste dans le journal de son tag.

@@ -538,7 +538,8 @@ fn speed_muted_pause_seek_and_track_switch_then_back_to_normal() {
 }
 
 /// CS24, vrais fils : de 0,5x à 2x le son reste actif, sans coupure annoncée, et la vidéo (calée sur lui) avance à la
-/// vitesse demandée à 5 % près.
+/// vitesse demandée à 7 % près (mesure sur une seconde, à l'arrivée des positions ; CS24 demande 5 % sur la durée, que
+/// vérifie `audio.rs`).
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn speed_from_0_5_to_2_keeps_the_sound_and_the_video_runs_at_that_speed() {
