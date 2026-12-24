@@ -12,6 +12,10 @@ pub const AUDIBLE_RATES: std::ops::RangeInclusive<u32> = 50..=200;
 /// Délai maximal sans progrès de l'horloge audio pendant la lecture avant de passer au repli mural.
 const AUDIO_CLOCK_STALL_TIMEOUT_US: u64 = 500_000;
 
+/// Écart de position sous lequel l'horloge du son n'a pas avancé : un fils muet la fait encore frémir de quelques
+/// centaines de microsecondes, et chaque faux départ refigeait l'image 500 ms.
+const AUDIO_CLOCK_MIN_PROGRESS_US: u64 = 2_000;
+
 /// L'horloge du son avance par paliers (jusqu'à 60 ms à 2x), plus que le retard toléré d'une image : entre deux mesures
 /// elle est estimée, sans dépasser la dernière de plus de ceci.
 const AUDIO_CLOCK_MAX_ESTIMATE_US: i64 = 40_000;
@@ -89,7 +93,7 @@ impl AudioSyncState {
             return self.fallback_us(now_wall_us);
         };
         self.followed_rate = Some(requested_rate);
-        if self.last_audio_position_us != Some(position) {
+        if self.last_audio_position_us.is_none_or(|last| position.abs_diff(last) >= AUDIO_CLOCK_MIN_PROGRESS_US) {
             self.is_advancing = self.has_measure;
             self.last_audio_position_us = Some(position);
             self.last_progress_wall_us = Some(now_wall_us);
@@ -151,8 +155,9 @@ enum MuteState {
     Audible,
     /// La vitesse appliquée est hors de [`AUDIBLE_RATES`].
     Muted,
-    /// Vitesse changée : le son est prêt, en pause, à `at_us`, et attend que l'image arrive à `due_us`.
-    Rejoining { at_us: i64, due_us: i64 },
+    /// Le son est prêt, en pause, à `at_us`, et attend que l'image arrive à `due_us`. `past_damage` : il est parti
+    /// au-delà d'un paquet bloquant, il ne doit pas revenir sur l'image.
+    Rejoining { at_us: i64, due_us: i64, past_damage: bool },
 }
 
 /// Le son suit la vitesse appliquée dans [`AUDIBLE_RATES`] et se tait au-delà. À chaque changement il est préparé en
@@ -222,12 +227,21 @@ impl SpeedMute {
             audio.set_paused(true);
             self.is_announced = false;
         } else {
-            let scaled = |wall_us: i64| wall_us * i64::from(rate) / 100;
-            let at_us = position_us.saturating_add(scaled(REJOIN_LEAD_US));
+            let at_us = self.lead(percent, position_us, None);
             audio.seek(at_us)?;
-            self.state = MuteState::Rejoining { at_us, due_us: at_us.saturating_sub(scaled(OUTPUT_START_US)) };
         }
         Ok(false)
+    }
+
+    /// Un son lancé ou replacé en avance sur l'image, à la position rendue : il attend, en pause, qu'elle le rejoigne.
+    /// `floor_us` : position en deçà de laquelle le son ne doit pas repartir (paquet bloquant).
+    pub fn lead(&mut self, percent: u32, position_us: i64, floor_us: Option<i64>) -> i64 {
+        let scaled = |wall_us: i64| wall_us * i64::from(percent) / 100;
+        let ahead_us = position_us.saturating_add(scaled(REJOIN_LEAD_US));
+        let at_us = floor_us.map_or(ahead_us, |floor| ahead_us.max(floor));
+        let due_us = at_us.saturating_sub(scaled(OUTPUT_START_US));
+        self.state = MuteState::Rejoining { at_us, due_us, past_damage: at_us > ahead_us };
+        at_us
     }
 
     /// Relance le son préparé quand l'image, à `media_us`, l'a rejoint.
@@ -246,7 +260,7 @@ impl SpeedMute {
 
     /// Une pause ou un pas à pas avant que le son soit reparti : il revient sur l'image montrée, pas en avance.
     pub fn hold(&mut self, position_us: i64, audio: Option<&mut impl AudioControl>) -> Result<(), ErrorKind> {
-        if matches!(self.state, MuteState::Rejoining { .. }) {
+        if matches!(self.state, MuteState::Rejoining { past_damage: false, .. }) {
             self.state = MuteState::Audible;
             self.is_announced = false;
             if let Some(audio) = audio {
@@ -468,6 +482,22 @@ mod tests {
             None,
             "le repli d'une autre vitesse ne vaut plus"
         );
+    }
+
+    /// Un fils muet : la sortie fait encore bouger sa position de quelques centaines de microsecondes. Ce n'est pas une
+    /// reprise, l'image ne doit pas se refiger.
+    #[test]
+    fn une_horloge_qui_fremit_n_est_pas_une_reprise() {
+        let mut clock = AudioSyncState::default();
+        assert_eq!(estimate(&mut clock, Some(1_000_000), 100, 0), Some(1_000_000));
+        assert_eq!(estimate(&mut clock, Some(1_000_000), 100, 600_000), Some(1_000_000), "gel détecté");
+        assert_eq!(estimate(&mut clock, Some(1_000_000), 100, 700_000), Some(1_100_000));
+        assert_eq!(estimate(&mut clock, Some(1_000_156), 100, 800_000), Some(1_200_000));
+        assert_eq!(estimate(&mut clock, Some(1_000_400), 100, 900_000), Some(1_300_000));
+        // Une vraie reprise, même par petits pas, rend la main au son.
+        assert_eq!(estimate(&mut clock, Some(1_400_000), 100, 1_000_000), Some(1_400_000));
+        assert_eq!(estimate(&mut clock, Some(1_401_500), 100, 1_010_000), Some(1_401_500));
+        assert_eq!(estimate(&mut clock, Some(1_403_000), 100, 1_600_000), Some(1_403_000));
     }
 
     /// Position estimée à `wall_us`, l'horloge du son valant `position_us` (`None` : sortie perdue).

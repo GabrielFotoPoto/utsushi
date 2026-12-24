@@ -152,6 +152,14 @@ pub trait AudioControl {
     fn has_ended(&self) -> bool {
         false
     }
+    /// Le fils s'est arrêté de lui-même parce que son décodeur ne rendait pas la main.
+    fn decoder_stuck(&self) -> bool {
+        false
+    }
+    /// Position dans le film où finit le dernier son reçu depuis le dernier saut.
+    fn received_end_us(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// Genre d'avis pour une bascule de piste refusée par le fils (la piste précédente continue).
@@ -317,6 +325,10 @@ pub trait AudioPeer {
     /// Ne jamais attendre, appelé sous barrière.
     fn send(&mut self, message: Message) -> Result<(), SendError>;
     fn stop(&mut self);
+    /// Code de sortie du fils, s'il s'est arrêté.
+    fn exit_code(&self) -> Option<u32> {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -343,6 +355,10 @@ impl AudioPeer for Child {
 
     fn stop(&mut self) {
         Child::stop(self);
+    }
+
+    fn exit_code(&self) -> Option<u32> {
+        Child::exit_code(self)
     }
 }
 
@@ -557,6 +573,7 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     scratch: Vec<f32>,
     downmix_scratch: Vec<f32>,
     blocks_received: u64,
+    received_end_us: Option<i64>,
     output_state: AudioOutputState,
     /// Volume courant en pour cent, borné à [0, 100] ; conservé après un saut ou une pause (2.13).
     volume: i32,
@@ -710,6 +727,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             scratch: Vec::new(),
             downmix_scratch: Vec::new(),
             blocks_received: 0,
+            received_end_us: None,
             output_state: AudioOutputState::Pending,
             volume: initial_volume.clamp(0, 100),
             rate_percent: 100,
@@ -882,6 +900,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             return Ok(());
         }
         let target = target_us.max(0);
+        self.received_end_us = None;
         self.pending_pcm.clear();
         self.pending_pos = 0;
         self.pending_release = None;
@@ -1178,6 +1197,16 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
     }
 
     /// Vrai quand le fils a tout lu : le tampon est prêt même si aucun bloc n'est venu.
+    /// Voir [`AudioControl::decoder_stuck`].
+    pub fn is_decoder_stuck(&self) -> bool {
+        self.child.exit_code() == Some(utsushi_audio::EXIT_DECODER_STUCK)
+    }
+
+    /// Voir [`AudioControl::received_end_us`].
+    pub fn received_end_us(&self) -> Option<i64> {
+        self.received_end_us
+    }
+
     pub fn has_ended(&self) -> bool {
         self.ring_ready && self.eos
     }
@@ -1245,6 +1274,8 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             }
         };
         self.blocks_received = self.blocks_received.saturating_add(1);
+        let sample_rate = i64::from(block.format().sample_rate().max(1));
+        self.received_end_us = Some(pts_us.saturating_add(i64::from(frames) * 1_000_000 / sample_rate));
         #[cfg(feature = "test-hooks")]
         {
             let mut guard = AUDIO_BLOCK_TELEMETRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1407,6 +1438,14 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioControl for AudioPipeline<
     fn has_ended(&self) -> bool {
         AudioPipeline::has_ended(self)
     }
+
+    fn decoder_stuck(&self) -> bool {
+        self.is_decoder_stuck()
+    }
+
+    fn received_end_us(&self) -> Option<i64> {
+        AudioPipeline::received_end_us(self)
+    }
 }
 
 impl<A: AudioPeer, R: AudioRing, O: AudioOutput> Drop for AudioPipeline<A, R, O> {
@@ -1446,6 +1485,9 @@ struct AudioThreadTelemetry {
     clock_position_us: Arc<AtomicI64>,
     clock_finished: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
+    decoder_stuck: Arc<AtomicBool>,
+    /// [`AUDIO_CLOCK_INVALID`] : aucun son depuis le dernier saut.
+    received_end_us: Arc<AtomicI64>,
     /// Issues de bascule de piste, du fil pilote vers le moteur.
     track_results: Arc<Mutex<std::collections::VecDeque<Result<u32, ErrorKind>>>>,
 }
@@ -1460,6 +1502,8 @@ impl AudioThreadTelemetry {
             clock_position_us: Arc::new(AtomicI64::new(AUDIO_CLOCK_INVALID)),
             clock_finished: Arc::new(AtomicBool::new(false)),
             ended: Arc::new(AtomicBool::new(false)),
+            decoder_stuck: Arc::new(AtomicBool::new(false)),
+            received_end_us: Arc::new(AtomicI64::new(AUDIO_CLOCK_INVALID)),
             track_results: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         }
     }
@@ -1473,6 +1517,8 @@ impl AudioThreadTelemetry {
             clock_position_us: Arc::clone(&self.clock_position_us),
             clock_finished: Arc::clone(&self.clock_finished),
             ended: Arc::clone(&self.ended),
+            decoder_stuck: Arc::clone(&self.decoder_stuck),
+            received_end_us: Arc::clone(&self.received_end_us),
             track_results: Arc::clone(&self.track_results),
         }
     }
@@ -1481,6 +1527,8 @@ impl AudioThreadTelemetry {
         let generation = pipeline.clock_generation();
         if self.clock_generation.load(Ordering::Acquire) == generation {
             self.ended.store(pipeline.has_ended(), Ordering::Release);
+            let received_end = pipeline.received_end_us().unwrap_or(AUDIO_CLOCK_INVALID);
+            self.received_end_us.store(received_end, Ordering::Release);
             if let Some(position_us) = pipeline.clock_position_us() {
                 self.clock_finished.store(pipeline.clock_finished(), Ordering::Release);
                 self.clock_position_us.store(position_us, Ordering::Release);
@@ -1946,6 +1994,7 @@ fn run_audio_thread<A: AudioPeer, R: AudioRing, O: AudioOutput>(
             Ok(true) => {}
             Ok(false) => return,
             Err(kind) => {
+                telemetry.decoder_stuck.store(pipeline.is_decoder_stuck(), Ordering::Release);
                 drop(pipeline);
                 if !stop_gate.is_stopped() {
                     let _ = notice_tx.send(kind);
@@ -1958,6 +2007,7 @@ fn run_audio_thread<A: AudioPeer, R: AudioRing, O: AudioOutput>(
         }
         if let Err(kind) = pipeline.poll(file) {
             telemetry.record_pipeline(&pipeline);
+            telemetry.decoder_stuck.store(pipeline.is_decoder_stuck(), Ordering::Release);
             drop(pipeline);
             if !stop_gate.is_stopped() {
                 let _ = notice_tx.send(kind);
@@ -1991,6 +2041,7 @@ impl AudioControl for AudioThread {
         self.telemetry.clock_position_us.store(AUDIO_CLOCK_INVALID, Ordering::Release);
         self.telemetry.clock_finished.store(false, Ordering::Release);
         self.telemetry.ended.store(false, Ordering::Release);
+        self.telemetry.received_end_us.store(AUDIO_CLOCK_INVALID, Ordering::Release);
         let _ = self.cmd_tx.send(AudioCmd::Seek { target_us, generation });
         Ok(())
     }
@@ -2018,6 +2069,14 @@ impl AudioControl for AudioThread {
 
     fn has_ended(&self) -> bool {
         self.telemetry.ended.load(Ordering::Acquire)
+    }
+
+    fn decoder_stuck(&self) -> bool {
+        self.telemetry.decoder_stuck.load(Ordering::Acquire)
+    }
+
+    fn received_end_us(&self) -> Option<i64> {
+        Some(self.telemetry.received_end_us.load(Ordering::Acquire)).filter(|&us| us != AUDIO_CLOCK_INVALID)
     }
 
     fn take_track_result(&mut self) -> Option<Result<u32, ErrorKind>> {

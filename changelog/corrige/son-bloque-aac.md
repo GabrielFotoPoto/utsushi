@@ -1,0 +1,1 @@
+- Un son abîmé qui bloquait le décodeur ne fait plus perdre le son jusqu'à la fermeture : après environ 2 s le lecteur relance le son sur la même piste, au plus trois fois entre deux minutes de son normal, puis dit que le son est arrêté. L'image ne se refige plus à répétition pendant que le son se tait (Windows).
