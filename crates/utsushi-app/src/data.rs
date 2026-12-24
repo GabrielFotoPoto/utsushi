@@ -1290,6 +1290,20 @@ pub(crate) mod tests {
         assert!(again.preferences().subtitle_choice.is_some_and(|choice| choice.kind == SubtitleKind::Sdh));
     }
 
+    /// Un choix fait dans le panneau avant « Compris » est explicite : il est écrit et relu au lancement suivant.
+    #[test]
+    fn given_history_turned_off_in_the_panel_before_the_first_use_message_is_acknowledged_then_it_is_read_back() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert!(data.first_use_pending());
+        assert_eq!(data.apply(Change::Resume(false)), Saved::Written);
+        assert_eq!(data.apply(Change::Recents(false)), Saved::Written);
+
+        let again = dir.data(NOW + DAY);
+        assert!(!again.first_use_pending());
+        assert!(!again.preferences().resume && !again.preferences().recents);
+    }
+
     #[test]
     fn given_the_end_of_the_stream_when_the_file_is_left_then_its_position_is_forgotten() {
         let dir = TempDir::new();
