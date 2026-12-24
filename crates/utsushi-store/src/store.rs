@@ -7,7 +7,8 @@
 use crate::error::StoreError;
 use crate::exclusions::{self, ExclusionError, ExclusionFault, ExclusionList};
 use crate::fsio::{self, Loaded};
-use crate::identity::{ResumeId, identify};
+use crate::identity::{ResumeId, identify, normalize};
+use crate::intro::{self, IntroCache, IntroEntry};
 use crate::journal::{Event, Journal};
 use crate::prefs::{self, Preferences, PrefsFault, SCHEMA, Schema, WindowPlacement};
 use crate::recent::{self, RecentEntry, RecentList};
@@ -19,9 +20,12 @@ const PREFS_FILE: &str = "preferences.toml";
 const RESUME_FILE: &str = "resume.dat";
 const RECENT_FILE: &str = "recent.dat";
 const KEY_FILE: &str = "resume.key";
+const INTRO_FILE: &str = "intro.dat";
 const EXCLUSIONS_FILE: &str = "exclusions.dat";
 /// Noms de tous les fichiers de la crate : seuls ceux-là sont supprimés par l'effacement complet.
-const OWNED_FILES: [&str; 5] = [PREFS_FILE, RESUME_FILE, RECENT_FILE, KEY_FILE, EXCLUSIONS_FILE];
+const OWNED_FILES: [&str; 6] = [PREFS_FILE, RESUME_FILE, RECENT_FILE, KEY_FILE, EXCLUSIONS_FILE, INTRO_FILE];
+/// Le dernier usage d'un début n'est réécrit qu'après ce délai.
+const INTRO_TOUCH_SECS: u64 = 24 * 3600;
 
 /// Donnée de lecture jetée au démarrage parce qu'illisible ou hors bornes (le cache se reconstruit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +33,7 @@ pub enum CacheKind {
     Resume,
     Recents,
     Key,
+    Intro,
 }
 
 /// Pourquoi des réglages sont appliqués en mémoire sans être écrits.
@@ -45,6 +50,11 @@ pub enum NotWritten {
 pub enum SaveOutcome {
     Written,
     NotWritten(NotWritten),
+}
+
+/// Le dossier d'un fichier ; `None` pour un chemin qui n'en nomme aucun.
+fn folder_of(path: &Path) -> Option<&Path> {
+    path.parent().filter(|folder| !folder.as_os_str().is_empty())
 }
 
 /// Le dossier de données de l'utilisateur : `%LOCALAPPDATA%\Utsushi\`, ou `~/Library/Application Support/Utsushi/`.
@@ -86,6 +96,9 @@ pub struct Store {
     key: Option<[u8; system_crypto::KEY_LEN]>,
     resume: ResumeCache,
     recents: RecentList,
+    intros: IntroCache,
+    /// Débuts retenus sans écriture (mode privé, dossier exclu, reprise coupée...) : dossier normalisé, secondes.
+    session_intros: Vec<(String, u32)>,
     exclusions: ExclusionList,
     exclusions_fault: Option<ExclusionFault>,
     discarded: Vec<CacheKind>,
@@ -102,6 +115,8 @@ impl std::fmt::Debug for Store {
             .field("has_key", &self.key.is_some())
             .field("resume_entries", &self.resume.len())
             .field("recent_entries", &self.recents.entries().len())
+            .field("intro_entries", &self.intros.len())
+            .field("session_intros", &self.session_intros.len())
             .field("excluded_folders", &self.exclusions.len())
             .field("exclusions_fault", &self.exclusions_fault)
             .field("discarded", &self.discarded)
@@ -137,6 +152,8 @@ impl Store {
             key: None,
             resume: ResumeCache::default(),
             recents: RecentList::default(),
+            intros: IntroCache::default(),
+            session_intros: Vec::new(),
             exclusions: ExclusionList::default(),
             exclusions_fault: None,
             discarded: Vec::new(),
@@ -289,10 +306,12 @@ impl Store {
     }
 
     /// « Réinitialiser les réglages » (C33), après confirmation : supprime le fichier de préférences et revient
-    /// aux valeurs par défaut sans redémarrage. Les données de reprise et de récents ne sont pas touchées.
+    /// aux valeurs par défaut sans redémarrage. Les données de reprise et de récents ne sont pas touchées ; les
+    /// débuts retenus par dossier, qui sont des réglages, sont effacés.
     pub fn reset_preferences(&mut self, now: u64) -> Result<(), StoreError> {
         self.clock = now;
         fsio::remove_if_exists(&self.dir.join(PREFS_FILE))?;
+        self.clear_intros()?;
         self.prefs = Preferences::default();
         self.fault = None;
         self.first_use = true;
@@ -384,6 +403,93 @@ impl Store {
         }
         let text = self.resume.render();
         self.write("resume", RESUME_FILE, text.as_bytes())
+    }
+
+    // ----- début des vidéos d'un dossier -----
+
+    /// Le début à passer pour ce fichier, en secondes. Quand rien ne doit être écrit (mode privé, dossier exclu,
+    /// reprise coupée, préférences ou exclusions illisibles), seule la valeur retenue dans la session compte.
+    pub fn intro_start(&self, path: &Path) -> Option<u32> {
+        let folder = folder_of(path)?;
+        if !self.intro_recorded(path) {
+            let folder = normalize(folder);
+            return self.session_intros.iter().find(|(name, _)| *name == folder).map(|(_, secs)| *secs);
+        }
+        let id = identify(self.key.as_ref()?, folder).ok()?;
+        self.intros.get(&id).map(|e| e.secs)
+    }
+
+    /// Retient le début des vidéos du dossier de ce fichier. `Ok(false)` : pour la session seulement, rien d'écrit.
+    pub fn set_intro(&mut self, path: &Path, secs: u32, now: u64) -> Result<bool, StoreError> {
+        self.clock = now;
+        if !(intro::MIN_SECS..=intro::MAX_SECS).contains(&secs) {
+            return Err(StoreError::OutOfRange);
+        }
+        let folder = folder_of(path).ok_or(StoreError::NotRecordable)?;
+        self.forget_session_intro(folder);
+        if !self.intro_recorded(path) {
+            self.session_intros.push((normalize(folder), secs));
+            return Ok(false);
+        }
+        let key = self.ensure_key()?;
+        let id = identify(&key, folder).inspect_err(|_| self.journal.record(Event::CryptoFailed, now))?;
+        self.intros.upsert(IntroEntry { folder: id, secs, used_at: now });
+        self.persist_intros()?;
+        Ok(true)
+    }
+
+    /// « Ne plus passer le début ». `Ok(false)` : la session seule est concernée, la valeur écrite reste.
+    pub fn clear_intro(&mut self, path: &Path) -> Result<bool, StoreError> {
+        let Some(folder) = folder_of(path) else { return Ok(false) };
+        self.forget_session_intro(folder);
+        if !self.intro_recorded(path) {
+            return Ok(false);
+        }
+        let Some(key) = self.key else { return Ok(true) };
+        if self.intros.remove(&identify(&key, folder)?) {
+            self.persist_intros()?;
+        }
+        Ok(true)
+    }
+
+    /// Le début vient de servir : repousse sa purge, avec une écriture par jour et par dossier au plus.
+    pub fn note_intro_used(&mut self, path: &Path, now: u64) -> Result<(), StoreError> {
+        self.clock = now;
+        let Some(folder) = folder_of(path) else { return Ok(()) };
+        let Some(key) = self.key else { return Ok(()) };
+        if !self.intro_recorded(path) {
+            return Ok(());
+        }
+        let Some(&entry) = self.intros.get(&identify(&key, folder)?) else { return Ok(()) };
+        if now.saturating_sub(entry.used_at) < INTRO_TOUCH_SECS {
+            return Ok(());
+        }
+        self.intros.upsert(IntroEntry { used_at: now, ..entry });
+        self.persist_intros()
+    }
+
+    /// Les débuts suivent les règles de la reprise.
+    fn intro_recorded(&self, path: &Path) -> bool {
+        self.resume_active() && !self.exclusions.excludes(path)
+    }
+
+    fn forget_session_intro(&mut self, folder: &Path) {
+        let folder = normalize(folder);
+        self.session_intros.retain(|(name, _)| *name != folder);
+    }
+
+    fn persist_intros(&mut self) -> Result<(), StoreError> {
+        if self.intros.is_empty() {
+            return fsio::remove_if_exists(&self.dir.join(INTRO_FILE));
+        }
+        let text = self.intros.render();
+        self.write("intro", INTRO_FILE, text.as_bytes())
+    }
+
+    fn clear_intros(&mut self) -> Result<(), StoreError> {
+        self.intros = IntroCache::default();
+        self.session_intros.clear();
+        fsio::remove_if_exists(&self.dir.join(INTRO_FILE))
     }
 
     // ----- récents -----
@@ -530,14 +636,14 @@ impl Store {
         fsio::remove_if_exists(&self.dir.join(RECENT_FILE))
     }
 
-    /// « Effacer la reprise » : les entrées **et la clé locale** (C27) ; une reprise ultérieure crée une
-    /// nouvelle clé.
+    /// « Effacer la reprise » : les entrées, les débuts par dossier **et la clé locale** (C27) ; une reprise
+    /// ultérieure crée une nouvelle clé.
     pub fn clear_resume(&mut self) -> Result<(), StoreError> {
         self.resume = ResumeCache::default();
         self.key = None;
         let first = fsio::remove_if_exists(&self.dir.join(RESUME_FILE));
         let second = fsio::remove_if_exists(&self.dir.join(KEY_FILE));
-        first.and(second)
+        first.and(second).and(self.clear_intros())
     }
 
     /// Entrées, liste et clé locale (C27).
@@ -564,12 +670,14 @@ impl Store {
     fn load_data(&mut self) {
         self.recents = RecentList::default();
         self.resume = ResumeCache::default();
+        self.intros = IntroCache::default();
         self.key = None;
         if self.fault.is_some() {
             return;
         }
         self.load_recents();
         self.load_resume();
+        self.load_intros();
     }
 
     fn load_recents(&mut self) {
@@ -619,6 +727,34 @@ impl Store {
         }
     }
 
+    /// Après [`Store::load_resume`], qui lit la clé.
+    fn load_intros(&mut self) {
+        let path = self.dir.join(INTRO_FILE);
+        if !self.prefs.resume {
+            let _ = fsio::remove_if_exists(&path);
+            return;
+        }
+        let loaded = match fsio::read_bounded(&path, intro::MAX_FILE_BYTES) {
+            Loaded::Absent => return,
+            Loaded::Bytes(bytes) => IntroCache::parse(&bytes).ok(),
+            Loaded::TooLarge | Loaded::Unreadable => None,
+        };
+        match loaded {
+            Some(cache) if self.key.is_some() => self.intros = cache,
+            _ => {
+                self.discard(CacheKind::Intro);
+                // Gardé, il resterait à côté d'une clé qui ne le lit pas ; rien n'est touché en mode privé.
+                if self.recording_allowed() {
+                    let _ = fsio::remove_if_exists(&path);
+                }
+                return;
+            }
+        }
+        if self.intros.purge(self.clock) && self.recording_allowed() {
+            let _ = self.persist_intros();
+        }
+    }
+
     /// Signale un événement fixe au journal (jamais en mode privé ni avec un fichier de préférences fautif : rien
     /// n'est écrit alors). Pour les échecs que le programme ne peut pas montrer à l'utilisateur.
     pub fn report(&self, event: Event) {
@@ -633,6 +769,7 @@ impl Store {
             CacheKind::Resume => Event::ResumeCacheDiscarded,
             CacheKind::Recents => Event::RecentsDiscarded,
             CacheKind::Key => Event::KeyDiscarded,
+            CacheKind::Intro => Event::IntroDiscarded,
         };
         if self.recording_allowed() {
             self.journal.record(event, self.clock);

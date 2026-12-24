@@ -310,8 +310,8 @@ msgstr "Cancel"
 msgid "Réinitialiser les réglages..."
 msgstr "Reset settings..."
 
-msgid "Supprimer le fichier de préférences et revenir aux valeurs par défaut ?"
-msgstr "Delete the preferences file and go back to the default values?"
+msgid "Supprimer le fichier de préférences et les débuts retenus par dossier, puis revenir aux valeurs par défaut ?"
+msgstr "Delete the preferences file and the per-folder start times, then go back to the default values?"
 
 msgid "Réinitialiser"
 msgstr "Reset"
