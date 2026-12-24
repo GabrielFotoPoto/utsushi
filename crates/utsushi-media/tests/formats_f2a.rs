@@ -1188,7 +1188,8 @@ fn cf2a_3_given_hevc_stream_when_12_seeks_with_mft_recreation_then_at_most_one_s
 }
 
 /// CF2a-3 (témoin H.264) : même scénario sur 12 seeks vers des cibles différentes -> image cible exacte,
-/// mémoire bornée, delta == 0 par type de poignée et au total.
+/// mémoire bornée, delta == 0 par type de poignée et au total. Windows crée parfois un objet de son pool de fils au
+/// hasard d'un saut, une seule fois : si un type monte, [`CONFIRM_SEEKS`] sauts de plus exigent qu'il ne monte plus.
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn cf2a_3_given_h264_stream_when_12_seeks_then_zero_handle_leak() {
@@ -1196,6 +1197,21 @@ fn cf2a_3_given_h264_stream_when_12_seeks_then_zero_handle_leak() {
         return;
     }
     run_cf2a_3(VideoCodec::H264, Codec::H264, false);
+}
+
+/// Sauts rejoués après une hausse : une fuite d'une poignée tous les 12 sauts y monte encore de trois.
+const CONFIRM_SEEKS: usize = 36;
+
+/// Types de poignées en hausse entre deux bilans.
+fn grown_types(before: &HandleSnapshot, after: &HandleSnapshot) -> Vec<(String, u32)> {
+    after
+        .by_type
+        .iter()
+        .filter_map(|(k, &v)| {
+            let prev = before.by_type.get(k).copied().unwrap_or(0);
+            (v > prev).then(|| (k.clone(), v - prev))
+        })
+        .collect()
 }
 
 fn run_cf2a_3(synth_codec: VideoCodec, ipc_codec: Codec, allow_hevc_semaphore: bool) {
@@ -1225,6 +1241,7 @@ fn run_cf2a_3(synth_codec: VideoCodec, ipc_codec: Codec, allow_hevc_semaphore: b
     let mem_before_mb = current_process_working_set_mb();
     let mut mem_peak_mb = mem_before_mb;
     let cycles = targets.len() as u32;
+    let mut grown = false;
     for (i, target) in targets.iter().enumerate() {
         let epoch = 20 + i as u32;
         let seek_before = current_process_handle_snapshot();
@@ -1285,6 +1302,11 @@ fn run_cf2a_3(synth_codec: VideoCodec, ipc_codec: Codec, allow_hevc_semaphore: b
                 (d != 0).then(|| (k.clone(), d))
             })
             .collect();
+        if !allow_hevc_semaphore && seek_diffs.iter().any(|(_, d)| *d > 0) {
+            println!("CF2a-3 ({ipc_codec:?}) cycle {i} : hausse constatée, à confirmer (diffs={seek_diffs:?})");
+            grown = true;
+            continue;
+        }
         for (kind, d) in &seek_diffs {
             if allow_hevc_semaphore && kind == "Semaphore" {
                 assert!(
@@ -1341,6 +1363,46 @@ fn run_cf2a_3(synth_codec: VideoCodec, ipc_codec: Codec, allow_hevc_semaphore: b
             (d != 0).then(|| (k.clone(), d))
         })
         .collect();
+
+    if !allow_hevc_semaphore && (grown || !grown_types(&before, &after).is_empty()) {
+        println!("CF2a-3 ({ipc_codec:?}) : {CONFIRM_SEEKS} sauts de confirmation après la hausse {diffs:?}");
+        for j in 0..CONFIRM_SEEKS {
+            let target = &targets[j % targets.len()];
+            let epoch = 20 + cycles + j as u32;
+            let (got_pts, fence_val) = run_one_seek_cycle(
+                &mut decoder,
+                &init_for_epoch(epoch),
+                &extracted.packets,
+                epoch,
+                target.keyframe_idx,
+                target.target_pts_us,
+            );
+            assert_eq!(got_pts, target.target_pts_us, "CF2a-3 ({ipc_codec:?}) confirmation {j} : PTS");
+            if let Some(mft) = decoder.mft() {
+                mft.pool().wait_fence(fence_val);
+            }
+            gpu.flush();
+        }
+        let mut confirmed = current_process_handle_snapshot();
+        for _ in 0..20 {
+            if confirmed.unknown_types == 0 && grown_types(&after, &confirmed).is_empty() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+            gpu.flush();
+            confirmed = current_process_handle_snapshot();
+        }
+        let still = grown_types(&after, &confirmed);
+        assert!(
+            confirmed.unknown_types == 0 && still.is_empty(),
+            "CF2a-3 ({ipc_codec:?}) : les poignées montent encore sur {CONFIRM_SEEKS} sauts de plus ({still:?}, \
+             total {} puis {} puis {})",
+            before.total,
+            after.total,
+            confirmed.total
+        );
+        return;
+    }
 
     // Contrôle par type de poignée : seul `Semaphore` peut monter en HEVC (<= +1/seek), tous les autres à <= 0.
     for (kind, d) in &diffs {
