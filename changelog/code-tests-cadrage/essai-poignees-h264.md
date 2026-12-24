@@ -1,0 +1,1 @@
+- Essai des poignées du décodeur H.264 (`cf2a_3`) : une hausse au hasard d'un saut n'échoue plus d'office, 36 sauts de plus exigent qu'aucun type ne monte encore ; la hausse constatée est affichée.

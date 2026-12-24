@@ -2642,6 +2642,64 @@ mod tests {
         assert_eq!(sought(&pipeline), [(2, 30_000_000)]);
     }
 
+    /// Le son joue : c'est la position entendue qui compte, pas celle de l'image donnée avec la demande.
+    #[test]
+    fn given_the_sound_playing_when_switching_with_a_picture_position_then_the_heard_position_wins() {
+        let (mut pipeline, file) = playing_at_ten_seconds();
+        AudioControl::select_track_at(&mut pipeline, 3, 23_000_000);
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(sought(&pipeline), [(2, 10_050_000)]);
+    }
+
+    /// Un saut demandé avant la réponse place la piste : la position de l'image d'avant le saut est oubliée.
+    #[test]
+    fn given_a_seek_after_a_switch_request_when_the_reply_arrives_then_the_old_picture_position_is_forgotten() {
+        let (mut pipeline, file) = playing_at_ten_seconds();
+        AudioControl::select_track_at(&mut pipeline, 3, 23_000_000);
+        pipeline.seek(5_000_000).expect("seek");
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("poll");
+        // Un saut à la fois : un second saut ne partirait qu'au premier bloc du premier.
+        pipeline.child.events.push_back(block_ready(2, 0, 480, 5_000_000));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(sought(&pipeline), [(2, 5_000_000)]);
+    }
+
+    /// La nouvelle piste n'est pas « déjà finie » parce que l'ancienne l'était, même sans position où la placer.
+    #[test]
+    fn given_an_ended_track_without_position_when_switching_then_the_new_track_is_not_ended() {
+        let mut pipeline =
+            clock_pipeline([ring_init(1), ChildEvent::Message(Message::Eos { epoch: 1 })], open_clock_output);
+        let _state = install_clock_output();
+        let file = dummy_file();
+        pipeline.poll(&file).expect("poll");
+        assert!(pipeline.has_ended());
+        pipeline.select_track(3);
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("poll");
+        assert!(!pipeline.has_ended());
+    }
+
+    /// Un saut relance la lecture : le moteur ne doit plus voir la fin d'avant, sans attendre le fil audio.
+    #[test]
+    fn given_an_ended_sound_when_the_engine_seeks_then_it_is_no_longer_ended_at_once() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (_notice_tx, notice_rx) = mpsc::channel();
+        let mut thread = AudioThread {
+            cmd_tx,
+            notice_rx,
+            stop_gate: Arc::new(StopGate::default()),
+            finished_flag: Arc::new(AtomicBool::new(false)),
+            telemetry: AudioThreadTelemetry::new(),
+            rate_percent: 100,
+        };
+        thread.telemetry.ended.store(true, Ordering::Release);
+        assert!(AudioControl::has_ended(&thread));
+        AudioControl::seek(&mut thread, 5_000_000).expect("seek");
+        assert!(!AudioControl::has_ended(&thread));
+    }
+
     /// Piste refusée : rien ne bouge.
     #[test]
     fn given_a_track_switch_while_playing_when_the_child_refuses_then_the_sound_is_not_moved() {

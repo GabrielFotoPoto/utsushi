@@ -209,6 +209,31 @@ fn given_the_end_of_stream_when_selecting_a_track_then_it_switches_and_plays_aga
     s.child.stop();
 }
 
+/// Après la fin du flux, la bascule acceptée relance la lecture d'elle-même : le principal n'a pas à sauter.
+#[test]
+fn given_the_end_of_stream_when_a_switch_is_accepted_then_the_child_reads_on_without_a_seek() {
+    let exe = StagedExe::stage("apres-eos-sans-saut");
+    let mut s = start(&exe);
+    s.child.open(&fixture(), 1, 0).expect("Open");
+    s.init().expect("init");
+    loop {
+        match s.child.next_event(WAIT) {
+            Some(Event::Message(Message::AudioBlockReady { epoch, offset_bytes, frames, .. })) => {
+                s.child.send(Message::AudioBlockRelease { epoch, offset_bytes, frames }).expect("release");
+            }
+            Some(Event::Message(Message::Eos { epoch: 1 })) => break,
+            other => panic!("bloc ou Eos attendu, reçu {other:?}"),
+        }
+    }
+    s.child.send(Message::SelectAudioTrack { epoch: 1, track_id: 3 }).expect("sélection");
+    assert!(matches!(s.reply(), Message::AudioTrackReply { code: None, .. }));
+    // Il envoie des blocs, ou aussitôt la fin si la nouvelle piste n'en a plus. Faute de saut, le principal refuse ce
+    // message (le lecteur, lui, saute à la réponse) : seul compte ici que le fils ne reste pas muet, à attendre.
+    let next = s.child.next_event(WAIT);
+    assert!(next.is_some(), "le fils attend encore après une bascule acceptée");
+    s.child.stop();
+}
+
 /// Critère 2.2/2.3 : GIVEN la lecture WHEN une piste illisible, vidéo ou inexistante est choisie THEN réponse typée,
 /// lecture inchangée, fils vivant.
 #[test]

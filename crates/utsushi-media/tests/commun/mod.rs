@@ -603,5 +603,9 @@ pub fn run_isolated_if_parent(lock: &Mutex<()>, test_name: &str) -> bool {
         status.success() && passed_one,
         "test isolé `{test_name}` en échec ({status:?}) :\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
     );
+    // Une hausse de poignées tolérée reste affichée, même quand l'essai réussit : `libtest` ne capture pas ce flux.
+    for line in stdout.lines().filter(|line| line.contains("hausse")) {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{line}\n").as_bytes());
+    }
     true
 }
