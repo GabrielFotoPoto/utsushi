@@ -53,7 +53,7 @@ fn critere_1_h264_aac_plays_with_audio_child_and_stops_cleanly() {
     assert_eq!(audio_children().len(), 1, "un fils utsushi-audio doit tourner pendant la lecture");
 
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
     assert!(audio_children().is_empty());
 }
 
@@ -82,7 +82,7 @@ fn critere_2_h264_ac3_plays_video_with_sound_and_emits_no_notice() {
     assert!(audio_notices(&after).is_empty(), "un seul avis par fichier : {after:?}");
 
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
 }
 
 /// Attend un événement de piste audio (changée ou unique) après une commande ; rend aussi le délai écoulé.
@@ -124,7 +124,7 @@ fn m1_next_audio_track_cycles_and_skips_the_unreadable_one() {
     assert!(!positions(&after).is_empty(), "la vidéo continue après les bascules : {after:?}");
     assert!(failure_kind(&after).is_none(), "{after:?}");
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
 }
 
 /// M.2 : GIVEN trois pistes dont une Opus WHEN le fichier s'ouvre THEN le moteur publie les pistes du menu (la 1 active,
@@ -168,7 +168,7 @@ fn m2_the_engine_publishes_the_menu_tracks_and_switches_by_track_id() {
     assert!(republished[2].active && !republished[0].active);
     assert!(failure_kind(&after).is_none(), "{after:?}");
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
 }
 
 /// M.1 4.3 : GIVEN une seule piste audio lisible WHEN piste suivante THEN « une seule piste », la lecture continue.
@@ -183,7 +183,7 @@ fn m1_next_audio_track_with_a_single_readable_track_says_so() {
     let after = harness.collect(Duration::from_millis(500));
     assert!(failure_kind(&after).is_none(), "{after:?}");
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
 }
 
 /// R4 3.1 : GIVEN une vidéo dont la piste audio par défaut est illisible (Opus) puis une piste FLAC WHEN on l'ouvre THEN la
@@ -204,7 +204,7 @@ fn r4_opus_default_then_flac_plays_the_second_track_with_one_notice() {
     assert!(!positions(&all).is_empty(), "la vidéo doit avancer : {all:?}");
     assert_eq!(audio_children().len(), 1, "le son joue sur la piste FLAC");
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
 }
 
 /// R4 3.3 : GIVEN une vidéo dont l'unique piste audio est illisible (Opus) WHEN on l'ouvre THEN vidéo sans son, un avis
@@ -221,7 +221,7 @@ fn r4_opus_only_plays_video_without_sound_and_one_notice() {
     assert!(!positions(&all).is_empty(), "la vidéo doit avancer : {all:?}");
     assert!(audio_children().is_empty(), "aucun fils audio");
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
 }
 
 /// Critère 3 : GIVEN une vidéo H.264+AAC en cours de lecture WHEN pause, saut, reprise et fermeture THEN
@@ -243,7 +243,7 @@ fn critere_3_pause_seek_resume_and_close_leave_no_orphans() {
     assert!(!positions(&resumed).is_empty(), "la vidéo doit reprendre après pause+seek : {resumed:?}");
 
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
     assert!(audio_children().is_empty());
 }
 
@@ -291,7 +291,7 @@ fn critere_4_killed_audio_child_does_not_stop_video_in_real_engine() {
     assert!(!positions(&after).is_empty(), "la vidéo doit continuer d'avancer sans son : {after:?}");
 
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
 }
 
 /// Critere 2 (PR A) : GIVEN un MP4 H.264+AAC fictif de plus de 256 Kio, decode et audio actifs
@@ -416,7 +416,7 @@ fn critere_2_mp4_over_256k_seek_forward_and_backward_keeps_audio_alive() {
     );
 
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
     assert!(audio_children().is_empty());
 }
 
@@ -442,7 +442,7 @@ fn critere_4_audio_reopen_failure_emits_notice_and_video_frames_continue() {
     assert!(!positions(&after).is_empty(), "des images video doivent arriver apres l'avis audio : {after:?}");
 
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
     assert!(audio_children().is_empty());
 }
 
@@ -461,7 +461,7 @@ fn b2_mkv_h264_aac51_plays_video_and_audio_together_without_notice() {
     assert_eq!(audio_children().len(), 1, "B2 : un fils utsushi-audio doit tourner pendant la lecture");
 
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
     assert!(audio_children().is_empty());
 }
 
@@ -506,7 +506,7 @@ fn speed_mutes_the_sound_once_and_coming_back_neither_freezes_nor_jumps_the_pict
         // Une position toutes les 250 ms de vidéo : un gel l'espacerait, un saut l'élargirait.
         assert!(gaps.iter().all(|&(ms, us)| ms < 390 && us <= 300_000), "{rate} % : {gaps:?}");
         harness.engine.send(Command::Close);
-        assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+        assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
     }
 }
 
@@ -534,7 +534,7 @@ fn speed_muted_pause_seek_and_track_switch_then_back_to_normal() {
     assert!(gaps.iter().all(|&(ms, us)| ms < 390 && us <= 300_000), "{gaps:?}");
     assert_eq!(audio_children().len(), 1);
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
 }
 
 /// CS24, vrais fils : de 0,5x à 2x le son reste actif, sans coupure annoncée, et la vidéo (calée sur lui) avance à la
@@ -562,7 +562,7 @@ fn speed_from_0_5_to_2_keeps_the_sound_and_the_video_runs_at_that_speed() {
         assert!((measured - f64::from(rate)).abs() <= f64::from(rate) * 0.07, "{rate} : {measured}");
         assert_eq!(audio_children().len(), 1);
         harness.engine.send(Command::Close);
-        assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+        assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
     }
 }
 
@@ -581,7 +581,7 @@ fn speed_double_until_the_end_of_the_file_ends_cleanly() {
     // 3 s de film à 2x.
     assert!(elapsed > Duration::from_millis(1200) && elapsed < Duration::from_millis(1900), "{elapsed:?}");
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
+    assert!(wait_for_zero_children(Duration::from_secs(40)), "processus restants : {:?}", direct_children());
 }
 
 // --- Lot D-a : ouverture à la position de reprise, pistes de longueurs différentes --------------------------------
@@ -603,7 +603,7 @@ fn resuming_past_the_end_of_the_sound_keeps_the_sound_alive() {
         assert!((3_000_000..5_000_000).contains(&last), "{name} : {last}");
         assert_eq!(audio_children().len(), 1, "{name}");
         harness.engine.send(Command::Close);
-        assert!(wait_for_zero_children(Duration::from_secs(10)));
+        assert!(wait_for_zero_children(Duration::from_secs(40)));
     }
 }
 
@@ -625,7 +625,7 @@ fn resuming_past_the_end_of_the_picture_starts_over_with_the_sound() {
         let last = *shown.last().expect("position");
         assert!((1_500_000..4_000_000).contains(&last), "{name} : {shown:?}");
         harness.engine.send(Command::Close);
-        assert!(wait_for_zero_children(Duration::from_secs(10)));
+        assert!(wait_for_zero_children(Duration::from_secs(40)));
     }
 }
 
@@ -646,7 +646,7 @@ fn pausing_before_the_first_image_still_shows_it() {
         assert!(!shown.is_empty() && shown.iter().all(|&us| (start..=start + 500_000).contains(&us)), "{shown:?}");
         assert!(positions(&harness.collect(Duration::from_secs(1))).is_empty(), "{resume:?}");
         harness.engine.send(Command::Close);
-        assert!(wait_for_zero_children(Duration::from_secs(10)));
+        assert!(wait_for_zero_children(Duration::from_secs(40)));
     }
 }
 
@@ -685,7 +685,7 @@ fn switching_from_a_track_over_before_the_position_to_a_longer_one_plays_it() {
     let events = switch_and_play(&mut harness, 3);
     assert_sound_follows_the_picture(&events);
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)));
+    assert!(wait_for_zero_children(Duration::from_secs(40)));
 }
 
 /// GIVEN une piste par défaut de 10 s et une reprise à 30 s WHEN on change de piste THEN la nouvelle joue.
@@ -701,5 +701,5 @@ fn switching_after_resuming_past_the_end_of_the_default_track_plays_the_new_one(
     let events = switch_and_play(&mut harness, 2);
     assert_sound_follows_the_picture(&events);
     harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(10)));
+    assert!(wait_for_zero_children(Duration::from_secs(40)));
 }

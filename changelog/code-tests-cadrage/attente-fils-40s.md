@@ -1,0 +1,1 @@
+- Essais du son au vrai moteur : ils attendent jusqu'à 40 s la disparition des fils (10 s ne suffisaient pas sur un poste très chargé) et affichent la durée au-delà de 10 s.
