@@ -2660,6 +2660,9 @@ mod tests {
         pipeline.seek(5_000_000).expect("seek");
         pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
         pipeline.poll(&file).expect("poll");
+        // Un saut à la fois : un second saut ne partirait qu'au premier bloc du premier.
+        pipeline.child.events.push_back(block_ready(2, 0, 480, 5_000_000));
+        pipeline.poll(&file).expect("poll");
         assert_eq!(sought(&pipeline), [(2, 5_000_000)]);
     }
 
