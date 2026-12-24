@@ -508,8 +508,12 @@ mod scenario {
             self.until_model("lecture", |model| model.position_us() > 400_000).await;
             self.expect_osd("⇧⌘U", "3/3").await;
             let volume = self.app.model().volume();
+            self.expect_osd("⇧⌘↑", "1,25").await;
+            self.press("⇧⌘↑");
+            self.press("⇧⌘↑");
             self.expect_osd("⇧⌘↑", "Son coupé").await;
-            assert_eq!(self.app.model().volume(), volume, "couper hors de 1x ne touche pas au volume");
+            assert_eq!(self.main().get_rate(), 300, "le son n'est coupé qu'au-delà de 2x");
+            assert_eq!(self.app.model().volume(), volume, "couper le son à 3x ne touche pas au volume");
             self.press("⇧⌘↩");
             self.until("vitesse normale", |app| app.main_window().get_rate() == 100).await;
             assert_eq!((self.main().get_audio_track_index(), self.main().get_audio_track_total()), (3, 3));
