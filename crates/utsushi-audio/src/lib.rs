@@ -32,6 +32,7 @@ pub mod pcm;
 pub mod resample;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod ring;
+pub mod stretch;
 
 pub use decode::{AudioDecoderSession, STREAM_BLOCK_FRAMES};
 pub use downmix::{Downmixer, downmix_to_stereo, is_supported_channel_count, soft_clip};
@@ -42,3 +43,4 @@ pub use pcm::{PcmError, PcmFormat, ValidatedPcmBlock};
 pub use resample::{PcmResampler, ResampleError};
 #[cfg(any(windows, target_os = "macos"))]
 pub use ring::{PcmRingReader, PcmRingWriter, RingError};
+pub use stretch::TimeStretch;

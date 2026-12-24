@@ -1593,7 +1593,16 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 Decision::Show
             } else {
                 if let Some(audio_us) = self.audio_master_clock_us(now_us) {
-                    self.pacer.decide_master(frame.pts_us, audio_us)
+                    let decision = self.pacer.decide_master(frame.pts_us, audio_us);
+                    // Une image en retard sur le son : le décodeur ne tient peut-être pas la vitesse (C72).
+                    if decision == Decision::Drop
+                        && let Some(percent) = self.pacer.late_rate(frame.pts_us, now_us)
+                    {
+                        self.pacer.set_rate_percent(percent);
+                        let percent = self.pacer.rate_percent() as i32;
+                        sink(Event::Limited { percent, requested: self.requested_rate });
+                    }
+                    decision
                 } else {
                     pace(&mut self.pacer, self.requested_rate, frame.pts_us, now_us, sink)
                 }
@@ -3112,8 +3121,9 @@ mod son_s3_tests {
         track_id: Option<u32>,
         selected: Vec<u32>,
         results: VecDeque<Result<u32, ErrorKind>>,
-        /// Ordres reçus : pause, saut et volume.
+        /// Ordres reçus : pause, saut, volume et vitesse.
         calls: Vec<String>,
+        rate: Option<i32>,
     }
 
     impl AudioControl for ScriptedAudio {
@@ -3130,6 +3140,15 @@ mod son_s3_tests {
 
         fn set_volume(&mut self, percent: i32) {
             self.calls.push(format!("volume {percent}"));
+        }
+
+        fn set_rate(&mut self, percent: i32) {
+            self.calls.push(format!("vitesse {percent}"));
+            self.rate = Some(percent);
+        }
+
+        fn rate_percent(&self) -> i32 {
+            self.rate.unwrap_or(100)
         }
 
         fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
@@ -3740,43 +3759,51 @@ mod son_s3_tests {
             .collect()
     }
 
-    #[test]
-    fn given_sound_when_the_speed_leaves_1x_then_it_is_paused_and_said_once_without_touching_the_volume() {
-        let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
-        let (sink, events) = test_sink();
-        play.set_rate(200, &sink, 1);
-        play.set_rate(150, &sink, 1);
-        assert_eq!(calls(&mut play), ["pause true"]);
-        assert_eq!(mutings(&events), [200]);
+    fn resync(percent: i32, at_us: i64) -> [String; 3] {
+        ["pause true".to_owned(), format!("vitesse {percent}"), format!("saut {at_us}")]
     }
 
     #[test]
-    fn given_a_muted_speed_when_back_to_1x_then_the_video_goes_on_and_the_sound_joins_it() {
-        for (rate, stale_audio_us, shown_us) in [(200, 11_000_000, 21_000_000), (50, 11_000_000, 6_000_000)] {
+    fn given_sound_when_the_speed_leaves_the_audible_range_then_it_is_paused_and_said_once() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
+        let (sink, events) = test_sink();
+        play.set_rate(400, &sink, 1);
+        play.set_rate(300, &sink, 1);
+        assert_eq!(calls(&mut play), ["pause true"]);
+        assert_eq!(mutings(&events), [400]);
+    }
+
+    #[test]
+    fn given_an_audible_speed_when_it_changes_then_the_video_goes_on_and_the_sound_joins_it_at_that_speed() {
+        for (rate, shown_us) in [(200, 2_000_000), (50, 1_200_000), (150, 1_500_000)] {
             let mut play =
                 make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
-            let (sink, _events) = test_sink();
+            let (sink, events) = test_sink();
             let mut renderer = SimpleRenderer { shown: Vec::new() };
             let origin = Instant::now();
             play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_000_000 });
             play.present(&mut renderer, &sink, 1, origin).expect("1x");
-
-            play.set_rate(rate, &sink, 1);
-            play.audio.as_mut().expect("audio").position = Some(stale_audio_us);
-            play.queue.push_back(Frame { slot: 1, fence_val: 2, pts_us: shown_us });
-            play.present(&mut renderer, &sink, 1, origin).expect("autre vitesse");
             calls(&mut play);
 
-            play.set_rate(100, &sink, 1);
-            let target = shown_us + REJOIN_LEAD_US;
-            assert_eq!(calls(&mut play), [format!("saut {target}")], "{rate} : préparé, en silence");
-            play.queue.push_back(Frame { slot: 2, fence_val: 3, pts_us: shown_us + 40_000 });
-            play.present(&mut renderer, &sink, 1, origin).expect("retour");
-            assert_eq!(renderer.shown, vec![0, 1, 2], "{rate} : ni gel ni image jetée");
-            assert_eq!(calls(&mut play), Vec::<String>::new(), "{rate} : l'image n'y est pas encore");
+            play.set_rate(rate, &sink, 1);
+            let target = 1_000_000 + REJOIN_LEAD_US * i64::from(rate) / 100;
+            assert_eq!(calls(&mut play), resync(rate, target), "{rate}");
+            play.queue.push_back(Frame { slot: 1, fence_val: 2, pts_us: shown_us });
+            play.present(&mut renderer, &sink, 1, origin).expect("autre vitesse");
+            assert_eq!(renderer.shown, vec![0, 1], "{rate} : ni gel ni image jetée");
             let later = origin.checked_sub(Duration::from_micros(REJOIN_LEAD_US as u64 + 10_000)).expect("origine");
             play.present(&mut renderer, &sink, 1, later).expect("rejointe");
             assert_eq!(calls(&mut play), ["pause false"], "{rate}");
+            assert_eq!(mutings(&events), Vec::<i32>::new(), "{rate}");
+
+            // Le son revenu, l'image suit son heure : une image en avance sur lui attend.
+            play.audio.as_mut().expect("audio").position = Some(target);
+            play.queue.push_back(Frame { slot: 2, fence_val: 3, pts_us: target + 100_000 });
+            play.present(&mut renderer, &sink, 1, origin).expect("horloge du son");
+            assert_eq!(renderer.shown, vec![0, 1], "{rate}");
+            play.audio.as_mut().expect("audio").position = Some(target + 100_000);
+            play.present(&mut renderer, &sink, 1, origin).expect("à l'heure");
+            assert_eq!(renderer.shown, vec![0, 1, 2], "{rate}");
         }
     }
 
@@ -3785,16 +3812,16 @@ mod son_s3_tests {
         let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
         let (sink, events) = test_sink();
         let mut renderer = SimpleRenderer { shown: Vec::new() };
-        play.set_rate(200, &sink, 1);
+        play.set_rate(400, &sink, 1);
         play.request_pause();
         play.request_resume(&mut renderer).expect("reprise");
         play.begin_seek(5_000_000, &mut renderer).expect("saut");
         play.request_pause();
         assert_eq!(calls(&mut play), ["pause true", "pause true", "pause true", "saut 5000000", "pause true"]);
-        assert_eq!(mutings(&events), [200], "une seule annonce");
+        assert_eq!(mutings(&events), [400], "une seule annonce");
 
         play.set_rate(100, &sink, 1);
-        assert_eq!(calls(&mut play), ["saut 5000000", "pause true"], "en pause, le son reste en pause");
+        assert_eq!(calls(&mut play), ["pause true", "vitesse 100", "saut 5000000", "pause true"], "reste en pause");
         play.request_resume(&mut renderer).expect("reprise à 1x");
         assert_eq!(calls(&mut play), ["pause false"]);
     }
@@ -3805,15 +3832,13 @@ mod son_s3_tests {
         let (sink, _events) = test_sink();
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         play.resume_target_us = 3_000_000;
-        play.set_rate(200, &sink, 1);
-        play.set_rate(100, &sink, 1);
+        play.set_rate(150, &sink, 1);
         calls(&mut play);
         play.request_pause();
         assert_eq!(calls(&mut play), ["saut 3000000", "pause true"]);
         play.request_resume(&mut renderer).expect("reprise");
         assert_eq!(calls(&mut play), ["pause false"]);
 
-        play.set_rate(200, &sink, 1);
         play.set_rate(100, &sink, 1);
         calls(&mut play);
         play.begin_seek(5_000_000, &mut renderer).expect("saut");
@@ -3825,15 +3850,15 @@ mod son_s3_tests {
         let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
         play.audio = None;
         let (sink, events) = test_sink();
-        play.set_rate(200, &sink, 1);
+        play.set_rate(400, &sink, 1);
         play.set_rate(100, &sink, 1);
         assert_eq!(mutings(&events), Vec::<i32>::new());
     }
 
-    /// C72 : le décodeur ramène la vitesse. Toujours hors 1x, rien de plus à dire ; à 1x, le son revient.
+    /// C72 : le décodeur ramène la vitesse. Le son suit la vitesse appliquée, sans message faux.
     #[test]
-    fn given_a_muted_speed_when_the_decoder_limits_it_then_no_false_message_and_sound_follows_the_applied_speed() {
-        for (limited, expected_calls) in [(150_u32, vec![]), (100, vec!["saut 400000"])] {
+    fn given_the_decoder_limiting_the_speed_when_followed_then_sound_takes_the_applied_speed() {
+        for (limited, expected) in [(300_u32, Vec::new()), (150, resync(150, 600_000).to_vec())] {
             let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
             let (sink, events) = test_sink();
             play.set_rate(400, &sink, 1);
@@ -3841,13 +3866,13 @@ mod son_s3_tests {
             mutings(&events);
             play.pacer.set_rate_percent(limited);
             play.follow_speed(&sink, 1);
-            assert_eq!(calls(&mut play), expected_calls, "{limited}");
+            assert_eq!(calls(&mut play), expected, "{limited}");
             assert_eq!(mutings(&events), Vec::<i32>::new(), "{limited}");
         }
     }
 
-    /// 60 s à 2x puis retour à 1x, le temps étant simulé. Rend les images montrées et les ordres reçus au retour.
-    fn a_minute_at_double_speed(is_sound_lost: bool) -> (Vec<u32>, Vec<String>) {
+    /// 60 s à 2x puis retour à 1x, le temps étant simulé. Rend les images montrées, les ordres reçus au passage à 2x, puis au retour.
+    fn a_minute_at_double_speed(is_sound_lost: bool) -> (Vec<u32>, Vec<String>, Vec<String>) {
         const MINUTE: Duration = Duration::from_secs(60);
         let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
         let (sink, _events) = test_sink();
@@ -3863,16 +3888,18 @@ mod son_s3_tests {
             play.audio = None;
         }
         show(&mut play, 1, 1_000_000, Duration::from_millis(20));
+        let take_calls = |play: &mut Play<ScriptedChild, DemuxChild, ScriptedAudio>| {
+            if is_sound_lost { Vec::new() } else { calls(play) }
+        };
+        take_calls(&mut play);
         play.set_rate(200, &sink, 1);
         show(&mut play, 2, 121_040_000, MINUTE + Duration::from_millis(40));
-        if !is_sound_lost {
-            calls(&mut play);
-        }
+        let at_double_speed = take_calls(&mut play);
         play.set_rate(100, &sink, 1);
         show(&mut play, 3, 121_080_000, MINUTE + Duration::from_millis(130));
         show(&mut play, 4, 121_120_000, MINUTE + Duration::from_millis(170));
-        let calls = if is_sound_lost { Vec::new() } else { calls(&mut play) };
-        (renderer.shown, calls)
+        let at_return = take_calls(&mut play);
+        (renderer.shown, at_double_speed, at_return)
     }
 
     /// GIVEN un son perdu en cours de film WHEN 60 s à 2x puis retour à 1x THEN l'image continue sans se figer.
@@ -3881,12 +3908,70 @@ mod son_s3_tests {
         assert_eq!(a_minute_at_double_speed(true).0, vec![0, 1, 2, 3, 4]);
     }
 
-    /// GIVEN un son présent, même scénario THEN rien ne change : préparé devant l'image, qui continue.
+    /// GIVEN un son présent, même scénario THEN le son suit à 2x puis à 1x, préparé devant l'image, qui continue.
     #[test]
     fn given_sound_when_a_minute_at_2x_then_back_to_1x_then_it_rejoins_the_picture() {
-        let (shown, calls) = a_minute_at_double_speed(false);
+        let (shown, at_double_speed, at_return) = a_minute_at_double_speed(false);
         assert_eq!(shown, vec![0, 1, 2, 3, 4]);
-        assert_eq!(calls, [format!("saut {}", 121_040_000 + REJOIN_LEAD_US)]);
+        let ahead = 1_000_000 + 2 * REJOIN_LEAD_US;
+        assert_eq!(at_double_speed, ["pause true", "vitesse 200", &format!("saut {ahead}"), "pause false"]);
+        let ahead = 121_040_000 + REJOIN_LEAD_US;
+        assert_eq!(at_return, ["pause true", "vitesse 100", &format!("saut {ahead}")]);
+    }
+
+    /// C72 sur l'horloge du son : des images toujours en retard qui n'avancent que de 1,2 s par seconde.
+    #[test]
+    fn given_double_speed_on_the_sound_clock_when_the_decoder_is_too_slow_then_the_speed_is_limited() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { rate: Some(200), ..Default::default() });
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        play.requested_rate = 200;
+        play.pacer.set_rate_percent(200);
+        let now = Instant::now();
+        for second in 0..3_i64 {
+            let origin = now.checked_sub(Duration::from_secs(second as u64)).expect("origine");
+            play.audio.as_mut().expect("audio").position = Some(2_000_000 * second + 500_000);
+            play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_200_000 * second });
+            play.present(&mut renderer, &sink, 1, origin).expect("en retard");
+        }
+        let limited: Vec<_> = events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter_map(
+                |e| if let Event::Limited { percent, requested } = e { Some((*percent, *requested)) } else { None },
+            )
+            .collect();
+        assert_eq!(limited.len(), 1, "{limited:?}");
+        assert!((115..=125).contains(&limited[0].0) && limited[0].1 == 200, "{limited:?}");
+        assert!(play.audio.as_ref().expect("audio").calls.contains(&format!("vitesse {}", limited[0].0)));
+    }
+
+    /// Fin du film en accéléré : la piste finie avant la dernière image, l'horloge continue à la même vitesse.
+    #[test]
+    fn given_the_sound_ending_at_double_speed_when_frames_remain_then_the_video_ends_at_that_speed() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(1_000_000),
+            rate: Some(200),
+            ..Default::default()
+        });
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        play.requested_rate = 200;
+        play.pacer.set_rate_percent(200);
+        let origin = Instant::now();
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_000_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("son");
+        play.audio.as_mut().expect("audio").finished = true;
+        play.eos = true;
+        play.queue.push_back(Frame { slot: 1, fence_val: 2, pts_us: 1_100_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("repli");
+        assert_eq!(renderer.shown, vec![0]);
+        // 60 ms réelles valent 120 ms de film.
+        let later = origin.checked_sub(Duration::from_millis(60)).expect("origine");
+        play.present(&mut renderer, &sink, 1, later).expect("fin");
+        assert_eq!(renderer.shown, vec![0, 1]);
+        assert!(events.lock().expect("events").contains(&Event::Ended));
     }
 
     fn make_play_with_audio(

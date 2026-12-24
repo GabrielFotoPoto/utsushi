@@ -89,6 +89,15 @@ impl Pacer {
         i64::try_from(i128::from(anchor_pts) + elapsed).ok()
     }
 
+    /// Comme [`Self::sustainable_rate`], quand c'est l'horloge du son qui cadence et qu'une image arrive en retard.
+    pub fn late_rate(&mut self, pts: i64, now: u64) -> Option<u32> {
+        if self.window.is_none() {
+            self.window = Some((pts, now));
+            return None;
+        }
+        self.sustainable_rate(pts, now)
+    }
+
     /// Oublie l'origine : à appeler après un seek, une pause ou une reprise, pour que la prochaine
     /// image soit montrée aussitôt et devienne la nouvelle origine.
     pub fn reset(&mut self) {
@@ -211,6 +220,15 @@ mod tests {
         assert_eq!(pacer.media_time_us(400_000), None, "la nouvelle vitesse attend son image");
         pacer.decide(6_000_000, 400_000);
         assert_eq!(pacer.media_time_us(500_000), Some(6_200_000));
+    }
+
+    #[test]
+    fn sur_l_horloge_du_son_un_decodeur_trop_lent_est_aussi_ramene_a_sa_vitesse() {
+        let mut pacer = Pacer::default();
+        pacer.set_rate_percent(200);
+        // Des images en retard qui n'avancent que de 1,2 s par seconde.
+        let answers: Vec<_> = (0..4).map(|n| pacer.late_rate(n * 1_200_000, n as u64 * 1_000_000)).collect();
+        assert_eq!(answers[..3], [None, None, Some(120)]);
     }
 
     #[test]
