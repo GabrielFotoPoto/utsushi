@@ -1,2 +1,3 @@
 - Changement de piste audio : la nouvelle piste repart de ce qu'on entend, l'image ne saute plus en avant (jusqu'à 1,4 s à la vitesse 2x).
-- Changement de piste audio près de la fin du film, ou vers une piste plus courte : plus d'erreur « son arrêté » (dans la toute fin, la piste en cours est gardée).
+- Changement de piste audio près de la fin du film, ou vers une piste plus courte : plus d'erreur « son arrêté ».
+- Windows : on peut quitter une piste audio finie avant la fin du film, ou jamais entendue (reprise au-delà de sa fin) : la nouvelle piste joue à la position de l'image.

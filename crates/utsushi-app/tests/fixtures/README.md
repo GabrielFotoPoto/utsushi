@@ -10,3 +10,4 @@ Vidéos de synthèse 100 % fictives (mire `testsrc` 320x180 à 10 i/s, 3 s, H.26
 
 Régénération (ffmpeg dans le PATH, testé avec ffmpeg 9.1) : `powershell -NoProfile -File generate.ps1`.
 - `ZZ-TEST-m1-trois-pistes.mkv` : MKV, H.264 + FLAC « Original » (défaut), Opus (illisible), FLAC mono 44,1 kHz « Commentary » (piste audio suivante, M.1).
+- `ZZ-TEST-piste-finie-au-milieu.mkv` : image 40 s et trois pistes AAC (40 s par défaut, 10 s, 40 s) ; `ZZ-TEST-piste-defaut-courte.mkv` : piste par défaut de 10 s et seconde de 40 s (changement de piste).

@@ -144,6 +144,14 @@ pub trait AudioControl {
     fn take_track_result(&mut self) -> Option<Result<u32, ErrorKind>> {
         None
     }
+    /// Comme `select_track`, avec la position de l'image montrée : la piste reprend là si le son n'en donne plus.
+    fn select_track_at(&mut self, track_id: u32, _shown_us: i64) {
+        self.select_track(track_id);
+    }
+    /// Vrai quand le fils a tout lu : le tampon est prêt même si aucun bloc n'est venu.
+    fn has_ended(&self) -> bool {
+        false
+    }
 }
 
 /// Genre d'avis pour une bascule de piste refusée par le fils (la piste précédente continue).
@@ -534,8 +542,8 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     ring_init: Option<AudioRingInit>,
     /// Piste demandée par `SelectAudioTrack`, en attente de `AudioTrackReply`.
     pending_select: Option<u32>,
-    /// La bascule en attente a déjà été redemandée après un refus de fin de flux.
-    is_switch_retried: bool,
+    /// Image montrée à la demande de bascule ; oubliée par un saut, qui place lui-même la piste.
+    switch_shown_us: Option<i64>,
     /// Issue de la dernière sélection de piste, reprise par `take_track_result`.
     track_result: Option<Result<u32, ErrorKind>>,
     ring_ready: bool,
@@ -689,7 +697,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             track_id: None,
             ring_init: None,
             pending_select: None,
-            is_switch_retried: false,
+            switch_shown_us: None,
             track_result: None,
             ring_ready: false,
             paused,
@@ -886,6 +894,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         }
         self.ring.reset_pts();
         self.eos = false;
+        self.switch_shown_us = None;
 
         if !self.ring_ready {
             self.pending_seek = Some(target);
@@ -1064,9 +1073,6 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     // La réponse peut venir d'avant un saut : le format du tampon a changé quand même.
                     if epoch <= self.epoch && self.pending_select == Some(track_id) {
                         self.pending_select = None;
-                        if code == Some(ErrorCode::NotSupported) && self.ask_again_from_heard(track_id)? {
-                            continue;
-                        }
                         self.track_result = Some(match code {
                             None => self.adopt_track_format(sample_rate, channels).map(|()| track_id),
                             Some(code) => Err(audio_track_refusal_kind(code)),
@@ -1157,26 +1163,23 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             return;
         }
         match self.child.send(Message::SelectAudioTrack { epoch: self.epoch, track_id }) {
-            Ok(()) => (self.pending_select, self.is_switch_retried) = (Some(track_id), false),
+            Ok(()) => (self.pending_select, self.switch_shown_us) = (Some(track_id), None),
             Err(_) => self.track_result = Some(Err(ErrorKind::AudioStopped)),
         }
     }
 
-    /// Près de la fin, le fils a tout lu et refuse la bascule : ramené à la position entendue, il relit et la demande
-    /// lui est refaite, une seule fois. Son déjà terminé : la position entendue est derrière l'image, rien n'est tenté.
-    fn ask_again_from_heard(&mut self, track_id: u32) -> Result<bool, ErrorKind> {
-        if std::mem::replace(&mut self.is_switch_retried, true) || self.clock_finished() {
-            return Ok(false);
+    /// Comme [`select_track`](Self::select_track), avec la position de l'image montrée : la piste reprend là si le son
+    /// n'en donne plus (fini avant l'image, ou jamais entendu).
+    pub fn select_track_at(&mut self, track_id: u32, shown_us: i64) {
+        self.select_track(track_id);
+        if self.pending_select == Some(track_id) {
+            self.switch_shown_us = Some(shown_us);
         }
-        let Some(heard_us) = self.clock_position_us() else { return Ok(false) };
-        let epoch = self.epoch;
-        self.seek(heard_us)?;
-        // Saut différé : la demande ne doit pas partir avant lui.
-        if self.epoch == epoch || self.child.send(Message::SelectAudioTrack { epoch: self.epoch, track_id }).is_err() {
-            return Ok(false);
-        }
-        self.pending_select = Some(track_id);
-        Ok(true)
+    }
+
+    /// Vrai quand le fils a tout lu : le tampon est prêt même si aucun bloc n'est venu.
+    pub fn has_ended(&self) -> bool {
+        self.ring_ready && self.eos
     }
 
     /// Issue de la dernière bascule demandée, une seule fois.
@@ -1190,7 +1193,11 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
     fn adopt_track_format(&mut self, sample_rate: u32, channels: u8) -> Result<(), ErrorKind> {
         let Some(mut init) = self.ring_init.clone() else { return Err(ErrorKind::AudioStopped) };
         // Ce qu'on entend, lu avant de vider la sortie : le fils, lui, a décodé plus loin.
-        let heard_us = self.clock_position_us();
+        let clock_us = self.clock_position_us();
+        let heard_us = match self.switch_shown_us.take() {
+            Some(shown_us) if clock_us.is_none() || self.clock_finished() => Some(shown_us),
+            _ => clock_us,
+        };
         (init.sample_rate, init.channels) = (sample_rate, channels);
         let format = match self.ring.accept_init(&init, self.expected_handle) {
             Ok(format) => format,
@@ -1222,6 +1229,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             Some(position_us) => self.seek(position_us),
             None => {
                 self.reset_clock();
+                self.eos = false;
                 Ok(())
             }
         }
@@ -1391,6 +1399,14 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioControl for AudioPipeline<
     fn clock_finished(&self) -> bool {
         AudioPipeline::clock_finished(self)
     }
+
+    fn select_track_at(&mut self, track_id: u32, shown_us: i64) {
+        AudioPipeline::select_track_at(self, track_id, shown_us);
+    }
+
+    fn has_ended(&self) -> bool {
+        AudioPipeline::has_ended(self)
+    }
 }
 
 impl<A: AudioPeer, R: AudioRing, O: AudioOutput> Drop for AudioPipeline<A, R, O> {
@@ -1407,7 +1423,7 @@ enum AudioCmd {
     Seek { target_us: i64, generation: u64 },
     SetVolume(i32),
     SetRate(i32),
-    SelectTrack(u32),
+    SelectTrack { track_id: u32, shown_us: Option<i64> },
     Stop,
 }
 
@@ -1429,6 +1445,7 @@ struct AudioThreadTelemetry {
     clock_generation: Arc<AtomicU64>,
     clock_position_us: Arc<AtomicI64>,
     clock_finished: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
     /// Issues de bascule de piste, du fil pilote vers le moteur.
     track_results: Arc<Mutex<std::collections::VecDeque<Result<u32, ErrorKind>>>>,
 }
@@ -1442,6 +1459,7 @@ impl AudioThreadTelemetry {
             clock_generation: Arc::new(AtomicU64::new(0)),
             clock_position_us: Arc::new(AtomicI64::new(AUDIO_CLOCK_INVALID)),
             clock_finished: Arc::new(AtomicBool::new(false)),
+            ended: Arc::new(AtomicBool::new(false)),
             track_results: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         }
     }
@@ -1454,6 +1472,7 @@ impl AudioThreadTelemetry {
             clock_generation: Arc::clone(&self.clock_generation),
             clock_position_us: Arc::clone(&self.clock_position_us),
             clock_finished: Arc::clone(&self.clock_finished),
+            ended: Arc::clone(&self.ended),
             track_results: Arc::clone(&self.track_results),
         }
     }
@@ -1461,6 +1480,7 @@ impl AudioThreadTelemetry {
     fn record_pipeline<A: AudioPeer, R: AudioRing, O: AudioOutput>(&self, pipeline: &AudioPipeline<A, R, O>) {
         let generation = pipeline.clock_generation();
         if self.clock_generation.load(Ordering::Acquire) == generation {
+            self.ended.store(pipeline.has_ended(), Ordering::Release);
             if let Some(position_us) = pipeline.clock_position_us() {
                 self.clock_finished.store(pipeline.clock_finished(), Ordering::Release);
                 self.clock_position_us.store(position_us, Ordering::Release);
@@ -1895,7 +1915,10 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
             AudioCmd::Seek { target_us, generation } => pending_seek = Some((target_us, generation)),
             AudioCmd::SetVolume(percent) => pipeline.set_volume(percent),
             AudioCmd::SetRate(percent) => pipeline.set_rate(percent),
-            AudioCmd::SelectTrack(track_id) => pipeline.select_track(track_id),
+            AudioCmd::SelectTrack { track_id, shown_us: Some(shown_us) } => {
+                pipeline.select_track_at(track_id, shown_us);
+            }
+            AudioCmd::SelectTrack { track_id, shown_us: None } => pipeline.select_track(track_id),
             AudioCmd::Stop => return Ok(false),
         }
     }
@@ -1967,6 +1990,7 @@ impl AudioControl for AudioThread {
         let generation = self.telemetry.clock_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.telemetry.clock_position_us.store(AUDIO_CLOCK_INVALID, Ordering::Release);
         self.telemetry.clock_finished.store(false, Ordering::Release);
+        self.telemetry.ended.store(false, Ordering::Release);
         let _ = self.cmd_tx.send(AudioCmd::Seek { target_us, generation });
         Ok(())
     }
@@ -1985,7 +2009,15 @@ impl AudioControl for AudioThread {
     }
 
     fn select_track(&mut self, track_id: u32) {
-        let _ = self.cmd_tx.send(AudioCmd::SelectTrack(track_id));
+        let _ = self.cmd_tx.send(AudioCmd::SelectTrack { track_id, shown_us: None });
+    }
+
+    fn select_track_at(&mut self, track_id: u32, shown_us: i64) {
+        let _ = self.cmd_tx.send(AudioCmd::SelectTrack { track_id, shown_us: Some(shown_us) });
+    }
+
+    fn has_ended(&self) -> bool {
+        self.telemetry.ended.load(Ordering::Acquire)
     }
 
     fn take_track_result(&mut self) -> Option<Result<u32, ErrorKind>> {
@@ -2578,22 +2610,36 @@ mod tests {
         assert_eq!(sought(&pipeline), [(2, 10_050_000)]);
     }
 
-    /// Près de la fin, le fils a tout lu et refuse (`NotSupported`) : revenu à la position entendue, il reprend la
-    /// lecture et la demande lui est refaite, une seule fois.
+    /// Son fini avant l'image (piste courte) : la position entendue est derrière elle, la nouvelle piste part de l'image.
     #[test]
-    fn given_a_track_switch_refused_at_end_of_stream_when_answered_then_the_sound_is_sought_and_asked_again_once() {
+    fn given_the_sound_over_before_the_picture_when_switching_then_the_new_track_starts_at_the_picture() {
         let (mut pipeline, file) = playing_at_ten_seconds();
-        pipeline.select_track(3);
-        pipeline.child.events.push_back(track_reply(1, 3, Some(ErrorCode::NotSupported), 0, 0));
+        pipeline.child.events.push_back(ChildEvent::Message(Message::Eos { epoch: 1 }));
+        for _ in 0..3 {
+            pipeline.poll(&file).expect("poll");
+        }
+        assert!(pipeline.clock_finished(), "son fini");
+        AudioControl::select_track_at(&mut pipeline, 3, 23_000_000);
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
         pipeline.poll(&file).expect("poll");
-        assert_eq!(sought(&pipeline), [(2, 10_050_000)]);
-        assert_eq!(pipeline.take_track_result(), None, "pas encore d'issue");
-        let sent = pipeline.child.sent.lock().expect("sent").clone();
-        assert!(sent.contains(&Message::SelectAudioTrack { epoch: 2, track_id: 3 }), "{sent:?}");
-        pipeline.child.events.push_back(track_reply(2, 3, Some(ErrorCode::NotSupported), 0, 0));
+        assert_eq!(pipeline.take_track_result(), Some(Ok(3)));
+        assert_eq!(sought(&pipeline), [(2, 23_000_000)]);
+        assert!(!pipeline.is_eos());
+    }
+
+    /// Reprise au-delà de la fin de la piste : aucun bloc, aucune horloge. La nouvelle piste part de l'image.
+    #[test]
+    fn given_a_track_that_never_sounded_when_switching_then_the_new_track_starts_at_the_picture() {
+        let mut pipeline =
+            clock_pipeline([ring_init(1), ChildEvent::Message(Message::Eos { epoch: 1 })], open_clock_output);
+        let _state = install_clock_output();
+        let file = dummy_file();
         pipeline.poll(&file).expect("poll");
-        assert_eq!(pipeline.take_track_result(), Some(Err(ErrorKind::AudioStopped)), "pas de boucle");
-        assert_eq!(sought(&pipeline).len(), 1);
+        assert!(AudioControl::has_ended(&pipeline));
+        AudioControl::select_track_at(&mut pipeline, 3, 30_000_000);
+        pipeline.child.events.push_back(track_reply(1, 3, None, 44_100, 1));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(sought(&pipeline), [(2, 30_000_000)]);
     }
 
     /// Piste refusée : rien ne bouge.

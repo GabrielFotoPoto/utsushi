@@ -1142,14 +1142,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                             if kind == ErrorKind::UnsupportedAudio {
                                 self.audio_tracks.mark_unreadable(index);
                             }
-                            // Dans la dernière seconde, le fils n'a plus rien à relire : l'ancienne piste finit le film.
-                            let is_too_late = kind == ErrorKind::AudioStopped
-                                && self
-                                    .last_position_sent
-                                    .is_some_and(|shown_us| self.duration_us - shown_us < 1_000_000);
-                            if !is_too_late {
-                                sink(Event::AudioNotice { error: UserError::new(kind), serial });
-                            }
+                            sink(Event::AudioNotice { error: UserError::new(kind), serial });
                             sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
                         }
                     }
@@ -1410,10 +1403,12 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     fn begin_switch(&mut self, index: usize) {
         let track_id = self.audio_tracks.entries()[index].track_id;
         // Avant le premier bloc, le tampon n'est pas prêt : la demande serait refusée et bannirait une bonne piste.
+        // Une piste finie sans avoir rien donné (reprise au-delà de sa fin) se quitte aussi.
+        let shown_us = self.resume_target_us;
         if let (Some(audio), Some(track_id)) = (self.audio.as_mut(), track_id)
-            && audio.blocks_received() > 0
+            && (audio.blocks_received() > 0 || audio.has_ended())
         {
-            audio.select_track(track_id);
+            audio.select_track_at(track_id, shown_us);
             self.pending_switch = Some(index);
         }
     }
@@ -3261,6 +3256,8 @@ mod son_s3_tests {
         /// Ordres reçus : pause, saut, volume et vitesse.
         calls: Vec<String>,
         rate: Option<i32>,
+        ended: bool,
+        shown: Vec<i64>,
     }
 
     impl AudioControl for ScriptedAudio {
@@ -3310,6 +3307,15 @@ mod son_s3_tests {
 
         fn take_track_result(&mut self) -> Option<Result<u32, ErrorKind>> {
             self.results.pop_front()
+        }
+
+        fn select_track_at(&mut self, track_id: u32, shown_us: i64) {
+            self.shown.push(shown_us);
+            self.select_track(track_id);
+        }
+
+        fn has_ended(&self) -> bool {
+            self.ended
         }
     }
 
@@ -3641,21 +3647,31 @@ mod son_s3_tests {
         assert_eq!(play.pending_switch, None);
     }
 
-    /// Dernière seconde : le fils a tout lu et refuse la bascule. L'ancienne piste finit le film, sans avis ; plus
-    /// tôt, le même refus est dit.
+    /// Durée inconnue (0) : un refus est dit comme les autres.
     #[test]
-    fn given_a_track_switch_refused_in_the_last_second_when_answered_then_no_notice() {
-        for (shown_us, notices) in [(9_500_000, vec![]), (5_000_000, vec![ErrorKind::AudioStopped])] {
-            let mut play = play_with_three_tracks();
-            play.duration_us = 10_000_000;
-            play.last_position_sent = Some(shown_us);
-            let (sink, events) = test_sink();
-            play.request_next_audio_track(&sink, 1);
-            play.audio.as_mut().expect("audio").results.push_back(Err(ErrorKind::AudioStopped));
-            play.poll_audio(&sink, 1);
-            assert_eq!(audio_notices(&events), notices, "{shown_us}");
-            assert_eq!(play.pending_switch, None);
-        }
+    fn given_an_unknown_duration_when_a_track_switch_is_refused_then_it_is_told() {
+        let mut play = play_with_three_tracks();
+        play.duration_us = 0;
+        play.last_position_sent = Some(5_000_000);
+        let (sink, events) = test_sink();
+        play.request_next_audio_track(&sink, 1);
+        play.audio.as_mut().expect("audio").results.push_back(Err(ErrorKind::AudioStopped));
+        play.poll_audio(&sink, 1);
+        assert_eq!(audio_notices(&events), [ErrorKind::AudioStopped]);
+    }
+
+    /// Reprise au-delà de la fin de la piste par défaut : aucun bloc, mais le fils a tout lu. La bascule part, avec la
+    /// position de l'image.
+    #[test]
+    fn given_a_track_that_never_sounded_but_ended_when_switching_then_it_is_asked_at_the_picture() {
+        let mut play = play_with_three_tracks();
+        play.audio.as_mut().expect("audio").blocks = 0;
+        play.audio.as_mut().expect("audio").ended = true;
+        play.resume_target_us = 30_000_000;
+        let (sink, _events) = test_sink();
+        play.request_next_audio_track(&sink, 1);
+        assert_eq!(play.pending_switch, Some(2));
+        assert_eq!(play.audio.as_ref().expect("audio").shown, [30_000_000]);
     }
 
     /// 4.4 GIVEN une piste refusée à l'exécution WHEN la réponse arrive THEN avis traduit, la piste précédente reste
