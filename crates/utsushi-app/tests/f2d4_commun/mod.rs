@@ -424,10 +424,15 @@ pub fn direct_children() -> Vec<(u32, String)> {
     crate::commun::proc_tree::direct_children()
 }
 
+/// Sur un poste très chargé, un fils arrêté peut mettre plus de 10 s à disparaître : la durée est alors affichée.
 pub fn wait_for_zero_children(timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let deadline = start + timeout;
     while Instant::now() < deadline {
         if direct_children().is_empty() {
+            if start.elapsed() > Duration::from_secs(10) {
+                eprintln!("fils disparus après {:?}", start.elapsed());
+            }
             return true;
         }
         thread::sleep(Duration::from_millis(50));
