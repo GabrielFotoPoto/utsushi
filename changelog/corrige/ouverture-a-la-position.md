@@ -1,1 +1,2 @@
 - La reprise de lecture ouvre le fichier directement à la position gardée : plus d'image ni de son du début avant le saut.
+- Reprise : le son ne se perd plus quand la position dépasse la fin d'une piste, la position gardée n'est plus effacée si on quitte aussitôt, et une pause au démarrage montre bien l'image.

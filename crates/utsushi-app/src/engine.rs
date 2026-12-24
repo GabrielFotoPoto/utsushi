@@ -1341,6 +1341,10 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             }
             self.show_one = self.paused;
         }
+        // Pause arrivée avant la première image : elle se montre quand même.
+        if !self.started {
+            self.show_one = self.paused;
+        }
         self.emit_started(sink, serial);
         self.queue.push_back(frame);
         Ok(())
@@ -1563,8 +1567,9 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// Dit au superviseur jusqu'où le GPU est arrivé : le délai de 2 s de C13 court de l'arrivée d'un `FrameReady`
     /// à la fence atteinte, pas jusqu'à la présentation (une image peut attendre longtemps en pause).
     fn confirm_fences(&mut self, renderer: &impl VideoRenderer) {
+        // Redit à chaque tour : une image reçue après que sa fence a été atteinte doit être désarmée aussi.
         if let Some(value) = renderer.fence_completed()
-            && value > self.confirmed_fence
+            && value >= self.confirmed_fence.max(1)
         {
             self.confirmed_fence = value;
             self.child.fence_signaled(value);
@@ -2000,6 +2005,8 @@ mod recyclage_fils_tests {
 
     #[derive(Default)]
     struct FakeChild {
+        /// Fences dites atteintes au fils, pour sa surveillance.
+        signaled: Vec<u64>,
         sent: Vec<Message>,
         events: VecDeque<ChildEvent>,
     }
@@ -2038,10 +2045,13 @@ mod recyclage_fils_tests {
             Ok(())
         }
 
-        fn fence_signaled(&mut self, _value: u64) {}
+        fn fence_signaled(&mut self, value: u64) {
+            self.signaled.push(value);
+        }
     }
 
     struct FakeRenderer {
+        completed: Option<u64>,
         outcomes: VecDeque<Presented>,
         preserved: bool,
         has_current: bool,
@@ -2054,6 +2064,7 @@ mod recyclage_fils_tests {
     impl FakeRenderer {
         fn new(outcomes: impl IntoIterator<Item = Presented>, preserved: bool) -> Self {
             Self {
+                completed: None,
                 outcomes: outcomes.into_iter().collect(),
                 preserved,
                 has_current: false,
@@ -2092,7 +2103,7 @@ mod recyclage_fils_tests {
         }
 
         fn fence_completed(&self) -> Option<u64> {
-            None
+            self.completed
         }
 
         fn take_releasable(&mut self) -> Result<Vec<Release>, RenderError> {
@@ -2484,6 +2495,38 @@ mod recyclage_fils_tests {
         assert_eq!(events[1], Event::Position { us: 8_000_000, serial: 1 });
     }
 
+    /// Une pause arrivée avant la première image la montre quand même : sinon le décodeur attend sa clôture et échoue.
+    #[test]
+    fn given_a_pause_before_the_first_image_when_it_arrives_then_it_is_shown() {
+        let mut play = opened_at(8_000_000);
+        let (sink, events) = collecting_sink();
+        let mut renderer = FakeRenderer::new([Presented::Yes], false);
+
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+        play.request_pause();
+        let frame = Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 8_000_000 };
+        play.on_message(frame, &mut renderer, &sink, 1).expect("image");
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present");
+
+        assert!(events.lock().expect("events").contains(&Event::Position { us: 8_000_000, serial: 1 }));
+        assert!(play.queue.is_empty() && play.paused);
+    }
+
+    /// Le GPU peut atteindre une fence avant que l'image qui l'annonce ne soit reçue : la surveillance n'est alors
+    /// désarmée que si l'atteinte lui est redite, sinon une pause finit en « défaut d'affichage ».
+    #[test]
+    fn given_a_fence_already_completed_when_its_image_arrives_later_then_it_is_told_again() {
+        let mut play = opened_at(0);
+        let mut renderer = FakeRenderer::new([Presented::Yes], false);
+        renderer.completed = Some(5);
+
+        play.confirm_fences(&renderer);
+        // Ici arrivent les images 2 à 5, que la surveillance arme à leur réception.
+        play.confirm_fences(&renderer);
+
+        assert_eq!(play.child.signaled, [5, 5]);
+    }
+
     #[test]
     fn given_a_start_position_past_the_real_content_when_no_image_comes_then_it_restarts_from_the_beginning() {
         let mut play = opened_at(8_000_000);
@@ -2554,7 +2597,7 @@ mod recyclage_fils_tests {
     ) -> Play<FakeChild, FakeDemux> {
         let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
         Play {
-            child: FakeChild { sent: Vec::new(), events: decode_events.into_iter().collect() },
+            child: FakeChild { signaled: Vec::new(), sent: Vec::new(), events: decode_events.into_iter().collect() },
             video_codec: None,
             packet_channel: Some(PacketPair { demux, decode_pipe: None, hevc_store_dir: None }),
             audio: None,
@@ -2708,6 +2751,7 @@ mod recyclage_fils_tests {
         play.poll_demux().expect("fin normale");
         assert!(play.demux_finished);
         play.recycle_with(FakeChild {
+            signaled: Vec::new(),
             sent: Vec::new(),
             events: VecDeque::from([ChildEvent::Failed(utsushi_process::Failure::Reported(
                 utsushi_ipc::ErrorCode::DecoderFailed,

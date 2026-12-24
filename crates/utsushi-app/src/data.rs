@@ -1272,6 +1272,27 @@ pub(crate) mod tests {
         assert_eq!(again.on_started(&film(), DURATION, NOW + DAY), Some(120 * SECOND), "reprise à l'ouverture");
     }
 
+    /// Ouvert à la reprise et quitté avant toute position annoncée : la position gardée reste ; rien en mode privé.
+    #[test]
+    fn given_a_resumed_file_left_before_its_first_position_then_the_saved_position_stays_and_nothing_in_private_mode() {
+        let mut model = utsushi_ui::Model::new(utsushi_ui::ActionTable::standard().expect("actions"));
+        model.opening();
+        model.started_at(DURATION, 30 * SECOND);
+
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.on_leave(&film(), model.position_us(), model.duration_us(), model.is_ended(), NOW);
+        assert_eq!(data.on_started(&film(), DURATION, NOW + 1), Some(30 * SECOND));
+
+        let quiet = TempDir::new();
+        let mut private = quiet.data(NOW);
+        private.apply(Change::Private(true));
+        let before = quiet.names();
+        private.on_leave(&film(), model.position_us(), model.duration_us(), model.is_ended(), NOW);
+        assert_eq!(quiet.names(), before);
+        assert!(!before.contains(&"resume.dat".to_owned()));
+    }
+
     #[test]
     fn given_the_end_of_the_stream_when_the_file_is_left_then_its_position_is_forgotten() {
         let dir = TempDir::new();

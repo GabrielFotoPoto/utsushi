@@ -1261,7 +1261,7 @@ impl App {
                 let Some(path) = self.opening.borrow_mut().started(started.serial) else {
                     return;
                 };
-                self.model.borrow_mut().started(started.duration_us);
+                self.model.borrow_mut().started_at(started.duration_us, started.start_us);
                 let chapters = started
                     .chapters
                     .iter()
@@ -3149,7 +3149,8 @@ impl App {
 }
 
 /// Suivi du fichier en cours d'ouverture avant son inscription aux récents :
-/// - `Started` débloque la fenêtre vidéo et lit la reprise si son `serial` correspond à l'ouverture en cours ;
+/// - `Started` débloque la fenêtre vidéo si son `serial` correspond à l'ouverture en cours (la position de reprise est
+///   partie avec l'ordre d'ouverture) ;
 /// - la première image présentée (`Position`) inscrit le fichier aux récents une seule fois si son `serial` appartient
 ///   à cette ouverture ;
 /// - un échec (`Failed` de la session courante), une fermeture ou une autre ouverture avant présentation annule

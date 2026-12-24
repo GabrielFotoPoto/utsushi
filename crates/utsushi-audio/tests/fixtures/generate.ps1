@@ -73,4 +73,15 @@ finally {
     }
 }
 
+# Lot D-a (reprise) : son plus court que l'image, et sous-titre integre qui finit a 3 s.
+$gris = @("-f", "lavfi", "-i", "color=c=gray:s=64x64:r=2:d=40")
+$x264 = @("-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "2", "-c:a", "aac", "-b:a", "32k", "-ac", "1")
+foreach ($ext in "mp4", "mkv") {
+    Invoke-Ffmpeg ($gris + @("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10", "-map", "0:v", "-map", "1:a") + $x264 + @((Join-Path $Dir "ZZ-TEST-son-court.$ext")))
+}
+$Srt = Join-Path $Dir "ZZ-TEST-s3s-tmp.srt"
+Set-Content -Path $Srt -Encoding ascii -Value "1", "00:00:00,500 --> 00:00:03,000", "ZZ-TEST sous-titre fictif"
+Invoke-Ffmpeg ($gris + @("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=40", "-i", $Srt, "-map", "0:v", "-map", "1:a", "-map", "2:s") + $x264 + @("-c:s", "mov_text", (Join-Path $Dir "ZZ-TEST-sous-titre-court.mp4")))
+Remove-Item -Force $Srt
+
 Get-ChildItem -Path $Dir -Filter "ZZ-TEST-s2-*" | Select-Object Name, Length | Format-Table -AutoSize
