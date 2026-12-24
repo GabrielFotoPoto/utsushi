@@ -25,6 +25,7 @@ pub mod decode;
 pub mod downmix;
 #[cfg(windows)]
 pub mod mft_aac;
+mod mp4_mask;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod output;
 pub mod pcm;

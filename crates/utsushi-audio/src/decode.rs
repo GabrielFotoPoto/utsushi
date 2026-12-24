@@ -13,6 +13,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use crate::ac3::{Ac3Decoder, Ac3Error};
+use crate::mp4_mask::MaskedFile;
 use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_AAC, CODEC_ID_AC3, CODEC_ID_ALAC, CODEC_ID_EAC3, CODEC_ID_FLAC, CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3,
     CODEC_ID_OPUS, CODEC_ID_VORBIS,
@@ -20,7 +21,7 @@ use symphonia::core::codecs::audio::well_known::{
 use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
@@ -83,6 +84,9 @@ pub struct AudioDecoderSession {
     /// Copie de la poignée du fichier : le lecteur MP4 de Symphonia ne se repositionne plus une fois le fichier lu
     /// jusqu'au bout (isomp4: no atom pending read), il est donc rouvert avant un saut qui suit la fin du flux.
     reopen: Option<File>,
+    /// MP4 dont une autre piste finit avant la cible d'un saut : positions des types à masquer à la
+    /// réouverture, et les pistes audio du fichier (le lecteur rouvert n'en montre plus qu'une).
+    masked: Option<(Vec<u64>, Vec<Track>)>,
     /// Index AVI audio deja calcule lors de la premiere ouverture (evite tout re-parcours `idx1`/`movi`
     /// lors de `reopen_demuxer` ou `select_track`).
     avi_index: Option<Arc<crate::avi::AviAudioIndex>>,
@@ -194,6 +198,7 @@ impl AudioDecoderSession {
             bitrate_bps: 0,
             bytes_read: 0,
             reopen,
+            masked: None,
             avi_index,
             consecutive_decode_errors: 0,
         };
@@ -247,7 +252,8 @@ impl AudioDecoderSession {
             return Err(ErrorCode::UnsupportedAudio);
         }
         let format = self.format.as_ref().ok_or(ErrorCode::CorruptMedia)?;
-        let track = audio_track_by_id(format.as_ref(), track_id).ok_or(ErrorCode::UnsupportedAudio)?;
+        let tracks = self.masked.as_ref().map_or_else(|| format.tracks(), |(_, all)| all);
+        let track = audio_track(tracks, track_id).ok_or(ErrorCode::UnsupportedAudio)?;
         build_backend(track)?;
         let position_us = self.position_us();
         let original = self.reopen.as_ref().ok_or(ErrorCode::NotSupported)?;
@@ -285,13 +291,18 @@ impl AudioDecoderSession {
         let mut cible = cible_initiale;
         let mut atterrissage_ns = None;
         let mut out_of_range = false;
-        for tentative in 0..16 {
+        let mut tentative = 0;
+        loop {
             let time = Time::try_new(cible / 1_000_000, ((cible % 1_000_000) * 1_000) as u32)
                 .ok_or(ErrorCode::LimitExceeded)?;
             let format = self.format.as_mut().ok_or(ErrorCode::CorruptMedia)?;
             let seeked = match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) }) {
                 Ok(seeked) => seeked,
                 Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)) => {
+                    // Au plus une fois par saut, hors du compte des reculs : le saut est toujours refait.
+                    if self.mask_other_tracks()? {
+                        continue;
+                    }
                     out_of_range = true;
                     break;
                 }
@@ -309,6 +320,7 @@ impl AudioDecoderSession {
                 let pas = depassement_us.max(1_000_000);
                 cible = cible.saturating_sub(pas).max(0);
                 self.reopen_demuxer()?;
+                tentative += 1;
                 continue;
             }
             break;
@@ -352,8 +364,11 @@ impl AudioDecoderSession {
         file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
         // Liberer l'ancien FormatReader avant probe() pour ne pas doubler la memoire sous le plafond 32 Mio.
         self.format = None;
-        let (format, avi_index) =
-            open_format_reader(Box::new(file), Hint::new(), Some(self.track_id), self.avi_index.clone())?;
+        let source: Box<dyn MediaSource> = match &self.masked {
+            Some((types, _)) => Box::new(MaskedFile::new(file, types.clone())),
+            None => Box::new(file),
+        };
+        let (format, avi_index) = open_format_reader(source, Hint::new(), Some(self.track_id), self.avi_index.clone())?;
         let track = audio_track_by_id(format.as_ref(), self.track_id).ok_or(ErrorCode::CorruptMedia)?;
         self.time_base = track.time_base;
         self.format = Some(format);
@@ -361,6 +376,28 @@ impl AudioDecoderSession {
             self.avi_index = Some(idx);
         }
         Ok(())
+    }
+
+    /// Après un `OutOfRange` : rouvre le MP4 sans les autres pistes. `false` si ce n'est pas un MP4, s'il n'y a rien
+    /// à masquer ou si le démultiplexeur refuse cette vue : le saut reste alors une fin de flux, comme avant.
+    fn mask_other_tracks(&mut self) -> Result<bool, ErrorCode> {
+        if self.masked.is_some() || self.avi_index.is_some() {
+            return Ok(false);
+        }
+        let Some(file) = self.reopen.as_ref() else { return Ok(false) };
+        let mut file = file.try_clone().map_err(|_| ErrorCode::OpenFailed)?;
+        // Le parcours déplace le curseur partagé avec le démultiplexeur : celui-ci est rouvert dans tous les cas.
+        let Some(format) = self.format.take() else { return Ok(false) };
+        let audio: Vec<Track> = format.tracks().iter().filter(|t| is_audio(t)).cloned().collect();
+        drop(format);
+        self.masked = crate::mp4_mask::other_tracks(&mut file, self.track_id).map(|types| (types, audio));
+        let found = self.masked.is_some();
+        if self.reopen_demuxer().is_err() {
+            self.masked = None;
+            self.reopen_demuxer()?;
+            return Ok(false);
+        }
+        Ok(found)
     }
 
     /// Produit le prochain bloc PCM f32 entrelacé (`Some((frames, pts_us))`) dans `out`, ou `None` à `Eos`.
@@ -628,7 +665,7 @@ fn open_format_reader(
 
 /// Construit le décodeur d'une piste audio : applique les refus de codec, de fréquence et de canaux (CS5, B4, B5) puis
 /// ouvre Symphonia, le MFT AAC ou `oxideav-ac3`. Renvoie le décodeur, son nom, la fréquence et les canaux annoncés.
-fn build_backend(track: &symphonia::core::formats::Track) -> Result<(Backend, String, u32, u8), ErrorCode> {
+fn build_backend(track: &Track) -> Result<(Backend, String, u32, u8), ErrorCode> {
     let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or(ErrorCode::UnsupportedAudio)?;
 
     let codec = params.codec;
@@ -745,8 +782,16 @@ pub(crate) fn is_he_aac_asc(asc: &[u8]) -> bool {
 }
 
 /// Piste audio d'identifiant `id` : une piste vidéo ou sans paramètres audio ne compte jamais.
-fn audio_track_by_id(format: &dyn FormatReader, id: u32) -> Option<&symphonia::core::formats::Track> {
-    format.tracks().iter().find(|t| t.id == id && t.codec_params.as_ref().and_then(|p| p.audio()).is_some())
+fn audio_track_by_id(format: &dyn FormatReader, id: u32) -> Option<&Track> {
+    audio_track(format.tracks(), id)
+}
+
+fn audio_track(tracks: &[Track], id: u32) -> Option<&Track> {
+    tracks.iter().find(|t| t.id == id && is_audio(t))
+}
+
+fn is_audio(track: &Track) -> bool {
+    track.codec_params.as_ref().and_then(|p| p.audio()).is_some()
 }
 
 /// Codec Symphonia vers le codec de la règle partagée ; les familles PCM et autres passent par `Pcm` (le décodeur
