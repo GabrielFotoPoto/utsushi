@@ -1169,8 +1169,11 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 // Refus à l'ouverture (rien n'a joué) : piste suivante à la position courante, sans boucle.
                 if !played
                     && let Some(retry) = self.audio_retry.as_mut()
-                    && let Some(next) =
-                        retry.next(self.resume_target_us, self.speed_mute.paused(self.paused), self.audio_volume)
+                    && let Some(next) = retry.next(
+                        self.resume_target_us,
+                        self.speed_mute.paused(self.paused || self.held_after_end),
+                        self.audio_volume,
+                    )
                 {
                     self.audio = Some(next);
                     if let Some(rank) = retry.last_rank() {
@@ -1556,7 +1559,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if (self.speed_mute.seeked() || was_held)
             && let Some(audio) = self.audio.as_mut()
         {
-            audio.set_paused(self.paused);
+            audio.set_paused(self.speed_mute.paused(self.paused));
         }
         self.queue.clear();
         self.eos = false;
@@ -3592,6 +3595,36 @@ mod son_s3_tests {
         let after_seek = calls(&mut play);
         assert_eq!(after_seek.first().map(String::as_str), Some("saut 10000000"));
         assert_eq!(after_seek.last().map(String::as_str), Some("pause false"));
+    }
+
+    #[test]
+    fn given_the_picture_ended_at_4x_when_another_track_is_chosen_then_it_stays_cut_until_back_to_1x() {
+        let mut play = play_ended_with_three_tracks();
+        let (sink, _events) = test_sink();
+        play.set_rate(400, &sink, 1);
+        play.request_next_audio_track(&sink, 1);
+        play.audio.as_mut().expect("audio").results.push_back(Ok(4));
+        play.poll_audio(&sink, 1);
+        calls(&mut play);
+        seek_back(&mut play);
+        assert_eq!(calls(&mut play).last().map(String::as_str), Some("pause true"), "à 4x le son reste coupé");
+        play.set_rate(100, &sink, 1);
+        play.speed_mute.rejoin(i64::MAX, play.audio.as_mut(), &mut play.audio_sync);
+        assert_eq!(calls(&mut play).last().map(String::as_str), Some("pause false"));
+    }
+
+    /// Fils tombé sans un bloc pendant que la piste est retenue : la suivante ne se fait pas entendre non plus.
+    #[test]
+    fn given_a_held_track_when_its_child_fails_without_a_block_then_the_next_one_starts_paused() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_retry(&[7], false, Arc::clone(&starts));
+        (play.eos, play.ended_sent, play.held_after_end) = (true, true, true);
+        let (sink, _events) = test_sink();
+        play.poll_audio(&sink, 1);
+        let started = starts.lock().expect("starts").clone();
+        assert_eq!((started.len(), started[0].paused), (1, true));
+        seek_back(&mut play);
+        assert_eq!(calls(&mut play).last().map(String::as_str), Some("pause false"));
     }
 
     #[test]
