@@ -14,7 +14,7 @@ pub const MAX_POSITION_SECS: u32 = 7 * 24 * 3600;
 /// Taille maximale du fichier, en octets.
 pub const MAX_FILE_BYTES: usize = 1 << 20;
 /// Une date plus d'un jour dans le futur est une horloge fausse ou un fichier forgé : l'entrée est purgée.
-const MAX_FUTURE_SECS: u64 = 24 * 3600;
+pub(crate) const MAX_FUTURE_SECS: u64 = 24 * 3600;
 
 const HEADER: &str = "utsushi-resume 1";
 
@@ -119,7 +119,7 @@ impl ResumeCache {
     }
 }
 
-fn parse_number(text: &str, max_digits: usize) -> Option<u64> {
+pub(crate) fn parse_number(text: &str, max_digits: usize) -> Option<u64> {
     if text.is_empty() || text.len() > max_digits || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

@@ -32,10 +32,10 @@ pub struct Sound<S = AudioThread> {
     tracks: AudioTracks,
     /// Rang, dans `tracks`, de la piste demandée et pas encore obtenue.
     pending_switch: Option<usize>,
-    /// La piste demandée l'a déjà été une seconde fois.
-    is_switch_retried: bool,
-    /// Le son vient de repartir de lui-même : son heure manque un instant.
-    has_restarted: bool,
+    /// Rang de la dernière piste voulue, demandée pendant qu'une autre bascule attendait.
+    queued_switch: Option<usize>,
+    /// L'image montrée, ou la cible du dernier saut : une piste qui n'a plus de son reprend là.
+    shown_us: i64,
     /// La vidéo est finie : le son se tait jusqu'au prochain saut.
     is_finished: bool,
     clock: AudioSyncState,
@@ -64,8 +64,8 @@ impl<S: AudioControl> Sound<S> {
             retry: AudioRetry::new(plan.candidates, plan.default_skipped, Box::new(spawn)),
             tracks: AudioTracks::from_probe(&info.tracks),
             pending_switch: None,
-            is_switch_retried: false,
-            has_restarted: false,
+            queued_switch: None,
+            shown_us: 0,
             is_finished: false,
             clock: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
@@ -96,13 +96,14 @@ impl<S: AudioControl> Sound<S> {
 
     /// Fait avancer le son et rend ce qu'il y a à dire. `position_us` : l'image montrée, où une autre piste reprendrait.
     pub fn poll(&mut self, position_us: i64) -> Option<SoundEvent> {
+        self.shown_us = position_us;
         if let Some(player) = &mut self.player {
             match player.poll(&self.file) {
                 Ok(()) => {
                     let has_played = player.blocks_received() > 0;
                     let answer = player.take_track_result();
                     if let Some(answer) = answer {
-                        self.on_switch_answer(answer, position_us);
+                        self.on_switch_answer(answer);
                     }
                     if has_played && self.retry.notice_due() {
                         self.retry.notice_given();
@@ -122,6 +123,7 @@ impl<S: AudioControl> Sound<S> {
     fn on_failure(&mut self, kind: ErrorKind, has_played: bool, position_us: i64) {
         self.player = None;
         self.pending_switch = None;
+        self.queued_switch = None;
         // Une piste de secours part de l'image montrée : elle n'a pas à attendre comme le son préparé en avance.
         self.speed_mute.seeked();
         if has_played || !self.start_next_track(position_us, true) {
@@ -129,16 +131,8 @@ impl<S: AudioControl> Sound<S> {
         }
     }
 
-    fn on_switch_answer(&mut self, answer: Result<u32, ErrorKind>, position_us: i64) {
+    fn on_switch_answer(&mut self, answer: Result<u32, ErrorKind>) {
         let Some(wanted) = self.pending_switch.take() else { return };
-        // Le fils a quelques secondes d'avance : près de la fin il a tout lu, et refuse. Un saut sur place le relance.
-        if answer == Err(ErrorKind::AudioStopped) && !std::mem::replace(&mut self.is_switch_retried, true) {
-            self.seek(position_us);
-            // Le fil du son applique un saut après les commandes qui le suivent, sauf une pause.
-            self.set_paused(self.is_paused);
-            self.has_restarted = true;
-            return self.ask_for(wanted);
-        }
         match answer {
             Ok(_) => {
                 self.tracks.set_active(wanted);
@@ -156,19 +150,31 @@ impl<S: AudioControl> Sound<S> {
                 self.events.push_back(SoundEvent::Notice(kind));
             }
         }
+        // Un fils arrêté refuserait aussi la suivante : un seul avis.
+        let queued = self.queued_switch.take().filter(|_| answer != Err(ErrorKind::AudioStopped));
+        if let Some(next) = queued.filter(|&next| Some(next) != self.tracks.active()) {
+            self.ask_for(next);
+        }
     }
 
-    /// Passe à la piste lisible suivante, en cycle. Sans effet tant que rien n'a joué ou qu'une demande attend.
+    /// Passe à la piste lisible suivante, en cycle. Sans effet tant que rien n'a joué ; pendant qu'une demande attend,
+    /// la piste voulue est retenue et demandée à sa réponse.
     pub fn next_track(&mut self) {
-        if self.tracks.is_empty() || self.pending_switch.is_some() {
+        if self.tracks.is_empty() {
             return;
         }
-        let wanted = match self.tracks.next() {
+        let mut from_last_wanted = self.tracks.clone();
+        if let Some(last) = self.queued_switch.or(self.pending_switch) {
+            from_last_wanted.set_active(last);
+        }
+        let wanted = match from_last_wanted.next() {
             NextTrack::Single => return self.events.push_back(SoundEvent::SingleTrack),
             NextTrack::To(wanted) => wanted,
         };
-        if self.player.as_ref().is_some_and(|player| player.blocks_received() > 0) {
-            self.is_switch_retried = false;
+        if self.pending_switch.is_some() {
+            self.queued_switch = Some(wanted);
+        } else if self.player.as_ref().is_some_and(|player| player.blocks_received() > 0 || player.has_ended()) {
+            // Une piste finie sans avoir rien donné (saut au-delà de sa fin) se quitte aussi.
             self.ask_for(wanted);
         }
     }
@@ -176,7 +182,8 @@ impl<S: AudioControl> Sound<S> {
     fn ask_for(&mut self, wanted: usize) {
         let track_id = self.tracks.entries().get(wanted).and_then(|entry| entry.track_id);
         if let (Some(player), Some(track_id)) = (&mut self.player, track_id) {
-            player.select_track(track_id);
+            // Un son préparé en avance après un changement de vitesse : la nouvelle piste attend au même endroit.
+            player.select_track_at(track_id, self.speed_mute.waiting_at_us().unwrap_or(self.shown_us));
             self.pending_switch = Some(wanted);
         }
     }
@@ -201,6 +208,7 @@ impl<S: AudioControl> Sound<S> {
     }
 
     pub fn seek(&mut self, target_us: i64) {
+        self.shown_us = target_us;
         self.clock.reset();
         let was_finished = std::mem::take(&mut self.is_finished);
         let was_rejoining = self.speed_mute.seeked();
@@ -239,11 +247,6 @@ impl<S: AudioControl> Sound<S> {
         }
     }
 
-    /// Vrai une fois après que le son est reparti de lui-même.
-    pub fn take_restart(&mut self) -> bool {
-        std::mem::take(&mut self.has_restarted)
-    }
-
     /// L'heure du son que l'image doit suivre ; `None` : l'horloge du système.
     pub fn clock_us(&mut self, now_us: u64) -> Option<i64> {
         if self.speed_mute.is_silent() {
@@ -279,6 +282,10 @@ mod tests {
         position: Option<i64>,
         /// Vitesse reçue par le lecteur en cours, en pour cent ; `None` : 1x.
         rate: Option<i32>,
+        /// Le lecteur a tout lu.
+        ended: bool,
+        /// Image montrée donnée à la dernière demande de piste.
+        shown: Option<i64>,
     }
 
     #[derive(Clone, Default)]
@@ -326,6 +333,13 @@ mod tests {
         }
         fn take_track_result(&mut self) -> Option<Result<u32, ErrorKind>> {
             self.0.borrow_mut().answer.take()
+        }
+        fn select_track_at(&mut self, track_id: u32, shown_us: i64) {
+            self.0.borrow_mut().shown = Some(shown_us);
+            self.select_track(track_id);
+        }
+        fn has_ended(&self) -> bool {
+            self.0.borrow().ended
         }
     }
 
@@ -413,27 +427,85 @@ mod tests {
         assert_eq!(sound.tracks.active(), Some(2));
     }
 
+    /// Piste finie avant l'image, sans un seul bloc : on la quitte quand même, et la suivante reçoit l'image montrée.
     #[test]
-    fn pres_de_la_fin_la_piste_est_redemandee_une_fois_apres_un_saut_sur_place() {
+    fn une_piste_finie_sans_avoir_rien_donne_se_quitte_a_la_position_montree() {
+        let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
+        fake.take_log();
+        fake.0.borrow_mut().ended = true;
+        assert_eq!(events(&mut sound), []);
+        sound.next_track();
+        assert_eq!((fake.take_log(), fake.0.borrow().shown), (vec!["piste 2".to_string()], Some(700)));
+    }
+
+    /// Un saut demandé juste avant la bascule : la piste reprend à sa cible, pas à l'image d'avant.
+    #[test]
+    fn apres_un_saut_la_piste_reprend_a_la_cible() {
+        let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
+        fake.0.borrow_mut().blocks = 1;
+        events(&mut sound);
+        sound.seek(23_000_000);
+        sound.next_track();
+        assert_eq!(fake.0.borrow().shown, Some(23_000_000));
+    }
+
+    /// Vitesse tout juste changée : le son attend en avance de l'image, la nouvelle piste doit attendre au même endroit.
+    #[test]
+    fn pendant_le_retour_apres_un_changement_de_vitesse_la_piste_reprend_en_avance() {
+        let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
+        fake.0.borrow_mut().blocks = 1;
+        events(&mut sound);
+        sound.set_rate(150, 1_000_000);
+        events(&mut sound);
+        sound.next_track();
+        assert_eq!(fake.0.borrow().shown, Some(1_000_000 + REJOIN_LEAD_US * 150 / 100));
+    }
+
+    #[test]
+    fn deux_demandes_coup_sur_coup_finissent_sur_la_derniere_piste_voulue() {
+        let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac), track(3, Codec::Mp3)]);
+        fake.0.borrow_mut().blocks = 1;
+        events(&mut sound);
+        fake.take_log();
+        sound.next_track();
+        sound.next_track();
+        assert_eq!(fake.take_log(), ["piste 2"], "une demande à la fois");
+        fake.0.borrow_mut().answer = Some(Ok(2));
+        events(&mut sound);
+        assert_eq!(fake.take_log(), ["piste 3"]);
+        fake.0.borrow_mut().answer = Some(Ok(3));
+        assert!(matches!(events(&mut sound)[..], [SoundEvent::Switched { index: 3, total: 3, .. }]));
+        assert_eq!((sound.pending_switch, sound.tracks.active()), (None, Some(2)));
+        assert!(fake.take_log().is_empty(), "rien de plus");
+    }
+
+    /// Autant de demandes que de pistes : retour à la piste demandée en premier, sans seconde bascule.
+    #[test]
+    fn un_tour_complet_pendant_une_bascule_ne_demande_rien_de_plus() {
+        let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
+        fake.0.borrow_mut().blocks = 1;
+        events(&mut sound);
+        fake.take_log();
+        for _ in 0..3 {
+            sound.next_track();
+        }
+        fake.0.borrow_mut().answer = Some(Ok(2));
+        events(&mut sound);
+        assert_eq!((fake.take_log(), sound.tracks.active()), (vec!["piste 2".to_string()], Some(1)));
+    }
+
+    /// Le fils accepte une bascule après la fin : un refus est un vrai refus, dit sans saut ni seconde demande.
+    #[test]
+    fn un_fils_du_son_arrete_est_dit_aussitot() {
         let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
         fake.0.borrow_mut().blocks = 1;
         events(&mut sound);
         fake.take_log();
         sound.next_track();
         fake.0.borrow_mut().answer = Some(Err(ErrorKind::AudioStopped));
-        assert_eq!(events(&mut sound), []);
-        assert_eq!(fake.take_log(), ["piste 2", "saut 700", "pause false", "piste 2"]);
-        assert!(sound.take_restart() && !sound.take_restart());
-        fake.0.borrow_mut().answer = Some(Ok(2));
-        assert!(matches!(events(&mut sound)[..], [SoundEvent::Switched { index: 2, total: 2, .. }]));
-
-        sound.next_track();
-        fake.0.borrow_mut().answer = Some(Err(ErrorKind::AudioStopped));
-        assert_eq!(events(&mut sound), []);
-        fake.0.borrow_mut().answer = Some(Err(ErrorKind::AudioStopped));
         assert_eq!(events(&mut sound), [SoundEvent::Notice(ErrorKind::AudioStopped)]);
-        assert_eq!(fake.take_log(), ["piste 1", "saut 700", "pause false", "piste 1"], "une seule nouvelle demande");
-        assert_eq!((sound.pending_switch, sound.tracks.active()), (None, Some(1)));
+        assert_eq!(fake.take_log(), ["piste 2"]);
+        assert_eq!((sound.pending_switch, sound.tracks.active()), (None, Some(0)));
     }
 
     /// Ce que reçoit le lecteur quand le son doit repartir à `percent`, l'image étant à `position_us` : la pause, puis le
@@ -657,16 +729,17 @@ mod tests {
 
     #[test]
     fn pres_de_la_fin_changer_de_piste_ne_reveille_pas_un_son_coupe() {
-        for (rate, paused, said) in [(300, true, vec![muted(300)]), (150, false, vec![])] {
+        for (rate, said) in [(300, vec![muted(300)]), (150, vec![])] {
             let (mut sound, fake) = sound(&[track(1, Codec::Aac), track(2, Codec::Flac)]);
             fake.0.borrow_mut().blocks = 1;
             sound.set_rate(rate, 0);
             sound.rejoin(i64::MAX);
+            assert_eq!(events(&mut sound), said, "{rate}");
             sound.next_track();
             fake.take_log();
-            fake.0.borrow_mut().answer = Some(Err(ErrorKind::AudioStopped));
-            assert_eq!(events(&mut sound), said, "{rate}");
-            assert_eq!(fake.take_log(), ["saut 700", &format!("pause {paused}"), "piste 2"], "{rate}");
+            fake.0.borrow_mut().answer = Some(Ok(2));
+            assert!(matches!(events(&mut sound)[..], [SoundEvent::Switched { index: 2, .. }]), "{rate}");
+            assert!(fake.take_log().is_empty(), "{rate} : ni saut ni reprise");
         }
     }
 

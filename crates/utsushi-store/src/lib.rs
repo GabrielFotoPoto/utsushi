@@ -29,6 +29,8 @@ pub mod exclusions;
 mod fsio;
 mod identity;
 #[cfg(any(windows, target_os = "macos"))]
+pub mod intro;
+#[cfg(any(windows, target_os = "macos"))]
 mod journal;
 pub mod prefs;
 pub mod recent;

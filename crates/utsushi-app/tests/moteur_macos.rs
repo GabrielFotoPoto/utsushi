@@ -599,3 +599,81 @@ fn sans_piste_lisible_ou_sans_fils_du_son_la_video_continue_avec_un_seul_avis() 
         assert_eq!(notices(&events), [expected], "{name}");
     }
 }
+
+/// Image de 40 s et trois pistes AAC : 40 s (par défaut), 10 s, 40 s. Ouverte, puis menée à `at_us`.
+fn trois_pistes_a(at_us: i64) -> Player {
+    let mut player = Player::new(config());
+    player.open(&fixture("ZZ-TEST-piste-finie-au-milieu.mkv"));
+    player.started();
+    player.during(Duration::from_millis(600));
+    player.seek(at_us);
+    player.during(Duration::from_millis(1_000));
+    player
+}
+
+fn switched_to(events: &[Event]) -> Vec<u8> {
+    let index = |event: &Event| match event {
+        Event::AudioTrack { index, .. } => Some(*index),
+        _ => None,
+    };
+    events.iter().filter_map(index).collect()
+}
+
+/// Les positions se suivent : aucune bascule ne fait sauter l'image de plus d'un pas d'annonce.
+fn assert_no_jump(events: &[Event], what: &str) {
+    let shown: Vec<i64> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Position { us, .. } => Some(*us),
+            _ => None,
+        })
+        .collect();
+    assert!(shown.windows(2).all(|pair| (0..=500_000).contains(&(pair[1] - pair[0]))), "{what} : {shown:?}");
+}
+
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn apres_la_fin_d_une_piste_courte_la_suivante_joue_sans_avis() {
+    for (rate, paused) in [(100, false), (100, true), (50, false), (200, false), (300, false)] {
+        let what = format!("{rate} %, pause {paused}");
+        let player = trois_pistes_a(23_000_000);
+        player.engine.send(Command::Rate(rate));
+        player.during(Duration::from_millis(500));
+        if paused {
+            player.engine.send(Command::Pause);
+            player.during(Duration::from_millis(300));
+        }
+        for expected in [2, 3] {
+            player.engine.send(Command::NextAudioTrack);
+            let events = player.during(Duration::from_millis(1_500));
+            assert_eq!((switched_to(&events), notices(&events)), (vec![expected], vec![]), "{what} : {events:?}");
+            assert_no_jump(&events, &what);
+            if paused {
+                assert!(!events.iter().any(|event| matches!(event, Event::Position { .. })), "{what} : {events:?}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn changer_de_piste_dans_la_derniere_seconde_finit_le_film_sans_avis() {
+    let mut player = trois_pistes_a(5_000_000);
+    player.seek(39_200_000);
+    player.during(Duration::from_millis(150));
+    player.engine.send(Command::NextAudioTrack);
+    let mut events = player.until_end();
+    events.extend(player.during(Duration::from_millis(500)));
+    assert_eq!((switched_to(&events), notices(&events)), (vec![2], vec![]), "{events:?}");
+}
+
+#[test]
+#[ignore = "décodeur matériel exigé"]
+fn deux_changements_coup_sur_coup_menent_a_la_derniere_piste_sans_saut() {
+    let player = trois_pistes_a(5_000_000);
+    player.engine.send(Command::NextAudioTrack);
+    player.engine.send(Command::NextAudioTrack);
+    let events = player.during(Duration::from_millis(2_000));
+    assert_eq!((switched_to(&events).last(), notices(&events)), (Some(&3), vec![]), "{events:?}");
+    assert_no_jump(&events, "coup sur coup");
+}
