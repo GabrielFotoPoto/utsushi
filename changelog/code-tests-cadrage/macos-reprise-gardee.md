@@ -1,0 +1,1 @@
+- macOS : essai de la fenêtre qui vérifie que la position de reprise est gardée quand on ferme la vidéo, ou qu'on en ouvre une autre, juste après l'ouverture.
