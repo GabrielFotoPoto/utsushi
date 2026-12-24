@@ -23,6 +23,8 @@ use utsushi_media::mft_mpeg4s::{
     MAX_MPEG4S_OUTPUT_TYPES, Mpeg4sMft, has_split_mpeg4_header, is_allowed_mpeg4s_mft, is_allowed_system_mpeg4s_dll,
     validate_lock2d_bounds, validate_mpeg4s_dimensions, validate_negotiated_nv12_params, validate_output_buffer_size,
 };
+mod commun;
+
 use utsushi_media::packet_decoder::PacketDecoder;
 use utsushi_process::{
     AppContainerProfile, ChildSpec, Confinement, Event, Policies, Supervisor, Timeouts, create_duplex_pipe,
@@ -275,6 +277,13 @@ fn given_mpeg4s_whitelist_when_checked_then_only_exact_system32_dll_and_clsid_ac
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_synth_xvid_packed_stream_when_decoded_and_flushed_10_times_then_complete_monotonic_and_no_handle_leak() {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if commun::run_isolated_if_parent(
+        &ALONE,
+        "given_synth_xvid_packed_stream_when_decoded_and_flushed_10_times_then_complete_monotonic_and_no_handle_leak",
+    ) {
+        return;
+    }
     let Some(avi) = generate_synth_xvid_avi() else {
         eprintln!("ffmpeg/libxvid absent : test GPU MPEG-4 Part 2 ignore");
         return;
