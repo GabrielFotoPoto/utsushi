@@ -107,7 +107,12 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
         | ActionId::DismissError
         | ActionId::OpenContextMenu
         | ActionId::Shortcuts
-        | ActionId::CloseShortcuts => ShortcutGroup::Display,
+        | ActionId::CloseShortcuts
+        | ActionId::WindowScale25
+        | ActionId::WindowScale50
+        | ActionId::WindowScale100
+        | ActionId::WindowScale150
+        | ActionId::WindowScale200 => ShortcutGroup::Display,
 
         ActionId::Open
         | ActionId::OpenFolder
@@ -129,13 +134,25 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
     }
 }
 
-/// Génère la liste ordonnée des raccourcis depuis `table` : chaque action liée apparaît exactement une fois,
+/// Les touches de taille de fenêtre sont lues mais ne changent rien encore (lot Z) : elles ne sont pas annoncées.
+pub fn is_listed(action: ActionId) -> bool {
+    !matches!(
+        action,
+        ActionId::WindowScale25
+            | ActionId::WindowScale50
+            | ActionId::WindowScale100
+            | ActionId::WindowScale150
+            | ActionId::WindowScale200
+    )
+}
+
+/// Génère la liste ordonnée des raccourcis depuis `table` : chaque action liée et annoncée apparaît exactement une fois,
 /// regroupée par catégorie.
 pub fn entries_from_table(table: &ActionTable) -> Vec<ShortcutEntry> {
     let mut entries = Vec::new();
     for group in ShortcutGroup::ALL {
         for action in ActionId::ALL {
-            if group_of(action) != group {
+            if group_of(action) != group || !is_listed(action) {
                 continue;
             }
             let inputs = table.inputs_of(action);

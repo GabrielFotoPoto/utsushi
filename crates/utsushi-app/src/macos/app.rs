@@ -773,6 +773,7 @@ impl App {
                 Effect::NextAudioTrack => self.send(EngineCommand::NextAudioTrack),
                 // Pas de sous-titres dans cette version, et aucune touche ni aucun menu n'y mène.
                 Effect::OpenSubtitleDialog | Effect::SelectSubtitleTrack(_) | Effect::NextSubtitleTrack => {}
+                Effect::ScaleWindow(_) => {}
             }
         }
         self.resume_playback();

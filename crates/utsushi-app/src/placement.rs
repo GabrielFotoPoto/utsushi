@@ -29,7 +29,7 @@ const FRAME_ALLOWANCE: (u32, u32) = (32, 96);
 
 /// Bordure invisible de redimensionnement de Windows, à gauche et à droite (environ 7 pixels à 100 %, 14 à 200 %) :
 /// une fenêtre collée à un bord latéral dépasse d'autant de l'écran sans que rien de visible n'en sorte.
-const INVISIBLE_BORDER: u32 = 16;
+pub(crate) const INVISIBLE_BORDER: u32 = 16;
 
 /// Windows range une fenêtre réduite à cette position : ce n'est pas un emplacement à retenir.
 const MINIMIZED_SENTINEL: i32 = -32_000;

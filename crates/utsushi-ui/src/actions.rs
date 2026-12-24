@@ -122,10 +122,16 @@ pub enum ActionId {
     Properties,
     /// Ferme la fenêtre Propriétés (Échap, lot T2).
     CloseProperties,
+    /// Fenêtre à 25, 50, 100, 150 ou 200 % de la vidéo : Alt+1 à Alt+5 (lot Z).
+    WindowScale25,
+    WindowScale50,
+    WindowScale100,
+    WindowScale150,
+    WindowScale200,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 63] = [
+    pub const ALL: [ActionId; 68] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -189,6 +195,11 @@ impl ActionId {
         ActionId::CloseShortcuts,
         ActionId::Properties,
         ActionId::CloseProperties,
+        ActionId::WindowScale25,
+        ActionId::WindowScale50,
+        ActionId::WindowScale100,
+        ActionId::WindowScale150,
+        ActionId::WindowScale200,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -257,6 +268,11 @@ impl ActionId {
             ActionId::CloseShortcuts => "close-shortcuts",
             ActionId::Properties => "properties",
             ActionId::CloseProperties => "close-properties",
+            ActionId::WindowScale25 => "window-scale-quarter",
+            ActionId::WindowScale50 => "window-scale-half",
+            ActionId::WindowScale100 => "window-scale-original",
+            ActionId::WindowScale150 => "window-scale-larger",
+            ActionId::WindowScale200 => "window-scale-double",
         }
     }
 
@@ -559,7 +575,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 78] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 88] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+P", Context::Always, "properties"),
@@ -639,6 +655,17 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 78] = [
     ("Shift+?", Context::Always, "shortcuts"),
     ("Escape", Context::ShortcutsShown, "close-shortcuts"),
     ("F1", Context::ShortcutsShown, "close-shortcuts"),
+    // Lot Z : le chiffre, ou le caractère que la même touche produit sans Maj sur un clavier AZERTY.
+    ("Alt+1", Context::Always, "window-scale-quarter"),
+    ("Alt+&", Context::Always, "window-scale-quarter"),
+    ("Alt+2", Context::Always, "window-scale-half"),
+    ("Alt+é", Context::Always, "window-scale-half"),
+    ("Alt+3", Context::Always, "window-scale-original"),
+    ("Alt+\"", Context::Always, "window-scale-original"),
+    ("Alt+4", Context::Always, "window-scale-larger"),
+    ("Alt+'", Context::Always, "window-scale-larger"),
+    ("Alt+5", Context::Always, "window-scale-double"),
+    ("Alt+(", Context::Always, "window-scale-double"),
 ];
 
 /// Liaisons de macOS (maquette M.7). « Ctrl » y est la touche ⌘ : Slint la livre ainsi. Le plein
