@@ -538,7 +538,8 @@ fn speed_muted_pause_seek_and_track_switch_then_back_to_normal() {
 }
 
 /// CS24, vrais fils : de 0,5x à 2x le son reste actif, sans coupure annoncée, et la vidéo (calée sur lui) avance à la
-/// vitesse demandée à 7 % près (mesure sur une seconde, à l'arrivée des positions ; CS24 demande 5 % sur la durée, que
+/// vitesse demandée à 7 % près (mesure sur une à deux secondes, à
+/// l'arrivée des positions ; CS24 demande 5 % sur la durée, que
 /// vérifie `audio.rs`).
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
@@ -551,7 +552,9 @@ fn speed_from_0_5_to_2_keeps_the_sound_and_the_video_runs_at_that_speed() {
         // Le temps que le son reparte à la nouvelle vitesse.
         let before = harness.collect(Duration::from_millis(700));
         assert!(muted_percents(&before).is_empty() && audio_notices(&before).is_empty(), "{before:?}");
-        let gaps = position_gaps(&mut harness, Duration::from_millis(1100));
+        // À 0,5x une position n'arrive que toutes les 600 ms : il en faut au moins deux dans la fenêtre.
+        let window_ms = if rate == 50 { 2_200 } else { 1_100 };
+        let gaps = position_gaps(&mut harness, Duration::from_millis(window_ms));
         // La première annonce ouvre la mesure : durée et film parcouru entre la première et la dernière.
         let (ms, us) = gaps.iter().fold((0, 0), |(ms, us), &(a, b)| (ms + a, us + b));
         let measured = us as f64 / (ms as f64 * 10.0);
