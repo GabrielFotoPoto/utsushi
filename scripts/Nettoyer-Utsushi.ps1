@@ -22,13 +22,15 @@ $OwnedDataNames = @(
     'resume.key',
     'recent.dat',
     'exclusions.dat',
+    'intro.dat',
     'utsushi.log',
     'utsushi.log.1',
     'preferences.toml.tmp',
     'resume.dat.tmp',
     'resume.key.tmp',
     'recent.dat.tmp',
-    'exclusions.dat.tmp'
+    'exclusions.dat.tmp',
+    'intro.dat.tmp'
 )
 $Extensions = @('mp4', 'mov', 'mkv', 'avi')
 $ProfileNames = @('utsushi.analyze', 'utsushi.decode', 'utsushi.audio')

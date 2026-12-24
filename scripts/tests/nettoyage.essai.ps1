@@ -30,9 +30,9 @@ $ProgidOf = @{
     avi = 'Utsushi.Media.avi'
 }
 $OwnedDataNames = @(
-    'preferences.toml', 'resume.dat', 'resume.key', 'recent.dat', 'exclusions.dat',
+    'preferences.toml', 'resume.dat', 'resume.key', 'recent.dat', 'exclusions.dat', 'intro.dat',
     'utsushi.log', 'utsushi.log.1',
-    'preferences.toml.tmp', 'resume.dat.tmp', 'resume.key.tmp', 'recent.dat.tmp', 'exclusions.dat.tmp'
+    'preferences.toml.tmp', 'resume.dat.tmp', 'resume.key.tmp', 'recent.dat.tmp', 'exclusions.dat.tmp', 'intro.dat.tmp'
 )
 $ProcessNames = @('utsushi', 'utsushi-decode', 'utsushi-analyze-child', 'utsushi-audio')
 $HKCU = [Microsoft.Win32.Registry]::CurrentUser
@@ -528,7 +528,7 @@ try {
         $foundNames = @($rbEntries | ForEach-Object { $_.Name } | Sort-Object -Unique)
         $expectedNames = @($OwnedDataNames | Sort-Object -Unique)
         $missing = @($expectedNames | Where-Object { $foundNames -notcontains $_ })
-        Verifier 'L4-19 les 12 fichiers de donnees se retrouvent dans la Corbeille (paires $R/$I)' (($missing.Count -eq 0) -and ($nominal.Output -match 'Retire \(Corbeille\)'))
+        Verifier 'L4-19 les 14 fichiers de donnees se retrouvent dans la Corbeille (paires $R/$I)' (($missing.Count -eq 0) -and ($nominal.Output -match 'Retire \(Corbeille\)'))
     }
 
     # Profils AppContainer : double qui enregistre les appels, succes / absent / echec.
