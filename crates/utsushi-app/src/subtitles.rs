@@ -346,7 +346,6 @@ fn error_of(failure: &Failure) -> SubtitleError {
 mod tests {
     use super::*;
 
-    /// Une annulation arrivée pendant le traitement d'une piste arrête la file avant la suivante.
     #[test]
     fn given_a_reading_under_way_when_a_kept_track_is_chosen_then_the_reading_goes_on() {
         let jobs = SubtitleJobs::default();
@@ -380,6 +379,7 @@ mod tests {
         assert!(lines.is_empty(), "{lines:?}");
     }
 
+    /// Une annulation arrivée pendant le traitement d'une piste arrête la file avant la suivante.
     #[test]
     fn given_a_cancellation_between_two_queued_tracks_when_delivered_then_the_next_one_is_dropped() {
         let cancel = AtomicBool::new(false);

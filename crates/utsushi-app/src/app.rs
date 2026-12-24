@@ -3198,8 +3198,6 @@ fn sandbox_repair_ui_error(err: &utsushi_process::RepairError) -> (i32, String, 
 
 #[cfg(test)]
 mod tests {
-    /// Lot S-a (S17, S21) : une piste gardée est rendue avant tout fils, et changer de fichier vide les pistes gardées.
-    /// Garde de régression sur la source.
     /// Une piste gardée choisie pendant la lecture n'annule pas celle-ci, et la piste que la lecture attendait encore
     /// ne vient pas remplacer le choix. Garde de régression sur la source.
     #[test]
@@ -3211,6 +3209,8 @@ mod tests {
         assert_eq!(body.matches("subtitle_loading.get() == Some(index)").count(), 2, "piste et échec en attente");
     }
 
+    /// Lot S-a (S17, S21) : une piste gardée est rendue avant tout fils, et changer de fichier vide les pistes gardées.
+    /// Garde de régression sur la source.
     #[test]
     fn given_the_kept_tracks_when_read_then_they_are_used_before_any_child_and_cleared_with_the_file() {
         let source = include_str!("app.rs");
