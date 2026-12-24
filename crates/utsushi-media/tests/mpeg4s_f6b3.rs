@@ -23,6 +23,8 @@ use utsushi_media::mft_mpeg4s::{
     MAX_MPEG4S_OUTPUT_TYPES, Mpeg4sMft, has_split_mpeg4_header, is_allowed_mpeg4s_mft, is_allowed_system_mpeg4s_dll,
     validate_lock2d_bounds, validate_mpeg4s_dimensions, validate_negotiated_nv12_params, validate_output_buffer_size,
 };
+mod commun;
+
 use utsushi_media::packet_decoder::PacketDecoder;
 use utsushi_process::{
     AppContainerProfile, ChildSpec, Confinement, Event, Policies, Supervisor, Timeouts, create_duplex_pipe,
@@ -272,29 +274,12 @@ fn given_mpeg4s_whitelist_when_checked_then_only_exact_system32_dll_and_clsid_ac
 
 // ---- Decodage complet, FLUSH, >= 10 seeks sans fuite de poignees, flux corrompu ----
 
-/// Le compteur de poignees est celui du processus : les autres essais de ce fichier, lances en parallele, le
-/// deplacent de plus de cent, dans les deux sens. La mesure se fait donc dans un processus qui ne joue que cet essai :
-/// vrai si ce processus a ete lance et a reussi.
-fn measured_alone(test: &str) -> bool {
-    const ALONE: &str = "UTSUSHI_ESSAI_SEUL";
-    if std::env::var_os(ALONE).is_some() {
-        return false;
-    }
-    let output = std::process::Command::new(std::env::current_exe().expect("binaire d'essai"))
-        .args([test, "--exact", "--ignored", "--nocapture"])
-        .env(ALONE, "1")
-        .output()
-        .expect("essai relance seul");
-    let report = String::from_utf8_lossy(&output.stdout);
-    eprint!("{}", String::from_utf8_lossy(&output.stderr));
-    assert!(output.status.success() && report.contains("1 passed"), "essai seul en echec :\n{report}");
-    true
-}
-
 #[test]
 #[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
 fn given_synth_xvid_packed_stream_when_decoded_and_flushed_10_times_then_complete_monotonic_and_no_handle_leak() {
-    if measured_alone(
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if commun::run_isolated_if_parent(
+        &ALONE,
         "given_synth_xvid_packed_stream_when_decoded_and_flushed_10_times_then_complete_monotonic_and_no_handle_leak",
     ) {
         return;

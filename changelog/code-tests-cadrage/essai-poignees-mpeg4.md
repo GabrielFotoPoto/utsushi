@@ -1,1 +1,1 @@
-- Essai de fuite de poignées du décodeur MPEG-4 : la mesure se fait dans un processus à part, les essais lancés en parallèle ne la faussent plus. Seuil inchangé.
+- Essais de fuite de poignées (décodeur MPEG-4, changement de piste audio, orchestration) : la mesure se fait dans un processus à part, les essais lancés en parallèle ne la faussent plus. Seuils inchangés.
