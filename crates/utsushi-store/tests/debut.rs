@@ -246,3 +246,46 @@ fn au_dela_de_mille_dossiers_le_moins_recemment_utilise_part() {
     assert_eq!(cache.len(), intro::MAX_ENTRIES);
     assert!(!contains_ci(&written, &"0".repeat(64)), "la plus ancienne est partie");
 }
+
+#[test]
+fn d12_un_intro_dat_abime_laisse_la_reprise_identique() {
+    let dir = TempDir::new();
+    let mut store = with_intro(&dir);
+    assert_eq!(store.save_position(a(), 754, NOW), Ok(true));
+    drop(store);
+    let resume = dir.read("resume.dat");
+    dir.put(FILE, b"abime");
+    let store = Store::open(dir.path(), NOW);
+    assert_eq!(store.discarded(), [CacheKind::Intro]);
+    assert_eq!(dir.read("resume.dat"), resume);
+    assert_eq!(store.resume_position(a()), Some(754));
+}
+
+#[test]
+fn purge_d_une_date_a_plus_d_un_jour_dans_le_futur() {
+    for (ahead, kept) in [(DAY, Some(42)), (DAY + 1, None)] {
+        let dir = TempDir::new();
+        let mut store = Store::open(dir.path(), NOW + ahead);
+        assert_eq!(store.set_intro(a(), 42, NOW + ahead), Ok(true));
+        drop(store);
+        assert_eq!(Store::open(dir.path(), NOW).intro_start(a()), kept, "{ahead}");
+        assert_eq!(dir.exists(FILE), kept.is_some(), "{ahead}");
+    }
+}
+
+#[test]
+fn reinitialiser_va_au_bout_meme_si_intro_dat_ne_peut_pas_etre_supprime() {
+    let dir = TempDir::new();
+    let mut store = with_intro(&dir);
+    store.set_preferences(Preferences { volume: 40, ..*store.preferences() }).expect("préférences");
+    // Un dossier à la place du fichier : aucune suppression de fichier ne le retire.
+    std::fs::remove_file(dir.file(FILE)).expect("retrait");
+    std::fs::create_dir(dir.file(FILE)).expect("dossier");
+
+    assert!(store.reset_preferences(NOW).is_err());
+    assert_eq!(*store.preferences(), Preferences::default());
+    assert!(store.first_use_pending());
+    assert_eq!(store.intro_start(a()), None);
+    assert!(!dir.exists("preferences.toml"));
+    assert_eq!(*Store::open(dir.path(), NOW).preferences(), Preferences::default());
+}

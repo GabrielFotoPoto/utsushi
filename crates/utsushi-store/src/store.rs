@@ -311,12 +311,13 @@ impl Store {
     pub fn reset_preferences(&mut self, now: u64) -> Result<(), StoreError> {
         self.clock = now;
         fsio::remove_if_exists(&self.dir.join(PREFS_FILE))?;
-        self.clear_intros()?;
+        // Les préférences sont déjà supprimées : un échec ici ne doit pas laisser les anciens réglages en mémoire.
+        let intros = self.clear_intros();
         self.prefs = Preferences::default();
         self.fault = None;
         self.first_use = true;
         self.load_data();
-        Ok(())
+        intros
     }
 
     fn write_preferences(&mut self) -> Result<(), StoreError> {

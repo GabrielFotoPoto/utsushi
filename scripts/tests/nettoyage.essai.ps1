@@ -528,7 +528,7 @@ try {
         $foundNames = @($rbEntries | ForEach-Object { $_.Name } | Sort-Object -Unique)
         $expectedNames = @($OwnedDataNames | Sort-Object -Unique)
         $missing = @($expectedNames | Where-Object { $foundNames -notcontains $_ })
-        Verifier 'L4-19 les 12 fichiers de donnees se retrouvent dans la Corbeille (paires $R/$I)' (($missing.Count -eq 0) -and ($nominal.Output -match 'Retire \(Corbeille\)'))
+        Verifier 'L4-19 les 14 fichiers de donnees se retrouvent dans la Corbeille (paires $R/$I)' (($missing.Count -eq 0) -and ($nominal.Output -match 'Retire \(Corbeille\)'))
     }
 
     # Profils AppContainer : double qui enregistre les appels, succes / absent / echec.
