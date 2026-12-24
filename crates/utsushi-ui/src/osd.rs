@@ -28,6 +28,8 @@ pub enum OsdMessage {
     Volume { percent: i32 },
     /// Son coupé par la touche muet (2.13, #70).
     Muted,
+    /// Son coupé parce que la vitesse appliquée, en pour cent, n'est pas 1x. Le muet et le volume ne changent pas.
+    SoundOff { percent: i32 },
     /// Saut de chapitre (#76) : index 1..=total, nombre total, titre déjà assaini par `Title`.
     Chapter { index: u16, total: u16, title: String },
     /// Piste audio choisie, `index` sur `total` (rangs à partir de 1, lot M.1) ; `label` est l'intitulé brut de la piste,
@@ -69,6 +71,7 @@ impl std::fmt::Debug for OsdMessage {
             Self::Debit { kbps } => f.debug_struct("Debit").field("kbps", kbps).finish(),
             Self::Volume { percent } => f.debug_struct("Volume").field("percent", percent).finish(),
             Self::Muted => write!(f, "Muted"),
+            Self::SoundOff { percent } => f.debug_struct("SoundOff").field("percent", percent).finish(),
             Self::Chapter { index, total, title } => f
                 .debug_struct("Chapter")
                 .field("index", index)
@@ -116,6 +119,7 @@ impl OsdMessage {
             OsdMessage::Debit { kbps: None } => "debit-unknown",
             Self::Volume { .. } => "volume",
             Self::Muted => "muted",
+            Self::SoundOff { .. } => "sound-off",
             Self::Chapter { .. } => "chapter",
             Self::AudioTrack { .. } => "audio-track",
             Self::SingleAudioTrack => "audio-single",
@@ -130,7 +134,7 @@ impl OsdMessage {
     /// La valeur affichée, toujours positive (le signe est dans le genre) ; sans objet pour `debit-unknown`.
     pub fn amount(&self) -> i32 {
         match self {
-            Self::Rate { percent, .. } | Self::Limited { percent, .. } => *percent,
+            Self::Rate { percent, .. } | Self::Limited { percent, .. } | Self::SoundOff { percent } => *percent,
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
             OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
             Self::Volume { percent } => *percent,
@@ -248,6 +252,12 @@ mod tests {
     fn given_a_known_bitrate_when_described_then_it_is_debit_in_kbps() {
         let message = OsdMessage::debit(Some(2_500_000));
         assert_eq!((message.kind(), message.amount()), ("debit", 2500));
+    }
+
+    #[test]
+    fn given_the_sound_muted_by_the_speed_when_described_then_the_speed_is_the_amount() {
+        let message = OsdMessage::SoundOff { percent: 150 };
+        assert_eq!((message.kind(), message.amount()), ("sound-off", 150));
     }
 
     #[test]

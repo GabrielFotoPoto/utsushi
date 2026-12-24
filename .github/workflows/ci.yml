@@ -104,6 +104,8 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$out" | grep -q 'test-faults' || { printf '%s\n' "$out" >&2; exit 1; }
+      # CM23 : le paquet se construit et sa signature est valide sur la version minimale annoncee.
+      - run: sh scripts/paquet-macos.sh
   deny:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest

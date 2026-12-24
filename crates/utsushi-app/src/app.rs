@@ -1346,7 +1346,7 @@ impl App {
                 self.main.set_audio_notice_id("".into());
                 self.clear_subtitles();
             }
-            // Avis audio non bloquant (AC-3, DTS, panne du module audio) : la vidéo continue sans son (lot son S.3).
+            // Avis audio non bloquant (Opus, DTS, panne du module audio) : la vidéo continue sans son (lot son S.3).
             Event::AudioNotice { error, serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     self.main.set_audio_notice_id(error.kind.id().into());
@@ -1383,6 +1383,12 @@ impl App {
             Event::AudioTrackSingle { serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     self.show_osd(OsdMessage::SingleAudioTrack);
+                }
+            }
+            // Après le retour « vitesse » du modèle, qu'il remplace : la vitesse y reste écrite.
+            Event::SoundMuted { percent, serial } => {
+                if self.opening.borrow().accepts_failure(serial) {
+                    self.show_osd(OsdMessage::SoundOff { percent });
                 }
             }
             Event::Bitrate(value) => {
@@ -2800,8 +2806,6 @@ impl App {
             let entry = self.subtitle_tracks.borrow().entries()[index].clone();
             self.file_choice.borrow_mut().choose_track(&entry, &self.data.borrow(), self.file_excluded.get());
         }
-        let serial = self.next_subtitle_job();
-        self.subtitle_loading.set(Some(index));
         let labels: Vec<(u32, String)> = self
             .subtitle_tracks
             .borrow()
@@ -2813,8 +2817,13 @@ impl App {
         // Déjà lue avec une autre piste : affichée tout de suite, sans fils ni relecture.
         let kept = self.subtitle_cache.borrow().get(track_id).cloned();
         if let Some(track) = kept {
+            // La lecture des autres pistes, si elle est en cours, continue.
+            let serial = self.subtitle_jobs.for_kept();
+            self.subtitle_loading.set(Some(index));
             return self.subtitles_loaded(serial, &label, Ok(track));
         }
+        let serial = self.subtitle_jobs.next_reading();
+        self.subtitle_loading.set(Some(index));
         let generation = self.subtitle_cache.borrow().generation();
         let cancel = self.subtitle_jobs.token();
         let config = self.subtitle_config.clone();
@@ -2830,7 +2839,8 @@ impl App {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
                         app.subtitle_cache.borrow_mut().insert(generation, id, track.clone(), bytes);
-                        if other.is_none() {
+                        // Une autre piste a pu être choisie entre-temps : celle-ci est alors seulement gardée.
+                        if other.is_none() && app.subtitle_loading.get() == Some(index) {
                             app.subtitles_loaded(serial, &name, Ok(track));
                         }
                     }
@@ -2838,7 +2848,9 @@ impl App {
             });
             if let Err(error) = outcome {
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                    if let Some(app) = APP.with(|slot| slot.borrow().clone())
+                        && app.subtitle_loading.get() == Some(index)
+                    {
                         app.subtitles_loaded(serial, &label, Err(error));
                     }
                 });
@@ -3262,6 +3274,17 @@ fn sandbox_repair_ui_error(err: &utsushi_process::RepairError) -> (i32, String, 
 
 #[cfg(test)]
 mod tests {
+    /// Une piste gardée choisie pendant la lecture n'annule pas celle-ci, et la piste que la lecture attendait encore
+    /// ne vient pas remplacer le choix. Garde de régression sur la source.
+    #[test]
+    fn given_a_kept_track_chosen_while_reading_when_the_awaited_one_arrives_then_it_is_only_kept() {
+        let source = include_str!("app.rs");
+        let from = source.find("fn select_subtitle_track").expect("choix d'une piste");
+        let body = &source[from..from + source[from..].find("fn shown_subtitles").expect("fin du choix")];
+        assert!(body.contains("subtitle_jobs.for_kept()") && body.contains("subtitle_jobs.next_reading()"));
+        assert_eq!(body.matches("subtitle_loading.get() == Some(index)").count(), 2, "piste et échec en attente");
+    }
+
     /// Lot S-a (S17, S21) : une piste gardée est rendue avant tout fils, et changer de fichier vide les pistes gardées.
     /// Garde de régression sur la source.
     #[test]
@@ -3273,6 +3296,16 @@ mod tests {
         assert!(kept < body.find("analyse_tracks(").expect("lecture par le fils"), "relue alors qu'elle est gardée");
         let from = source.find("fn clear_subtitles").expect("oubli");
         assert!(source[from..from + 600].contains("subtitle_cache.borrow_mut().clear()"));
+    }
+
+    /// Lot S-b : le choix est noté avant de regarder les pistes gardées, il ne dépend donc pas de la provenance de la
+    /// piste. Garde de régression sur la source.
+    #[test]
+    fn given_a_kept_track_when_chosen_then_the_choice_is_noted_before_it_is_used() {
+        let source = include_str!("app.rs");
+        let body = &source[source.find("fn select_subtitle_track").expect("choix d'une piste")..];
+        let noted = body.find(".choose_track(&entry,").expect("choix noté");
+        assert!(noted < body.find("subtitle_cache.borrow().get(track_id)").expect("pistes gardées consultées"));
     }
 
     /// Une erreur fatale d'ouverture ou de lecture efface les sous-titres externes comme la fermeture et l'ouverture d'un
@@ -3292,6 +3325,50 @@ mod tests {
         }
     }
 
+    /// Lot S-b : le dernier choix est retenu quand le fichier est quitté, avant d'ouvrir le suivant ou d'oublier la position ;
+    /// la piste retenue est demandée à la sonde et au démarrage, dans l'ordre où ils arrivent ; seuls les gestes de
+    /// l'utilisateur sont notés, « Désactivés » compris ; la réinitialisation abandonne le choix en attente ; un fichier
+    /// externe annule le chargement en vol. Garde de régression sur la source (`App` n'est pas constructible sans fenêtre).
+    #[test]
+    fn given_the_remembered_subtitles_when_read_then_they_are_committed_on_leave_and_restored_on_open() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let from = |needle: &str| &source[source.find(needle).expect(needle)..];
+        // Jusqu'à la fonction suivante : un appel déplacé ailleurs ne compte pas.
+        let body_of = |needle: &str| {
+            let rest = from(needle);
+            &rest[..rest[needle.len()..].find("\n    fn ").map_or(rest.len(), |end| end + needle.len())]
+        };
+        let position = |body: &str, needle: &str| body.find(needle).expect(needle);
+
+        let leave = body_of("fn leave_current(&self) {");
+        assert!(position(leave, "self.commit_subtitle_choice();") < position(leave, "current.borrow_mut().take()"));
+        assert!(body_of("fn commit_subtitle_choice").contains(".leave(&mut self.data.borrow_mut(), excluded)"));
+        let open = body_of("fn open_file_path");
+        assert!(
+            position(open, ".next_file(&mut self.data.borrow_mut(), excluded)")
+                < position(open, "self.leave_current();")
+        );
+
+        let probed = from("Event::Probed { serial, info, file_size } => {");
+        let probed = &probed[..position(probed, "Event::AudioTrack")];
+        assert!(probed.contains("self.restore_remembered_subtitles();"), "à la sonde");
+        assert!(body_of("fn on_file_started").contains("self.restore_remembered_subtitles();"), "au démarrage");
+
+        assert_eq!(source.matches("self.choose_subtitle_track(track_id)").count(), 3, "effet, menu, raccourci");
+        assert_eq!(source.matches("self.note_subtitles_off();").count(), 3, "menu (deux lignes) et raccourci");
+        assert!(body_of("fn note_subtitles_off").contains(".choose_off(showing,"));
+
+        let reset = from("on_reset_confirmed(");
+        let reset = &reset[..position(reset, "on_open_recent(")];
+        assert!(reset.contains(".reset_settings(&mut app.data.borrow_mut()"), "le choix en attente est abandonné");
+
+        let load = body_of("fn load_subtitles");
+        let cancelled = position(load, "if self.subtitle_loading.take().is_some() {");
+        assert!(cancelled < position(load, "self.file_choice.borrow_mut().load_failed();"));
+        assert!(position(load, "self.file_choice.borrow_mut().load_failed();") < position(load, "std::thread::spawn"));
+    }
+
     /// 10.4 : changer de fichier, fermer ou refaire un choix annule le travail de sous-titres en cours (le fils est tué) ;
     /// 10.2 : la sonde n'appelle pas elle-même le chargement : seule la restauration du choix retenu (lot S-b) le fait. Gardes de régression sur la source (`App` n'est pas
     /// constructible sans fenêtre).
@@ -3307,7 +3384,8 @@ mod tests {
             }
             &source[from..end]
         };
-        for needle in ["fn clear_subtitles", "fn load_subtitles", "fn select_subtitle_track"] {
+        // Le choix d'une piste intégrée passe par `SubtitleJobs` (`next_reading`, `for_kept`), testé à part.
+        for needle in ["fn clear_subtitles", "fn load_subtitles"] {
             assert!(
                 body_of(needle, 1800).contains("next_subtitle_job()"),
                 "{needle} doit annuler le travail précédent"

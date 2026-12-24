@@ -1388,6 +1388,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// S12 : un fichier d'une version plus récente ou illisible ne bloque pas le démarrage, est signalé, et un choix de
+    /// sous-titres ne l'écrase pas.
+    #[test]
+    fn given_a_newer_or_unreadable_preferences_file_when_a_subtitle_choice_is_remembered_then_the_file_stays() {
+        for file in [&b"version = 5\nsubtitle_shown = true\n"[..], b"ZZ-TEST illisible", b"\xff\xfe\x00"] {
+            let dir = TempDir::new();
+            dir.put("preferences.toml", file);
+            let mut data = dir.data(NOW);
+            assert!(data.fault().is_some(), "signalé : {file:?}");
+            assert_eq!(data.preferences(), Preferences::default());
+            data.remember_subtitles(french_full(), false);
+            data.remember_subtitles(SubtitlePick::Off, false);
+            drop(data);
+            assert_eq!(dir.read("preferences.toml"), file, "le fichier n'est pas écrasé");
+        }
+    }
+
     #[test]
     fn given_a_too_big_preferences_file_when_the_player_starts_then_it_is_refused_with_the_matching_code() {
         let dir = TempDir::new();

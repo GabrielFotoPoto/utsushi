@@ -127,6 +127,7 @@ export global Texts {
         if (kind == "debit-unknown") { return @tr("" => "Débit : -"); }
         if (kind == "volume") { return @tr("" => "Volume {} %", amount); }
         if (kind == "muted") { return @tr("" => "Muet"); }
+        if (kind == "sound-off") { return @tr("" => "{}x - Son coupé à cette vitesse", speed-number(amount)); }
         if (kind == "audio-single") { return @tr("" => "Une seule piste audio lisible"); }
         if (kind == "subtitle-off") { return @tr("" => "Sous-titres : désactivés"); }
         if (kind == "subtitle-none") { return @tr("" => "Aucun sous-titre dans ce fichier"); }
@@ -181,7 +182,7 @@ export global Texts {
         if (kind == "unsupported-video-variant") { return @tr("" => "Variante vidéo non prise en charge"); }
         if (kind == "decoder-failed") { return @tr("" => "Échec du décodeur système"); }
         if (kind == "sandbox-folder-unreadable") { return @tr("" => "Utsushi ne peut pas démarrer depuis ce dossier"); }
-        if (kind == "unsupported-audio-dolby") { return @tr("" => "Format audio non pris en charge (AC-3 et E-AC-3)"); }
+        if (kind == "unsupported-audio-dolby") { return @tr("" => "Fichier AC-3 ou E-AC-3 brut non pris en charge"); }
         if (kind == "unsupported-audio") { return @tr("" => "Format audio non pris en charge"); }
         if (kind == "unsupported-bit-depth") { return @tr("" => "Vidéo 10 bits non prise en charge"); }
         if (kind == "unsupported-chroma") { return @tr("" => "Chrominance vidéo non prise en charge"); }
@@ -222,8 +223,8 @@ export global Texts {
         if (kind == "unsupported-video-variant") { return @tr("" => "Cette variante de la vidéo (par exemple QPel, GMC ou entrelacée) n'est pas prise en charge par cette version d'Utsushi. Choisissez un autre fichier."); }
         if (kind == "decoder-failed") { return @tr("" => "Le décodeur système (Media Foundation) n'a pas pu traiter ce flux. Rouvrez le fichier ou choisissez-en un autre."); }
         if (kind == "sandbox-folder-unreadable") { return @tr("" => "Windows empêche les modules isolés d'Utsushi de se lancer depuis ce dossier. Cliquez sur « Autoriser ce dossier » pour ajuster les droits des exécutables d'Utsushi, ou déplacez le dossier dans Program Files."); }
-        if (kind == "unsupported-audio-dolby") { return @tr("" => "Cette version d'Utsushi ne décode pas encore les pistes audio AC-3 et E-AC-3. Aucun son ne peut être lu pour ce fichier. Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo."); }
-        if (kind == "unsupported-audio") { return @tr("" => "Cette version d'Utsushi ne décode pas ce format audio (par exemple DTS, TrueHD, Opus ou AAC multicanal). Formats audio pris en charge : FLAC, Vorbis, WAV, PCM, MP3 et AAC stéréo."); }
+        if (kind == "unsupported-audio-dolby") { return @tr("" => "Ce fichier contient seulement un flux audio AC-3 ou E-AC-3, hors conteneur : cette version d'Utsushi ne peut pas le lire. Ces formats audio sont lus dans les vidéos MKV et MP4."); }
+        if (kind == "unsupported-audio") { return @tr("" => "Cette version d'Utsushi ne décode pas ce format audio (par exemple DTS, TrueHD, Opus ou ALAC). Formats audio pris en charge : PCM, FLAC, Vorbis, MP3, AC-3, E-AC-3 et AAC (mono, stéréo ou 5.1). Dans un fichier AVI, seul le son MP3 est lu."); }
         if (kind == "unsupported-bit-depth") { return @tr("" => "Cette version d'Utsushi ne décode que les vidéos H.264 en 8 bits (4:2:0). Ce fichier utilise plus de 8 bits par couleur : il ne peut pas être lu. Convertissez-le en 8 bits ou choisissez-en un autre."); }
         if (kind == "unsupported-chroma") { return @tr("" => "Cette version d'Utsushi ne décode que les vidéos H.264 en 4:2:0 (8 bits). Ce fichier est en 4:2:2 ou 4:4:4 : il ne peut pas être lu. Convertissez-le en 4:2:0 ou choisissez-en un autre."); }
         if (kind == "audio-stopped") { return @tr("" => "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."); }

@@ -73,6 +73,15 @@ try {
     $jobsOk = ($wfLines -contains '  audit:') -and ($wfLines -contains '  build:') -and ($wfLines -contains '  attest:') -and ($wfLines -contains '  draft-release:')
     Verifier 'L4-24 workflow : jobs distincts audit, build, attest, draft-release' $jobsOk
 
+    # Notes de release, puce Codecs : AC-3, E-AC-3 et AAC 5.1 annonces comme lus, jamais comme refuses.
+    $codecs = @($wfLines | Where-Object { $_ -match '^\s*- \*\*Codecs\*\* : ' })
+    $codecsText = $codecs -join ' '
+    $audioLu = if ($codecsText -match 'Audio lu : (.+?)\.(?=\s)') { $Matches[1] } else { '' }
+    $refuses = if ($codecsText -match '\.\s((?:(?!\.\s).)+) sont refuses avec message') { $Matches[1] } else { '' }
+    $luOk = ($audioLu -match '(?<!E-)AC-3') -and ($audioLu -match 'E-AC-3') -and ($audioLu -match 'AAC [^,]*, [^,]*5\.1$')
+    $refusesOk = ($refuses -match 'Opus') -and ($refuses -match 'AAC 7\.1') -and ($refuses -notmatch 'AC-3')
+    Verifier 'notes de release : AC-3, E-AC-3 et AAC 5.1 annonces comme lus, plus de limite AAC a 2 canaux' (($codecs.Count -eq 1) -and $luOk -and $refusesOk -and ($wfRaw -notmatch 'AAC limite a 2 canaux'))
+
     $readme = Get-Content -LiteralPath (Join-Path $RepoRoot 'README.md') -Raw -Encoding UTF8
     $notice = Get-Content -LiteralPath (Join-Path $RepoRoot 'docs\PREVERSION-WINDOWS.md') -Raw -Encoding UTF8
     $readmeOk = ($readme -match 'installateur Inno Setup') -and ($readme -match 'zip portable') -and ($readme -match 'SmartScreen') -and ($readme -match 'SHA256SUMS') -and ($readme -match 'ne lancez pas le fichier')

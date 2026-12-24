@@ -317,3 +317,60 @@ fn given_unsupported_video_variant_and_profile_when_checked_then_variant_does_no
     assert!(prof_detail_fr.contains("carte graphique"), "UnsupportedProfile FR doit garder le message GPU");
     assert!(prof_detail_en.contains("graphics card"), "UnsupportedProfile EN doit garder le message GPU");
 }
+
+#[test]
+fn given_a_raw_ac3_stream_when_refused_then_fr_and_en_speak_of_a_stream_outside_any_container() {
+    let english = po(Language::English);
+    let (title_fr, detail_fr) = ErrorKind::UnsupportedAudioAc3.texts();
+    let title_en = english.get(title_fr).expect("traduction EN du titre UnsupportedAudioAc3");
+    let detail_en = english.get(detail_fr).expect("traduction EN du detail UnsupportedAudioAc3");
+
+    for (text, expected) in [
+        (title_fr, "AC-3 ou E-AC-3 brut"),
+        (detail_fr, "AC-3 ou E-AC-3, hors conteneur"),
+        (detail_fr, "lus dans les vidéos MKV et MP4"),
+        (title_en.as_str(), "raw AC-3 or E-AC-3"),
+        (detail_en.as_str(), "AC-3 or E-AC-3 audio stream, outside any container"),
+        (detail_en.as_str(), "played in MKV and MP4 videos"),
+    ] {
+        assert!(text.contains(expected), "« {expected} » attendu : {text}");
+    }
+    for text in [title_fr, detail_fr, title_en.as_str(), detail_en.as_str()] {
+        for outdated in ["décode pas", "pas encore", "not decode", " yet"] {
+            assert!(!text.contains(outdated), "l'AC-3 et l'E-AC-3 sont décodés en conteneur : {text}");
+        }
+    }
+}
+
+#[test]
+fn given_an_unsupported_audio_format_when_the_notice_shows_then_ac3_eac3_and_aac_up_to_51_are_listed_as_played() {
+    let english = po(Language::English);
+    let (_, detail_fr) = ErrorKind::UnsupportedAudio.texts();
+    let detail_en = english.get(detail_fr).expect("traduction EN du detail UnsupportedAudio");
+
+    for (text, intro, aac, avi) in [
+        (
+            detail_fr,
+            "Formats audio pris en charge : ",
+            "AAC (mono, stéréo ou 5.1)",
+            "Dans un fichier AVI, seul le son MP3 est lu.",
+        ),
+        (
+            detail_en.as_str(),
+            "Supported audio formats: ",
+            "AAC (mono, stereo or 5.1)",
+            "In an AVI file, only MP3 audio is played.",
+        ),
+    ] {
+        let (refused, rest) = text.split_once(intro).unwrap_or_else(|| panic!("« {intro} » attendu : {text}"));
+        let played = rest.split(". ").next().unwrap_or_default();
+        for format in ["PCM", "FLAC", "Vorbis", "MP3", " AC-3", " E-AC-3", aac] {
+            assert!(played.contains(format), "« {format} » attendu dans les formats lus : {played}");
+        }
+        for format in ["DTS", "TrueHD", "Opus", "ALAC"] {
+            assert!(refused.contains(format) && !played.contains(format), "« {format} » est refusé : {text}");
+        }
+        assert!(!refused.contains("AAC") && !refused.contains("AC-3"), "formats lus cités comme refusés : {refused}");
+        assert!(text.ends_with(avi), "« {avi} » attendu : {text}");
+    }
+}

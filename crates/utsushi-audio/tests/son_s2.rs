@@ -331,11 +331,12 @@ fn cs4_decodage_confine_flac_vorbis_wav_mp3_aac_et_sortie_wasapi() {
     }
 }
 
-/// CS5 : GIVEN un flux AC-3, E-AC-3, DTS, TrueHD, Opus, AAC 7.1 ou FLAC tronqué/corrompu
-/// WHEN le décodeur tente de l'ouvrir THEN erreur typée (`UnsupportedFormat` ou `CorruptMedia`),
+/// CS5 : GIVEN un flux DTS, TrueHD, Opus, AAC 7.1 ou FLAC tronqué/corrompu
+/// WHEN le décodeur tente de l'ouvrir THEN erreur typée (`UnsupportedAudio` ou `CorruptMedia`),
 /// message clair traduit FR/EN, 0 silence trompeur, et le principal reste utilisable.
+/// L'AC-3 et l'E-AC-3 en MP4 sont décodés.
 #[test]
-fn cs5_refus_type_ac3_eac3_dts_truehd_opus_aac71_et_flac_corrompu() {
+fn cs5_refus_type_dts_truehd_opus_aac71_flac_corrompu_et_ac3_eac3_decodes() {
     let _guard = handle_measure_lock().read().expect("rwlock");
     let dir = TempDirGuard::create("cs5");
 
