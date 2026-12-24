@@ -172,6 +172,14 @@ impl SpeedMute {
         self.state != MuteState::Audible
     }
 
+    /// Où le son préparé attend l'image, s'il n'est pas encore reparti.
+    pub fn waiting_at_us(&self) -> Option<i64> {
+        match self.state {
+            MuteState::Rejoining { at_us, .. } => Some(at_us),
+            MuteState::Audible | MuteState::Muted => None,
+        }
+    }
+
     /// L'état de pause à donner au son : celui de l'utilisateur, ou la pause forcée. À passer à tout ce qui reprend ou
     /// lance un son.
     pub fn paused(&self, user_paused: bool) -> bool {
