@@ -98,10 +98,32 @@ fn given_a_playing_track_when_selecting_a_bad_track_then_typed_refusal_and_playb
     assert!((tone_hz(&samples, 2, 48_000) - 440.0).abs() < 30.0);
 }
 
+#[cfg(windows)]
+/// Le compteur de poignées est celui du processus : les autres essais de ce fichier, lancés en parallèle, le
+/// déplacent. La mesure se fait donc dans un processus qui ne joue que cet essai : vrai s'il y a été lancé et a réussi.
+fn measured_alone(test: &str) -> bool {
+    const ALONE: &str = "UTSUSHI_ISOLATED_HANDLE_TEST";
+    if std::env::var_os(ALONE).is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("binaire d'essai"))
+        .args([test, "--exact", "--include-ignored", "--test-threads=1", "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .expect("essai relancé seul");
+    let report = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && report.contains("1 passed"), "essai seul en échec :\n{report}\n{errors}");
+    true
+}
+
 /// Critère 2.6 : GIVEN 10 changements de piste de suite THEN le décodeur suit chaque fois, sans fuite de poignée.
 #[cfg(windows)]
 #[test]
 fn given_ten_track_switches_when_done_then_no_handle_leak() {
+    if measured_alone("given_ten_track_switches_when_done_then_no_handle_leak") {
+        return;
+    }
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
     fn handles() -> u32 {
         let mut n = 0u32;
