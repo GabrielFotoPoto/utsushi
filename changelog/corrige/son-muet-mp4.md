@@ -1,0 +1,1 @@
+- MP4, MOV et M4A : le son n'est plus muet après un saut au-delà de la fin d'une autre piste du fichier (image, sous-titre ou second son plus court).
