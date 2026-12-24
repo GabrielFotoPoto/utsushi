@@ -9,8 +9,8 @@
 use std::path::{Path, PathBuf};
 
 use utsushi_store::prefs::{
-    MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE, MIN_SUBTITLE_SIZE, SubtitleBackColor, SubtitleFill, SubtitleLanguage,
-    SubtitlePosition, SubtitleStyle, SubtitleTextColor,
+    MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE, MIN_SUBTITLE_SIZE, SubtitleBackColor, SubtitleChoice, SubtitleFill,
+    SubtitleKind, SubtitleLanguage, SubtitlePosition, SubtitleStyle, SubtitleTextColor,
 };
 use utsushi_store::{
     ColorChoice, Event, ExclusionError, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError,
@@ -82,6 +82,8 @@ pub enum Change {
     SubtitleRespect(bool),
     /// Langue préférée : `None` pour « aucune préférence ».
     SubtitleLanguage(Option<SubtitleLanguage>),
+    /// La case « Retenir mon choix de sous-titres ».
+    SubtitleRemember(bool),
     /// « Réinitialiser le style » : le style revient au défaut (la langue préférée n'est pas touchée).
     SubtitleReset,
 }
@@ -152,6 +154,7 @@ impl Change {
                     .map(|language| Change::SubtitleLanguage(Some(language))),
                 _ => None,
             },
+            "sub-remember" => flag().map(Change::SubtitleRemember),
             "sub-reset" => Some(Change::SubtitleReset),
             _ => None,
         }
@@ -175,9 +178,42 @@ impl Change {
             Change::SubtitlePosition(position) => prefs.subtitle.position = position,
             Change::SubtitleMargin(margin) => prefs.subtitle.margin = margin,
             Change::SubtitleRespect(on) => prefs.subtitle.respect_file_style = on,
-            Change::SubtitleLanguage(language) => prefs.subtitle_language = language,
+            Change::SubtitleLanguage(language) => {
+                prefs.subtitle_language = language;
+                // Choisir une langue vaut « affichés, piste complète » ; sans langue, plus rien à afficher.
+                prefs.subtitle_choice = language
+                    .filter(|_| prefs.remember_subtitles)
+                    .map(|_| SubtitleChoice { kind: SubtitleKind::Full, shown: true });
+            }
+            Change::SubtitleRemember(on) => {
+                prefs.remember_subtitles = on;
+                if !on {
+                    prefs.subtitle_choice = None;
+                }
+            }
             Change::SubtitleReset => prefs.subtitle = SubtitleStyle::default(),
         }
+    }
+}
+
+/// Ce que l'utilisateur a choisi en dernier pour les sous-titres du fichier qu'il quitte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitlePick {
+    Track(SubtitleLanguage, SubtitleKind),
+    /// « Désactivés » : la langue et le type retenus restent.
+    Off,
+}
+
+impl SubtitlePick {
+    fn apply_to(self, prefs: &mut Preferences) {
+        let kind = match self {
+            Self::Track(language, kind) => {
+                prefs.subtitle_language = Some(language);
+                kind
+            }
+            Self::Off => prefs.subtitle_choice.map_or(SubtitleKind::Full, |choice| choice.kind),
+        };
+        prefs.subtitle_choice = Some(SubtitleChoice { kind, shown: matches!(self, Self::Track(..)) });
     }
 }
 
@@ -321,11 +357,14 @@ pub struct Data {
     memory: Preferences,
     /// Un autre lecteur tient les fichiers (macOS) : rien ici ne peut les effacer.
     is_held_elsewhere: bool,
+    /// Choix de sous-titres qui ne doit pas être écrit (mode privé, dossier exclu, préférences refusées) : il vaut
+    /// jusqu'à la fermeture du lecteur et ne rejoint jamais les réglages écrits.
+    session_subtitles: Option<(Option<SubtitleLanguage>, Option<SubtitleChoice>)>,
 }
 
 impl Data {
     pub fn new(store: Store) -> Data {
-        Data { store: Some(store), memory: Preferences::default(), is_held_elsewhere: false }
+        Data { store: Some(store), memory: Preferences::default(), is_held_elsewhere: false, session_subtitles: None }
     }
 
     /// Sans dossier de données : réglages par défaut en mémoire, mode privé pour la session, rien n'est écrit.
@@ -334,6 +373,7 @@ impl Data {
             store: None,
             memory: Preferences { private_mode: true, ..Preferences::default() },
             is_held_elsewhere: false,
+            session_subtitles: None,
         }
     }
 
@@ -351,7 +391,12 @@ impl Data {
     /// Les mêmes réglages, pour cette session seulement : un autre lecteur ouvert tient les fichiers (macOS).
     #[cfg(target_os = "macos")]
     pub fn for_this_session(self) -> Data {
-        Data { memory: Preferences { private_mode: true, ..self.preferences() }, store: None, is_held_elsewhere: true }
+        Data {
+            memory: Preferences { private_mode: true, ..self.preferences() },
+            store: None,
+            is_held_elsewhere: true,
+            session_subtitles: None,
+        }
     }
 
     /// Le dossier des données est introuvable : la session est en mode privé, l'interface le dit.
@@ -359,8 +404,47 @@ impl Data {
         self.store.is_none()
     }
 
+    /// Les réglages en vigueur : ceux du stockage, complétés du choix de sous-titres de la session.
     pub fn preferences(&self) -> Preferences {
+        let mut prefs = self.stored_preferences();
+        if let Some((language, choice)) = self.session_subtitles {
+            (prefs.subtitle_language, prefs.subtitle_choice) = (language, choice);
+        }
+        prefs
+    }
+
+    /// La seule base de ce qui s'écrit.
+    fn stored_preferences(&self) -> Preferences {
         self.store.as_ref().map_or(self.memory, |store| *store.preferences())
+    }
+
+    /// Un choix de sous-titres fait maintenant ne doit jamais rejoindre le disque : mode privé (ou sans dossier de
+    /// données), préférences refusées, liste d'exclusion illisible (C102).
+    pub fn keeps_choice_off_disk(&self) -> bool {
+        self.is_private() || self.fault().is_some() || self.exclusions_unreadable()
+    }
+
+    /// Retient le choix de sous-titres du fichier qu'on quitte. Case décochée : rien. `off_disk` : le fichier est dans un
+    /// dossier exclu, ou rien ne devait être écrit quand le choix a été fait. Un choix identique à ce qui est déjà écrit n'écrit rien.
+    pub fn remember_subtitles(&mut self, pick: SubtitlePick, off_disk: bool) {
+        let mut current = self.preferences();
+        if !current.remember_subtitles {
+            return;
+        }
+        let writable = !off_disk && !self.keeps_choice_off_disk();
+        if !writable {
+            pick.apply_to(&mut current);
+            self.session_subtitles = Some((current.subtitle_language, current.subtitle_choice));
+            return;
+        }
+        self.session_subtitles = None;
+        let stored = self.stored_preferences();
+        let mut wanted = stored;
+        pick.apply_to(&mut wanted);
+        if let Some(store) = self.store.as_mut().filter(|_| wanted != stored) {
+            // Un échec d'écriture laisse le choix appliqué à la session ; le stockage le note au journal.
+            let _ = store.set_preferences(wanted);
+        }
     }
 
     /// Le message de première utilisation (C25) doit s'afficher.
@@ -397,7 +481,10 @@ impl Data {
 
     /// Applique un réglage à la session et l'écrit si les règles le permettent (C31).
     pub fn apply(&mut self, change: Change) -> Saved {
-        let mut prefs = self.preferences();
+        if matches!(change, Change::SubtitleLanguage(_) | Change::SubtitleRemember(_)) {
+            self.session_subtitles = None;
+        }
+        let mut prefs = self.stored_preferences();
         change.apply_to(&mut prefs);
         let Some(store) = &mut self.store else {
             // Sans dossier, le mode privé ne se quitte pas : sinon on laisserait croire que quelque chose est gardé.
@@ -445,6 +532,7 @@ impl Data {
 
     /// « Réinitialiser les réglages », après confirmation (C33). `false` : le fichier n'a pas pu être supprimé.
     pub fn reset(&mut self, now: u64) -> bool {
+        self.session_subtitles = None;
         match &mut self.store {
             Some(store) => store.reset_preferences(now).is_ok(),
             None => {
@@ -607,7 +695,7 @@ fn saved(outcome: SaveOutcome) -> Saved {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -623,19 +711,19 @@ mod tests {
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             Self(std::env::temp_dir().join(format!("utsushi-data-test-{}-{n}", std::process::id())).join("Utsushi"))
         }
 
-        fn data(&self, now: u64) -> Data {
+        pub(crate) fn data(&self, now: u64) -> Data {
             Data::new(Store::open(self.0.clone(), now))
         }
 
-        fn names(&self) -> Vec<String> {
+        pub(crate) fn names(&self) -> Vec<String> {
             let mut names: Vec<String> = fs::read_dir(&self.0)
                 .map(|dir| dir.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
                 .unwrap_or_default();
@@ -643,11 +731,11 @@ mod tests {
             names
         }
 
-        fn read(&self, name: &str) -> Vec<u8> {
+        pub(crate) fn read(&self, name: &str) -> Vec<u8> {
             fs::read(self.0.join(name)).expect("lecture")
         }
 
-        fn put(&self, name: &str, bytes: &[u8]) {
+        pub(crate) fn put(&self, name: &str, bytes: &[u8]) {
             fs::create_dir_all(&self.0).expect("dossier");
             fs::write(self.0.join(name), bytes).expect("écriture");
         }
@@ -937,7 +1025,7 @@ mod tests {
         assert_eq!(Change::from_panel("sub-language", 0), Some(Change::SubtitleLanguage(None)));
         assert_eq!(
             Change::from_panel("sub-language", 3),
-            Some(Change::SubtitleLanguage(Some(SubtitleLanguage::Japanese)))
+            Some(Change::SubtitleLanguage(Some(SubtitleLanguage::JAPANESE)))
         );
         assert_eq!(Change::from_panel("sub-reset", 0), Some(Change::SubtitleReset));
         // Hors choix ou hors bornes : refusé, rien ne change.
@@ -969,15 +1057,15 @@ mod tests {
         data.acknowledge_first_use();
         assert_eq!(data.apply(Change::SubtitleSize(70)), Saved::Written);
         assert_eq!(data.apply(Change::SubtitleColor(SubtitleTextColor::Cyan)), Saved::Written);
-        assert_eq!(data.apply(Change::SubtitleLanguage(Some(SubtitleLanguage::French))), Saved::Written);
+        assert_eq!(data.apply(Change::SubtitleLanguage(Some(SubtitleLanguage::FRENCH))), Saved::Written);
         let again = dir.data(NOW + DAY).preferences();
         assert_eq!((again.subtitle.size, again.subtitle.color), (70, SubtitleTextColor::Cyan));
-        assert_eq!(again.subtitle_language, Some(SubtitleLanguage::French));
+        assert_eq!(again.subtitle_language, Some(SubtitleLanguage::FRENCH));
         // « Réinitialiser le style » : le style revient au défaut, la langue préférée et les autres réglages restent.
         assert_eq!(data.apply(Change::SubtitleReset), Saved::Written);
         let reset = dir.data(NOW + DAY).preferences();
         assert_eq!(reset.subtitle, SubtitleStyle::default());
-        assert_eq!(reset.subtitle_language, Some(SubtitleLanguage::French));
+        assert_eq!(reset.subtitle_language, Some(SubtitleLanguage::FRENCH));
     }
 
     #[test]
@@ -989,11 +1077,95 @@ mod tests {
         let mut data = dir.data(NOW);
         assert_eq!(data.apply(Change::SubtitleSize(90)), Saved::NotSaved(NotSaved::PrivateMode));
         assert_eq!(
-            data.apply(Change::SubtitleLanguage(Some(SubtitleLanguage::English))),
+            data.apply(Change::SubtitleLanguage(Some(SubtitleLanguage::ENGLISH))),
             Saved::NotSaved(NotSaved::PrivateMode)
         );
         assert_eq!(data.preferences().subtitle.size, 90, "appliqué à la session");
         assert_eq!(dir.read("preferences.toml"), before, "mode privé : rien n'est écrit");
+    }
+
+    fn french_full() -> SubtitlePick {
+        use utsushi_store::prefs::{SubtitleKind, SubtitleLanguage};
+        SubtitlePick::Track(SubtitleLanguage::FRENCH, SubtitleKind::Full)
+    }
+
+    fn remembered(prefs: Preferences) -> (Option<&'static str>, Option<bool>) {
+        let code = prefs.subtitle_language.map(|language| match language.code() {
+            "fra" => "fra",
+            "eng" => "eng",
+            _ => "autre",
+        });
+        (code, prefs.subtitle_choice.map(|choice| choice.shown))
+    }
+
+    /// S1, S3, S16 : le choix est écrit et retrouvé ; « Désactivés » garde la langue ; « Réinitialiser » efface tout.
+    #[test]
+    fn given_a_subtitle_choice_when_remembered_then_it_is_written_found_again_and_erased_by_reset() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.remember_subtitles(french_full(), false);
+        assert_eq!(remembered(dir.data(NOW + DAY).preferences()), (Some("fra"), Some(true)));
+        data.remember_subtitles(SubtitlePick::Off, false);
+        assert_eq!(remembered(dir.data(NOW + DAY).preferences()), (Some("fra"), Some(false)));
+        let text = String::from_utf8(dir.read("preferences.toml")).expect("texte");
+        assert!(text.contains("subtitle_kind = \"full\"") && !text.contains("ZZ-TEST"), "{text}");
+        assert!(data.reset(NOW));
+        assert_eq!(remembered(data.preferences()), (None, None));
+    }
+
+    /// S10 (droits) : mode privé, dossier exclu ou préférences refusées : retenu en mémoire, fichier inchangé octet pour
+    /// octet, même après un autre réglage écrit.
+    #[test]
+    fn given_a_place_where_nothing_may_be_written_when_chosen_then_it_stays_in_memory_only() {
+        for (label, file, excluded) in [
+            ("privé", "version = 4\nprivate_mode = true\n", false),
+            ("dossier exclu", "version = 4\ntheme = \"light\"\n", true),
+            ("fichier refusé", "version = 4\ninconnu = 1\n", false),
+        ] {
+            let dir = TempDir::new();
+            dir.put("preferences.toml", file.as_bytes());
+            let before = dir.read("preferences.toml");
+            let mut data = dir.data(NOW);
+            data.remember_subtitles(french_full(), excluded);
+            assert_eq!(remembered(data.preferences()), (Some("fra"), Some(true)), "{label} : le suivant l'affiche");
+            assert_eq!(dir.read("preferences.toml"), before, "{label}");
+            data.apply(Change::Theme(Theme::HighContrast));
+            let after = String::from_utf8(dir.read("preferences.toml")).expect("texte");
+            assert!(!after.contains("subtitle_"), "{label} : le choix de session ne fuit pas\n{after}");
+        }
+    }
+
+    /// S10 : un choix fait dans un dossier exclu n'est pas écrit avec le choix suivant.
+    #[test]
+    fn given_a_session_only_choice_when_a_writable_off_follows_then_the_private_language_is_not_written() {
+        let dir = TempDir::new();
+        dir.put("preferences.toml", b"version = 4\n");
+        let mut data = dir.data(NOW);
+        data.remember_subtitles(french_full(), true);
+        data.remember_subtitles(SubtitlePick::Off, false);
+        assert_eq!(remembered(dir.data(NOW).preferences()), (None, Some(false)));
+    }
+
+    /// S11 et panneau : case décochée, rien n'est retenu et le choix est retiré ; choisir une langue vaut « affichés,
+    /// piste complète » ; « Aucune préférence » ne retient plus rien à afficher.
+    #[test]
+    fn given_the_panel_when_the_box_or_the_language_change_then_the_choice_follows() {
+        use utsushi_store::prefs::SubtitleLanguage;
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.apply(Change::SubtitleLanguage(Some(SubtitleLanguage::ENGLISH)));
+        assert_eq!(remembered(data.preferences()), (Some("eng"), Some(true)));
+        data.apply(Change::SubtitleLanguage(None));
+        assert_eq!(remembered(data.preferences()), (None, None));
+        data.remember_subtitles(french_full(), false);
+        assert_eq!(Change::from_panel("sub-remember", 0), Some(Change::SubtitleRemember(false)));
+        data.apply(Change::SubtitleRemember(false));
+        assert_eq!(remembered(data.preferences()), (Some("fra"), None));
+        let before = dir.read("preferences.toml");
+        data.remember_subtitles(SubtitlePick::Off, false);
+        assert_eq!(dir.read("preferences.toml"), before, "case décochée : rien n'est écrit");
+        data.apply(Change::SubtitleLanguage(Some(SubtitleLanguage::ENGLISH)));
+        assert_eq!(remembered(data.preferences()), (Some("eng"), None));
     }
 
     #[test]
@@ -1212,6 +1384,23 @@ mod tests {
         }
     }
 
+    /// S12 : un fichier d'une version plus récente ou illisible ne bloque pas le démarrage, est signalé, et un choix de
+    /// sous-titres ne l'écrase pas.
+    #[test]
+    fn given_a_newer_or_unreadable_preferences_file_when_a_subtitle_choice_is_remembered_then_the_file_stays() {
+        for file in [&b"version = 5\nsubtitle_shown = true\n"[..], b"ZZ-TEST illisible", b"\xff\xfe\x00"] {
+            let dir = TempDir::new();
+            dir.put("preferences.toml", file);
+            let mut data = dir.data(NOW);
+            assert!(data.fault().is_some(), "signalé : {file:?}");
+            assert_eq!(data.preferences(), Preferences::default());
+            data.remember_subtitles(french_full(), false);
+            data.remember_subtitles(SubtitlePick::Off, false);
+            drop(data);
+            assert_eq!(dir.read("preferences.toml"), file, "le fichier n'est pas écrasé");
+        }
+    }
+
     #[test]
     fn given_a_too_big_preferences_file_when_the_player_starts_then_it_is_refused_with_the_matching_code() {
         let dir = TempDir::new();
@@ -1226,7 +1415,7 @@ mod tests {
         let mut data = dir.data(NOW);
         assert_eq!(data.replace_faulty_file(NOW), Saved::Written);
         assert_eq!(fault_code(data.fault()), 0);
-        assert!(contains(&dir.read("preferences.toml"), "version = 3"));
+        assert!(contains(&dir.read("preferences.toml"), "version = 4"));
         let _ = data.on_started(&film(), DURATION, NOW);
         assert!(dir.names().contains(&"recent.dat".to_owned()));
     }

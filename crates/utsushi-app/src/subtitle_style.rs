@@ -3,7 +3,10 @@
 //! `utsushi-store`) ; rien n'est interprété ici, les valeurs viennent déjà validées du fichier de préférences.
 
 use utsushi_store::Preferences;
-use utsushi_store::prefs::{SubtitleBackColor, SubtitleFill, SubtitlePosition, SubtitleTextColor};
+use utsushi_store::prefs::{
+    SubtitleBackColor, SubtitleChoice, SubtitleFill, SubtitleKind, SubtitleLanguage, SubtitlePosition,
+    SubtitleTextColor,
+};
 use utsushi_ui::SubtitleStyleView;
 
 /// La vue du style et de la langue préférée des préférences données.
@@ -27,12 +30,27 @@ pub fn view_of(prefs: &Preferences) -> SubtitleStyleView {
         respect: style.respect_file_style,
         language: prefs
             .subtitle_language
-            .and_then(|language| utsushi_store::prefs::SubtitleLanguage::ALL.iter().position(|l| *l == language))
-            .map_or(0, |index| i32::try_from(index + 1).unwrap_or(0)),
+            .map_or(0, |language| SubtitleLanguage::ALL.iter().position(|l| *l == language).map_or(7, index_rank)),
+        remember: prefs.remember_subtitles,
+        last_choice: match prefs.subtitle_choice {
+            None => 0,
+            Some(SubtitleChoice { shown: false, .. }) => 1,
+            Some(SubtitleChoice { kind: SubtitleKind::Full, .. }) => 2,
+            Some(SubtitleChoice { kind: SubtitleKind::Forced, .. }) => 3,
+            Some(SubtitleChoice { kind: SubtitleKind::Sdh, .. }) => 4,
+        },
+        other_language: prefs
+            .subtitle_language
+            .as_ref()
+            .map_or_else(Default::default, |language| language.code().into()),
         contrast_white: tenths(on_white),
         contrast_black: tenths(on_black),
         readable: style.is_readable(),
     }
+}
+
+fn index_rank(index: usize) -> i32 {
+    i32::try_from(index + 1).unwrap_or(0)
 }
 
 fn index_of<T: PartialEq + Copy>(all: &[T], value: T) -> i32 {
@@ -47,7 +65,7 @@ fn tenths(ratio: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use utsushi_store::prefs::{SubtitleLanguage, SubtitleStyle};
+    use utsushi_store::prefs::SubtitleStyle;
 
     #[test]
     fn given_the_defaults_when_viewed_then_the_values_match_the_slint_defaults() {
@@ -75,12 +93,28 @@ mod tests {
                 margin: 12,
                 respect_file_style: true,
             },
-            subtitle_language: Some(SubtitleLanguage::Italian),
+            subtitle_language: Some(SubtitleLanguage::ITALIAN),
             ..Preferences::default()
         };
         let view = view_of(&prefs);
         assert_eq!((view.size, view.color, view.fill, view.back, view.position, view.margin), (75, 3, 2, 2, 0, 12));
         assert_eq!((view.respect, view.language), (true, 6));
+    }
+
+    /// Lot S-b : la case, le dernier choix et une langue hors de la liste (affichée telle quelle).
+    #[test]
+    fn given_a_remembered_choice_when_viewed_then_the_panel_can_say_it() {
+        let view = view_of(&Preferences::default());
+        assert_eq!((view.remember, view.last_choice, view.other_language.as_str()), (true, 0, ""));
+        let prefs = Preferences {
+            subtitle_language: SubtitleLanguage::from_code("por"),
+            subtitle_choice: Some(SubtitleChoice { kind: SubtitleKind::Sdh, shown: true }),
+            ..Preferences::default()
+        };
+        let view = view_of(&prefs);
+        assert_eq!((view.language, view.last_choice, view.other_language.as_str()), (7, 4, "por"));
+        let off = Some(SubtitleChoice { kind: SubtitleKind::Sdh, shown: false });
+        assert_eq!(view_of(&Preferences { subtitle_choice: off, ..prefs }).last_choice, 1);
     }
 
     /// Les couleurs du fichier Slint sont celles du schéma de préférences : une pastille ne ment pas sur le fond réel.

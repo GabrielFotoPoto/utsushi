@@ -79,7 +79,7 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+Maj+A | « toujours au-dessus » (réglage enregistré, voir `DONNEES-LOCALES.md`) | toujours |
 | Ctrl+Maj+V | entre dans la vue minimale (ni barre ni ligne d'état, la vidéo seule) ou en sort | une vidéo est ouverte, hors panneau |
 | Ctrl+Maj+D | affiche ou masque l'indicateur continu de débit vidéo en superposition (sous-lot 2.16) | toujours |
-| Ctrl+Maj+N | piste de sous-titres suivante, en cycle (lot ST.11) : Désactivés, pistes activables, piste externe ; retour à l'écran « Sous-titres : ... » ; « Aucun sous-titre dans ce fichier » s'il n'y en a pas ; sans effet sans vidéo | toujours |
+| Ctrl+Maj+N | piste de sous-titres suivante, en cycle (lot ST.11) : Désactivés, pistes activables, piste externe ; la piste sur laquelle on s'arrête est retenue pour le fichier suivant (lot S-b) ; retour à l'écran « Sous-titres : ... » ; « Aucun sous-titre dans ce fichier » s'il n'y en a pas ; sans effet sans vidéo | toujours |
 | Ctrl+Maj+U | piste audio lisible suivante, en cycle (lot M.1) : retour à l'écran « Audio : langue - titre (2/3) », mention dans la ligne d'état ; « Une seule piste audio lisible » s'il n'y en a pas d'autre ; sans effet sans vidéo ni piste audio | toujours |
 | F1, Maj+? | affiche ou referme l'écran « Raccourcis clavier » (`shortcuts`, la lecture continue) | toujours |
 | Échap, F1 | ferme l'écran « Raccourcis clavier » | écran des raccourcis ouvert |
