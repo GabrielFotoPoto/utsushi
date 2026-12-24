@@ -432,6 +432,26 @@ mod scenario {
             self.until_model("reprise", |model| model.has_video() && model.position_us() >= 9_000_000).await;
             assert!(self.main().get_notice_resume().contains("0:09"), "{}", self.main().get_notice_resume());
 
+            // Quitté tout de suite après l'ouverture, avant ou après la première image, la reprise reste.
+            self.expect("⌘W", |model| *model.screen() == Screen::Empty).await;
+            let kept = resume_of(&long).expect("reprise gardée");
+            self.app.open_path(long.clone());
+            self.press("⌘W");
+            assert_eq!(resume_of(&long), Some(kept), "fermé avant la première image");
+            for other in [None, Some(folder().join("DEMO-1.mov"))] {
+                self.app.open_path(long.clone());
+                self.until_model("démarrage", Model::has_video).await;
+                match other {
+                    None => self.press("⌘W"),
+                    Some(path) => self.app.open_path(path),
+                }
+                // La position gardée est en secondes entières : la lecture a pu avancer d'une.
+                let after = resume_of(&long).expect("reprise après un départ immédiat");
+                assert!((kept..=kept + 1_000_000).contains(&after), "{after} au lieu de {kept}");
+            }
+            self.app.open_path(long.clone());
+            self.until_model("reprise", |model| model.has_video() && model.position_us() >= 9_000_000).await;
+
             // Préférences ouvertes pendant l'ouverture : la reprise attend leur fermeture.
             self.expect("⌘W", |model| *model.screen() == Screen::Empty).await;
             self.app.open_path(long.clone());
@@ -592,6 +612,11 @@ mod scenario {
     /// Ce qu'une prochaine ouverture lirait sur le disque.
     fn stored() -> Data {
         Data::from_dir(Ok(data_folder()), storage::now())
+    }
+
+    /// La position où une prochaine ouverture reprendrait le film de 20 secondes.
+    fn resume_of(path: &Path) -> Option<i64> {
+        stored().resume_target(path, 20_000_000)
     }
 
     fn is_first_recent(path: &Path) -> bool {
