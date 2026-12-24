@@ -211,10 +211,7 @@ fn serve(take_file: impl FnOnce(u64) -> Option<File>, take_ring: impl FnOnce() -
                     return ExitCode::from(2);
                 }
                 let bitrate_bps = session.bitrate_bps();
-                // Sur macOS le principal ne donne pas encore la position de l'image : après la fin, la bascule y reste
-                // refusée, et son moteur saute puis la redemande.
-                match wait_after_eos(&mut stdin, &mut stdout, epoch, bitrate_bps, cfg!(windows).then_some(&mut session))
-                {
+                match wait_after_eos(&mut stdin, &mut stdout, epoch, bitrate_bps, Some(&mut session)) {
                     // La nouvelle piste est lue à la suite, à la même époque : le principal saute s'il le veut.
                     AfterEos::Switched => {}
                     AfterEos::Seek { new_epoch, target_us } => {
@@ -458,8 +455,8 @@ fn wait_after_eos(
                     return AfterEos::Error;
                 }
             }
-            // La piste finie n'empêche pas d'en changer : le fichier est relu pour la nouvelle. Sans session (macOS, banc
-            // de test à une piste), la bascule est refusée.
+            // La piste finie n'empêche pas d'en changer : le fichier est relu pour la nouvelle. Sans session (banc de test à
+            // une piste), la bascule est refusée.
             Ok(Some(Message::SelectAudioTrack { epoch: tr_ep, track_id })) if tr_ep == epoch => {
                 let reply = match session.as_deref_mut() {
                     Some(session) => select_track_reply(session, epoch, track_id),
