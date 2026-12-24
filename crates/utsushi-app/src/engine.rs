@@ -1135,7 +1135,14 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                             if kind == ErrorKind::UnsupportedAudio {
                                 self.audio_tracks.mark_unreadable(index);
                             }
-                            sink(Event::AudioNotice { error: UserError::new(kind), serial });
+                            // Dans la dernière seconde, le fils n'a plus rien à relire : l'ancienne piste finit le film.
+                            let is_too_late = kind == ErrorKind::AudioStopped
+                                && self
+                                    .last_position_sent
+                                    .is_some_and(|shown_us| self.duration_us - shown_us < 1_000_000);
+                            if !is_too_late {
+                                sink(Event::AudioNotice { error: UserError::new(kind), serial });
+                            }
                             sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
                         }
                     }
@@ -3502,6 +3509,23 @@ mod son_s3_tests {
         play.request_next_audio_track(&sink, 1);
         assert!(events.lock().expect("events").is_empty());
         assert_eq!(play.pending_switch, None);
+    }
+
+    /// Dernière seconde : le fils a tout lu et refuse la bascule. L'ancienne piste finit le film, sans avis ; plus
+    /// tôt, le même refus est dit.
+    #[test]
+    fn given_a_track_switch_refused_in_the_last_second_when_answered_then_no_notice() {
+        for (shown_us, notices) in [(9_500_000, vec![]), (5_000_000, vec![ErrorKind::AudioStopped])] {
+            let mut play = play_with_three_tracks();
+            play.duration_us = 10_000_000;
+            play.last_position_sent = Some(shown_us);
+            let (sink, events) = test_sink();
+            play.request_next_audio_track(&sink, 1);
+            play.audio.as_mut().expect("audio").results.push_back(Err(ErrorKind::AudioStopped));
+            play.poll_audio(&sink, 1);
+            assert_eq!(audio_notices(&events), notices, "{shown_us}");
+            assert_eq!(play.pending_switch, None);
+        }
     }
 
     /// 4.4 GIVEN une piste refusée à l'exécution WHEN la réponse arrive THEN avis traduit, la piste précédente reste

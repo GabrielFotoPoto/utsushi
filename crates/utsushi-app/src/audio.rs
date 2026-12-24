@@ -534,6 +534,8 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     ring_init: Option<AudioRingInit>,
     /// Piste demandée par `SelectAudioTrack`, en attente de `AudioTrackReply`.
     pending_select: Option<u32>,
+    /// La bascule en attente a déjà été redemandée après un refus de fin de flux.
+    is_switch_retried: bool,
     /// Issue de la dernière sélection de piste, reprise par `take_track_result`.
     track_result: Option<Result<u32, ErrorKind>>,
     ring_ready: bool,
@@ -687,6 +689,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             track_id: None,
             ring_init: None,
             pending_select: None,
+            is_switch_retried: false,
             track_result: None,
             ring_ready: false,
             paused,
@@ -1061,6 +1064,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     // La réponse peut venir d'avant un saut : le format du tampon a changé quand même.
                     if epoch <= self.epoch && self.pending_select == Some(track_id) {
                         self.pending_select = None;
+                        if code == Some(ErrorCode::NotSupported) && self.ask_again_from_heard(track_id)? {
+                            continue;
+                        }
                         self.track_result = Some(match code {
                             None => self.adopt_track_format(sample_rate, channels).map(|()| track_id),
                             Some(code) => Err(audio_track_refusal_kind(code)),
@@ -1151,9 +1157,26 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             return;
         }
         match self.child.send(Message::SelectAudioTrack { epoch: self.epoch, track_id }) {
-            Ok(()) => self.pending_select = Some(track_id),
+            Ok(()) => (self.pending_select, self.is_switch_retried) = (Some(track_id), false),
             Err(_) => self.track_result = Some(Err(ErrorKind::AudioStopped)),
         }
+    }
+
+    /// Près de la fin, le fils a tout lu et refuse la bascule : ramené à la position entendue, il relit et la demande
+    /// lui est refaite, une seule fois. Son déjà terminé : la position entendue est derrière l'image, rien n'est tenté.
+    fn ask_again_from_heard(&mut self, track_id: u32) -> Result<bool, ErrorKind> {
+        if std::mem::replace(&mut self.is_switch_retried, true) || self.clock_finished() {
+            return Ok(false);
+        }
+        let Some(heard_us) = self.clock_position_us() else { return Ok(false) };
+        let epoch = self.epoch;
+        self.seek(heard_us)?;
+        // Saut différé : la demande ne doit pas partir avant lui.
+        if self.epoch == epoch || self.child.send(Message::SelectAudioTrack { epoch: self.epoch, track_id }).is_err() {
+            return Ok(false);
+        }
+        self.pending_select = Some(track_id);
+        Ok(true)
     }
 
     /// Issue de la dernière bascule demandée, une seule fois.
@@ -2553,6 +2576,24 @@ mod tests {
         pipeline.poll(&file).expect("poll");
         assert_eq!(pipeline.take_track_result(), Some(Ok(3)));
         assert_eq!(sought(&pipeline), [(2, 10_050_000)]);
+    }
+
+    /// Près de la fin, le fils a tout lu et refuse (`NotSupported`) : revenu à la position entendue, il reprend la
+    /// lecture et la demande lui est refaite, une seule fois.
+    #[test]
+    fn given_a_track_switch_refused_at_end_of_stream_when_answered_then_the_sound_is_sought_and_asked_again_once() {
+        let (mut pipeline, file) = playing_at_ten_seconds();
+        pipeline.select_track(3);
+        pipeline.child.events.push_back(track_reply(1, 3, Some(ErrorCode::NotSupported), 0, 0));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(sought(&pipeline), [(2, 10_050_000)]);
+        assert_eq!(pipeline.take_track_result(), None, "pas encore d'issue");
+        let sent = pipeline.child.sent.lock().expect("sent").clone();
+        assert!(sent.contains(&Message::SelectAudioTrack { epoch: 2, track_id: 3 }), "{sent:?}");
+        pipeline.child.events.push_back(track_reply(2, 3, Some(ErrorCode::NotSupported), 0, 0));
+        pipeline.poll(&file).expect("poll");
+        assert_eq!(pipeline.take_track_result(), Some(Err(ErrorKind::AudioStopped)), "pas de boucle");
+        assert_eq!(sought(&pipeline).len(), 1);
     }
 
     /// Piste refusée : rien ne bouge.
