@@ -27,6 +27,33 @@ fn play(harness: &mut Harness, spec: utsushi_media::synth::Spec) -> utsushi_app:
     }
 }
 
+// --- D1, D2 : ouverture directe à la position de reprise ----------------------------------------------------------
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_saved_position_when_opened_then_the_first_image_is_there_and_none_comes_from_the_beginning() {
+    let mut harness = Harness::new();
+    harness.open_resuming(&video(LONG), Some(8));
+    let mut events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(matches!(events.last(), Some(Event::Started(s)) if s.start_us == seconds(8)), "{events:?}");
+    events.extend(harness.collect(Duration::from_secs(1)));
+    let positions = positions(&events);
+    assert_eq!(positions.first(), Some(&seconds(8)), "{positions:?}");
+    assert!(positions.iter().all(|&us| us >= seconds(8)), "{positions:?}");
+}
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_saved_position_beyond_the_duration_when_opened_then_it_starts_at_the_beginning_without_error() {
+    let mut harness = Harness::new();
+    harness.open_resuming(&video(SHORT), Some(720));
+    let mut events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(matches!(events.last(), Some(Event::Started(s)) if s.start_us == 0), "{events:?}");
+    events.extend(harness.collect(Duration::from_secs(1)));
+    assert!(!events.iter().any(is_failed), "{events:?}");
+    assert_eq!(positions(&events).first(), Some(&0));
+}
+
 // --- C1, C2 : lecture, pause, reprise ---------------------------------------------------------------------------
 
 #[test]

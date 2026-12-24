@@ -583,3 +583,69 @@ fn speed_double_until_the_end_of_the_file_ends_cleanly() {
     harness.engine.send(Command::Close);
     assert!(wait_for_zero_children(Duration::from_secs(10)), "processus restants : {:?}", direct_children());
 }
+
+// --- Lot D-a : ouverture à la position de reprise, pistes de longueurs différentes --------------------------------
+
+/// GIVEN image 40 s et son 10 s WHEN on ouvre à 30 s puis revient à 2 s THEN aucun avis, et la lecture avance.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn resuming_past_the_end_of_the_sound_keeps_the_sound_alive() {
+    for name in ["ZZ-TEST-son-court.mp4", "ZZ-TEST-son-court.mkv"] {
+        let mut harness = Harness::new();
+        harness.open_resuming(&fixture(name), Some(30));
+        let mut events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+        assert!(matches!(events.last(), Some(Event::Started(s)) if s.start_us == 30_000_000), "{name} : {events:?}");
+        events.extend(harness.collect(Duration::from_millis(1500)));
+        harness.seek(2_000_000);
+        events.extend(harness.collect(Duration::from_secs(2)));
+        assert!(audio_notices(&events).is_empty(), "{name} : {events:?}");
+        let last = *positions(&events).last().expect("position");
+        assert!((3_000_000..5_000_000).contains(&last), "{name} : {last}");
+        assert_eq!(audio_children().len(), 1, "{name}");
+        harness.engine.send(Command::Close);
+        assert!(wait_for_zero_children(Duration::from_secs(10)));
+    }
+}
+
+/// GIVEN image 10 s et son 40 s WHEN la position gardée est 30 s THEN départ à 0:00, image et son ensemble.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn resuming_past_the_end_of_the_picture_starts_over_with_the_sound() {
+    for name in ["ZZ-TEST-image-courte.mp4", "ZZ-TEST-image-courte.mov"] {
+        let mut harness = Harness::new();
+        harness.open_resuming(&fixture(name), Some(30));
+        let mut events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+        assert!(matches!(events.last(), Some(Event::Started(s)) if s.start_us == 0), "{name} : {events:?}");
+        events.extend(harness.collect(Duration::from_secs(3)));
+        assert!(audio_notices(&events).is_empty(), "{name} : {events:?}");
+        let shown = positions(&events);
+        // À 2 images par seconde, la première peut être jetée comme en retard sur le son : la suivante est à 0,5 s.
+        assert!(shown.first().is_some_and(|&us| us <= 500_000), "{name} : {shown:?}");
+        // Le son mène l'image : resté à 30 s, elle filerait à la fin.
+        let last = *shown.last().expect("position");
+        assert!((1_500_000..4_000_000).contains(&last), "{name} : {shown:?}");
+        harness.engine.send(Command::Close);
+        assert!(wait_for_zero_children(Duration::from_secs(10)));
+    }
+}
+
+/// GIVEN une pause demandée avant la première image THEN l'image est quand même montrée, et la pause tient.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn pausing_before_the_first_image_still_shows_it() {
+    for resume in [None, Some(30)] {
+        let mut harness = Harness::new();
+        harness.open_resuming(&fixture("ZZ-TEST-son-court.mp4"), resume);
+        let mut events = harness.wait_for(WAIT, |e| matches!(e, Event::Probed { .. }) || is_failed(e));
+        harness.engine.send(Command::Pause);
+        events.extend(harness.collect(Duration::from_secs(3)));
+        // Une image montrée (la première, ou la suivante si la lecture avait commencé), puis plus rien : la pause tient.
+        assert!(failure_kind(&events).is_none(), "{resume:?} : {events:?}");
+        let start = i64::from(resume.unwrap_or(0)) * 1_000_000;
+        let shown = positions(&events);
+        assert!(!shown.is_empty() && shown.iter().all(|&us| (start..=start + 500_000).contains(&us)), "{shown:?}");
+        assert!(positions(&harness.collect(Duration::from_secs(1))).is_empty(), "{resume:?}");
+        harness.engine.send(Command::Close);
+        assert!(wait_for_zero_children(Duration::from_secs(10)));
+    }
+}

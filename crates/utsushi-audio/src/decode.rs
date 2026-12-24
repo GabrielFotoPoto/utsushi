@@ -198,15 +198,15 @@ impl AudioDecoderSession {
             consecutive_decode_errors: 0,
         };
 
-        if start_us > 0 {
-            session.seek(start_us)?;
-        }
-
         // Décode au moins un premier paquet avant d'annoncer AudioRingInit : garantit qu'un flux
         // tronqué ou corrompu (CS5) échoue immédiatement en `CorruptMedia` sans jamais émettre de silence.
         session.fill_until((STREAM_BLOCK_FRAMES as usize) * usize::from(session.channels))?;
         if !session.produced_any {
             return Err(ErrorCode::CorruptMedia);
+        }
+        // Placée après la validation : une position au-delà du son est une fin de flux, pas un fichier abîmé.
+        if start_us > 0 {
+            session.seek(start_us)?;
         }
 
         Ok(session)

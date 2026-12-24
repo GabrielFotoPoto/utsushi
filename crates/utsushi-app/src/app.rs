@@ -1136,7 +1136,8 @@ impl App {
             (effects, model.seek_serial())
         };
         self.opening.borrow_mut().begin(path.clone(), serial);
-        self.send(EngineCommand::Open { path, serial });
+        let resume_secs = self.data.borrow().saved_position(&path);
+        self.send(EngineCommand::Open { path, serial, resume_secs });
         self.apply(effects);
     }
 
@@ -1257,12 +1258,10 @@ impl App {
         let mut effects = Vec::new();
         match event {
             Event::Started(started) => {
-                let Some((path, resume)) =
-                    self.opening.borrow_mut().started(started.serial, &self.data.borrow(), started.duration_us)
-                else {
+                let Some(path) = self.opening.borrow_mut().started(started.serial) else {
                     return;
                 };
-                self.model.borrow_mut().started(started.duration_us);
+                self.model.borrow_mut().started_at(started.duration_us, started.start_us);
                 let chapters = started
                     .chapters
                     .iter()
@@ -1278,10 +1277,9 @@ impl App {
                 }
                 sizing::set_aspect(Some(started.aspect));
                 self.on_file_started(path);
-                if let Some(target_us) = resume {
-                    effects.extend(self.model.borrow_mut().seek_absolute(target_us));
-                }
-                self.set_notice(matrix_notice(&started), resume.map(format_time));
+                // Le moteur a ouvert à la position gardée (D1) : rien à déplacer, seulement le dire.
+                let resume = (started.start_us > 0).then(|| format_time(started.start_us));
+                self.set_notice(matrix_notice(&started), resume);
                 // Déjà en plein écran (commande d'un second lancement) : ne pas en sortir.
                 let wants_fullscreen = self.fullscreen_on_start.replace(false);
                 if wants_fullscreen && !self.model.borrow().is_fullscreen() {
@@ -3151,7 +3149,8 @@ impl App {
 }
 
 /// Suivi du fichier en cours d'ouverture avant son inscription aux récents :
-/// - `Started` débloque la fenêtre vidéo et lit la reprise si son `serial` correspond à l'ouverture en cours ;
+/// - `Started` débloque la fenêtre vidéo si son `serial` correspond à l'ouverture en cours (la position de reprise est
+///   partie avec l'ordre d'ouverture) ;
 /// - la première image présentée (`Position`) inscrit le fichier aux récents une seule fois si son `serial` appartient
 ///   à cette ouverture ;
 /// - un échec (`Failed` de la session courante), une fermeture ou une autre ouverture avant présentation annule
@@ -3170,15 +3169,14 @@ impl Opening {
         self.pending_recent = None;
     }
 
-    fn started(&mut self, serial: u32, data: &Data, duration_us: i64) -> Option<(PathBuf, Option<i64>)> {
+    fn started(&mut self, serial: u32) -> Option<PathBuf> {
         let (_, expected) = self.pending.as_ref()?;
         if *expected != serial {
             return None;
         }
         let (path, expected) = self.pending.take()?;
-        let target = data.resume_target(&path, duration_us);
         self.pending_recent = Some((path.clone(), expected));
-        Some((path, target))
+        Some(path)
     }
 
     fn presented(&mut self, serial: u32, data: &mut Data, now: u64) -> bool {
@@ -3322,7 +3320,9 @@ mod tests {
         assert!(source[start..end].contains("self.clear_subtitles();"), "un sous-titre resterait après une erreur");
         for needle in ["fn open_file_path", "fn close_file"] {
             let from = source.find(needle).expect(needle);
-            assert!(source[from..from + 2500].contains("self.clear_subtitles();"), "{needle}");
+            let body = &source[from..];
+            let body = &body[..body[1..].find("\n    fn ").map_or(body.len(), |i| i + 1)];
+            assert!(body.contains("self.clear_subtitles();"), "{needle}");
         }
     }
 
@@ -3436,6 +3436,7 @@ mod tests {
     fn started(guessed: bool, matrix: Matrix) -> Started {
         Started {
             serial: 1,
+            start_us: 0,
             duration_us: 1,
             width: 1920,
             height: 1080,
@@ -3512,7 +3513,7 @@ mod tests {
 
         let mut opening = Opening::default();
         opening.begin(path, 1);
-        assert!(opening.started(1, &data, 60_000_000).is_some());
+        assert!(opening.started(1).is_some());
         // Échec du premier rendu (`Event::Failed`) avant toute image présentée.
         opening.clear();
 
@@ -3529,7 +3530,7 @@ mod tests {
 
         let mut opening = Opening::default();
         opening.begin(path.clone(), 1);
-        assert!(opening.started(1, &data, 60_000_000).is_some());
+        assert!(opening.started(1).is_some());
         assert!(data.recents().is_empty(), "pas encore dans les récents avant la première image présentée");
         assert!(opening.presented(1, &mut data, 1_700_000_002));
         assert!(
@@ -3556,12 +3557,12 @@ mod tests {
         opening.begin(path_b.clone(), 2);
 
         // `Started` et `Position` tardifs de A (serial 1) : ignorés, B reste en attente.
-        assert_eq!(opening.started(1, &data, 60_000_000), None);
+        assert_eq!(opening.started(1), None);
         assert!(!opening.presented(1, &mut data, 1_700_000_001));
         assert!(data.recents().is_empty());
 
         // `Started` de B (serial 2) : consomme B, puis une `Position` tardive de A (serial 1) est encore ignorée.
-        assert_eq!(opening.started(2, &data, 90_000_000), Some((path_b.clone(), None)));
+        assert_eq!(opening.started(2), Some(path_b.clone()));
         assert!(!opening.presented(1, &mut data, 1_700_000_002));
         assert!(data.recents().is_empty());
 
@@ -3588,8 +3589,8 @@ mod tests {
         assert!(!opening.accepts_failure(1), "un Failed tardif de A ne doit pas annuler B");
         assert!(opening.accepts_failure(2), "un Failed de B est accepté");
 
-        assert_eq!(opening.started(2, &data, 90_000_000), Some((path_b.clone(), None)));
-        // Reprise automatique émet un seek (serial 3) avant la première présentation de B.
+        assert_eq!(opening.started(2), Some(path_b.clone()));
+        // Un saut de l'utilisateur (serial 3) peut précéder la première présentation de B.
         assert!(opening.presented(3, &mut data, 1_700_000_005));
         assert_eq!(data.recents().len(), 1);
         assert_eq!(data.recents()[0].path, path_b);
