@@ -56,7 +56,9 @@ use crate::location;
 use crate::menu_window::{Anchor, MenuPopup, place_in, work_area_near};
 use crate::osd::Overlay;
 use crate::panels::{self, from_probe};
-use crate::piste_soustitres::{NextChoice, SelectRefusal, Shown, SubtitleTracks, TrackCache, language_rank};
+use crate::piste_soustitres::{
+    FileChoice, NextChoice, SelectRefusal, Shown, SubtitleTracks, TrackCache, language_rank,
+};
 use crate::placement::{self, WindowState};
 use crate::properties_window::{PropertiesPopup, copy_text_to_clipboard};
 use crate::shortcuts_window::{ShortcutsPopup, centered_rect};
@@ -389,6 +391,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         subtitle_track: RefCell::new(None),
         subtitle_enabled: Cell::new(false),
         subtitle_tracks: RefCell::new(SubtitleTracks::default()),
+        file_choice: RefCell::new(FileChoice::default()),
         subtitle_jobs: SubtitleJobs::default(),
         subtitle_cache: RefCell::default(),
         subtitle_loading: Cell::new(None),
@@ -556,6 +559,7 @@ struct App {
     subtitle_enabled: Cell<bool>,
     /// Les pistes de sous-titres intégrées du fichier (ST.10) : listées depuis la sonde, aucune active d'office.
     subtitle_tracks: RefCell<SubtitleTracks>,
+    file_choice: RefCell<FileChoice>,
     /// Arrête le travail de sous-titres en cours (fils compris) : levé au changement de fichier, à la fermeture et à chaque nouveau choix.
     subtitle_jobs: SubtitleJobs,
     /// Pistes intégrées déjà lues du fichier ouvert, en mémoire seulement : vidées avec lui.
@@ -984,7 +988,7 @@ impl App {
                 Effect::SetShortcutsOpen(open) => self.set_shortcuts_open(open),
                 Effect::OpenProperties => self.open_properties(),
                 Effect::OpenSubtitleDialog => self.open_subtitle_dialog(),
-                Effect::SelectSubtitleTrack(track_id) => self.select_subtitle_track(track_id),
+                Effect::SelectSubtitleTrack(track_id) => self.choose_subtitle_track(track_id),
                 Effect::NextSubtitleTrack => self.next_subtitle_track(),
             }
         }
@@ -1116,7 +1120,11 @@ impl App {
             self.apply(effects);
             return;
         };
-        // Le fichier qu'on quitte garde sa position avant que le modèle ne l'oublie.
+        // Le fichier qu'on quitte garde son choix de sous-titres et sa position avant que le modèle ne l'oublie.
+        let excluded = self.file_excluded.get();
+        if self.file_choice.borrow_mut().next_file(&mut self.data.borrow_mut(), excluded) {
+            self.sync_data();
+        }
         self.leave_current();
         self.file.borrow_mut().opening();
         self.last_probe.borrow_mut().take();
@@ -1357,6 +1365,7 @@ impl App {
                 ) {
                     *self.subtitle_tracks.borrow_mut() = tracks;
                     self.refresh_properties();
+                    self.restore_remembered_subtitles();
                 }
             }
             // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
@@ -1434,6 +1443,7 @@ impl App {
         *self.current.borrow_mut() = Some(path);
         self.refresh_properties();
         self.sync_data();
+        self.restore_remembered_subtitles();
     }
 
     fn refresh_file_excluded(&self) {
@@ -1443,6 +1453,7 @@ impl App {
 
     /// On quitte le fichier courant (autre fichier, fin du flux, fermeture) : sa position est gardée ou oubliée.
     fn leave_current(&self) {
+        self.commit_subtitle_choice();
         let model = self.model.borrow();
         // Le chemin est repris une seule fois : jamais deux sauvegardes, et jamais la position d'un autre fichier
         // si le moteur ne répond pas au nouveau (pendant l'ouverture, le modèle n'a plus de vidéo courante).
@@ -1529,7 +1540,7 @@ impl App {
             let weak = weak.clone();
             move || {
                 if let Some(app) = with(&weak) {
-                    let done = app.data.borrow_mut().reset(unix_now());
+                    let done = app.file_choice.borrow_mut().reset_settings(&mut app.data.borrow_mut(), unix_now());
                     app.note.set(if done { PanelNote::Reset } else { PanelNote::SaveFailed });
                     app.apply_preferences();
                     app.sync_data();
@@ -1616,7 +1627,7 @@ impl App {
     /// Un réglage du panneau : appliqué tout de suite, enregistré si les règles le permettent (C31).
     fn on_pref_set(&self, name: &str, value: i32) {
         let Some(change) = Change::from_panel(name, value) else { return };
-        let saved = self.data.borrow_mut().apply(change);
+        let saved = self.file_choice.borrow_mut().apply_setting(&mut self.data.borrow_mut(), change);
         self.note.set(saved.into());
         self.excluded_note.set(ExclusionNote::None);
         self.apply_preferences();
@@ -1770,6 +1781,7 @@ impl App {
         main.set_pref_start_fullscreen(prefs.start_fullscreen);
         main.set_pref_magnetic_edges(prefs.magnetic_edges);
         main.set_pref_subtitle(crate::subtitle_style::view_of(&prefs));
+        main.set_pref_subtitle_remember_available(true);
         snapping::set_enabled(prefs.magnetic_edges);
         main.set_private_mode(data.is_private());
         main.set_storage_unavailable(data.storage_unavailable() && !self.storage_notice_hidden.get());
@@ -2128,13 +2140,19 @@ impl App {
     /// Le sous-menu « Sous-titres » : les pistes du fichier (la langue préférée marquée, jamais activée), puis la piste externe
     /// choisie s'il y en a une. Les intitulés sont assainis par le menu.
     fn subtitle_menu(&self) -> SubtitleMenu {
-        let preferred = self.data.borrow().preferences().subtitle_language.map(|language| language.code());
+        let preferred = self.data.borrow().preferences().subtitle_language;
         let enabled = self.subtitle_enabled.get();
         let external = self.external_track.borrow().as_ref().map(|track| SubtitleMenuEntry {
             label: track.label().to_owned(),
             enabled: enabled && self.subtitle_external.get(),
         });
-        SubtitleMenu { tracks: self.subtitle_tracks.borrow().menu_entries(enabled, preferred), external }
+        SubtitleMenu {
+            tracks: self
+                .subtitle_tracks
+                .borrow()
+                .menu_entries(enabled, preferred.as_ref().map(|language| language.code())),
+            external,
+        }
     }
 
     fn open_context_menu(&self) {
@@ -2438,6 +2456,7 @@ impl App {
             MenuStep::ToggleSubtitles => {
                 self.close_menu(true);
                 if self.shown_subtitles() == Shown::External {
+                    self.note_subtitles_off();
                     self.set_subtitles_enabled(false);
                 } else {
                     self.show_external_subtitles();
@@ -2445,10 +2464,11 @@ impl App {
             }
             MenuStep::SelectSubtitleTrack(track_id) => {
                 self.close_menu(true);
-                self.select_subtitle_track(track_id);
+                self.choose_subtitle_track(track_id);
             }
             MenuStep::DisableSubtitles => {
                 self.close_menu(true);
+                self.note_subtitles_off();
                 self.set_subtitles_enabled(false);
                 self.show_osd(OsdMessage::SubtitlesOff);
             }
@@ -2647,8 +2667,11 @@ impl App {
             Ok(file) => file,
             Err(error) => return self.subtitle_notice(error),
         };
+        self.file_choice.borrow_mut().keep_user_choice();
         let serial = self.next_subtitle_job();
-        self.subtitle_loading.set(None);
+        if self.subtitle_loading.take().is_some() {
+            self.file_choice.borrow_mut().load_failed();
+        }
         let cancel = self.subtitle_jobs.token();
         let label = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let config = self.subtitle_config.clone();
@@ -2678,8 +2701,14 @@ impl App {
                 // Une piste externe remplace l'intégrée ; une piste intégrée confirmée devient la piste active.
                 let embedded = self.subtitle_loading.take();
                 match embedded {
-                    Some(index) => self.subtitle_tracks.borrow_mut().set_active(index),
-                    None => self.subtitle_tracks.borrow_mut().clear_active(),
+                    Some(index) => {
+                        self.file_choice.borrow_mut().loaded();
+                        self.subtitle_tracks.borrow_mut().set_active(index);
+                    }
+                    None => {
+                        self.file_choice.borrow_mut().choose_external();
+                        self.subtitle_tracks.borrow_mut().clear_active();
+                    }
                 }
                 self.subtitle_external.set(embedded.is_none());
                 self.sync_subtitle_info();
@@ -2688,11 +2717,12 @@ impl App {
             }
             Err(error) => {
                 // Refus ou échec : la piste précédente reste affichée ; une piste intégrée refusée n'est plus proposée.
-                if let Some(index) = self.subtitle_loading.take()
-                    && matches!(error, SubtitleError::Unsupported | SubtitleError::Invalid)
-                {
-                    self.subtitle_tracks.borrow_mut().mark_refused(index);
-                    self.sync_subtitle_info();
+                if let Some(index) = self.subtitle_loading.take() {
+                    self.file_choice.borrow_mut().load_failed();
+                    if matches!(error, SubtitleError::Unsupported | SubtitleError::Invalid) {
+                        self.subtitle_tracks.borrow_mut().mark_refused(index);
+                        self.sync_subtitle_info();
+                    }
                 }
                 self.subtitle_notice(error);
             }
@@ -2715,10 +2745,52 @@ impl App {
         self.subtitle_jobs.next()
     }
 
+    /// L'utilisateur choisit une piste (menu, raccourci) : elle est chargée, et le choix noté si le chargement part.
+    /// Redemander la piste déjà demandée ne change rien.
+    fn choose_subtitle_track(&self, track_id: u32) {
+        let checked = self.subtitle_tracks.borrow().check(track_id);
+        let new_choice = matches!(checked, Ok((index, _))
+            if FileChoice::is_new_choice(index, self.shown_subtitles(), self.subtitle_loading.get()));
+        self.file_choice.borrow_mut().keep_user_choice();
+        self.select_subtitle_track(track_id, new_choice);
+    }
+
+    /// « Désactivés » choisi par l'utilisateur ; à appeler avant de désactiver.
+    fn note_subtitles_off(&self) {
+        let showing = self.subtitle_enabled.get() || self.subtitle_loading.get().is_some();
+        self.file_choice.borrow_mut().choose_off(showing, &self.data.borrow(), self.file_excluded.get());
+    }
+
+    /// Lot S-b : la piste qui répond au choix retenu s'affiche seule, sans rien réécrire. Il faut le fichier ouvert et sa
+    /// liste de pistes, qui arrivent dans un ordre quelconque.
+    fn restore_remembered_subtitles(&self) {
+        if self.current.borrow().is_none() {
+            return;
+        }
+        let prefs = self.data.borrow().preferences();
+        let track = self.file_choice.borrow_mut().restore(
+            &self.subtitle_tracks.borrow(),
+            prefs.remember_subtitles,
+            prefs.subtitle_language,
+            prefs.subtitle_choice,
+        );
+        if let Some(track_id) = track {
+            self.select_subtitle_track(track_id, false);
+        }
+    }
+
+    /// Le fichier est quitté : seul le dernier choix est retenu.
+    fn commit_subtitle_choice(&self) {
+        let excluded = self.file_excluded.get();
+        if self.file_choice.borrow_mut().leave(&mut self.data.borrow_mut(), excluded) {
+            self.sync_data();
+        }
+    }
+
     /// Choisit une piste de sous-titres intégrée (lot ST.10) : refusée avec un avis si elle est inconnue ou illisible, la
     /// précédente restant active ; sinon le fils confiné la lit dans le fichier vidéo ouvert (poignée en lecture seule), hors
-    /// du fil de l'interface. Jamais appelée à l'ouverture d'un fichier : les sous-titres ne s'activent jamais d'office.
-    fn select_subtitle_track(&self, track_id: u32) {
+    /// du fil de l'interface. À l'ouverture d'un fichier, seule la piste retenue la fait appeler.
+    fn select_subtitle_track(&self, track_id: u32, new_choice: bool) {
         self.main.set_subtitle_notice_id("".into());
         let (index, hint) = match self.subtitle_tracks.borrow().check(track_id) {
             Ok(checked) => checked,
@@ -2731,6 +2803,11 @@ impl App {
             Ok((file, meta)) if meta.is_file() => file,
             _ => return self.subtitle_notice(SubtitleError::Unreadable),
         };
+        // Noté seulement une fois le fichier ouvert : une ouverture qui échoue ne retient pas une piste jamais montrée.
+        if new_choice {
+            let entry = self.subtitle_tracks.borrow().entries()[index].clone();
+            self.file_choice.borrow_mut().choose_track(&entry, &self.data.borrow(), self.file_excluded.get());
+        }
         let labels: Vec<(u32, String)> = self
             .subtitle_tracks
             .borrow()
@@ -2802,11 +2879,12 @@ impl App {
         match choice {
             None => self.show_osd(OsdMessage::NoSubtitleTrack),
             Some(NextChoice::Off) => {
+                self.note_subtitles_off();
                 self.set_subtitles_enabled(false);
                 self.show_osd(OsdMessage::SubtitlesOff);
             }
             Some(NextChoice::External) => self.show_external_subtitles(),
-            Some(NextChoice::Track(track_id)) => self.select_subtitle_track(track_id),
+            Some(NextChoice::Track(track_id)) => self.choose_subtitle_track(track_id),
         }
     }
 
@@ -2814,6 +2892,7 @@ impl App {
     /// annulé, la piste intégrée n'est plus retenue.
     fn show_external_subtitles(&self) {
         let Some(track) = self.external_track.borrow().clone() else { return };
+        self.file_choice.borrow_mut().choose_external();
         self.next_subtitle_job();
         self.subtitle_loading.set(None);
         let label = display_label(track.label());
@@ -3222,6 +3301,16 @@ mod tests {
         assert!(source[from..from + 600].contains("subtitle_cache.borrow_mut().clear()"));
     }
 
+    /// Lot S-b : le choix est noté avant de regarder les pistes gardées, il ne dépend donc pas de la provenance de la
+    /// piste. Garde de régression sur la source.
+    #[test]
+    fn given_a_kept_track_when_chosen_then_the_choice_is_noted_before_it_is_used() {
+        let source = include_str!("app.rs");
+        let body = &source[source.find("fn select_subtitle_track").expect("choix d'une piste")..];
+        let noted = body.find(".choose_track(&entry,").expect("choix noté");
+        assert!(noted < body.find("subtitle_cache.borrow().get(track_id)").expect("pistes gardées consultées"));
+    }
+
     /// Une erreur fatale d'ouverture ou de lecture efface les sous-titres externes comme la fermeture et l'ouverture d'un
     /// fichier : aucune cue ne reste affichée après `Event::Failed`. Garde de régression sur la source du bras
     /// `Event::Failed` (`App` n'est pas constructible sans fenêtre).
@@ -3237,11 +3326,56 @@ mod tests {
         }
     }
 
+    /// Lot S-b : le dernier choix est retenu quand le fichier est quitté, avant d'ouvrir le suivant ou d'oublier la position ;
+    /// la piste retenue est demandée à la sonde et au démarrage, dans l'ordre où ils arrivent ; seuls les gestes de
+    /// l'utilisateur sont notés, « Désactivés » compris ; la réinitialisation abandonne le choix en attente ; un fichier
+    /// externe annule le chargement en vol. Garde de régression sur la source (`App` n'est pas constructible sans fenêtre).
+    #[test]
+    fn given_the_remembered_subtitles_when_read_then_they_are_committed_on_leave_and_restored_on_open() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let from = |needle: &str| &source[source.find(needle).expect(needle)..];
+        // Jusqu'à la fonction suivante : un appel déplacé ailleurs ne compte pas.
+        let body_of = |needle: &str| {
+            let rest = from(needle);
+            &rest[..rest[needle.len()..].find("\n    fn ").map_or(rest.len(), |end| end + needle.len())]
+        };
+        let position = |body: &str, needle: &str| body.find(needle).expect(needle);
+
+        let leave = body_of("fn leave_current(&self) {");
+        assert!(position(leave, "self.commit_subtitle_choice();") < position(leave, "current.borrow_mut().take()"));
+        assert!(body_of("fn commit_subtitle_choice").contains(".leave(&mut self.data.borrow_mut(), excluded)"));
+        let open = body_of("fn open_file_path");
+        assert!(
+            position(open, ".next_file(&mut self.data.borrow_mut(), excluded)")
+                < position(open, "self.leave_current();")
+        );
+
+        let probed = from("Event::Probed { serial, info, file_size } => {");
+        let probed = &probed[..position(probed, "Event::AudioTrack")];
+        assert!(probed.contains("self.restore_remembered_subtitles();"), "à la sonde");
+        assert!(body_of("fn on_file_started").contains("self.restore_remembered_subtitles();"), "au démarrage");
+
+        assert_eq!(source.matches("self.choose_subtitle_track(track_id)").count(), 3, "effet, menu, raccourci");
+        assert_eq!(source.matches("self.note_subtitles_off();").count(), 3, "menu (deux lignes) et raccourci");
+        assert!(body_of("fn note_subtitles_off").contains(".choose_off(showing,"));
+
+        let reset = from("on_reset_confirmed(");
+        let reset = &reset[..position(reset, "on_open_recent(")];
+        assert!(reset.contains(".reset_settings(&mut app.data.borrow_mut()"), "le choix en attente est abandonné");
+
+        let load = body_of("fn load_subtitles");
+        let cancelled = position(load, "if self.subtitle_loading.take().is_some() {");
+        assert!(cancelled < position(load, "self.file_choice.borrow_mut().load_failed();"));
+        assert!(position(load, "self.file_choice.borrow_mut().load_failed();") < position(load, "std::thread::spawn"));
+    }
+
     /// 10.4 : changer de fichier, fermer ou refaire un choix annule le travail de sous-titres en cours (le fils est tué) ;
-    /// 10.2 : la sonde ne déclenche jamais l'activation d'une piste. Gardes de régression sur la source (`App` n'est pas
+    /// 10.2 : la sonde n'appelle pas elle-même le chargement : seule la restauration du choix retenu (lot S-b) le fait. Gardes de régression sur la source (`App` n'est pas
     /// constructible sans fenêtre).
     #[test]
-    fn given_the_subtitle_jobs_when_read_then_each_new_job_cancels_the_previous_one_and_probing_never_selects() {
+    fn given_the_subtitle_jobs_when_read_then_each_new_job_cancels_the_previous_one_and_probing_only_restores_the_remembered_track()
+     {
         let source = include_str!("app.rs");
         let body_of = |needle: &str, len: usize| {
             let from = source.find(needle).expect(needle);
@@ -3266,7 +3400,7 @@ mod tests {
         );
         let probed = body_of("Event::Probed { serial, info, file_size } => {", 900);
         let probed = &probed[..probed.find("Event::AudioTrack").unwrap_or(probed.len())];
-        assert!(!probed.contains("select_subtitle_track"), "aucune piste n'est activée d'office à la sonde");
+        assert!(!probed.contains("select_subtitle_track"), "la sonde ne choisit pas de piste elle-même");
         // ST.11 : le fichier externe survit au choix d'une piste intégrée (menu et cycle le lisent dans `external_track`, jamais
         // dans les cues affichées) et ne s'oublie qu'à la fermeture de la vidéo.
         for needle in ["fn subtitle_menu", "fn next_subtitle_track"] {

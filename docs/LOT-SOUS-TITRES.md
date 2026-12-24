@@ -61,6 +61,8 @@ Repris de la proposition de Sonnet-1 et **validé par l'utilisateur le 16/12/202
 
 **Décision prise le 17/12/2026 (proposition seule)** : la langue préférée des sous-titres ne déclenche **rien d'automatique**, contrairement à l'audio de #157 où la piste dans la langue préférée est jouée d'office à l'ouverture (P3). Raison : un sous-titre affiché sans demande est une surprise, et la proposition en tête du menu garde le choix en un geste. Les variantes « activation d'office » et « avis avec bouton Activer » sont écartées.
 
+**Remplacé par le lot S-b (maquette validée le 22/12/2026)** : les points 1 à 3 et la décision « proposition seule » ci-dessus, ainsi que les critères CT25 et CT26, ne s'appliquent plus quand la case « Retenir mon choix de sous-titres » est cochée (défaut). Voir « Sous-titres retenus (lot S-b) ».
+
 Écarts : aucun sur le menu. La maquette de ce lot montre la section Audio en lecture seule, uniquement pour la composition ; son contenu relève de #6.
 
 ## Architecture retenue
@@ -183,6 +185,12 @@ Ne sont **pas** stockés : le chemin du fichier de sous-titres, la piste choisie
 3. **Qui la voit** : l'utilisateur local. Jamais envoyée sur le réseau (C18), jamais journalisée, jamais transmise aux processus confinés.
 4. **Combien de temps** : jusqu'à la réinitialisation, un nouvel enregistrement explicite ou la suppression du dossier de données.
 5. **Comment l'effacer** : « Réinitialiser les réglages » (supprime `preferences.toml`, `docs/DONNEES-LOCALES.md`) ou suppression du fichier. Écrite uniquement hors mode privé et par le seul bouton explicite (CT25) ; valeur contrôlée (trois lettres a-z ou absente), aucun texte libre.
+
+## Sous-titres retenus (lot S-b)
+
+Le dernier choix fait sur un fichier (piste, type complet, « Forcés » ou SDH, ou « Désactivés ») est écrit quand on le quitte. Au fichier suivant, la piste de la même langue et du même type s'affiche seule, sans rien réécrire. « Complète » et « SDH » se remplacent l'une l'autre, jamais « Forcés ». Une piste sans langue, un fichier externe ou une piste refusée au chargement ne modifient rien, pas plus qu'une piste encore en chargement quand on quitte le fichier. En mode privé, dans un dossier exclu, avec des préférences refusées ou une liste d'exclusion illisible (C102), le choix vaut jusqu'à la fermeture du lecteur, sans écriture, même si cet état cesse avant qu'on quitte le fichier. Réinitialiser les réglages, ou changer la langue des sous-titres ou la case dans le panneau, abandonne le choix pas encore écrit. Case décochée : la langue préférée est seulement proposée (CT25, CT26). Critères S1 à S16 : tests de `piste_soustitres.rs`, `data.rs` et `utsushi-store/tests/sous_titres.rs`.
+
+Vie privée : **donnée** : code de langue, type de piste, « affichés » ou non, état de la case ; **pourquoi** : ne pas rechoisir à chaque épisode ; **qui la voit** : le compte Windows local, rien n'est envoyé ni journalisé ; **durée** : jusqu'au prochain choix ; **effacement** : « Réinitialiser » ou suppression de `preferences.toml` ; décocher la case retire le type et « affichés », « Aucune préférence » retire la langue affichée d'office. Ni nom, ni chemin, ni titre de piste.
 
 ## Latence au changement de piste (lot S-a)
 

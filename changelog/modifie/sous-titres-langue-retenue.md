@@ -1,0 +1,2 @@
+- Sous-titres retenus d'un fichier à l'autre : la piste choisie dans le menu (ou « Désactivés ») est retenue quand on quitte le fichier, et la piste de la même langue et du même type s'affiche seule au suivant. Coché par défaut ; la case est dans les préférences. Jusqu'ici, aucune piste n'était activée d'office et le choix dans le menu n'écrivait rien. Les préférences passent en version 4 : une 0.3.0 réinstallée ne les lit plus.
+- Les pistes MKV notées `fre` ou `ger` sont reconnues comme françaises et allemandes.

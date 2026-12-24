@@ -12,7 +12,7 @@
 use std::fmt;
 
 /// Version du fichier de préférences écrite par ce programme.
-pub const CURRENT_VERSION: u32 = 3;
+pub const CURRENT_VERSION: u32 = 4;
 /// Plus ancienne version que ce programme sait migrer (la version 1 du lot 1).
 pub const OLDEST_VERSION: u32 = 1;
 /// Taille maximale du fichier, en octets : au-delà, refus avant toute lecture du contenu.
@@ -257,37 +257,96 @@ fn relative_luminance(rgb: [u8; 3]) -> f64 {
     0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
 }
 
-/// Langue préférée des sous-titres : six choix, par leur code de trois lettres ISO 639-2 ; jamais un texte libre.
+/// Codes « bibliographiques » ISO 639-2 (les MKV les écrivent souvent) et leur équivalent « terminologique ».
+const BIBLIOGRAPHIC_CODES: [(&[u8; 3], &[u8; 3]); 20] = [
+    (b"alb", b"sqi"),
+    (b"arm", b"hye"),
+    (b"baq", b"eus"),
+    (b"bur", b"mya"),
+    (b"chi", b"zho"),
+    (b"cze", b"ces"),
+    (b"dut", b"nld"),
+    (b"fre", b"fra"),
+    (b"geo", b"kat"),
+    (b"ger", b"deu"),
+    (b"gre", b"ell"),
+    (b"ice", b"isl"),
+    (b"mac", b"mkd"),
+    (b"mao", b"mri"),
+    (b"may", b"msa"),
+    (b"per", b"fas"),
+    (b"rum", b"ron"),
+    (b"slo", b"slk"),
+    (b"tib", b"bod"),
+    (b"wel", b"cym"),
+];
+
+/// Codes qui ne désignent aucune langue : indéterminée, multiple, sans contenu linguistique, non codée.
+const NOT_A_LANGUAGE: [&[u8; 3]; 4] = [b"und", b"mul", b"zxx", b"mis"];
+
+/// Langue de sous-titres : un code ISO 639-2 de trois lettres minuscules, normalisé ; jamais un texte libre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubtitleLanguage {
-    French,
-    English,
-    Japanese,
-    German,
-    Spanish,
-    Italian,
-}
+pub struct SubtitleLanguage([u8; 3]);
 
 impl SubtitleLanguage {
+    pub const FRENCH: Self = Self(*b"fra");
+    pub const ENGLISH: Self = Self(*b"eng");
+    pub const JAPANESE: Self = Self(*b"jpn");
+    pub const GERMAN: Self = Self(*b"deu");
+    pub const SPANISH: Self = Self(*b"spa");
+    pub const ITALIAN: Self = Self(*b"ita");
+    /// Les six langues que le panneau propose.
     pub const ALL: [SubtitleLanguage; 6] =
-        [Self::French, Self::English, Self::Japanese, Self::German, Self::Spanish, Self::Italian];
+        [Self::FRENCH, Self::ENGLISH, Self::JAPANESE, Self::GERMAN, Self::SPANISH, Self::ITALIAN];
 
     /// Le code de trois lettres minuscules.
-    pub fn code(self) -> &'static str {
+    pub fn code(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or_default()
+    }
+
+    /// `None` pour tout ce qui n'est pas trois lettres minuscules désignant une langue ; `fre` donne `fra`.
+    pub fn from_code(code: &str) -> Option<Self> {
+        let bytes = <[u8; 3]>::try_from(code.as_bytes()).ok()?;
+        if !bytes.iter().all(u8::is_ascii_lowercase) || NOT_A_LANGUAGE.contains(&&bytes) {
+            return None;
+        }
+        let normalized = BIBLIOGRAPHIC_CODES.iter().find(|(from, _)| **from == bytes).map_or(bytes, |(_, to)| **to);
+        Some(Self(normalized))
+    }
+}
+
+/// Type de piste de sous-titres retenu, d'après les marques du conteneur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitleKind {
+    /// Piste complète : ni « Forcés » ni « SDH ».
+    #[default]
+    Full,
+    Forced,
+    Sdh,
+}
+
+impl SubtitleKind {
+    const ALL: [SubtitleKind; 3] = [Self::Full, Self::Forced, Self::Sdh];
+
+    fn name(self) -> &'static str {
         match self {
-            Self::French => "fra",
-            Self::English => "eng",
-            Self::Japanese => "jpn",
-            Self::German => "deu",
-            Self::Spanish => "spa",
-            Self::Italian => "ita",
+            Self::Full => "full",
+            Self::Forced => "forced",
+            Self::Sdh => "sdh",
         }
     }
 
-    /// `None` pour tout code qui n'est pas exactement l'un des six.
-    pub fn from_code(code: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|l| l.code() == code)
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
     }
+}
+
+/// Dernier choix de sous-titres retenu ; la langue est [`Preferences::subtitle_language`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubtitleChoice {
+    pub kind: SubtitleKind,
+    /// `false` : « Désactivés » a été choisi.
+    pub shown: bool,
 }
 
 /// Réglages de l'utilisateur. Aucun chemin ni nom de fichier (C31).
@@ -316,8 +375,12 @@ pub struct Preferences {
     pub window: Option<WindowPlacement>,
     /// Style des sous-titres texte (v3, lot ST.12).
     pub subtitle: SubtitleStyle,
-    /// Langue de sous-titres préférée (v3) : une proposition en tête du menu, jamais une activation. `None` : aucune.
+    /// Langue de sous-titres préférée (v3), proposée en tête du menu. `None` : aucune.
     pub subtitle_language: Option<SubtitleLanguage>,
+    /// « Retenir mon choix de sous-titres d'un fichier à l'autre » (v4, coché d'office).
+    pub remember_subtitles: bool,
+    /// Dernier choix retenu (v4) ; `None` : rien n'est affiché d'office.
+    pub subtitle_choice: Option<SubtitleChoice>,
 }
 
 impl Default for Preferences {
@@ -336,6 +399,8 @@ impl Default for Preferences {
             window: None,
             subtitle: SubtitleStyle::default(),
             subtitle_language: None,
+            remember_subtitles: true,
+            subtitle_choice: None,
         }
     }
 }
@@ -463,9 +528,16 @@ fn migrate_v1_to_v2(_raw: &mut RawPrefs) {}
 /// prend sa valeur par défaut) ; rien d'un fichier v2 n'est renommé ni perdu, et le fichier n'est pas réécrit.
 fn migrate_v2_to_v3(_raw: &mut RawPrefs) {}
 
-/// Schéma du programme : version 3, deux migrations (de la version 1, puis de la version 2).
-pub const SCHEMA: Schema<'static> =
-    Schema { current: CURRENT_VERSION, oldest: OLDEST_VERSION, migrations: &[migrate_v1_to_v2, migrate_v2_to_v3] };
+/// Des sous-titres retenus : la case et le dernier choix sont nouveaux et facultatifs ; sans choix écrit, la langue
+/// préférée d'un fichier v3 reste seulement proposée.
+fn migrate_v3_to_v4(_raw: &mut RawPrefs) {}
+
+/// Schéma du programme : version 4, trois migrations (une par version depuis la première).
+pub const SCHEMA: Schema<'static> = Schema {
+    current: CURRENT_VERSION,
+    oldest: OLDEST_VERSION,
+    migrations: &[migrate_v1_to_v2, migrate_v2_to_v3, migrate_v3_to_v4],
+};
 
 /// Lit et valide un fichier de préférences avec le schéma du programme.
 pub fn parse(bytes: &[u8]) -> Result<Preferences, PrefsFault> {
@@ -656,7 +728,10 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
                 | "subtitle_position"
                 | "subtitle_margin"
                 | "subtitle_respect_file_style"
-                | "subtitle_language",
+                | "subtitle_language"
+                | "subtitle_remember"
+                | "subtitle_kind"
+                | "subtitle_shown",
                 value,
             ) => apply_subtitle_key(&mut prefs, key, value),
             // Position et taille : lues ensemble après la boucle (les quatre ou aucune).
@@ -672,7 +747,18 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
         }
     }
     prefs.window = window_of(raw)?;
+    prefs.subtitle_choice = choice_of(raw);
     Ok(prefs)
+}
+
+/// Le dernier choix n'existe qu'avec « affichés » ; un type absent ou invalide vaut « complète ».
+fn choice_of(raw: &RawPrefs) -> Option<SubtitleChoice> {
+    let Some(Value::Flag(shown)) = raw.get("subtitle_shown") else { return None };
+    let kind = match raw.get("subtitle_kind") {
+        Some(Value::Text(name)) => SubtitleKind::from_name(name).unwrap_or_default(),
+        _ => SubtitleKind::default(),
+    };
+    Some(SubtitleChoice { kind, shown: *shown })
 }
 
 /// Une clé de sous-titres : sa valeur si elle est dans les choix fermés ou les bornes, sinon la valeur par défaut.
@@ -715,6 +801,7 @@ fn apply_subtitle_key(prefs: &mut Preferences, key: &str, value: &Value) {
             style.respect_file_style = matches!(value, Value::Flag(true));
         }
         "subtitle_language" => prefs.subtitle_language = text.and_then(SubtitleLanguage::from_code),
+        "subtitle_remember" => prefs.remember_subtitles = !matches!(value, Value::Flag(false)),
         _ => {}
     }
 }
@@ -747,6 +834,12 @@ fn subtitle_lines(prefs: &Preferences) -> String {
     }
     if let Some(language) = prefs.subtitle_language {
         out.push_str(&format!("subtitle_language = \"{}\"\n", language.code()));
+    }
+    if !prefs.remember_subtitles {
+        out.push_str("subtitle_remember = false\n");
+    }
+    if let Some(choice) = prefs.subtitle_choice {
+        out.push_str(&format!("subtitle_kind = \"{}\"\nsubtitle_shown = {}\n", choice.kind.name(), choice.shown));
     }
     out
 }

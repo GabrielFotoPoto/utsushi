@@ -47,7 +47,8 @@ pub use journal::{
     Event, FILE_NAME as JOURNAL_FILE_NAME, MAX_BYTES as JOURNAL_MAX_BYTES, ROTATED_NAME as JOURNAL_ROTATED_NAME,
 };
 pub use prefs::{
-    ColorChoice, Language, Preferences, PrefsFault, Schema, SubtitleLanguage, SubtitleStyle, Theme, WindowPlacement,
+    ColorChoice, Language, Preferences, PrefsFault, Schema, SubtitleChoice, SubtitleKind, SubtitleLanguage,
+    SubtitleStyle, Theme, WindowPlacement,
 };
 pub use recent::RecentEntry;
 #[cfg(any(windows, target_os = "macos"))]

@@ -37,7 +37,7 @@ fn c91_le_fichier_v1_n_est_pas_reecrit_avant_un_changement_puis_il_devient_v3() 
     assert_eq!(dir.read("preferences.toml"), v1, "ouvrir ne réécrit rien");
     assert_eq!(store.remember_window(placement()), Ok(true));
     let text = String::from_utf8(dir.read("preferences.toml")).expect("texte");
-    assert!(text.contains("version = 3\n") && text.contains("theme = \"light\"\n"), "{text}");
+    assert!(text.contains("version = 4\n") && text.contains("theme = \"light\"\n"), "{text}");
 }
 
 #[test]
@@ -49,8 +49,8 @@ fn c91_un_fichier_v2_est_refuse_par_un_lecteur_v1() {
 
 #[test]
 fn c91_la_version_ecrite_est_la_trois_et_la_plus_ancienne_connue_la_un() {
-    assert_eq!((prefs::CURRENT_VERSION, prefs::OLDEST_VERSION), (3, 1));
-    assert!(prefs::render(&Preferences::default()).contains("\nversion = 3\n"));
+    assert_eq!((prefs::CURRENT_VERSION, prefs::OLDEST_VERSION), (4, 1));
+    assert!(prefs::render(&Preferences::default()).contains("\nversion = 4\n"));
 }
 
 // ----- Aller-retour : position négative, deux écrans -----
