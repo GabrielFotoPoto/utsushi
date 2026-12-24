@@ -287,15 +287,18 @@ mod tests {
         (is_newly_muted, std::mem::take(&mut audio.0))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn rejoin(mute: &mut SpeedMute, media_us: i64, audio: &mut Log) -> Vec<String> {
         mute.rejoin(media_us, Some(audio), &mut AudioSyncState::default());
         std::mem::take(&mut audio.0)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn target(percent: i64) -> i64 {
         7_000 + REJOIN_LEAD_US * percent / 100
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn resync(percent: i64) -> Vec<String> {
         vec!["pause true".into(), format!("vitesse {percent}"), format!("saut {}", target(percent))]
     }
