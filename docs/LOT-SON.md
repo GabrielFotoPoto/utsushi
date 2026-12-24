@@ -289,18 +289,21 @@ flowchart LR
 
 ### S.8 : Vitesse de lecture audio avec correction de hauteur (D17, ex-2.14)
 
-- **En attendant S.8 (0.3.0, Windows et macOS)** : hors de 1x le son est coupé, dit à l'écran une fois ; au retour il est préparé 400 ms en avance, en silence, et repart quand l'image l'atteint (`SpeedMute`, `crates/utsushi-app/src/audio_sync.rs`, commun ; branché sur macOS dans `macos/sound.rs`, avec un délai de reprise propre, voir `docs/LOT-MACOS.md`).
-- **Résultat observable** : de 0,25x à 4x, le son reste synchronisé avec la vidéo (2.11) et conserve sa hauteur d'origine sans effet « voix de dessin animé » ni décrochage.
+- **0.3.0 (Windows et macOS)** : hors de 1x le son est coupé, dit à l'écran une fois ; au retour il est préparé 400 ms en avance, en silence, et repart quand l'image l'atteint (`SpeedMute`, `crates/utsushi-app/src/audio_sync.rs`, commun ; branché sur macOS dans `macos/sound.rs`, avec un délai de reprise propre, voir `docs/LOT-MACOS.md`).
+- **État S.8** : sous Windows, son audible de 0,5x à 2x à hauteur conservée, coupé en dehors avec le même message. Sur macOS, rien ne change encore : coupé hors de 1x (la plage audible, `AUDIBLE_RATES`, est propre à chaque système).
+- **Résultat observable** (Windows) : de 0,5x à 2x, le son reste synchronisé avec la vidéo (2.11) et conserve sa hauteur d'origine sans effet « voix de dessin animé » ni décrochage ; de 0,25x à 4x, l'image suit la vitesse demandée. Chaque changement de vitesse donne environ 0,3 s de silence, sans image figée.
 - **Périmètre** :
   - **Micro-spike qualité préalable** (D17, `docs/LOT-2.md:51,295`) : comparer WSOLA maison (~300 lignes Rust pur, 0 dépendance, 0 `unsafe`) face à une alternative uniquement si la qualité s'avère insuffisante sur voix à 0,5x, 1,25x, 1,5x et 2x.
-  - Activation de `Message::Rate { epoch, rate_permille }` (déjà réservé dans `crates/utsushi-ipc/src/message.rs:343-346`, 250..=4000, aujourd'hui refusé par `decoder.rs:192`) et ajustement de l'horloge audio maître au facteur de vitesse.
+  - WSOLA (`crates/utsushi-audio/src/stretch.rs`) dans le processus principal (`crates/utsushi-app/src/audio.rs`), sur le PCM déjà validé, et horloge audio maître au facteur de vitesse.
+  - IPC inchangée : `Message::Rate` reste réservé et jamais envoyé. La vitesse ne quitte pas le processus principal, ce qui évite d'ajouter une surface au fils confiné et de dépendre d'une montée de version IPC.
+  - À chaque changement de vitesse, le son est recalé sur l'image : la file de sortie contient jusqu'à 1,36 s, la vitesse serait sinon entendue avec ce retard.
   - Comportement cohérent avec 2.11 : retour à 1x à l'ouverture d'un nouveau fichier (C73), alignement si la vitesse est ramenée par `Pacer::sustainable_rate` (C72).
 - **Dépendances** : S.3, S.4, micro-spike WSOLA maison D17 (validé en Q7), maquettes `docs/maquettes/son/` (Q8).
 - **Hors périmètre** : vitesse hors `[0,25x, 4x]`, réglage indépendant de la hauteur (pitch shift manuel), mémorisation de la vitesse entre fichiers (C73).
 - **Critères** :
   - **CS24** *(mesurable)* GIVEN une vidéo de synthèse de 10 s avec un sinus de 440 Hz et voix synthétique WHEN la vitesse passe à 0,5x, 1,5x et 2x THEN la durée réelle suit le facteur de vitesse (tolérance 5 %), la fréquence fondamentale reste à 440 Hz (tolérance <= 2 %), l'écart A/V reste `<= 40 ms` et le CPU total audio reste `<= 6 %` d'un cœur.
-  - **CS25** *(erreur / refus)* GIVEN un message `Rate` hors `[250, 4000]` ou hors séquence (avant `Open` ou époque périmée) WHEN il est reçu THEN il est rejeté par la validation IPC (C15) et le fils fautif est arrêté ; GIVEN un changement de fichier THEN la vitesse revient à 1x (C73).
-  - **CS26** *(sécurité, confinement D10)* GIVEN des changements rapides de vitesse en rafale sur un flux lu dans le fils audio confiné D10 WHEN le moteur traite les commandes THEN la mémoire des tampons WSOLA reste strictement bornée (pas d'allocation dynamique non bornée), le fils reste confiné sans accès disque/réseau et 0 panique ne survient.
+  - **CS25** *(erreur / refus)* GIVEN une vitesse hors de 0,5x à 2x WHEN la lecture continue THEN le son est coupé et l'écran le dit une fois, et le réglage muet et le volume ne changent pas ; GIVEN une valeur hors 0,25x à 4x remise au pipeline audio THEN elle est ramenée dans ces bornes ; GIVEN un changement de fichier THEN la vitesse revient à 1x (C73). (Remplace le rejet IPC d'un message `Rate` : ce message n'est plus envoyé.)
+  - **CS26** *(sécurité)* GIVEN des changements de vitesse en rafale, valeurs absurdes comprises, WHEN le processus principal traite le PCM THEN la mémoire des tampons WSOLA reste strictement bornée (allouée à l'avance) et aucune panique ne survient. (Le confinement du fils audio D10 n'est pas touché : le WSOLA ne s'y exécute pas.)
 - **Alternatives écartées** :
   - Accélérer l'audio par simple rééchantillonnage `rubato` sans correction de hauteur (rend les voix inintelligibles dès 1,5x ou 0,5x).
   - Embarquer une bibliothèque C++ (`signalsmith-stretch` / `soundtouch`) sans nécessité démontrée (ajoute un compilateur C++ et une surface mémoire non sûre).

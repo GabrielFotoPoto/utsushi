@@ -90,7 +90,7 @@ L'utilisation de certains formats peut relever de brevets dans certains pays ; c
 
 ## 7. Limites connues et vie privee
 
-- **Vitesse de lecture** : hors de 1x le son est coupe et l'ecran le dit ; le son a la vitesse viendra plus tard.
+- **Vitesse de lecture** (apres la 0.3.0) : de 0,5x a 2x le son suit la vitesse sans changer de hauteur, avec environ 0,3 s de silence a chaque changement ; en dehors il est coupe et l'ecran le dit. Dans la 0.3.0, il est coupe hors de 1x.
 - **Sous-titres** : texte simple seulement ; les sous-titres en image (PGS, VobSub) ne sont pas affiches.
 - **Perte du GPU en lecture (TDR)** : une reinitialisation du pilote graphique pendant la lecture n'est pas recuperee automatiquement ; la lecture s'arrete avec un message lisible et rouvrir le fichier recree le rendu sans fermer le lecteur.
 - **Systeme** : Windows 11 64 bits officiellement ; Windows 10 non teste ; prerequis sur un poste neuf sans Visual Studio (runtime Visual C++) non encore verifie sur machine vierge.
