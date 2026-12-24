@@ -136,9 +136,10 @@ wire_enum! {
         UnsupportedProfile = 10,
         /// Échec du décodeur système / MFT, distinct d'une extension absente ou d'un média corrompu.
         DecoderFailed = 11,
-        /// Piste ou fichier audio AC-3 ou E-AC-3 (repoussé en S.2b par Q2, jamais de silence, CS5).
+        /// Flux AC-3 ou E-AC-3 brut, hors conteneur (en MKV et MP4 ces formats sont décodés ; jamais de silence, CS5).
         UnsupportedAudioAc3 = 12,
-        /// Autre format audio non pris en charge en S.2 (DTS, TrueHD, Opus, ALAC, AAC > 2 canaux ; CS5).
+        /// Autre format audio non pris en charge (DTS, TrueHD, Opus, ALAC, AAC 7.1, PCE ou HE-AAC multicanal, dispositions
+        /// à 3, 4, 5 ou 7 canaux ; CS5).
         UnsupportedAudio = 13,
         /// Vidéo H.264 de plus de 8 bits : le décodeur système ne sort que du NV12 (8 bits) et le rendu ne lit que lui.
         UnsupportedBitDepth = 14,

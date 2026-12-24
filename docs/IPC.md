@@ -181,7 +181,7 @@ stateDiagram-v2
     Closed --> [*]
 ```
 
-Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](diagrammes/ipc-session.drawio) (un diagramme d'états se double d'un BPMN ; le BPMN décrit la séquence et le refus, une note y rappelle `Seek`, le tableau ci-dessus et le Mermaid décrivent les états exacts).
+Version BPMN 2.0 de la séquence nominale : [`diagrammes/ipc-session.drawio`](diagrammes/ipc-session.drawio) (un diagramme d'états se double d'un BPMN ; le BPMN décrit la séquence et le refus, une note y rappelle `Seek`, le tableau ci-dessus et le Mermaid décrivent les états exacts) Sa seconde page décrit la session des pistes de sous-titres (v10), avec `AwaitNextTrack`.
 
 ### Règles
 

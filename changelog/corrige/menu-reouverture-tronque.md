@@ -1,1 +1,0 @@
-- Menu contextuel : la première réouverture après un choix dans un sous-menu (audio, sous-titres) n'est plus tronquée à une ligne ; le menu et ses sous-menus prennent leur hauteur dès l'ouverture.

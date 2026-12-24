@@ -28,7 +28,9 @@ use utsushi_ui::seek::SeekGate;
 use utsushi_ui::{ErrorKind, UserError};
 
 use crate::audio::{AudioControl, AudioThread};
-use crate::audio_sync::AudioSyncState;
+#[cfg(test)]
+use crate::audio_sync::REJOIN_LEAD_US;
+use crate::audio_sync::{AudioSyncState, SpeedMute};
 use crate::map;
 use crate::piste_audio::{AudioRetry, AudioStart, AudioTracks, NextTrack, SKIPPED_NOTICE, plan_audio};
 
@@ -156,7 +158,7 @@ pub enum Event {
     Ended,
     /// La lecture s'arrête sur une erreur lisible ; le moteur est prêt pour un autre fichier.
     Failed { error: UserError, serial: u32 },
-    /// Avis audio non bloquant (AC-3, DTS, panne du fils audio) : la vidéo continue sans son (lot son S.3).
+    /// Avis audio non bloquant (Opus, DTS, panne du fils audio) : la vidéo continue sans son (lot son S.3).
     AudioNotice { error: UserError, serial: u32 },
     /// Réponse à [`Command::Stats`] (2.16) : débit vidéo en bits par seconde, `None` si le flux ne le déclare pas
     /// (C75).
@@ -166,6 +168,8 @@ pub enum Event {
     AudioTrack { index: u8, total: u8, label: utsushi_ui::osd::HiddenText, serial: u32 },
     /// Il n'y a pas d'autre piste audio lisible : rien n'a changé (lot M.1).
     AudioTrackSingle { serial: u32 },
+    /// Le son vient d'être coupé parce que la vitesse appliquée, `percent`, n'est pas 1x.
+    SoundMuted { percent: i32, serial: u32 },
     /// Les pistes audio du fichier pour le menu (M.2) : envoyé à l'ouverture puis à chaque changement (piste jouée,
     /// piste refusée à l'exécution).
     AudioTracks { entries: Vec<utsushi_ui::menu::AudioMenuEntry>, serial: u32 },
@@ -208,6 +212,9 @@ impl std::fmt::Debug for Event {
                 .field("serial", serial)
                 .finish(),
             Self::AudioTrackSingle { serial } => f.debug_struct("AudioTrackSingle").field("serial", serial).finish(),
+            Self::SoundMuted { percent, serial } => {
+                f.debug_struct("SoundMuted").field("percent", percent).field("serial", serial).finish()
+            }
             Self::AudioTracks { entries, serial } => {
                 f.debug_struct("AudioTracks").field("entries", entries).field("serial", serial).finish()
             }
@@ -512,6 +519,8 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     /// État de l'horloge audio maître et de son repli sans saut.
     chapters: Vec<utsushi_ipc::ChapterInfo>,
     audio_sync: AudioSyncState,
+    /// Le son est coupé parce que la vitesse appliquée n'est pas 1x.
+    speed_mute: SpeedMute,
 }
 
 enum Phase {
@@ -609,8 +618,7 @@ impl Worker {
             }
             Command::Rate(percent) => {
                 if let Phase::Playing(play) = &mut self.phase {
-                    play.requested_rate = percent.clamp(25, 400);
-                    play.pacer.set_rate_percent(play.requested_rate as u32);
+                    play.set_rate(percent, &self.sink, self.serial);
                 }
             }
             Command::Volume(percent) => {
@@ -814,6 +822,7 @@ impl Worker {
             aspect: (0, 0),
             chapters: info.chapters.clone(),
             audio_sync: AudioSyncState::default(),
+            speed_mute: SpeedMute::default(),
         }));
         if !initial_tracks.is_empty() {
             (self.sink)(Event::AudioTracks { entries: initial_tracks, serial: self.serial });
@@ -1092,7 +1101,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.release_done(renderer)
     }
 
-    /// Fait avancer le fils audio confiné et isole toute panne ou format non pris en charge (AC-3, DTS, crash) :
+    /// Fait avancer le fils audio confiné et isole toute panne ou format non pris en charge (Opus, DTS, crash) :
     /// le fils audio est arrêté, la vidéo continue sans son et l'incident est attribué au son.
     fn poll_audio(&mut self, sink: &Sink, serial: u32) {
         if let Some(kind) = self.pending_audio_notice.take() {
@@ -1147,7 +1156,8 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 // Refus à l'ouverture (rien n'a joué) : piste suivante à la position courante, sans boucle.
                 if !played
                     && let Some(retry) = self.audio_retry.as_mut()
-                    && let Some(next) = retry.next(self.resume_target_us, self.paused, self.audio_volume)
+                    && let Some(next) =
+                        retry.next(self.resume_target_us, self.speed_mute.paused(self.paused), self.audio_volume)
                 {
                     self.audio = Some(next);
                     if let Some(rank) = retry.last_rank() {
@@ -1388,6 +1398,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// Met la lecture en pause et suspend immédiatement la sortie audio.
     fn request_pause(&mut self) {
         self.paused = true;
+        self.hold_sound();
         if let Some(audio) = self.audio.as_mut() {
             audio.set_paused(true);
         }
@@ -1401,12 +1412,62 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
     }
 
+    fn set_rate(&mut self, percent: i32, sink: &Sink, serial: u32) {
+        self.requested_rate = percent.clamp(25, 400);
+        self.pacer.set_rate_percent(self.requested_rate as u32);
+        self.follow_speed(sink, serial);
+    }
+
+    /// Relance le son préparé après un retour à 1x, dès que l'image l'a rejoint ou que la vidéo est finie.
+    fn rejoin_sound(&mut self, now_us: u64) {
+        let media_us = if self.eos && self.queue.is_empty() {
+            Some(i64::MAX)
+        } else if self.paused {
+            None
+        } else {
+            self.pacer.media_time_us(now_us)
+        };
+        if let Some(media_us) = media_us {
+            self.speed_mute.rejoin(media_us, self.audio.as_mut(), &mut self.audio_sync);
+        }
+    }
+
+    /// Pause ou pas à pas : un son préparé en avance revient sur l'image montrée.
+    fn hold_sound(&mut self) {
+        if let Err(kind) = self.speed_mute.hold(self.resume_target_us, self.audio.as_mut()) {
+            self.audio = None;
+            self.pending_switch = None;
+            self.pending_audio_notice = Some(kind);
+        }
+    }
+
+    /// Coupe ou rétablit le son d'après la vitesse appliquée, que le décodeur peut avoir ramenée (C72).
+    fn follow_speed(&mut self, sink: &Sink, serial: u32) {
+        let percent = self.pacer.rate_percent();
+        match self.speed_mute.follow(
+            percent,
+            self.resume_target_us,
+            self.paused,
+            self.audio.as_mut(),
+            &mut self.audio_sync,
+        ) {
+            Ok(true) => sink(Event::SoundMuted { percent: percent as i32, serial }),
+            Ok(false) => {}
+            Err(kind) => {
+                self.audio = None;
+                self.pending_switch = None;
+                self.pending_audio_notice = Some(kind);
+            }
+        }
+    }
+
     /// Image par image (sous-lot 2.9, C66 à C69) : met en pause puis affiche **une** image suivante. Si la file tient
     /// déjà l'image suivante, elle est consommée tout de suite (et un premier `Step` fige le décodeur pour qu'il ne
     /// remplisse plus le pool en pause) ; sinon un `Step` demande au décodeur de livrer l'image suivante. Jamais de
     /// `Step` avant l'annonce du pool ni pendant un seek (C69) ; à la fin du flux, sans effet ni erreur (C67).
     fn request_step(&mut self) -> Result<(), Stop> {
         self.paused = true;
+        self.hold_sound();
         if let Some(audio) = self.audio.as_mut() {
             audio.set_paused(true);
         }
@@ -1432,7 +1493,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     fn request_resume(&mut self, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
         self.paused = false;
         if let Some(audio) = self.audio.as_mut() {
-            audio.set_paused(false);
+            audio.set_paused(self.speed_mute.paused(false));
         }
         self.pending_steps = 0;
         self.show_one = false;
@@ -1460,6 +1521,11 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             self.audio = None;
             self.pending_switch = None;
             self.pending_audio_notice = Some(kind);
+        }
+        if self.speed_mute.seeked()
+            && let Some(audio) = self.audio.as_mut()
+        {
+            audio.set_paused(self.paused);
         }
         self.queue.clear();
         self.eos = false;
@@ -1527,7 +1593,16 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 Decision::Show
             } else {
                 if let Some(audio_us) = self.audio_master_clock_us(now_us) {
-                    self.pacer.decide_master(frame.pts_us, audio_us)
+                    let decision = self.pacer.decide_master(frame.pts_us, audio_us);
+                    // Une image en retard sur le son : le décodeur ne tient peut-être pas la vitesse (C72).
+                    if decision == Decision::Drop
+                        && let Some(percent) = self.pacer.late_rate(frame.pts_us, now_us)
+                    {
+                        self.pacer.set_rate_percent(percent);
+                        let percent = self.pacer.rate_percent() as i32;
+                        sink(Event::Limited { percent, requested: self.requested_rate });
+                    }
+                    decision
                 } else {
                     pace(&mut self.pacer, self.requested_rate, frame.pts_us, now_us, sink)
                 }
@@ -1559,6 +1634,9 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 }
             }
         }
+        // Le cadencement peut avoir ramené la vitesse (C72).
+        self.follow_speed(sink, serial);
+        self.rejoin_sound(now_us);
         if self.eos && self.queue.is_empty() && !self.seeking {
             self.seek_pending_present = false;
             if !self.ended_sent {
@@ -1573,7 +1651,10 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// Horloge de référence : l'horloge audio maître à 1x quand elle est disponible, sinon son repli ancré
     /// sur la dernière position audio connue, sinon `None` (le Pacer garde son horloge murale ancrée).
     fn audio_master_clock_us(&mut self, now_wall_us: u64) -> Option<i64> {
-        self.audio_sync.master_clock_us(self.audio.as_ref(), self.requested_rate, now_wall_us)
+        if self.speed_mute.is_silent() {
+            return None;
+        }
+        self.audio_sync.master_clock_us(self.audio.as_ref(), self.pacer.rate_percent() as i32, now_wall_us)
     }
 
     fn emit_started(&mut self, sink: &Sink, serial: u32) {
@@ -2058,6 +2139,7 @@ mod recyclage_fils_tests {
             aspect: (16, 9),
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
+            speed_mute: SpeedMute::default(),
         }
     }
 
@@ -2423,6 +2505,7 @@ mod recyclage_fils_tests {
             aspect: (16, 9),
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
+            speed_mute: SpeedMute::default(),
         }
     }
 
@@ -3038,18 +3121,35 @@ mod son_s3_tests {
         track_id: Option<u32>,
         selected: Vec<u32>,
         results: VecDeque<Result<u32, ErrorKind>>,
+        /// Ordres reçus : pause, saut, volume et vitesse.
+        calls: Vec<String>,
+        rate: Option<i32>,
     }
 
     impl AudioControl for ScriptedAudio {
-        fn set_paused(&mut self, _paused: bool) {}
+        fn set_paused(&mut self, paused: bool) {
+            self.calls.push(format!("pause {paused}"));
+        }
 
         fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
+            self.calls.push(format!("saut {target_us}"));
             self.seek_target = Some(target_us);
             self.position = None;
             Ok(())
         }
 
-        fn set_volume(&mut self, _percent: i32) {}
+        fn set_volume(&mut self, percent: i32) {
+            self.calls.push(format!("volume {percent}"));
+        }
+
+        fn set_rate(&mut self, percent: i32) {
+            self.calls.push(format!("vitesse {percent}"));
+            self.rate = Some(percent);
+        }
+
+        fn rate_percent(&self) -> i32 {
+            self.rate.unwrap_or(100)
+        }
 
         fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
             if self.fail_poll { Err(ErrorKind::AudioStopped) } else { Ok(()) }
@@ -3118,6 +3218,7 @@ mod son_s3_tests {
             aspect: (16, 9),
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
+            speed_mute: SpeedMute::default(),
         }
     }
 
@@ -3459,6 +3560,21 @@ mod son_s3_tests {
         play
     }
 
+    /// Piste refusée à vitesse modifiée : la suivante démarre en pause, elle ne se fait pas entendre.
+    #[test]
+    fn given_a_muted_speed_when_another_track_starts_then_it_starts_paused_at_the_same_volume() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_retry(&[7], false, Arc::clone(&starts));
+        play.audio_volume = 40;
+        let (sink, _events) = test_sink();
+        play.set_rate(200, &sink, 1);
+        play.poll_audio(&sink, 1);
+        assert_eq!(
+            *starts.lock().expect("starts"),
+            [crate::piste_audio::AudioStart { track_id: Some(7), start_us: 0, paused: true, volume: 40 }]
+        );
+    }
+
     fn audio_notices(events: &Arc<Mutex<Vec<Event>>>) -> Vec<ErrorKind> {
         events
             .lock()
@@ -3627,6 +3743,237 @@ mod son_s3_tests {
         assert_eq!(renderer.shown, vec![0, 1], "la cible du seek n'est pas jugée en retard face à l'ancienne horloge");
     }
 
+    // --- Son coupé hors de 1x ---------------------------------------------------------------------------------
+
+    fn calls(play: &mut Play<ScriptedChild, DemuxChild, ScriptedAudio>) -> Vec<String> {
+        std::mem::take(&mut play.audio.as_mut().expect("audio").calls)
+    }
+
+    fn mutings(events: &Mutex<Vec<Event>>) -> Vec<i32> {
+        std::mem::take(&mut *events.lock().expect("events"))
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::SoundMuted { percent, .. } => Some(percent),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn resync(percent: i32, at_us: i64) -> [String; 3] {
+        ["pause true".to_owned(), format!("vitesse {percent}"), format!("saut {at_us}")]
+    }
+
+    #[test]
+    fn given_sound_when_the_speed_leaves_the_audible_range_then_it_is_paused_and_said_once() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
+        let (sink, events) = test_sink();
+        play.set_rate(400, &sink, 1);
+        play.set_rate(300, &sink, 1);
+        assert_eq!(calls(&mut play), ["pause true"]);
+        assert_eq!(mutings(&events), [400]);
+    }
+
+    #[test]
+    fn given_an_audible_speed_when_it_changes_then_the_video_goes_on_and_the_sound_joins_it_at_that_speed() {
+        for (rate, shown_us) in [(200, 2_000_000), (50, 1_200_000), (150, 1_500_000)] {
+            let mut play =
+                make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+            let (sink, events) = test_sink();
+            let mut renderer = SimpleRenderer { shown: Vec::new() };
+            let origin = Instant::now();
+            play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_000_000 });
+            play.present(&mut renderer, &sink, 1, origin).expect("1x");
+            calls(&mut play);
+
+            play.set_rate(rate, &sink, 1);
+            let target = 1_000_000 + REJOIN_LEAD_US * i64::from(rate) / 100;
+            assert_eq!(calls(&mut play), resync(rate, target), "{rate}");
+            play.queue.push_back(Frame { slot: 1, fence_val: 2, pts_us: shown_us });
+            play.present(&mut renderer, &sink, 1, origin).expect("autre vitesse");
+            assert_eq!(renderer.shown, vec![0, 1], "{rate} : ni gel ni image jetée");
+            let later = origin.checked_sub(Duration::from_micros(REJOIN_LEAD_US as u64 + 10_000)).expect("origine");
+            play.present(&mut renderer, &sink, 1, later).expect("rejointe");
+            assert_eq!(calls(&mut play), ["pause false"], "{rate}");
+            assert_eq!(mutings(&events), Vec::<i32>::new(), "{rate}");
+
+            // Le son revenu, l'image suit son heure : une image en avance sur lui attend.
+            play.audio.as_mut().expect("audio").position = Some(target);
+            play.queue.push_back(Frame { slot: 2, fence_val: 3, pts_us: target + 100_000 });
+            play.present(&mut renderer, &sink, 1, origin).expect("horloge du son");
+            assert_eq!(renderer.shown, vec![0, 1], "{rate}");
+            play.audio.as_mut().expect("audio").position = Some(target + 100_000);
+            play.present(&mut renderer, &sink, 1, origin).expect("à l'heure");
+            assert_eq!(renderer.shown, vec![0, 1, 2], "{rate}");
+        }
+    }
+
+    #[test]
+    fn given_a_muted_speed_when_pausing_resuming_and_seeking_then_sound_stays_off_until_1x() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        play.set_rate(400, &sink, 1);
+        play.request_pause();
+        play.request_resume(&mut renderer).expect("reprise");
+        play.begin_seek(5_000_000, &mut renderer).expect("saut");
+        play.request_pause();
+        assert_eq!(calls(&mut play), ["pause true", "pause true", "pause true", "saut 5000000", "pause true"]);
+        assert_eq!(mutings(&events), [400], "une seule annonce");
+
+        play.set_rate(100, &sink, 1);
+        assert_eq!(calls(&mut play), ["pause true", "vitesse 100", "saut 5000000", "pause true"], "reste en pause");
+        play.request_resume(&mut renderer).expect("reprise à 1x");
+        assert_eq!(calls(&mut play), ["pause false"]);
+    }
+
+    #[test]
+    fn given_sound_about_to_rejoin_when_pausing_or_seeking_then_it_follows_the_picture() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        play.resume_target_us = 3_000_000;
+        play.set_rate(150, &sink, 1);
+        calls(&mut play);
+        play.request_pause();
+        assert_eq!(calls(&mut play), ["saut 3000000", "pause true"]);
+        play.request_resume(&mut renderer).expect("reprise");
+        assert_eq!(calls(&mut play), ["pause false"]);
+
+        play.set_rate(100, &sink, 1);
+        calls(&mut play);
+        play.begin_seek(5_000_000, &mut renderer).expect("saut");
+        assert_eq!(calls(&mut play), ["saut 5000000", "pause false"]);
+    }
+
+    #[test]
+    fn given_no_sound_when_the_speed_changes_then_nothing_is_said() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
+        play.audio = None;
+        let (sink, events) = test_sink();
+        play.set_rate(400, &sink, 1);
+        play.set_rate(100, &sink, 1);
+        assert_eq!(mutings(&events), Vec::<i32>::new());
+    }
+
+    /// C72 : le décodeur ramène la vitesse. Le son suit la vitesse appliquée, sans message faux.
+    #[test]
+    fn given_the_decoder_limiting_the_speed_when_followed_then_sound_takes_the_applied_speed() {
+        for (limited, expected) in [(300_u32, Vec::new()), (150, resync(150, 600_000).to_vec())] {
+            let mut play = make_play_with_scripted_audio(ScriptedAudio::default());
+            let (sink, events) = test_sink();
+            play.set_rate(400, &sink, 1);
+            calls(&mut play);
+            mutings(&events);
+            play.pacer.set_rate_percent(limited);
+            play.follow_speed(&sink, 1);
+            assert_eq!(calls(&mut play), expected, "{limited}");
+            assert_eq!(mutings(&events), Vec::<i32>::new(), "{limited}");
+        }
+    }
+
+    /// 60 s à 2x puis retour à 1x, le temps étant simulé. Rend les images montrées, les ordres reçus au passage à 2x, puis au retour.
+    fn a_minute_at_double_speed(is_sound_lost: bool) -> (Vec<u32>, Vec<String>, Vec<String>) {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let start = Instant::now();
+        let mut show = |play: &mut Play<ScriptedChild, DemuxChild, ScriptedAudio>, slot, pts_us, elapsed| {
+            play.queue.push_back(Frame { slot, fence_val: u64::from(slot) + 1, pts_us });
+            let origin = start.checked_sub(elapsed).expect("origine reculée");
+            play.present(&mut renderer, &sink, 1, origin).expect("image");
+        };
+        show(&mut play, 0, 1_000_000, Duration::ZERO);
+        if is_sound_lost {
+            play.audio = None;
+        }
+        show(&mut play, 1, 1_000_000, Duration::from_millis(20));
+        let take_calls = |play: &mut Play<ScriptedChild, DemuxChild, ScriptedAudio>| {
+            if is_sound_lost { Vec::new() } else { calls(play) }
+        };
+        take_calls(&mut play);
+        play.set_rate(200, &sink, 1);
+        show(&mut play, 2, 121_040_000, MINUTE + Duration::from_millis(40));
+        let at_double_speed = take_calls(&mut play);
+        play.set_rate(100, &sink, 1);
+        show(&mut play, 3, 121_080_000, MINUTE + Duration::from_millis(130));
+        show(&mut play, 4, 121_120_000, MINUTE + Duration::from_millis(170));
+        let at_return = take_calls(&mut play);
+        (renderer.shown, at_double_speed, at_return)
+    }
+
+    /// GIVEN un son perdu en cours de film WHEN 60 s à 2x puis retour à 1x THEN l'image continue sans se figer.
+    #[test]
+    fn given_lost_sound_when_a_minute_at_2x_then_back_to_1x_then_the_picture_does_not_freeze() {
+        assert_eq!(a_minute_at_double_speed(true).0, vec![0, 1, 2, 3, 4]);
+    }
+
+    /// GIVEN un son présent, même scénario THEN le son suit à 2x puis à 1x, préparé devant l'image, qui continue.
+    #[test]
+    fn given_sound_when_a_minute_at_2x_then_back_to_1x_then_it_rejoins_the_picture() {
+        let (shown, at_double_speed, at_return) = a_minute_at_double_speed(false);
+        assert_eq!(shown, vec![0, 1, 2, 3, 4]);
+        let ahead = 1_000_000 + 2 * REJOIN_LEAD_US;
+        assert_eq!(at_double_speed, ["pause true", "vitesse 200", &format!("saut {ahead}"), "pause false"]);
+        let ahead = 121_040_000 + REJOIN_LEAD_US;
+        assert_eq!(at_return, ["pause true", "vitesse 100", &format!("saut {ahead}")]);
+    }
+
+    /// C72 sur l'horloge du son : des images toujours en retard qui n'avancent que de 1,2 s par seconde.
+    #[test]
+    fn given_double_speed_on_the_sound_clock_when_the_decoder_is_too_slow_then_the_speed_is_limited() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { rate: Some(200), ..Default::default() });
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        play.requested_rate = 200;
+        play.pacer.set_rate_percent(200);
+        let now = Instant::now();
+        for second in 0..3_i64 {
+            let origin = now.checked_sub(Duration::from_secs(second as u64)).expect("origine");
+            play.audio.as_mut().expect("audio").position = Some(2_000_000 * second + 500_000);
+            play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_200_000 * second });
+            play.present(&mut renderer, &sink, 1, origin).expect("en retard");
+        }
+        let limited: Vec<_> = events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter_map(
+                |e| if let Event::Limited { percent, requested } = e { Some((*percent, *requested)) } else { None },
+            )
+            .collect();
+        assert_eq!(limited.len(), 1, "{limited:?}");
+        assert!((115..=125).contains(&limited[0].0) && limited[0].1 == 200, "{limited:?}");
+        assert!(play.audio.as_ref().expect("audio").calls.contains(&format!("vitesse {}", limited[0].0)));
+    }
+
+    /// Fin du film en accéléré : la piste finie avant la dernière image, l'horloge continue à la même vitesse.
+    #[test]
+    fn given_the_sound_ending_at_double_speed_when_frames_remain_then_the_video_ends_at_that_speed() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(1_000_000),
+            rate: Some(200),
+            ..Default::default()
+        });
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        play.requested_rate = 200;
+        play.pacer.set_rate_percent(200);
+        let origin = Instant::now();
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 1_000_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("son");
+        play.audio.as_mut().expect("audio").finished = true;
+        play.eos = true;
+        play.queue.push_back(Frame { slot: 1, fence_val: 2, pts_us: 1_100_000 });
+        play.present(&mut renderer, &sink, 1, origin).expect("repli");
+        assert_eq!(renderer.shown, vec![0]);
+        // 60 ms réelles valent 120 ms de film.
+        let later = origin.checked_sub(Duration::from_millis(60)).expect("origine");
+        play.present(&mut renderer, &sink, 1, later).expect("fin");
+        assert_eq!(renderer.shown, vec![0, 1]);
+        assert!(events.lock().expect("events").contains(&Event::Ended));
+    }
+
     fn make_play_with_audio(
         video_events: impl IntoIterator<Item = ChildEvent>,
         audio: AudioPipeline<FakeAudioChild, FakeRing, FakeOutput>,
@@ -3672,6 +4019,7 @@ mod son_s3_tests {
             aspect: (16, 9),
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
+            speed_mute: SpeedMute::default(),
         }
     }
 
@@ -3709,7 +4057,8 @@ mod son_s3_tests {
         assert!(events.lock().expect("ev").is_empty(), "aucun avis d'erreur attendu");
     }
 
-    /// Critère 2 : piste AC-3 (ou DTS) -> la vidéo continue sans plantage et un avis clair « non pris en charge » est émis.
+    /// Critère 2 : flux AC-3 brut (ou DTS) refusé -> la vidéo continue sans plantage et un avis clair « non pris en
+    /// charge » est émis.
     #[test]
     fn given_ac3_or_dts_audio_when_opened_then_video_continues_and_unsupported_notice_is_emitted() {
         for (code, expected_kind) in [
@@ -3873,6 +4222,7 @@ mod son_s3_tests {
             aspect: (16, 9),
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
+            speed_mute: SpeedMute::default(),
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -3950,6 +4300,7 @@ mod son_s3_tests {
             aspect: (16, 9),
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
+            speed_mute: SpeedMute::default(),
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         let events = Arc::new(Mutex::new(Vec::new()));

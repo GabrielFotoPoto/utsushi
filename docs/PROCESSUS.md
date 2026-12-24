@@ -91,7 +91,7 @@ C14 garantit que le fils ne reçoit pas le chemin et ne peut pas écrire dans le
 
 ## macOS : lancement confiné et supervision (sous-lot M.3)
 
-Code : `crates/utsushi-process/src/macos/`. Critères et écarts acceptés : [LOT-MACOS.md](LOT-MACOS.md) ; voie prouvée par le [spike M.1](../spikes/m1-confinement/RAPPORT.md). **Le lecteur macOS n'existe pas encore** : seuls les fils d'analyse (M.4 et M.5b, plus bas) et de décodage (M.5c, [DECODAGE.md](DECODAGE.md)) s'en servent.
+Code : `crates/utsushi-process/src/macos/`. Critères et écarts acceptés : [LOT-MACOS.md](LOT-MACOS.md) ; voie prouvée par le [spike M.1](../spikes/m1-confinement/RAPPORT.md). Les fils d'analyse (M.4 et M.5b, plus bas), de décodage (M.5c, [DECODAGE.md](DECODAGE.md)) et du son (M.10) s'en servent ; les sous-titres ne sont pas encore portés.
 
 Trois processus : le principal (`Launcher`), le faucheur (`utsushi-reaper`, parent de tous les fils) et le fils (`child_side`).
 

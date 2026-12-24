@@ -163,7 +163,7 @@ export component MainWindow inherits Window {
     // La superposition des retours a l'ecran n'a pas pu etre creee (sous-lot 2.8, C62) : la lecture continue sans elle.
     in property <bool> osd-unavailable: false;
     callback dismiss-osd-notice();
-    // Avis audio non bloquant (lot son S.3 : AC-3, DTS ou panne du module audio) : la video continue sans son.
+    // Avis audio non bloquant (lot son S.3 : Opus, DTS ou panne du module audio) : la video continue sans son.
     in property <string> audio-notice-id;
     // Avis du dernier chargement de sous-titres externes (lot T.2b) : genre d'erreur (`ErrorKind::id`), vide : aucun.
     in property <string> subtitle-notice-id;

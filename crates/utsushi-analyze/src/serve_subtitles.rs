@@ -29,7 +29,6 @@ use utsushi_ipc::{Codec, ErrorCode, IpcError, Kind, Message, Role, is_image_subt
 use crate::demux::DemuxError as MkvDemuxError;
 use crate::demux::mkv::{MkvDemuxer, MkvSubtitleTrack, SubtitleScan};
 use crate::demux_mov::DemuxError as MovDemuxError;
-use crate::seek_buffered::SeekBuffered;
 use crate::serve::{ServeError, send};
 use crate::subtitles::cue::Cue;
 use crate::subtitles::dispatch::{
@@ -207,7 +206,6 @@ fn read_magic(reader: &mut (impl Read + Seek)) -> Result<([u8; 8], usize), Error
 }
 
 fn read_mkv_subtitle_tracks<R: Read + Seek>(reader: R, track_id: u32) -> Result<TrackSet, ErrorCode> {
-    let reader = SeekBuffered::new(reader).map_err(|_| ErrorCode::OpenFailed)?;
     let mut demux = MkvDemuxer::open(reader).map_err(mkv_subtitle_error)?;
     let scans = demux.read_subtitle_blocks_with_others(u64::from(track_id)).map_err(mkv_subtitle_error)?;
     let mut tracks = scans.into_iter().filter_map(|(number, scan)| {

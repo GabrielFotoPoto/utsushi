@@ -3,8 +3,8 @@
 //! Couvre les 4 critères S.3 sans GPU requis (exécutable en CI standard) :
 //! 1. GIVEN une piste AAC fictive (`ZZ-TEST-s2-sine-aac.mp4`) WHEN on la lit via `AudioPipeline::spawn`
 //!    THEN le fil audio confiné démarre et reçoit des blocs PCM validés.
-//! 2. GIVEN une piste AC-3 fictive (`ZZ-TEST-s2-ac3.mp4`) WHEN on l'ouvre THEN le fil audio remonte
-//!    `ErrorKind::UnsupportedAudioAc3` (message « Format audio non pris en charge (AC-3 et E-AC-3) ») sans plantage.
+//! 2. GIVEN une piste AC-3 fictive (`ZZ-TEST-s3-h264-ac3.mkv`) WHEN on l'ouvre THEN le fil audio la décode, sans
+//!    erreur remontée ni plantage.
 //! 3. GIVEN la lecture en cours WHEN pause, saut et fermeture THEN le fil audio suit, et après fermeture
 //!    il n'y a ni processus `utsushi-audio` orphelin ni fuite de poignées (`delta == 0`).
 //! 4. GIVEN un fil audio qui plante (tué de l'extérieur) WHEN on le sonde THEN la panne est attribuée au son

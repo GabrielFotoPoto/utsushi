@@ -161,6 +161,7 @@ fn given_the_overlay_window_when_drawn_without_a_screen_then_the_banner_is_opaqu
     assert_eq!(texts.invoke_speed_button(25), "Vitesse : 0,25x");
     assert_eq!(texts.invoke_osd("rate".into(), 150), "Vitesse 1,5x");
     assert_eq!(texts.invoke_osd("bound".into(), 400), "Limite de vitesse : 4x");
+    assert_eq!(texts.invoke_osd("sound-off".into(), 150), "1,5x - Son coupé à cette vitesse");
     assert_eq!(texts.invoke_limited(137, 400), "Vitesse réelle 1,37x (4x demandée)");
     assert_eq!(texts.invoke_limited(205, 400), "Vitesse réelle 2,05x (4x demandée)");
     Language::English.apply().expect("langue");
@@ -170,6 +171,7 @@ fn given_the_overlay_window_when_drawn_without_a_screen_then_the_banner_is_opaqu
     assert_eq!(texts.invoke_speed_button(25), "Speed: 0.25x");
     assert_eq!(texts.invoke_osd("rate".into(), 150), "Speed 1.5x");
     assert_eq!(texts.invoke_osd("bound".into(), 25), "Speed limit: 0.25x");
+    assert_eq!(texts.invoke_osd("sound-off".into(), 150), "1.5x - Sound off at this speed");
     assert_eq!(texts.invoke_limited(137, 400), "Actual speed 1.37x (4x requested)");
     assert_eq!(texts.invoke_limited(205, 400), "Actual speed 2.05x (4x requested)");
     // La fenêtre de superposition compose ce même texte : un genre « limited » dessine un bandeau, plus long que « rate ».

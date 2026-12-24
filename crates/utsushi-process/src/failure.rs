@@ -75,7 +75,9 @@ fn reported_message(code: ErrorCode) -> &'static str {
         ErrorCode::SystemExtensionMissing => "Une extension système requise pour ce format n'est pas installée.",
         ErrorCode::UnsupportedProfile => "Ce profil vidéo n'est pas pris en charge par la carte graphique.",
         ErrorCode::DecoderFailed => "Le décodeur système n'a pas pu traiter ce flux.",
-        ErrorCode::UnsupportedAudioAc3 => "Cette version ne décode pas encore les pistes audio AC-3 et E-AC-3.",
+        ErrorCode::UnsupportedAudioAc3 => {
+            "Un flux audio AC-3 ou E-AC-3 brut, hors conteneur, n'est pas pris en charge par cette version."
+        }
         ErrorCode::UnsupportedAudio => "Ce format audio n'est pas pris en charge par cette version.",
         ErrorCode::UnsupportedBitDepth => {
             "Les vidéos de plus de 8 bits ne sont pas prises en charge par cette version."
@@ -121,5 +123,12 @@ mod tests {
             assert!(!text.is_empty());
             assert!(!text.contains(['\\', '/']), "{failure:?}");
         }
+    }
+
+    #[test]
+    fn given_a_raw_ac3_stream_when_refused_then_the_message_speaks_of_a_stream_outside_any_container() {
+        let text = Failure::Reported(ErrorCode::UnsupportedAudioAc3).to_string();
+        assert!(text.contains("AC-3 ou E-AC-3 brut, hors conteneur"), "{text}");
+        assert!(!text.contains("décode pas"), "l'AC-3 et l'E-AC-3 sont décodés en conteneur : {text}");
     }
 }
