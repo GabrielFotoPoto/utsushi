@@ -893,12 +893,11 @@ export component PreferencesPanel inherits Rectangle {
                                 focused(y, h) => { scroller.reveal(y, h); }
                             }
                         }
-                        if root.subtitle.language == 7 : HorizontalLayout {
-                            Choice {
-                                text: root.subtitle.other-language;
-                                selected: true;
-                                focused(y, h) => { scroller.reveal(y, h); }
-                            }
+                        // Langue hors de la liste : une information, pas un choix.
+                        if root.subtitle.language == 7 : Text {
+                            text: root.subtitle.other-language;
+                            color: Theme.text;
+                            font-size: Theme.font-size;
                         }
                         Hint { text: root.remembering ? Texts.sub-remember-hint : Texts.sub-language-hint; }
                         if root.remembering && root.subtitle.last-choice > 0 : Hint {

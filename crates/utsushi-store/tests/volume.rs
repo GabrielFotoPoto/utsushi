@@ -11,6 +11,7 @@ fn given_volume_40_when_store_reopens_then_volume_is_kept_and_muted_is_not_writt
     let dir = TempDir::new();
     let mut store = Store::open(dir.path(), NOW);
     assert_eq!(store.preferences().volume, 100, "volume par défaut");
+    store.acknowledge_first_use().expect("« Compris »");
     assert_eq!(store.remember_volume(40), Ok(true));
     drop(store);
 
@@ -47,6 +48,7 @@ fn given_old_or_invalid_volume_when_store_opens_then_default_or_clamp_without_fa
 fn given_unchanged_volume_when_remembered_again_then_nothing_is_rewritten() {
     let dir = TempDir::new();
     let mut store = Store::open(dir.path(), NOW);
+    store.acknowledge_first_use().expect("« Compris »");
     assert_eq!(store.remember_volume(40), Ok(true));
     let before = dir.read("preferences.toml");
     assert_eq!(store.remember_volume(40), Ok(false), "même valeur : pas de nouvelle écriture");

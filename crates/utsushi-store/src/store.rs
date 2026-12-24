@@ -240,18 +240,30 @@ impl Store {
         Ok(true)
     }
 
+    /// Retient un réglage fait hors des préférences (choix de sous-titres). Appliqué en mémoire dans tous les cas ;
+    /// écrit seulement si l'enregistrement est permis et le message de première utilisation acquitté (C25).
+    pub fn remember_preferences(&mut self, new: Preferences) -> Result<bool, StoreError> {
+        let unchanged = self.prefs == new;
+        self.prefs = new;
+        if unchanged || !self.recording_allowed() || self.first_use {
+            return Ok(false);
+        }
+        self.write_preferences()?;
+        Ok(true)
+    }
+
     /// Retient le volume de sortie (0 à 100) pour la prochaine ouverture. Appliqué en mémoire dans tous les cas ;
-    /// écrit seulement s'il a changé et si l'enregistrement est permis (ni mode privé, ni fichier refusé, ni liste
-    /// d'exclusion illisible). Une valeur hors bornes est ramenée dans 0 à 100.
+    /// écrit seulement s'il a changé, si l'enregistrement est permis (ni mode privé, ni fichier refusé, ni liste
+    /// d'exclusion illisible) et le message de première utilisation acquitté (C25). Une valeur hors bornes est ramenée
+    /// dans 0 à 100.
     pub fn remember_volume(&mut self, volume: u8) -> Result<bool, StoreError> {
         let volume = volume.min(100);
         let unchanged = self.prefs.volume == volume;
         self.prefs.volume = volume;
-        if unchanged || !self.recording_allowed() {
+        if unchanged || !self.recording_allowed() || self.first_use {
             return Ok(false);
         }
         self.write_preferences()?;
-        self.first_use = false;
         Ok(true)
     }
 

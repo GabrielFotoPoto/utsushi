@@ -441,9 +441,9 @@ impl Data {
         let stored = self.stored_preferences();
         let mut wanted = stored;
         pick.apply_to(&mut wanted);
-        if let Some(store) = self.store.as_mut().filter(|_| wanted != stored) {
+        if let Some(store) = &mut self.store {
             // Un échec d'écriture laisse le choix appliqué à la session ; le stockage le note au journal.
-            let _ = store.set_preferences(wanted);
+            let _ = store.remember_preferences(wanted);
         }
     }
 
@@ -1107,6 +1107,7 @@ pub(crate) mod tests {
     fn given_a_subtitle_choice_when_remembered_then_it_is_written_found_again_and_erased_by_reset() {
         let dir = TempDir::new();
         let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
         data.remember_subtitles(french_full(), false);
         assert_eq!(remembered(dir.data(NOW + DAY).preferences()), (Some("fra"), Some(true)));
         data.remember_subtitles(SubtitlePick::Off, false);
@@ -1270,6 +1271,41 @@ pub(crate) mod tests {
         assert_eq!(recents[0].name, format!("{MARKER}.mp4"));
         assert_eq!(recents[0].path, film());
         assert_eq!(again.on_started(&film(), DURATION, NOW + DAY), Some(120 * SECOND), "reprise à l'ouverture");
+    }
+
+    /// Avant « Compris », un volume ou un choix de sous-titres changé ne crée pas le fichier : le message revient.
+    /// Acquitté ensuite dans la même session, les changements sont enregistrés.
+    #[test]
+    fn given_the_first_use_message_when_volume_or_subtitles_change_then_no_file_until_acknowledged() {
+        let english = SubtitleLanguage::from_code("eng").expect("langue");
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.remember_volume(40);
+        data.remember_subtitles(SubtitlePick::Track(english, SubtitleKind::Sdh), false);
+        assert!(dir.names().is_empty(), "{:?}", dir.names());
+        assert_eq!(data.preferences().volume, 40, "le réglage vaut pour la session");
+        assert!(dir.data(NOW + DAY).first_use_pending());
+
+        data.acknowledge_first_use();
+        let again = dir.data(NOW + DAY);
+        assert!(!again.first_use_pending());
+        assert_eq!(again.preferences().volume, 40);
+        assert_eq!(again.preferences().subtitle_language, Some(english));
+        assert!(again.preferences().subtitle_choice.is_some_and(|choice| choice.kind == SubtitleKind::Sdh));
+    }
+
+    /// Un choix fait dans le panneau avant « Compris » est explicite : il est écrit et relu au lancement suivant.
+    #[test]
+    fn given_history_turned_off_in_the_panel_before_the_first_use_message_is_acknowledged_then_it_is_read_back() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert!(data.first_use_pending());
+        assert_eq!(data.apply(Change::Resume(false)), Saved::Written);
+        assert_eq!(data.apply(Change::Recents(false)), Saved::Written);
+
+        let again = dir.data(NOW + DAY);
+        assert!(!again.first_use_pending());
+        assert!(!again.preferences().resume && !again.preferences().recents);
     }
 
     /// Ouvert à la reprise et quitté avant toute position annoncée : la position gardée reste ; rien en mode privé.

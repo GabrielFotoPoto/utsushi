@@ -53,6 +53,7 @@ fn data(dir: &TempDir) -> Data {
 fn given_volume_40_when_data_reopens_then_it_is_kept_and_private_mode_stays_in_memory_only() {
     let dir = TempDir::new();
     let mut first = data(&dir);
+    first.acknowledge_first_use();
     assert!(first.remember_volume(40));
     assert_eq!(data(&dir).preferences().volume, 40);
     assert!(!first.remember_volume(40), "même volume : aucune réécriture");
