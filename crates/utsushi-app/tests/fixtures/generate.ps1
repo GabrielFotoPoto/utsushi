@@ -27,3 +27,12 @@ Invoke-Ffmpeg ($video + $opus + $encode + @("-c:a", "libopus", "ZZ-TEST-r4-opus-
 $flac660 = @("-f", "lavfi", "-i", "aevalsrc=0.2*sin(2*PI*660*t)|0.2*sin(2*PI*660*t):s=48000:d=3:c=stereo")
 $mono = @("-f", "lavfi", "-i", "aevalsrc=0.2*sin(2*PI*880*t):s=44100:d=3:c=mono")
 Invoke-Ffmpeg ($video + $flac + $flac660 + $mono + @("-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a") + $encode + @("-c:a:0", "flac", "-c:a:1", "libopus", "-c:a:2", "flac", "-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=Original", "-metadata:s:a:2", "language=eng", "-metadata:s:a:2", "title=Commentary", "-disposition:a:0", "default", "-disposition:a:1", "0", "-disposition:a:2", "0", "ZZ-TEST-m1-trois-pistes.mkv"))
+
+# Lot D-a (reprise) : image et son de longueurs differentes (gris 64x64 a 2 images/s, sinus AAC).
+function New-Reprise([int]$Picture, [int]$Sound, [string]$Name) {
+    Invoke-Ffmpeg @("-f", "lavfi", "-i", "color=c=gray:s=64x64:r=2:d=$Picture", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=$Sound", "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "2", "-c:a", "aac", "-b:a", "32k", "-ac", "1", "$Name")
+}
+New-Reprise 40 10 "ZZ-TEST-son-court.mp4"
+New-Reprise 40 10 "ZZ-TEST-son-court.mkv"
+New-Reprise 10 40 "ZZ-TEST-image-courte.mp4"
+New-Reprise 10 40 "ZZ-TEST-image-courte.mov"

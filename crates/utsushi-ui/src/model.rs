@@ -877,11 +877,17 @@ impl Model {
 
     /// La première image est affichée : la lecture commence. `duration_us` vient de la sonde (revalidée).
     pub fn started(&mut self, duration_us: i64) {
+        self.started_at(duration_us, 0);
+    }
+
+    /// Comme [`started`](Self::started), pour un fichier ouvert à `start_us` (reprise) : quitté avant la première
+    /// position annoncée, c'est celle-là qui est gardée.
+    pub fn started_at(&mut self, duration_us: i64, start_us: i64) {
         self.screen = Screen::Video;
         self.duration_us = duration_us.max(0);
         self.wants_playing = true;
         self.ended = false;
-        self.position_us = 0;
+        self.position_us = start_us.clamp(0, self.duration_us);
     }
 
     /// Position annoncée par le moteur après le seek `serial` : ignorée si elle précède le dernier seek demandé.
