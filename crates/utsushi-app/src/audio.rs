@@ -1196,7 +1196,6 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         }
     }
 
-    /// Vrai quand le fils a tout lu : le tampon est prêt même si aucun bloc n'est venu.
     /// Voir [`AudioControl::decoder_stuck`].
     pub fn is_decoder_stuck(&self) -> bool {
         self.child.exit_code() == Some(utsushi_audio::EXIT_DECODER_STUCK)
@@ -1207,6 +1206,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         self.received_end_us
     }
 
+    /// Vrai quand le fils a tout lu : le tampon est prêt même si aucun bloc n'est venu.
     pub fn has_ended(&self) -> bool {
         self.ring_ready && self.eos
     }

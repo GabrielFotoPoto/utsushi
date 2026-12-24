@@ -1181,6 +1181,22 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 self.relaunches.heard |= played;
                 // Décodeur coincé après du son, ou fils relancé mort sans un bloc : même piste, jamais une autre.
                 let unproven = self.relaunches.pending.is_some() && !played;
+                if unproven
+                    && matches!(kind, ErrorKind::UnsupportedAudio | ErrorKind::UnsupportedAudioAc3)
+                    && let Some(pending) = self.relaunches.pending
+                    && let Some(index) = pending.announce
+                {
+                    // Piste demandée pendant la relance et illisible : refusée, et la piste active repart.
+                    self.relaunches.pending = Some(Pending { announce: None, ..pending });
+                    self.audio_tracks.mark_unreadable(index);
+                    sink(Event::AudioNotice { error: UserError::new(kind), serial });
+                    sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
+                    if !self.start_same_audio(None, pending.start_us) {
+                        self.relaunches.pending = None;
+                        sink(Event::AudioNotice { error: UserError::new(ErrorKind::AudioStopped), serial });
+                    }
+                    return;
+                }
                 if unproven || (stuck && self.relaunches.heard) {
                     self.relaunch_stuck_audio(received_end, sink, serial);
                     return;
@@ -1486,6 +1502,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             && self.audio.as_ref().is_some_and(|audio| audio.blocks_received() == 0)
         {
             self.audio = None;
+            self.held_after_end |= self.ended_sent;
             if !self.start_same_audio(Some(index), pending.start_us) {
                 self.drop_audio(ErrorKind::AudioStopped);
             }
@@ -1540,7 +1557,10 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         } else {
             self.pacer.media_time_us(now_us)
         };
-        if let Some(media_us) = media_us {
+        // Une piste retenue après la fin ne repart pas, même relancée.
+        if let Some(media_us) = media_us
+            && !self.held_after_end
+        {
             self.speed_mute.rejoin(media_us, self.audio.as_mut(), &mut self.audio_sync);
         }
     }
@@ -3355,6 +3375,8 @@ mod son_s3_tests {
         ended: bool,
         shown: Vec<i64>,
         stuck: bool,
+        /// Raison de l'échec de `fail_poll`, à défaut d'un arrêt du son.
+        failure: Option<ErrorKind>,
         received_end: Option<i64>,
     }
 
@@ -3384,7 +3406,7 @@ mod son_s3_tests {
         }
 
         fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
-            if self.fail_poll { Err(ErrorKind::AudioStopped) } else { Ok(()) }
+            if self.fail_poll { Err(self.failure.unwrap_or(ErrorKind::AudioStopped)) } else { Ok(()) }
         }
 
         fn clock_position_us(&self) -> Option<i64> {
@@ -4114,6 +4136,47 @@ mod son_s3_tests {
         }
         assert_eq!(started(&starts).len(), 3);
         assert_eq!(audio_notices(&events), [ErrorKind::AudioStopped]);
+    }
+
+    #[test]
+    fn given_a_held_track_when_the_child_is_stuck_and_relaunched_then_silent_until_the_next_seek() {
+        for chosen_while_relaunching in [false, true] {
+            let (sink, _events) = test_sink();
+            let starts = Starts::default();
+            let mut play = play_with_sound(&starts);
+            (play.eos, play.ended_sent) = (true, true);
+            if chosen_while_relaunching {
+                stick(&mut play, &sink);
+                play.request_next_audio_track(&sink, 7);
+            } else {
+                play.request_next_audio_track(&sink, 7);
+                stick(&mut play, &sink);
+            }
+            first_block(&mut play, &sink);
+            play.rejoin_sound(0);
+            let calls_after_end = calls(&mut play);
+            assert!(!calls_after_end.contains(&"pause false".to_owned()), "{calls_after_end:?}");
+            seek_back(&mut play);
+            assert_eq!(calls(&mut play).last().map(String::as_str), Some("pause false"));
+        }
+    }
+
+    #[test]
+    fn given_an_unreadable_track_asked_during_a_relaunch_then_it_is_refused_and_the_active_one_restarts() {
+        let (sink, events) = test_sink();
+        let starts = Starts::default();
+        let mut play = play_with_sound(&starts);
+        stick(&mut play, &sink);
+        play.request_next_audio_track(&sink, 7);
+        let audio = play.audio.as_mut().expect("son relancé");
+        (audio.fail_poll, audio.failure) = (true, Some(ErrorKind::UnsupportedAudio));
+        play.poll_audio(&sink, 7);
+        let ids: Vec<_> = started(&starts).iter().map(|s| s.track_id).collect();
+        assert_eq!(ids, [track(&play, 0), track(&play, 2), track(&play, 0)]);
+        assert_eq!(audio_notices(&events), [ErrorKind::UnsupportedAudio]);
+        assert!(play.audio_tracks.menu_entries()[2].reason.is_some(), "piste retirée du menu");
+        first_block(&mut play, &sink);
+        assert_eq!(play.audio_tracks.active(), Some(0));
     }
 
     /// 3.4 GIVEN une piste refusée à l'ouverture WHEN le son est interrogé THEN la piste suivante démarre à la

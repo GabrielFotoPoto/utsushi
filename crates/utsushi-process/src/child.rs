@@ -622,12 +622,12 @@ impl Child {
         &self.session
     }
 
-    /// `true` tant que le fils n'a ni échoué ni été arrêté.
     /// Code de sortie du processus s'il est déjà terminé.
     pub fn exit_code(&self) -> Option<u32> {
         launch::exit_code(&self.process, 0)
     }
 
+    /// `true` tant que le fils n'a ni échoué ni été arrêté.
     pub fn is_running(&self) -> bool {
         self.failure.is_none() && !self.stopped
     }
