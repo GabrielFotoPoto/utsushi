@@ -169,6 +169,26 @@ fn remux_mp4_to_mkv(mp4: &[u8]) -> Vec<u8> {
     mkv
 }
 
+/// Les poignées et les fils comptés ici sont ceux du processus : un essai lancé en parallèle les fausse. Chaque essai
+/// se joue donc dans un processus qui ne joue que lui, un à la fois : vrai s'il y a été lancé et a réussi.
+fn run_alone(test: &str) -> bool {
+    const ALONE: &str = "UTSUSHI_ISOLATED_HANDLE_TEST";
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if std::env::var_os(ALONE).is_some() {
+        return false;
+    }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let output = std::process::Command::new(std::env::current_exe().expect("binaire d'essai"))
+        .args([test, "--exact", "--include-ignored", "--test-threads=1", "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .expect("essai relancé seul");
+    let report = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && report.contains("1 passed"), "essai seul en échec :\n{report}\n{errors}");
+    true
+}
+
 fn current_handle_count() -> u32 {
     let mut count = 0u32;
     unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.expect("GetProcessHandleCount");
@@ -253,6 +273,11 @@ fn make_synth_mov_and_mkv(scratch: &Scratch, spec: Spec, tag: &str) -> (PathBuf,
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn cf2d3_1_given_synthetic_mkv_and_mov_h264_when_opened_paused_seeked_5s_and_resumed_then_eos_and_zero_handle_leak() {
+    if run_alone(
+        "cf2d3_1_given_synthetic_mkv_and_mov_h264_when_opened_paused_seeked_5s_and_resumed_then_eos_and_zero_handle_leak",
+    ) {
+        return;
+    }
     let _ = GPU;
     let scratch = Scratch::new("ZZ-TEST-cf2d3-1-h264");
     // 6 s à 30 i/s (180 trames) pour tester Seek à 5 s puis reprise rapide jusqu'à Eos.
@@ -260,16 +285,14 @@ fn cf2d3_1_given_synthetic_mkv_and_mov_h264_when_opened_paused_seeked_5s_and_res
     let (mov_path, mkv_path) = make_synth_mov_and_mkv(&scratch, spec, "1080p-h264");
 
     let mut harness = Harness::new();
-    // Chauffe le moteur/rendu (création initiale du device D3D11) avant la mesure de poignées.
-    harness.open(&mov_path);
-    let warmup = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
-    assert!(warmup.last().is_some_and(is_started), "chauffe MOV H.264 : {warmup:?}");
-    harness.engine.send(Command::Close);
-    assert!(wait_for_zero_children(Duration::from_secs(5)), "fils non arrêtés après chauffe");
-    thread::sleep(Duration::from_millis(100));
-    let baseline_handles = current_handle_count();
-
-    for path in [&mkv_path, &mov_path] {
+    // Un tour complet à blanc (device D3D11, les deux conteneurs, pause et saut) avant la mesure : ce qui ne s'alloue
+    // qu'à la première fois ne compte pas. Puis le même tour, mesuré.
+    let mut baseline_handles = 0;
+    for (turn, path) in [&mkv_path, &mov_path, &mkv_path, &mov_path].into_iter().enumerate() {
+        if turn == 2 {
+            thread::sleep(Duration::from_millis(150));
+            baseline_handles = current_handle_count();
+        }
         let open_t0 = Instant::now();
         harness.open(path);
         let started_events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
@@ -325,6 +348,11 @@ fn cf2d3_1_given_synthetic_mkv_and_mov_h264_when_opened_paused_seeked_5s_and_res
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn cf2d3_1_given_synthetic_mkv_and_mov_hevc_when_opened_and_seeked_5s_then_appx_precheck_and_eos_or_extension_missing()
 {
+    if run_alone(
+        "cf2d3_1_given_synthetic_mkv_and_mov_hevc_when_opened_and_seeked_5s_then_appx_precheck_and_eos_or_extension_missing",
+    ) {
+        return;
+    }
     let _ = GPU;
     let scratch = Scratch::new("ZZ-TEST-cf2d3-1-hevc");
     let spec = Spec::new(VideoCodec::Hevc, 640, 360, 30, 180);
@@ -361,6 +389,11 @@ fn cf2d3_1_given_synthetic_mkv_and_mov_hevc_when_opened_and_seeked_5s_then_appx_
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn cf2d3_2_given_mkv_over_handle_recycle_threshold_when_paused_then_recycles_decode_and_resumes_with_zero_leak() {
+    if run_alone(
+        "cf2d3_2_given_mkv_over_handle_recycle_threshold_when_paused_then_recycles_decode_and_resumes_with_zero_leak",
+    ) {
+        return;
+    }
     let _ = GPU;
     let scratch = Scratch::new("ZZ-TEST-cf2d3-2-recycle");
     let spec = Spec::new(VideoCodec::H264, 640, 360, 30, 180);
@@ -425,6 +458,9 @@ fn cf2d3_2_given_mkv_over_handle_recycle_threshold_when_paused_then_recycles_dec
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn cf2d3_3_given_analyze_or_decode_killed_mid_playback_then_other_child_cleaned_and_engine_reusable() {
+    if run_alone("cf2d3_3_given_analyze_or_decode_killed_mid_playback_then_other_child_cleaned_and_engine_reusable") {
+        return;
+    }
     let _ = GPU;
     let scratch = Scratch::new("ZZ-TEST-cf2d3-3-crash");
     let spec = Spec::new(VideoCodec::H264, 640, 360, 30, 180);
@@ -493,6 +529,9 @@ fn cf2d3_3_given_analyze_or_decode_killed_mid_playback_then_other_child_cleaned_
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn cf2d3_3_given_decode_unreadable_after_demux_started_then_demux_killed_and_zero_leak() {
+    if run_alone("cf2d3_3_given_decode_unreadable_after_demux_started_then_demux_killed_and_zero_leak") {
+        return;
+    }
     let _ = GPU;
     // Le démultiplexeur (`analyze_exe`) est lisible et le MKV est valide : la sonde initiale réussit,
     // puis `spawn_packet_pair` crée le tube duplex et lance `utsushi-analyze-child --demux-stream`.
@@ -548,6 +587,9 @@ fn cf2d3_3_given_decode_unreadable_after_demux_started_then_demux_killed_and_zer
 
 #[test]
 fn cf2d3_3_given_unreadable_appcontainer_folder_then_sandbox_error_no_fallback_and_reusable() {
+    if run_alone("cf2d3_3_given_unreadable_appcontainer_folder_then_sandbox_error_no_fallback_and_reusable") {
+        return;
+    }
     // Exécutable placé dans un dossier temporaire privé (non lisible par l'AppContainer) :
     // `engine.rs` doit refuser tout repli non confiné et remonter `SandboxFolderUnreadable`.
     let scratch = Scratch::new("ZZ-TEST-cf2d3-3-sandbox");
