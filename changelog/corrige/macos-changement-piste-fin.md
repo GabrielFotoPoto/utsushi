@@ -1,0 +1,1 @@
+- macOS : on peut quitter une piste audio finie avant la fin du film, ou jamais entendue : la nouvelle piste joue à la position de l'image. Deux demandes coup sur coup mènent à la dernière piste voulue.

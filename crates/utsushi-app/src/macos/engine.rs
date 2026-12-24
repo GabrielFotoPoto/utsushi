@@ -569,10 +569,6 @@ impl Play {
                 SoundEvent::Muted { percent } => Event::SoundMuted { percent, serial },
             });
         }
-        if sound.take_restart() {
-            // Le temps que le son revienne, l'image repart de celle qui est montrée.
-            self.pacer.reset();
-        }
     }
 
     /// L'image montrée, ou celle que le dernier saut demande.
