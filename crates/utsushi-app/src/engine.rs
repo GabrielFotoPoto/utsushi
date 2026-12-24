@@ -3871,6 +3871,54 @@ mod son_s3_tests {
         }
     }
 
+    /// 60 s à 2x puis retour à 1x, le temps étant simulé. Rend les images montrées, les ordres reçus au passage à 2x, puis au retour.
+    fn a_minute_at_double_speed(is_sound_lost: bool) -> (Vec<u32>, Vec<String>, Vec<String>) {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: Some(1_000_000), ..Default::default() });
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let start = Instant::now();
+        let mut show = |play: &mut Play<ScriptedChild, DemuxChild, ScriptedAudio>, slot, pts_us, elapsed| {
+            play.queue.push_back(Frame { slot, fence_val: u64::from(slot) + 1, pts_us });
+            let origin = start.checked_sub(elapsed).expect("origine reculée");
+            play.present(&mut renderer, &sink, 1, origin).expect("image");
+        };
+        show(&mut play, 0, 1_000_000, Duration::ZERO);
+        if is_sound_lost {
+            play.audio = None;
+        }
+        show(&mut play, 1, 1_000_000, Duration::from_millis(20));
+        let take_calls = |play: &mut Play<ScriptedChild, DemuxChild, ScriptedAudio>| {
+            if is_sound_lost { Vec::new() } else { calls(play) }
+        };
+        take_calls(&mut play);
+        play.set_rate(200, &sink, 1);
+        show(&mut play, 2, 121_040_000, MINUTE + Duration::from_millis(40));
+        let at_double_speed = take_calls(&mut play);
+        play.set_rate(100, &sink, 1);
+        show(&mut play, 3, 121_080_000, MINUTE + Duration::from_millis(130));
+        show(&mut play, 4, 121_120_000, MINUTE + Duration::from_millis(170));
+        let at_return = take_calls(&mut play);
+        (renderer.shown, at_double_speed, at_return)
+    }
+
+    /// GIVEN un son perdu en cours de film WHEN 60 s à 2x puis retour à 1x THEN l'image continue sans se figer.
+    #[test]
+    fn given_lost_sound_when_a_minute_at_2x_then_back_to_1x_then_the_picture_does_not_freeze() {
+        assert_eq!(a_minute_at_double_speed(true).0, vec![0, 1, 2, 3, 4]);
+    }
+
+    /// GIVEN un son présent, même scénario THEN le son suit à 2x puis à 1x, préparé devant l'image, qui continue.
+    #[test]
+    fn given_sound_when_a_minute_at_2x_then_back_to_1x_then_it_rejoins_the_picture() {
+        let (shown, at_double_speed, at_return) = a_minute_at_double_speed(false);
+        assert_eq!(shown, vec![0, 1, 2, 3, 4]);
+        let ahead = 1_000_000 + 2 * REJOIN_LEAD_US;
+        assert_eq!(at_double_speed, ["pause true", "vitesse 200", &format!("saut {ahead}"), "pause false"]);
+        let ahead = 121_040_000 + REJOIN_LEAD_US;
+        assert_eq!(at_return, ["pause true", "vitesse 100", &format!("saut {ahead}")]);
+    }
+
     /// C72 sur l'horloge du son : des images toujours en retard qui n'avancent que de 1,2 s par seconde.
     #[test]
     fn given_double_speed_on_the_sound_clock_when_the_decoder_is_too_slow_then_the_speed_is_limited() {

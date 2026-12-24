@@ -170,6 +170,10 @@ impl SpeedMute {
         audio: Option<&mut impl AudioControl>,
         clock: &mut AudioSyncState,
     ) -> Result<bool, ErrorKind> {
+        // Son perdu : son ancienne position ne doit pas servir de repli après un passage hors de 1x.
+        if percent != 100 && audio.is_none() {
+            clock.reset();
+        }
         if !AUDIBLE_RATES.contains(&percent) {
             let was = std::mem::replace(&mut self.state, MuteState::Muted);
             let Some(audio) = audio else { return Ok(false) };
@@ -301,6 +305,39 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     fn resync(percent: i64) -> Vec<String> {
         vec!["pause true".into(), format!("vitesse {percent}"), format!("saut {}", target(percent))]
+    }
+
+    struct At(i64);
+
+    impl AudioControl for At {
+        fn set_paused(&mut self, _paused: bool) {}
+        fn seek(&mut self, _target_us: i64) -> Result<(), ErrorKind> {
+            Ok(())
+        }
+        fn set_volume(&mut self, _percent: i32) {}
+        fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
+            Ok(())
+        }
+        fn clock_position_us(&self) -> Option<i64> {
+            Some(self.0)
+        }
+    }
+
+    /// Son perdu : après un passage hors de 1x, son ancienne position ne doit plus servir de repli, sinon l'image
+    /// attend qu'un repli resté à 1x la rattrape.
+    #[test]
+    fn son_perdu_puis_autre_vitesse_l_ancienne_horloge_est_oubliee() {
+        let (mut mute, mut clock) = (SpeedMute::default(), AudioSyncState::default());
+        assert_eq!(clock.master_clock_us(Some(&At(1_000_000)), 100, 0), Some(1_000_000));
+        mute.follow(100, 1_000_000, false, None::<&mut At>, &mut clock).expect("son");
+        assert_eq!(clock.master_clock_us(None::<&At>, 100, 40_000), Some(1_000_000), "à 1x le repli continue");
+        for percent in [25, 50, 125, 150, 200, 400] {
+            let mut clock = AudioSyncState::default();
+            clock.master_clock_us(Some(&At(1_000_000)), 100, 0);
+            mute.follow(percent, 1_040_000, false, None::<&mut At>, &mut clock).expect("son");
+            mute.follow(100, 121_040_000, false, None::<&mut At>, &mut clock).expect("son");
+            assert_eq!(clock.master_clock_us(None::<&At>, 100, 60_000_000), None, "{percent} %");
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
