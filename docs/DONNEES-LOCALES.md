@@ -72,6 +72,7 @@ Un début retenu vaut pour les fichiers du même dossier exactement, pas pour se
 - **Session seule** (rien d'écrit ni de modifié) : reprise coupée, mode privé, dossier exclu, préférences ou liste d'exclusion illisibles. Une valeur écrite auparavant n'est alors **pas appliquée** : le menu ne montre que la valeur retenue dans la session, avec « Pour cette session seulement ».
 - **« Ne plus passer le début » en mode privé ou dossier exclu** : il vaut pour la session et n'écrit rien, **la valeur sur disque reste** et revient hors du mode privé. Ailleurs, l'entrée est retirée du disque (fichier supprimé s'il est vide).
 - **Effacement** (disque et session) : « Effacer la reprise de lecture », « Effacer l'historique », reprise coupée, « Réinitialiser les réglages » ; `erase_everything` aussi.
+- **Dossier exclu après coup** : l'entrée hachée déjà écrite **reste dans `intro.dat`**, jusqu'à 365 jours sans usage (comme la reprise). Elle n'est plus appliquée ni modifiée ; « Ne plus passer le début » ne la retire pas tant que le dossier est exclu. Pour l'effacer tout de suite : « Effacer la reprise de lecture ».
 - **Fichier refusé** : ligne invalide, secondes hors de 5 à 300, doublon, plus de 128 Kio, ou clé `resume.key` absente : le fichier est jeté (supprimé, sauf quand rien ne peut être écrit), et le journal note `intro-discarded`, sans chemin.
 - **Limite**, la même que `resume.dat` : deux lecteurs ouverts en même temps gardent chacun leur copie et réécrivent le fichier entier ; le dernier qui écrit efface les réglages faits par l'autre depuis son lancement.
 

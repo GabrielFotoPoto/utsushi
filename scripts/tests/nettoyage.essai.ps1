@@ -30,9 +30,9 @@ $ProgidOf = @{
     avi = 'Utsushi.Media.avi'
 }
 $OwnedDataNames = @(
-    'preferences.toml', 'resume.dat', 'resume.key', 'recent.dat', 'exclusions.dat',
+    'preferences.toml', 'resume.dat', 'resume.key', 'recent.dat', 'exclusions.dat', 'intro.dat',
     'utsushi.log', 'utsushi.log.1',
-    'preferences.toml.tmp', 'resume.dat.tmp', 'resume.key.tmp', 'recent.dat.tmp', 'exclusions.dat.tmp'
+    'preferences.toml.tmp', 'resume.dat.tmp', 'resume.key.tmp', 'recent.dat.tmp', 'exclusions.dat.tmp', 'intro.dat.tmp'
 )
 $ProcessNames = @('utsushi', 'utsushi-decode', 'utsushi-analyze-child', 'utsushi-audio')
 $HKCU = [Microsoft.Win32.Registry]::CurrentUser
