@@ -3301,6 +3301,16 @@ mod tests {
         assert!(source[from..from + 600].contains("subtitle_cache.borrow_mut().clear()"));
     }
 
+    /// Lot S-b : le choix est noté avant de regarder les pistes gardées, il ne dépend donc pas de la provenance de la
+    /// piste. Garde de régression sur la source.
+    #[test]
+    fn given_a_kept_track_when_chosen_then_the_choice_is_noted_before_it_is_used() {
+        let source = include_str!("app.rs");
+        let body = &source[source.find("fn select_subtitle_track").expect("choix d'une piste")..];
+        let noted = body.find(".choose_track(&entry,").expect("choix noté");
+        assert!(noted < body.find("subtitle_cache.borrow().get(track_id)").expect("pistes gardées consultées"));
+    }
+
     /// Une erreur fatale d'ouverture ou de lecture efface les sous-titres externes comme la fermeture et l'ouverture d'un
     /// fichier : aucune cue ne reste affichée après `Event::Failed`. Garde de régression sur la source du bras
     /// `Event::Failed` (`App` n'est pas constructible sans fenêtre).

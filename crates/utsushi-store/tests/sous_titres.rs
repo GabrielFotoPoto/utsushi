@@ -11,6 +11,7 @@ use utsushi_store::prefs::{
     SubtitleBackColor, SubtitleChoice, SubtitleFill, SubtitleKind, SubtitleLanguage, SubtitlePosition, SubtitleStyle,
     SubtitleTextColor,
 };
+use utsushi_store::prefs::{ColorChoice, Language, WindowPlacement};
 use utsushi_store::{Preferences, Store, Theme};
 
 fn v3(extra: &str) -> Vec<u8> {
@@ -314,6 +315,35 @@ fn given_hostile_remember_values_when_parsed_then_the_defaults_apply() {
     }
     let odd_kind = prefs::parse(&v3("subtitle_kind = \"tout\"\nsubtitle_shown = true\n")).expect("lu");
     assert_eq!(odd_kind.subtitle_choice, Some(SubtitleChoice { kind: SubtitleKind::Full, shown: true }));
+}
+
+/// S12 : un fichier 0.3.0 (version 3) dont chaque réglage diffère du défaut est lu sans perte, et reste tel quel.
+#[test]
+fn given_a_full_v3_file_when_opened_then_every_setting_is_kept_and_the_file_is_not_rewritten() {
+    let wanted = Preferences {
+        language: Language::French,
+        theme: Theme::Light,
+        color_matrix: ColorChoice::Bt601,
+        resume: false,
+        recents: false,
+        volume: 37,
+        private_mode: true,
+        always_on_top: true,
+        start_fullscreen: true,
+        magnetic_edges: false,
+        window: Some(WindowPlacement { x: 40, y: 30, width: 800, height: 600 }),
+        subtitle: custom_style(),
+        subtitle_language: Some(SubtitleLanguage::JAPANESE),
+        ..Preferences::default()
+    };
+    let text = prefs::render_with(&wanted, 3);
+    assert!(text.contains("version = 3\n") && text.contains("window_x = 40\n"), "{text}");
+    let dir = TempDir::new();
+    dir.put("preferences.toml", text.as_bytes());
+    let store = Store::open(dir.path(), NOW);
+    assert_eq!(*store.preferences(), wanted);
+    drop(store);
+    assert_eq!(dir.read("preferences.toml"), text.as_bytes());
 }
 
 /// S12 : des préférences 0.3.0 (version 3) avec une langue préférée restent sans choix, et le fichier n'est pas réécrit.

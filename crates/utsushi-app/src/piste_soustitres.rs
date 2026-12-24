@@ -671,6 +671,23 @@ mod tests {
         assert!(!file.next_file(&mut data, false), "une seule fois");
     }
 
+    /// Piste gardée choisie pendant qu'une autre se charge : elle est rendue aussitôt, c'est elle qui est retenue, et la
+    /// réponse tardive de l'autre ne la défait pas.
+    #[test]
+    fn given_a_kept_track_chosen_while_another_loads_when_the_file_is_left_then_the_kept_one_is_written() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let tracks = SubtitleTracks::from_probe(&[track_in(b"fra", Codec::Srt, 3), track_in(b"jpn", Codec::Srt, 4)]);
+        let mut file = FileChoice::new_file();
+        file.choose_track(&tracks.entries()[0], &data, false);
+        file.keep_user_choice();
+        file.choose_track(&tracks.entries()[1], &data, false);
+        file.loaded();
+        file.load_failed();
+        file.leave(&mut data, false);
+        assert_eq!(written_language(&dir), SubtitleLanguage::from_code("jpn"));
+    }
+
     /// S10 : un choix fait en mode privé n'est jamais écrit, même si le mode privé est coupé avant de quitter.
     #[test]
     fn given_a_choice_made_in_private_mode_when_private_is_turned_off_before_leaving_then_it_is_never_written() {
