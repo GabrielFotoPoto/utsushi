@@ -632,12 +632,8 @@ impl ContextMenu {
                     }
                     MenuTarget::SubtitleTrack => MenuStep::ToggleSubtitles,
                     MenuTarget::Action(action) => MenuStep::Perform(action),
-                    // La piste jouée ou affichée : rien à demander.
-                    MenuTarget::AudioTrack(_) | MenuTarget::SubtitleEmbedded(_) | MenuTarget::SubtitleOff
-                        if item.checked =>
-                    {
-                        MenuStep::Close
-                    }
+                    // Les sous-titres déjà affichés ou coupés : rien à demander.
+                    MenuTarget::SubtitleEmbedded(_) | MenuTarget::SubtitleOff if item.checked => MenuStep::Close,
                     MenuTarget::AudioTrack(track_id) => MenuStep::SelectAudioTrack(track_id),
                     MenuTarget::SubtitleEmbedded(track_id) => MenuStep::SelectSubtitleTrack(track_id),
                     MenuTarget::SubtitleOff => MenuStep::DisableSubtitles,

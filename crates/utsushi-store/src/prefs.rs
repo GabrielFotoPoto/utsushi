@@ -381,6 +381,10 @@ pub struct Preferences {
     pub remember_subtitles: bool,
     /// Dernier choix retenu (v4) ; `None` : rien n'est affiché d'office.
     pub subtitle_choice: Option<SubtitleChoice>,
+    /// Langue audio retenue (v4) ; `None` : la règle du fichier s'applique.
+    pub audio_language: Option<SubtitleLanguage>,
+    /// « Retenir la langue audio d'un fichier à l'autre » (v4, coché d'office).
+    pub remember_audio: bool,
 }
 
 impl Default for Preferences {
@@ -401,6 +405,8 @@ impl Default for Preferences {
             subtitle_language: None,
             remember_subtitles: true,
             subtitle_choice: None,
+            audio_language: None,
+            remember_audio: true,
         }
     }
 }
@@ -605,8 +611,10 @@ fn read_pairs(text: &str) -> Result<RawPrefs, PrefsFault> {
         }
         let parsed = match read_value(value.trim()) {
             Ok(value) => value,
-            // Un volume ou un réglage de sous-titres corrompu ne refuse pas tout le fichier : il prend sa valeur par défaut.
-            Err(_) if key == "volume" || key.starts_with("subtitle_") => Value::Text(String::new()),
+            // Un volume ou un réglage de sous-titres ou d'audio corrompu ne refuse pas tout le fichier : il prend sa valeur par défaut.
+            Err(_) if key == "volume" || key.starts_with("subtitle_") || key.starts_with("audio_") => {
+                Value::Text(String::new())
+            }
             Err(fault) => return Err(fault),
         };
         raw.pairs.push((key.to_owned(), parsed));
@@ -734,6 +742,8 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
                 | "subtitle_shown",
                 value,
             ) => apply_subtitle_key(&mut prefs, key, value),
+            // Langue audio retenue : toute valeur invalide prend la valeur par défaut de sa clé (jamais de refus).
+            ("audio_language" | "audio_remember", value) => apply_audio_key(&mut prefs, key, value),
             // Position et taille : lues ensemble après la boucle (les quatre ou aucune).
             ("window_x" | "window_y" | "window_w" | "window_h", _) => {}
             (
@@ -806,6 +816,33 @@ fn apply_subtitle_key(prefs: &mut Preferences, key: &str, value: &Value) {
     }
 }
 
+/// Une clé audio : sa valeur si elle est dans les choix fermés, sinon la valeur par défaut.
+fn apply_audio_key(prefs: &mut Preferences, key: &str, value: &Value) {
+    match key {
+        "audio_language" => {
+            let text = match value {
+                Value::Text(t) => Some(t.as_str()),
+                _ => None,
+            };
+            prefs.audio_language = text.and_then(SubtitleLanguage::from_code);
+        }
+        "audio_remember" => prefs.remember_audio = !matches!(value, Value::Flag(false)),
+        _ => {}
+    }
+}
+
+/// Les lignes des réglages audio qui diffèrent de leur valeur par défaut.
+fn audio_lines(prefs: &Preferences) -> String {
+    let mut out = String::new();
+    if let Some(language) = prefs.audio_language {
+        out.push_str(&format!("audio_language = \"{}\"\n", language.code()));
+    }
+    if !prefs.remember_audio {
+        out.push_str("audio_remember = false\n");
+    }
+    out
+}
+
 /// Les lignes des réglages de sous-titres qui diffèrent de leur valeur par défaut : un fichier qui n'y a pas touché ne
 /// reçoit aucune clé de plus.
 fn subtitle_lines(prefs: &Preferences) -> String {
@@ -867,6 +904,7 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
         ColorChoice::Bt709 => "bt709",
     };
     let subtitles = subtitle_lines(prefs);
+    let audio = audio_lines(prefs);
     let window = prefs.window.filter(|w| w.in_bounds()).map_or_else(String::new, |w| {
         format!("window_x = {}\nwindow_y = {}\nwindow_w = {}\nwindow_h = {}\n", w.x, w.y, w.width, w.height)
     });
@@ -883,7 +921,7 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
          always_on_top = {}\n\
          start_fullscreen = {}\n\
          magnetic_edges = {}\n\
-         {window}{subtitles}",
+         {window}{subtitles}{audio}",
         prefs.resume,
         prefs.recents,
         prefs.volume,

@@ -34,8 +34,10 @@ use crate::audio_sync::{AUDIBLE_RATES, AudioSyncState, SpeedMute};
 use crate::data::{intro_target_us, resume_target_us};
 use crate::map;
 use crate::piste_audio::{
-    AudioRetry, AudioStart, AudioTracks, NextTrack, Pending, Relaunches, SKIP_PAST_STUCK_US, SKIPPED_NOTICE, plan_audio,
+    AudioRetry, AudioStart, AudioTracks, NextTrack, Pending, Relaunches, SKIP_PAST_STUCK_US, SKIPPED_NOTICE,
+    plan_audio_with_preferences,
 };
+use utsushi_store::prefs::SubtitleLanguage;
 
 /// La bascule vers la piste `index` a abouti : elle est annoncée et cochée au menu.
 fn announce_track(tracks: &mut AudioTracks, index: usize, sink: &Sink, serial: u32) {
@@ -44,7 +46,14 @@ fn announce_track(tracks: &mut AudioTracks, index: usize, sink: &Sink, serial: u
         let position = u8::try_from(index + 1).unwrap_or(u8::MAX);
         let total = u8::try_from(tracks.len()).unwrap_or(u8::MAX);
         let label = utsushi_ui::osd::HiddenText(entry.label.clone());
-        sink(Event::AudioTrack { index: position, total, label, serial });
+        sink(Event::AudioTrack {
+            index: position,
+            total,
+            label,
+            language: entry.language,
+            track_id: entry.track_id,
+            serial,
+        });
     }
     sink(Event::AudioTracks { entries: tracks.menu_entries(), serial });
 }
@@ -130,6 +139,10 @@ pub enum Command {
     SelectAudioTrack {
         track_id: u32,
     },
+    /// Langue audio retenue à appliquer à l'ouverture des prochains fichiers (`None` : règle du fichier).
+    SetAudioLanguage(Option<SubtitleLanguage>),
+    /// Piste audio sans langue retenue pour le prochain fichier ouvert (`None` : aucune).
+    SetAudioTrackId(Option<u32>),
     Shutdown,
 }
 
@@ -156,6 +169,8 @@ impl std::fmt::Debug for Command {
             Self::SelectAudioTrack { track_id } => {
                 f.debug_struct("SelectAudioTrack").field("track_id", track_id).finish()
             }
+            Self::SetAudioLanguage(lang) => f.debug_tuple("SetAudioLanguage").field(&lang.is_some()).finish(),
+            Self::SetAudioTrackId(id) => f.debug_tuple("SetAudioTrackId").field(id).finish(),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -182,9 +197,17 @@ pub enum Event {
     /// Réponse à [`Command::Stats`] (2.16) : débit vidéo en bits par seconde, `None` si le flux ne le déclare pas
     /// (C75).
     Bitrate(Option<u32>),
-    /// La piste audio `index` sur `total` (rangs à partir de 1) joue désormais ; `label` est son intitulé brut, assaini
-    /// et tronqué (lot M.1).
-    AudioTrack { index: u8, total: u8, label: utsushi_ui::osd::HiddenText, serial: u32 },
+    /// Émis seulement pour une piste demandée par l'utilisateur : la piste audio `index` sur `total` (rangs à partir
+    /// de 1) joue désormais ; `label` est son intitulé brut, assaini et tronqué (lot M.1), `language` sa langue
+    /// normalisée si connue, `track_id` son identifiant de conteneur.
+    AudioTrack {
+        index: u8,
+        total: u8,
+        label: utsushi_ui::osd::HiddenText,
+        language: Option<SubtitleLanguage>,
+        track_id: Option<u32>,
+        serial: u32,
+    },
     /// Il n'y a pas d'autre piste audio lisible : rien n'a changé (lot M.1).
     AudioTrackSingle { serial: u32 },
     /// Le son vient d'être coupé parce que la vitesse appliquée, `percent`, n'est pas 1x.
@@ -222,8 +245,8 @@ impl std::fmt::Debug for Event {
                 f.debug_struct("AudioNotice").field("error", error).field("serial", serial).finish()
             }
             Self::Bitrate(bitrate) => f.debug_tuple("Bitrate").field(bitrate).finish(),
-            // Sans l'intitulé de la piste (texte venu du fichier, C29).
-            Self::AudioTrack { index, total, label, serial } => f
+            // Sans l'intitulé ni la langue de la piste (texte venu du fichier, C29).
+            Self::AudioTrack { index, total, label, serial, .. } => f
                 .debug_struct("AudioTrack")
                 .field("index", index)
                 .field("total", total)
@@ -573,6 +596,10 @@ struct Worker {
     origin: Instant,
     /// Volume de la session, en pour cent ; transmis au pipeline audio de chaque fichier (2.13).
     volume: i32,
+    /// Langue audio retenue pour l'ouverture des fichiers.
+    audio_language: Option<SubtitleLanguage>,
+    /// Piste audio sans langue retenue pour le fichier en cours d'ouverture (consommée une fois).
+    audio_track_id: Option<u32>,
 }
 
 impl Worker {
@@ -588,6 +615,8 @@ impl Worker {
             serial: 0,
             origin: Instant::now(),
             volume: 100,
+            audio_language: None,
+            audio_track_id: None,
         }
     }
 
@@ -668,6 +697,12 @@ impl Worker {
                 if let Phase::Playing(play) = &mut self.phase {
                     play.request_audio_track(track_id, &self.sink, self.serial);
                 }
+            }
+            Command::SetAudioLanguage(language) => {
+                self.audio_language = language;
+            }
+            Command::SetAudioTrackId(track_id) => {
+                self.audio_track_id = track_id;
             }
             Command::Seek { target_us, serial } => {
                 self.serial = serial;
@@ -757,6 +792,10 @@ impl Worker {
         }
     }
 
+    fn plan_audio_for_open(&mut self, tracks: &[utsushi_ipc::TrackInfo]) -> crate::piste_audio::AudioPlan {
+        plan_audio_with_preferences(tracks, self.audio_track_id.take(), self.audio_language)
+    }
+
     fn begin_decode(&mut self, analysis: Analysis, info: &ProbeInfo) -> Result<(), ErrorKind> {
         drop(analysis.child);
         let luid = self.ensure_renderer()?.luid();
@@ -781,9 +820,9 @@ impl Worker {
         let file_size = analysis.file.metadata().ok().map(|meta| meta.len());
         let (start_us, from_intro) = start_position(analysis.resume_secs, analysis.intro_secs, duration_us);
         (self.sink)(Event::Probed { serial: self.serial, info: Box::new(info.clone()), file_size });
-        // R4 : la piste audio est choisie sur la sonde (règle « lisible » partagée) ; si le fils la refuse à l'ouverture,
-        // les suivantes sont essayées (quatre essais au plus), un seul avis.
-        let mut plan = plan_audio(&info.tracks);
+        // R4 + langue audio retenue + piste sans langue par fichier : priorité choix propre au fichier, puis langue
+        // générale retenue, puis règle habituelle ; ouverte directement au démarrage.
+        let mut plan = self.plan_audio_for_open(&info.tracks);
         let mut audio_tracks = AudioTracks::from_probe(&info.tracks);
         let mut audio_retry = None;
         let mut audio = None;
@@ -1495,16 +1534,20 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
     }
 
-    /// Choix d'une piste par son identifiant (menu, M.2) : sans effet si elle est inconnue, illisible, déjà jouée ou
-    /// si une bascule est en cours.
-    fn request_audio_track(&mut self, track_id: u32, _sink: &Sink, _serial: u32) {
+    /// Choix d'une piste par son identifiant (menu, M.2) : sans effet si elle est inconnue, illisible ou si une
+    /// bascule est en cours ; rechoisir la piste déjà jouée la ré-annonce (pour la retenir) sans relancer le son.
+    fn request_audio_track(&mut self, track_id: u32, sink: &Sink, serial: u32) {
         if self.pending_switch.is_some() {
             return;
         }
         let Some(index) = self.audio_tracks.entries().iter().position(|e| e.track_id == Some(track_id)) else {
             return;
         };
-        if self.audio_tracks.active() == Some(index) || !self.audio_tracks.entries()[index].selectable() {
+        if !self.audio_tracks.entries()[index].selectable() {
+            return;
+        }
+        if self.audio_tracks.active() == Some(index) {
+            announce_track(&mut self.audio_tracks, index, sink, serial);
             return;
         }
         self.begin_switch(index);
@@ -3840,6 +3883,8 @@ mod son_s3_tests {
                 index: 3,
                 total: 3,
                 label: utsushi_ui::osd::HiddenText("eng - Commentary".to_owned()),
+                language: Some(SubtitleLanguage::ENGLISH),
+                track_id: Some(4),
                 serial: 1
             }]
         );
@@ -3889,6 +3934,66 @@ mod son_s3_tests {
         assert_eq!(play.pending_switch, Some(2));
         play.request_audio_track(4, &sink, 1);
         assert_eq!(play.audio.as_ref().expect("audio").selected, [4], "une bascule à la fois");
+    }
+
+    /// Point 6 : GIVEN la piste deja active WHEN l'utilisateur la rechoisit a la main THEN Event::AudioTrack est emis
+    /// (pour la retenir) sans relancer le son ni lancer de bascule.
+    #[test]
+    fn given_active_audio_track_when_reselected_manually_then_event_is_emitted_without_restarting_audio() {
+        let mut play = play_with_three_tracks();
+        let (sink, events) = test_sink();
+        play.request_audio_track(2, &sink, 9);
+        assert!(play.audio.as_ref().expect("audio").selected.is_empty(), "le son ne doit pas etre relance");
+        assert_eq!(play.pending_switch, None);
+        assert!(
+            matches!(
+                track_events(&events).as_slice(),
+                [Event::AudioTrack { index: 1, total: 3, track_id: Some(2), serial: 9, .. }]
+            ),
+            "Event::AudioTrack attendu pour la piste deja jouee : {:?}",
+            track_events(&events)
+        );
+    }
+
+    /// Point 5 : GIVEN Worker qui recoit SetAudioLanguage et SetAudioTrackId WHEN begin_decode planifie l'audio
+    /// THEN il passe bien la piste du fichier (consommee une fois) puis la langue retenue a plan_audio_with_preferences.
+    #[test]
+    fn given_worker_audio_preferences_when_planning_open_then_begin_decode_uses_track_id_once_then_language() {
+        let source = include_str!("engine.rs");
+        let source = &source[..source.find("mod tests {").unwrap_or(source.len())];
+        let begin = &source[source.find("fn begin_decode(").expect("begin_decode")..];
+        let begin = &begin[..begin.find("let mut audio_tracks =").expect("audio_tracks")];
+        assert!(
+            begin.contains("self.plan_audio_for_open(&info.tracks)"),
+            "begin_decode doit passer par self.plan_audio_for_open(&info.tracks)"
+        );
+
+        let config = EngineConfig {
+            decode_exe: PathBuf::from(r"C:\ZZ-TEST\decode.exe"),
+            analyze_exe: PathBuf::from(r"C:\ZZ-TEST\analyze.exe"),
+            audio_exe: PathBuf::from(r"C:\ZZ-TEST\audio.exe"),
+            timeouts: Timeouts::default(),
+            color: ColorSetting::Auto,
+            window: None,
+        };
+        let (sink, _events) = test_sink();
+        let supervisor = std::sync::Arc::new(Supervisor::new().expect("supervisor"));
+        let mut worker = Worker::new(config, sink, supervisor);
+
+        let tracks = [
+            TrackInfo { language: Some(*b"fra"), ..audio_info(Codec::Aac, true, 2, "") },
+            TrackInfo { language: Some(*b"eng"), ..audio_info(Codec::Aac, false, 3, "") },
+            TrackInfo { language: None, ..audio_info(Codec::Aac, false, 4, "") },
+        ];
+
+        worker.handle(Command::SetAudioLanguage(Some(SubtitleLanguage::ENGLISH)));
+        worker.handle(Command::SetAudioTrackId(Some(4)));
+        let first = worker.plan_audio_for_open(&tracks);
+        assert_eq!(first.candidates.front().and_then(|c| c.track_id), Some(4));
+
+        // Second fichier : audio_track_id a ete consomme (take), la langue generale `eng` prend le relais.
+        let second = worker.plan_audio_for_open(&tracks);
+        assert_eq!(second.candidates.front().and_then(|c| c.track_id), Some(3));
     }
 
     /// M.2 GIVEN une bascule réussie WHEN le résultat arrive THEN les pistes du menu sont republiées, la nouvelle cochée.
@@ -4144,12 +4249,62 @@ mod son_s3_tests {
 
     #[test]
     fn given_a_decoder_stuck_before_any_sound_then_the_fallback_track_is_tried() {
-        let (sink, _events) = test_sink();
+        let (sink, events) = test_sink();
         let starts = Starts::default();
         let mut play = play_with_sound(&starts);
         play.audio.as_mut().expect("son").blocks = 0;
         stick(&mut play, &sink);
         assert_eq!(started(&starts).iter().map(|s| s.track_id).collect::<Vec<_>>(), [Some(7)]);
+        assert!(
+            track_events(&events).is_empty(),
+            "le secours automatique sur une autre piste ne doit jamais emettre Event::AudioTrack"
+        );
+    }
+
+    /// GIVEN l'utilisateur choisit EN, EN se bloque et le decodeur est relance (ou une piste demandee pendant la
+    /// relance est illisible et le moteur repart sur la piste active) THEN aucun Event::AudioTrack n'est emis sur
+    /// relance ni sur repli (seul le choix demande par l'utilisateur est annonce).
+    #[test]
+    fn given_manual_choice_en_when_relaunch_or_unreadable_switch_falls_back_then_fr_is_never_announced() {
+        let (sink, events) = test_sink();
+        let starts = Starts::default();
+        let mut play = play_with_sound(&starts);
+
+        // 1. Choix manuel de EN (track_id = 4, index = 2) -> Event::AudioTrack { language: ENGLISH }.
+        play.request_audio_track(4, &sink, 7);
+        play.audio.as_mut().expect("son").results.push_back(Ok(4));
+        play.poll_audio(&sink, 7);
+        assert_eq!(
+            track_events(&events),
+            [Event::AudioTrack {
+                index: 3,
+                total: 3,
+                label: utsushi_ui::osd::HiddenText("eng - Commentary".to_owned()),
+                language: Some(SubtitleLanguage::ENGLISH),
+                track_id: Some(4),
+                serial: 7,
+            }]
+        );
+
+        // 2. EN se bloque et le decodeur est relance -> aucun nouvel Event::AudioTrack.
+        events.lock().expect("events").clear();
+        stick(&mut play, &sink);
+        first_block(&mut play, &sink);
+        assert!(track_events(&events).is_empty(), "une relance du decodeur ne doit pas re-emettre Event::AudioTrack");
+
+        // 3. Pendant une nouvelle relance, l'utilisateur demande la piste 0 (FR), elle echoue (UnsupportedAudio) et le
+        // moteur repart sur la piste active (EN) sans annoncer ni FR ni EN.
+        stick(&mut play, &sink);
+        play.request_audio_track(2, &sink, 7);
+        let audio = play.audio.as_mut().expect("son");
+        audio.fail_poll = true;
+        audio.failure = Some(ErrorKind::UnsupportedAudio);
+        play.poll_audio(&sink, 7);
+        first_block(&mut play, &sink);
+        assert!(
+            track_events(&events).is_empty(),
+            "un repli apres piste illisible pendant relance ne doit pas emettre Event::AudioTrack"
+        );
     }
 
     #[test]

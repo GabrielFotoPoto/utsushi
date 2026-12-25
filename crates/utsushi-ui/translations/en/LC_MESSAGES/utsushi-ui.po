@@ -1211,6 +1211,15 @@ msgstr "refused when opened"
 msgid "Utiliser {} par défaut"
 msgstr "Use {} by default"
 
+msgid "Retenir la langue audio d'un fichier à l'autre"
+msgstr "Remember audio language across files"
+
+msgid "La langue choisie dans le menu Audio est retenue : au fichier suivant, une piste dans cette langue s'ouvre directement."
+msgstr "The language chosen in the Audio menu is remembered: on the next file, a track in that language opens directly."
+
+msgid "Si la piste n'indique pas de langue, elle est retenue pour ce fichier seulement."
+msgstr "If the track has no language tag, it is remembered for this file only."
+
 msgid "La piste active est {}."
 msgstr "The active track is {}."
 

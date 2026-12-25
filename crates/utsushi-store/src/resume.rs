@@ -1,7 +1,9 @@
-//! Cache de reprise de lecture : identifiant haché, position en secondes, date (C25, C27, C28).
+//! Cache de reprise de lecture : identifiant haché, position en secondes, date, et piste audio sans langue
+//! optionnelle (C25, C27, C28).
 //!
-//! Fichier texte, une ligne par entrée : `<64 chiffres hexadécimaux> <position en secondes> <date Unix>`,
-//! après la ligne d'en-tête `utsushi-resume 1`. Aucun chemin, aucun nom, aucun titre.
+//! Fichier texte, une ligne par entrée : `<64 chiffres hexadécimaux> <position en secondes> <date Unix> [piste audio]`,
+//! après la ligne d'en-tête `utsushi-resume 1`. La 4e colonne est facultative (compatibilité 0.3.0 / 0.4.0-rc.1) et
+//! omise lorsqu'elle vaut `None`. Aucun chemin, aucun nom, aucun titre.
 
 use crate::identity::ResumeId;
 
@@ -23,6 +25,8 @@ pub struct ResumeEntry {
     pub id: ResumeId,
     pub position_secs: u32,
     pub saved_at: u64,
+    /// Identifiant de piste audio du conteneur (`> 0`) retenu pour ce fichier seul (piste sans langue).
+    pub audio_track_id: Option<u32>,
 }
 
 /// Fichier de reprise illisible ou hors bornes : il est jeté en entier, un cache se reconstruit.
@@ -65,6 +69,23 @@ impl ResumeCache {
         self.entries.len() != before
     }
 
+    /// Efface `audio_track_id` sur toutes les entrées en conservant intactes toutes les positions de reprise et leurs
+    /// horodatages (`saved_at`). Les entrées qui n'avaient pas de position (`position_secs == 0`) sont retirées.
+    /// Renvoie `true` si au moins une entrée a changé.
+    pub fn clear_all_audio_tracks(&mut self) -> bool {
+        let mut changed = false;
+        self.entries.retain_mut(|e| {
+            if e.audio_track_id.is_some() {
+                changed = true;
+                e.audio_track_id = None;
+                e.position_secs > 0
+            } else {
+                true
+            }
+        });
+        changed
+    }
+
     /// Purge au démarrage (C28) : entrées de plus de 365 jours ou datées de plus d'un jour dans le futur.
     /// Renvoie `true` si quelque chose a été retiré.
     pub fn purge(&mut self, now: u64) -> bool {
@@ -90,21 +111,28 @@ impl ResumeCache {
                 return Err(ResumeFault);
             }
             let mut fields = line.split(' ');
-            let (Some(id), Some(position), Some(saved_at), None) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
+            let (Some(id), Some(position), Some(saved_at)) = (fields.next(), fields.next(), fields.next()) else {
                 return Err(ResumeFault);
             };
+            let audio_field = fields.next();
+            if fields.next().is_some() {
+                return Err(ResumeFault);
+            }
             let id = ResumeId::from_hex(id).ok_or(ResumeFault)?;
             let position_secs = parse_number(position, 7).and_then(|v| u32::try_from(v).ok()).ok_or(ResumeFault)?;
             if position_secs > MAX_POSITION_SECS {
                 return Err(ResumeFault);
             }
             let saved_at = parse_number(saved_at, 12).ok_or(ResumeFault)?;
+            // Une 4e colonne illisible retombe sur `None` sans perdre la position ni refuser le fichier.
+            let audio_track_id = audio_field
+                .and_then(|raw| parse_number(raw, 10))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0);
             if cache.entries.iter().any(|e| e.id == id) {
                 return Err(ResumeFault);
             }
-            cache.entries.push(ResumeEntry { id, position_secs, saved_at });
+            cache.entries.push(ResumeEntry { id, position_secs, saved_at, audio_track_id });
         }
         Ok(cache)
     }
@@ -113,7 +141,14 @@ impl ResumeCache {
         let mut text = String::from(HEADER);
         text.push('\n');
         for e in &self.entries {
-            text.push_str(&format!("{} {} {}\n", e.id.to_hex(), e.position_secs, e.saved_at));
+            match e.audio_track_id.filter(|&id| id > 0) {
+                Some(track_id) => {
+                    text.push_str(&format!("{} {} {} {}\n", e.id.to_hex(), e.position_secs, e.saved_at, track_id));
+                }
+                None => {
+                    text.push_str(&format!("{} {} {}\n", e.id.to_hex(), e.position_secs, e.saved_at));
+                }
+            }
         }
         text
     }

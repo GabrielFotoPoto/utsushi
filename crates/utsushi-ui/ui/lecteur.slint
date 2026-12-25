@@ -152,6 +152,7 @@ export component MainWindow inherits Window {
     in property <SubtitleStyleView> pref-subtitle: { size: 50, color: 0, fill: 1, back: 0, position: 1, margin: 6, readable: true, contrast-white: 57, contrast-black: 57 };
     in property <bool> pref-subtitle-image-track: false;
     in property <bool> pref-subtitle-remember-available: false;
+    in property <bool> pref-audio-remember: true;
     in property <int> prefs-note: 0;
     in property <[RecentRow]> recents;
     in property <bool> recents-enabled: true;
@@ -728,6 +729,7 @@ export component MainWindow inherits Window {
             subtitle-image-track: root.pref-subtitle-image-track;
             subtitle-active-language: root.subtitle-language-rank;
             remember-available: root.pref-subtitle-remember-available;
+            audio-remember: root.pref-audio-remember;
             note-code: root.prefs-note;
             excluded: root.excluded;
             excluded-note: root.excluded-note;
