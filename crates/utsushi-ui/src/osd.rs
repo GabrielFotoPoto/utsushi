@@ -44,6 +44,8 @@ pub enum OsdMessage {
     SubtitlesOff,
     /// Aucune piste de sous-titres à proposer dans ce fichier (lot ST.11).
     NoSubtitleTrack,
+    /// Début retenu pour le dossier, passé à l'ouverture (lot D-b) : en secondes.
+    IntroSkipped { secs: u32 },
     /// Bascule du mode aleatoire de la liste de lecture (vrai : aleatoire, faux : sequentiel).
     PlaylistShuffle { enabled: bool },
 }
@@ -70,6 +72,7 @@ impl std::fmt::Debug for OsdMessage {
             Self::Skip { seconds } => f.debug_struct("Skip").field("seconds", seconds).finish(),
             Self::Debit { kbps } => f.debug_struct("Debit").field("kbps", kbps).finish(),
             Self::Volume { percent } => f.debug_struct("Volume").field("percent", percent).finish(),
+            Self::IntroSkipped { secs } => f.debug_struct("IntroSkipped").field("secs", secs).finish(),
             Self::Muted => write!(f, "Muted"),
             Self::SoundOff { percent } => f.debug_struct("SoundOff").field("percent", percent).finish(),
             Self::Chapter { index, total, title } => f
@@ -126,8 +129,18 @@ impl OsdMessage {
             Self::SubtitleTrack { .. } => "subtitle-track",
             Self::SubtitlesOff => "subtitle-off",
             Self::NoSubtitleTrack => "subtitle-none",
+            Self::IntroSkipped { .. } => "intro-skipped",
             Self::PlaylistShuffle { enabled: true } => "playlist-shuffle-on",
             Self::PlaylistShuffle { enabled: false } => "playlist-shuffle-off",
+        }
+    }
+
+    /// Combien de temps ce retour reste affiché.
+    pub fn duration(&self) -> Duration {
+        match self {
+            // Deux lignes à lire (lot D-b).
+            Self::IntroSkipped { .. } => Duration::from_secs(3),
+            _ => OSD_DURATION,
         }
     }
 
@@ -138,6 +151,7 @@ impl OsdMessage {
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
             OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
             Self::Volume { percent } => *percent,
+            Self::IntroSkipped { secs } => i32::try_from(*secs).unwrap_or(i32::MAX),
             Self::Muted
             | Self::SingleAudioTrack
             | Self::SubtitleTrack { .. }
@@ -183,7 +197,8 @@ impl Osd {
     /// Montre `message` à l'instant `now` (durée écoulée depuis l'origine de l'horloge de l'appelant). Un retour déjà
     /// montré est remplacé, et la durée repart de zéro.
     pub fn show(&mut self, message: OsdMessage, now: Duration) {
-        self.shown = Some((message, now + OSD_DURATION));
+        let until = now + message.duration();
+        self.shown = Some((message, until));
     }
 
     /// Le retour à montrer à l'instant `now`, s'il y en a un.
@@ -311,6 +326,16 @@ mod tests {
         assert_eq!(osd.current(MS(1000)), Some(message.clone()));
         assert_eq!(osd.current(MS(1000) + OSD_DURATION - MS(1)), Some(message));
         assert_eq!(osd.current(MS(1000) + OSD_DURATION), None, "échu à la durée exacte");
+    }
+
+    #[test]
+    fn given_a_skipped_intro_when_shown_then_it_stays_three_seconds() {
+        let message = OsdMessage::IntroSkipped { secs: 42 };
+        assert_eq!((message.kind(), message.amount()), ("intro-skipped", 42));
+        let mut osd = Osd::new();
+        osd.show(message.clone(), MS(0));
+        assert_eq!(osd.current(MS(2_999)), Some(message));
+        assert_eq!(osd.current(MS(3_000)), None);
     }
 
     #[test]

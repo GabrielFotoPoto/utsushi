@@ -31,7 +31,7 @@ use crate::audio::{AudioControl, AudioThread};
 #[cfg(test)]
 use crate::audio_sync::REJOIN_LEAD_US;
 use crate::audio_sync::{AUDIBLE_RATES, AudioSyncState, SpeedMute};
-use crate::data::resume_target_us;
+use crate::data::{intro_target_us, resume_target_us};
 use crate::map;
 use crate::piste_audio::{
     AudioRetry, AudioStart, AudioTracks, NextTrack, Pending, Relaunches, SKIP_PAST_STUCK_US, SKIPPED_NOTICE, plan_audio,
@@ -96,6 +96,8 @@ pub enum Command {
         serial: u32,
         /// Position de reprise gardée pour ce fichier, en secondes (C25).
         resume_secs: Option<u32>,
+        /// Début retenu pour le dossier de ce fichier, en secondes (lot D-b) ; la reprise l'emporte.
+        intro_secs: Option<u32>,
     },
     Pause,
     Resume,
@@ -244,6 +246,8 @@ pub struct Started {
     pub serial: u32,
     /// Position à laquelle le fichier a été ouvert (D1) ; 0 : depuis le début.
     pub start_us: i64,
+    /// `start_us` vient du début retenu pour le dossier, non de la reprise (lot D-b).
+    pub from_intro: bool,
     pub duration_us: i64,
     pub width: u32,
     pub height: u32,
@@ -310,6 +314,7 @@ struct Analysis {
     file: File,
     probe: Option<ProbeInfo>,
     resume_secs: Option<u32>,
+    intro_secs: Option<u32>,
 }
 
 /// État des seeks vis-à-vis de la disponibilité du pool : mémorise un seek reçu pendant un recyclage
@@ -505,6 +510,8 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     _file: File,
     /// Position d'ouverture transmise à `utsushi-decode` lors du `Hello` (0 à l'ouverture, position courante au recyclage).
     open_start_us: i64,
+    /// La position d'ouverture est le début retenu pour le dossier (lot D-b).
+    from_intro: bool,
     epoch: u32,
     duration_us: i64,
     queue: VecDeque<Frame>,
@@ -618,10 +625,10 @@ impl Worker {
     /// `false` : arrêt demandé.
     fn handle(&mut self, command: Command) -> bool {
         match command {
-            Command::Open { path, serial, resume_secs } => {
+            Command::Open { path, serial, resume_secs, intro_secs } => {
                 self.close_session();
                 self.serial = serial;
-                if let Err(kind) = self.begin_analysis(&path, resume_secs) {
+                if let Err(kind) = self.begin_analysis(&path, resume_secs, intro_secs) {
                     self.fail(kind);
                 }
             }
@@ -697,7 +704,12 @@ impl Worker {
 
     // --- Ouverture ---------------------------------------------------------------------------------------------
 
-    fn begin_analysis(&mut self, path: &std::path::Path, resume_secs: Option<u32>) -> Result<(), ErrorKind> {
+    fn begin_analysis(
+        &mut self,
+        path: &std::path::Path,
+        resume_secs: Option<u32>,
+        intro_secs: Option<u32>,
+    ) -> Result<(), ErrorKind> {
         let file = open_file(path)?;
         let spec = ChildSpec {
             exe: self.config.analyze_exe.clone(),
@@ -710,7 +722,7 @@ impl Worker {
             .supervisor
             .spawn(&spec, Peer::Analyze, self.config.timeouts)
             .map_err(|error| map::kind_of_spawn(&error))?;
-        self.phase = Phase::Analyzing(Box::new(Analysis { child, file, probe: None, resume_secs }));
+        self.phase = Phase::Analyzing(Box::new(Analysis { child, file, probe: None, resume_secs, intro_secs }));
         Ok(())
     }
 
@@ -767,7 +779,7 @@ impl Worker {
         };
         let duration_us = i64::try_from(info.duration_ms).unwrap_or(0).saturating_mul(1000);
         let file_size = analysis.file.metadata().ok().map(|meta| meta.len());
-        let start_us = start_position(analysis.resume_secs, duration_us);
+        let (start_us, from_intro) = start_position(analysis.resume_secs, analysis.intro_secs, duration_us);
         (self.sink)(Event::Probed { serial: self.serial, info: Box::new(info.clone()), file_size });
         // R4 : la piste audio est choisie sur la sonde (règle « lisible » partagée) ; si le fils la refuse à l'ouverture,
         // les suivantes sont essayées (quatre essais au plus), un seul avis.
@@ -824,6 +836,7 @@ impl Worker {
             demux_finished: false,
             _file: analysis.file,
             open_start_us: start_us,
+            from_intro,
             epoch: 1,
             duration_us,
             queue: VecDeque::new(),
@@ -1450,6 +1463,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         // D2 : le contenu s'arrête avant la position d'ouverture (fichier tronqué) ; on repart du début.
         if !self.started && self.open_start_us > 0 && self.queue.is_empty() && !self.seeking {
             self.open_start_us = 0;
+            self.from_intro = false;
             return self.request_seek(0, renderer);
         }
         self.eos = true;
@@ -1795,6 +1809,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             sink(Event::Started(Started {
                 serial,
                 start_us: self.open_start_us,
+                from_intro: self.from_intro,
                 duration_us: self.duration_us,
                 width,
                 height,
@@ -1827,9 +1842,13 @@ fn pace(pacer: &mut Pacer, requested: i32, pts_us: i64, now_us: u64, sink: &Sink
     pacer.decide(pts_us, now_us)
 }
 
-/// Position à laquelle ouvrir (D1) : celle gardée si elle tient dans la durée lue par la sonde, sinon le début (D2).
-fn start_position(resume_secs: Option<u32>, duration_us: i64) -> i64 {
-    resume_secs.and_then(|secs| resume_target_us(secs, duration_us)).unwrap_or(0)
+/// Position à laquelle ouvrir (D1) : la reprise gardée si elle tient dans la durée lue par la sonde, sinon le début
+/// retenu pour le dossier (lot D-b), sinon 0 (D2). Le booléen : la position est le début retenu pour le dossier.
+fn start_position(resume_secs: Option<u32>, intro_secs: Option<u32>, duration_us: i64) -> (i64, bool) {
+    if let Some(resume_us) = resume_secs.and_then(|secs| resume_target_us(secs, duration_us)) {
+        return (resume_us, false);
+    }
+    intro_secs.and_then(|secs| intro_target_us(secs, duration_us)).map_or((0, false), |intro_us| (intro_us, true))
 }
 
 /// Ouvre le fichier en lecture (C11). Le chemin ne sort jamais de cette fonction : ni message, ni journal.
@@ -1871,8 +1890,12 @@ mod debug_tests {
 
     #[test]
     fn le_debug_d_une_commande_ne_montre_jamais_le_chemin_du_fichier() {
-        let command =
-            Command::Open { path: PathBuf::from(r"C:\Exemple\ZZ-TEST-prive\film.mp4"), serial: 7, resume_secs: None };
+        let command = Command::Open {
+            path: PathBuf::from(r"C:\Exemple\ZZ-TEST-prive\film.mp4"),
+            serial: 7,
+            resume_secs: None,
+            intro_secs: None,
+        };
         let shown = format!("{command:?}");
         assert!(
             !shown.contains("ZZ-TEST-prive") && !shown.contains("film.mp4") && !shown.contains("Exemple"),
@@ -2260,6 +2283,7 @@ mod recyclage_fils_tests {
             demux_finished: false,
             _file: file,
             open_start_us: 0,
+            from_intro: false,
             epoch: 1,
             duration_us: 60_000_000,
             queue: VecDeque::new(),
@@ -2436,6 +2460,7 @@ mod recyclage_fils_tests {
         let expected_started = Event::Started(Started {
             serial: 1,
             start_us: 0,
+            from_intro: false,
             duration_us: 60_000_000,
             width: 640,
             height: 360,
@@ -2571,14 +2596,22 @@ mod recyclage_fils_tests {
 
     #[test]
     fn given_a_saved_position_when_the_duration_is_known_then_the_file_is_opened_there() {
-        assert_eq!(start_position(Some(720), 3_600_000_000), 720_000_000);
+        assert_eq!(start_position(Some(720), None, 3_600_000_000), (720_000_000, false));
     }
 
     #[test]
     fn given_no_saved_position_or_one_beyond_the_duration_then_the_file_is_opened_at_the_beginning() {
-        assert_eq!(start_position(None, 3_600_000_000), 0);
-        assert_eq!(start_position(Some(720), 60_000_000), 0);
-        assert_eq!(start_position(Some(720), 0), 0);
+        assert_eq!(start_position(None, None, 3_600_000_000), (0, false));
+        assert_eq!(start_position(Some(720), None, 60_000_000), (0, false));
+        assert_eq!(start_position(Some(720), None, 0), (0, false));
+    }
+
+    #[test]
+    fn given_an_intro_and_a_saved_position_when_opening_then_the_saved_position_wins() {
+        assert_eq!(start_position(None, Some(42), 3_600_000_000), (42_000_000, true), "D4");
+        assert_eq!(start_position(Some(720), Some(42), 3_600_000_000), (720_000_000, false), "D6");
+        assert_eq!(start_position(Some(720), Some(42), 600_000_000), (42_000_000, true), "reprise hors durée");
+        assert_eq!(start_position(None, Some(42), 60_000_000), (0, false), "D7");
     }
 
     fn collecting_sink() -> (Sink, Arc<Mutex<Vec<Event>>>) {
@@ -2644,8 +2677,25 @@ mod recyclage_fils_tests {
     }
 
     #[test]
+    fn given_an_intro_start_when_the_first_image_is_shown_then_started_says_so() {
+        let mut play = opened_at(8_000_000);
+        play.from_intro = true;
+        let (sink, events) = collecting_sink();
+        let mut renderer = FakeRenderer::new([Presented::Yes], false);
+
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+        let frame = Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 8_000_000 };
+        play.on_message(frame, &mut renderer, &sink, 1).expect("image");
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present");
+
+        let events = events.lock().expect("events");
+        assert!(matches!(&events[0], Event::Started(s) if s.from_intro), "{events:?}");
+    }
+
+    #[test]
     fn given_a_start_position_past_the_real_content_when_no_image_comes_then_it_restarts_from_the_beginning() {
         let mut play = opened_at(8_000_000);
+        play.from_intro = true;
         let (sink, events) = collecting_sink();
         let mut renderer = FakeRenderer::new([Presented::Yes], false);
 
@@ -2664,7 +2714,7 @@ mod recyclage_fils_tests {
         play.on_message(frame, &mut renderer, &sink, 1).expect("image");
         play.present(&mut renderer, &sink, 1, Instant::now()).expect("present");
         let events = events.lock().expect("events");
-        assert!(matches!(&events[0], Event::Started(s) if s.start_us == 0), "{events:?}");
+        assert!(matches!(&events[0], Event::Started(s) if s.start_us == 0 && !s.from_intro), "{events:?}");
     }
 
     #[test]
@@ -2727,6 +2777,7 @@ mod recyclage_fils_tests {
             demux_finished: false,
             _file: file,
             open_start_us: 0,
+            from_intro: false,
             epoch: 1,
             duration_us: 10_000_000,
             queue: VecDeque::new(),
@@ -3484,6 +3535,7 @@ mod son_s3_tests {
             demux_finished: false,
             _file: file,
             open_start_us: 0,
+            from_intro: false,
             epoch: 1,
             duration_us: 10_000_000,
             queue: VecDeque::new(),
@@ -4678,6 +4730,7 @@ mod son_s3_tests {
             demux_finished: false,
             _file: file,
             open_start_us: 0,
+            from_intro: false,
             epoch: 1,
             duration_us: 10_000_000,
             queue: VecDeque::new(),
@@ -4883,6 +4936,7 @@ mod son_s3_tests {
             demux_finished: false,
             _file: file,
             open_start_us: 0,
+            from_intro: false,
             epoch: 1,
             duration_us: 10_000_000,
             queue: VecDeque::new(),
@@ -4963,6 +5017,7 @@ mod son_s3_tests {
             demux_finished: false,
             _file: file,
             open_start_us: 0,
+            from_intro: false,
             epoch: 1,
             duration_us: 10_000_000,
             queue: VecDeque::new(),
