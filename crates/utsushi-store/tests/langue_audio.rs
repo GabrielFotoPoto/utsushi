@@ -228,3 +228,102 @@ fn given_legacy_or_corrupt_resume_dat_when_parsed_then_compatible_and_safe() {
     let store = Store::open(dir.path(), NOW);
     assert_eq!(store.resume_audio_track(std::path::Path::new(r"C:\ZZ-TEST\x.mkv")), None);
 }
+
+/// Point 1 : GIVEN la case retenir decochee WHEN on choisit une piste sans langue THEN rien n'est ecrit.
+#[test]
+fn given_remember_audio_unchecked_when_saving_unlabelled_track_then_nothing_is_written() {
+    let dir = TempDir::new();
+    dir.put("preferences.toml", b"version = 4\naudio_remember = false\n");
+    let file_a = std::path::Path::new(r"C:\ZZ-TEST\decoche-a.mkv");
+    let mut store = Store::open(dir.path(), NOW);
+    assert_eq!(store.save_audio_track(file_a, 3, NOW), Ok(false));
+    assert_eq!(store.resume_audio_track(file_a), None);
+    assert!(!dir.path().join("resume.dat").exists(), "resume.dat ne doit pas etre cree");
+}
+
+/// Point 1 : GIVEN des pistes sans langue retenues et des positions de reprise WHEN la case est decochee
+/// THEN toutes les pistes retenues sont effacees du disque et aucune position ni horodatage n'est perdu.
+#[test]
+fn given_saved_audio_tracks_and_positions_when_remember_audio_unchecked_then_tracks_cleared_and_positions_kept() {
+    let dir = TempDir::new();
+    let with_pos = std::path::Path::new(r"C:\ZZ-TEST\avec-pos.mkv");
+    let track_only = std::path::Path::new(r"C:\ZZ-TEST\piste-seule.mkv");
+    let pos_only = std::path::Path::new(r"C:\ZZ-TEST\pos-seule.mkv");
+
+    let mut store = Store::open(dir.path(), NOW);
+    store.acknowledge_first_use().expect("first use");
+    assert_eq!(store.save_position(with_pos, 180, NOW + 10), Ok(true));
+    assert_eq!(store.save_audio_track(with_pos, 4, NOW + 15), Ok(true));
+    assert_eq!(store.save_audio_track(track_only, 2, NOW + 20), Ok(true));
+    assert_eq!(store.save_position(pos_only, 420, NOW + 25), Ok(true));
+
+    let before_raw = String::from_utf8(dir.read("resume.dat")).expect("utf8");
+    let with_pos_ts = before_raw
+        .lines()
+        .skip(1)
+        .find(|line| line.contains(" 180 "))
+        .expect("entree with_pos")
+        .split(' ')
+        .nth(2)
+        .expect("saved_at")
+        .to_owned();
+    let pos_only_ts = before_raw
+        .lines()
+        .skip(1)
+        .find(|line| line.contains(" 420 "))
+        .expect("entree pos_only")
+        .split(' ')
+        .nth(2)
+        .expect("saved_at")
+        .to_owned();
+
+    // Decocher la case « retenir ».
+    let mut prefs = *store.preferences();
+    prefs.remember_audio = false;
+    prefs.audio_language = None;
+    store.set_preferences(prefs).expect("set prefs");
+
+    assert_eq!(store.resume_audio_track(with_pos), None);
+    assert_eq!(store.resume_audio_track(track_only), None);
+    assert_eq!(store.resume_position(with_pos), Some(180));
+    assert_eq!(store.resume_position(pos_only), Some(420));
+    drop(store);
+
+    // Sur disque : aucune 4e colonne restante, positions et horodatages conserves intacts.
+    let after_raw = String::from_utf8(dir.read("resume.dat")).expect("utf8");
+    let data_lines: Vec<&str> = after_raw.lines().skip(1).collect();
+    assert_eq!(data_lines.len(), 2, "entree piste-seule retiree, les 2 positions conservees :\n{after_raw}");
+    for line in &data_lines {
+        assert_eq!(line.split(' ').count(), 3, "aucun audio_track_id ne doit rester : {line}");
+    }
+    assert!(data_lines.iter().any(|l| l.contains(&format!(" 180 {with_pos_ts}"))), "{after_raw}");
+    assert!(data_lines.iter().any(|l| l.contains(&format!(" 420 {pos_only_ts}"))), "{after_raw}");
+
+    // Meme si on recoche la case apres reouverture, les anciennes pistes ne reviennent pas.
+    let mut reopened = Store::open(dir.path(), NOW + 100);
+    let mut prefs = *reopened.preferences();
+    prefs.remember_audio = true;
+    reopened.set_preferences(prefs).expect("recheck");
+    assert_eq!(reopened.resume_audio_track(with_pos), None);
+    assert_eq!(reopened.resume_audio_track(track_only), None);
+    assert_eq!(reopened.resume_position(with_pos), Some(180));
+    assert_eq!(reopened.resume_position(pos_only), Some(420));
+}
+
+/// Point 5 : GIVEN un dossier exclu WHEN on appelle save_audio_track sur un fichier de ce dossier
+/// THEN rien n'est ecrit dans resume.dat et resume_audio_track renvoie None.
+#[test]
+fn given_excluded_folder_when_saving_unlabelled_audio_track_then_nothing_is_written() {
+    let dir = TempDir::new();
+    let excluded_dir = dir.path().join("ZZ-TEST-exclu");
+    std::fs::create_dir_all(&excluded_dir).expect("dossier exclu");
+    let excluded_file = excluded_dir.join("film-exclu.mkv");
+
+    let mut store = Store::open(dir.path(), NOW);
+    store.acknowledge_first_use().expect("first use");
+    store.add_exclusion(&excluded_dir).expect("add exclusion");
+
+    assert_eq!(store.save_audio_track(&excluded_file, 3, NOW), Ok(false));
+    assert_eq!(store.resume_audio_track(&excluded_file), None);
+    assert!(!dir.path().join("resume.dat").exists(), "resume.dat ne doit pas etre cree pour un dossier exclu");
+}

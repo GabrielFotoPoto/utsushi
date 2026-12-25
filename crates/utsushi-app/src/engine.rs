@@ -792,6 +792,10 @@ impl Worker {
         }
     }
 
+    fn plan_audio_for_open(&mut self, tracks: &[utsushi_ipc::TrackInfo]) -> crate::piste_audio::AudioPlan {
+        plan_audio_with_preferences(tracks, self.audio_track_id.take(), self.audio_language)
+    }
+
     fn begin_decode(&mut self, analysis: Analysis, info: &ProbeInfo) -> Result<(), ErrorKind> {
         drop(analysis.child);
         let luid = self.ensure_renderer()?.luid();
@@ -818,7 +822,7 @@ impl Worker {
         (self.sink)(Event::Probed { serial: self.serial, info: Box::new(info.clone()), file_size });
         // R4 + langue audio retenue + piste sans langue par fichier : priorité choix propre au fichier, puis langue
         // générale retenue, puis règle habituelle ; ouverte directement au démarrage.
-        let mut plan = plan_audio_with_preferences(&info.tracks, self.audio_track_id.take(), self.audio_language);
+        let mut plan = self.plan_audio_for_open(&info.tracks);
         let mut audio_tracks = AudioTracks::from_probe(&info.tracks);
         let mut audio_retry = None;
         let mut audio = None;
@@ -1530,16 +1534,20 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
     }
 
-    /// Choix d'une piste par son identifiant (menu, M.2) : sans effet si elle est inconnue, illisible, déjà jouée ou
-    /// si une bascule est en cours.
-    fn request_audio_track(&mut self, track_id: u32, _sink: &Sink, _serial: u32) {
+    /// Choix d'une piste par son identifiant (menu, M.2) : sans effet si elle est inconnue, illisible ou si une
+    /// bascule est en cours ; rechoisir la piste déjà jouée la ré-annonce (pour la retenir) sans relancer le son.
+    fn request_audio_track(&mut self, track_id: u32, sink: &Sink, serial: u32) {
         if self.pending_switch.is_some() {
             return;
         }
         let Some(index) = self.audio_tracks.entries().iter().position(|e| e.track_id == Some(track_id)) else {
             return;
         };
-        if self.audio_tracks.active() == Some(index) || !self.audio_tracks.entries()[index].selectable() {
+        if !self.audio_tracks.entries()[index].selectable() {
+            return;
+        }
+        if self.audio_tracks.active() == Some(index) {
+            announce_track(&mut self.audio_tracks, index, sink, serial);
             return;
         }
         self.begin_switch(index);
@@ -3926,6 +3934,66 @@ mod son_s3_tests {
         assert_eq!(play.pending_switch, Some(2));
         play.request_audio_track(4, &sink, 1);
         assert_eq!(play.audio.as_ref().expect("audio").selected, [4], "une bascule à la fois");
+    }
+
+    /// Point 6 : GIVEN la piste deja active WHEN l'utilisateur la rechoisit a la main THEN Event::AudioTrack est emis
+    /// (pour la retenir) sans relancer le son ni lancer de bascule.
+    #[test]
+    fn given_active_audio_track_when_reselected_manually_then_event_is_emitted_without_restarting_audio() {
+        let mut play = play_with_three_tracks();
+        let (sink, events) = test_sink();
+        play.request_audio_track(2, &sink, 9);
+        assert!(play.audio.as_ref().expect("audio").selected.is_empty(), "le son ne doit pas etre relance");
+        assert_eq!(play.pending_switch, None);
+        assert!(
+            matches!(
+                track_events(&events).as_slice(),
+                [Event::AudioTrack { index: 1, total: 3, track_id: Some(2), serial: 9, .. }]
+            ),
+            "Event::AudioTrack attendu pour la piste deja jouee : {:?}",
+            track_events(&events)
+        );
+    }
+
+    /// Point 5 : GIVEN Worker qui recoit SetAudioLanguage et SetAudioTrackId WHEN begin_decode planifie l'audio
+    /// THEN il passe bien la piste du fichier (consommee une fois) puis la langue retenue a plan_audio_with_preferences.
+    #[test]
+    fn given_worker_audio_preferences_when_planning_open_then_begin_decode_uses_track_id_once_then_language() {
+        let source = include_str!("engine.rs");
+        let source = &source[..source.find("mod tests {").unwrap_or(source.len())];
+        let begin = &source[source.find("fn begin_decode(").expect("begin_decode")..];
+        let begin = &begin[..begin.find("let mut audio_tracks =").expect("audio_tracks")];
+        assert!(
+            begin.contains("self.plan_audio_for_open(&info.tracks)"),
+            "begin_decode doit passer par self.plan_audio_for_open(&info.tracks)"
+        );
+
+        let config = EngineConfig {
+            decode_exe: PathBuf::from(r"C:\ZZ-TEST\decode.exe"),
+            analyze_exe: PathBuf::from(r"C:\ZZ-TEST\analyze.exe"),
+            audio_exe: PathBuf::from(r"C:\ZZ-TEST\audio.exe"),
+            timeouts: Timeouts::default(),
+            color: ColorSetting::Auto,
+            window: None,
+        };
+        let (sink, _events) = test_sink();
+        let supervisor = std::sync::Arc::new(Supervisor::new().expect("supervisor"));
+        let mut worker = Worker::new(config, sink, supervisor);
+
+        let tracks = [
+            TrackInfo { language: Some(*b"fra"), ..audio_info(Codec::Aac, true, 2, "") },
+            TrackInfo { language: Some(*b"eng"), ..audio_info(Codec::Aac, false, 3, "") },
+            TrackInfo { language: None, ..audio_info(Codec::Aac, false, 4, "") },
+        ];
+
+        worker.handle(Command::SetAudioLanguage(Some(SubtitleLanguage::ENGLISH)));
+        worker.handle(Command::SetAudioTrackId(Some(4)));
+        let first = worker.plan_audio_for_open(&tracks);
+        assert_eq!(first.candidates.front().and_then(|c| c.track_id), Some(4));
+
+        // Second fichier : audio_track_id a ete consomme (take), la langue generale `eng` prend le relais.
+        let second = worker.plan_audio_for_open(&tracks);
+        assert_eq!(second.candidates.front().and_then(|c| c.track_id), Some(3));
     }
 
     /// M.2 GIVEN une bascule réussie WHEN le résultat arrive THEN les pistes du menu sont republiées, la nouvelle cochée.

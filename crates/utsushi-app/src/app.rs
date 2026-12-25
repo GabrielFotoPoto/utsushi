@@ -1419,10 +1419,10 @@ impl App {
             Event::AudioTrack { index, total, label, language, track_id, serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     let excluded = self.file_excluded.get();
-                    let current = self.current.borrow();
+                    let file = self.file.borrow();
                     if remember_audio_from_event(
                         &mut self.data.borrow_mut(),
-                        current.as_deref(),
+                        file.path(),
                         excluded,
                         language,
                         track_id,
@@ -3549,6 +3549,9 @@ fn remember_audio_from_event(
     track_id: Option<u32>,
     now: u64,
 ) -> bool {
+    if !data.preferences().remember_audio {
+        return false;
+    }
     if let Some(language) = language {
         data.remember_audio_language(language, excluded);
         if let Some(path) = current {
@@ -3556,6 +3559,7 @@ fn remember_audio_from_event(
         }
         true
     } else if let Some(track_id) = track_id
+        && !excluded
         && let Some(path) = current
     {
         data.remember_audio_track(path, track_id, now);
@@ -4063,5 +4067,100 @@ mod tests {
         assert_eq!(data.saved_audio_track(&path), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 1 : GIVEN la case « retenir » decochee WHEN un evenement AudioTrack arrive (avec ou sans langue)
+    /// THEN ni langue ni piste sans langue n'est ecrite.
+    #[test]
+    fn given_remember_audio_unchecked_when_audio_track_event_arrives_then_neither_language_nor_track_is_saved() {
+        let dir = std::env::temp_dir().join(format!("utsushi-app-audio-unchecked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut data = Data::from_dir(Ok(dir.clone()), 1_700_000_000);
+        data.acknowledge_first_use();
+        data.apply(crate::data::Change::AudioRemember(false));
+        let path = PathBuf::from(r"C:\Videos\ZZ-TEST-audio-decoche.mkv");
+
+        assert!(!remember_audio_from_event(&mut data, Some(&path), false, None, Some(7), 1_700_000_001));
+        assert_eq!(data.saved_audio_track(&path), None);
+        assert_eq!(data.preferences().audio_language, None);
+
+        assert!(!remember_audio_from_event(
+            &mut data,
+            Some(&path),
+            false,
+            Some(utsushi_store::SubtitleLanguage::ENGLISH),
+            Some(4),
+            1_700_000_002,
+        ));
+        assert_eq!(data.preferences().audio_language, None);
+        assert_eq!(data.saved_audio_track(&path), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 2 : GIVEN un film termine sans boucle (leave_current vide `current`, mais `CurrentFile` garde le chemin)
+    /// WHEN l'utilisateur change de piste audio THEN `Event::AudioTrack` lit `self.file.borrow().path()` et retient la
+    /// nouvelle piste a la reouverture.
+    #[test]
+    fn given_ended_file_when_audio_track_changes_then_new_track_is_remembered_using_current_file() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let branch = &source[source.find("Event::AudioTrack {").expect("Event::AudioTrack")..];
+        let branch = &branch[..branch.find("Event::AudioTracks {").expect("Event::AudioTracks")];
+        assert!(
+            branch.contains("self.file.borrow()") && !branch.contains("self.current.borrow()"),
+            "Event::AudioTrack doit utiliser self.file.borrow().path() (conserve apres Event::Ended)"
+        );
+
+        let dir = std::env::temp_dir().join(format!("utsushi-app-audio-ended-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut data = Data::from_dir(Ok(dir.clone()), 1_700_000_000);
+        data.acknowledge_first_use();
+        let path = PathBuf::from(r"C:\Videos\ZZ-TEST-audio-fin.mkv");
+        let mut file = CurrentFile::default();
+        file.started(path.clone());
+        // Fin du film : `leave_current` oublie la position, mais `CurrentFile` garde le chemin.
+        data.on_leave(&path, 120_000_000, 120_000_000, true, 1_700_000_001);
+        assert!(file.path().is_some());
+
+        // Changement vers une piste sans langue a la fin du film : la nouvelle piste est retenue.
+        assert!(!remember_audio_from_event(&mut data, file.path(), false, None, Some(6), 1_700_000_002));
+        assert_eq!(data.saved_audio_track(&path), Some(6));
+
+        // Changement ensuite vers une piste avec langue : langue retenue et piste sans langue effacee.
+        assert!(remember_audio_from_event(
+            &mut data,
+            file.path(),
+            false,
+            Some(utsushi_store::SubtitleLanguage::FRENCH),
+            Some(2),
+            1_700_000_003,
+        ));
+        assert_eq!(data.preferences().audio_language, Some(utsushi_store::SubtitleLanguage::FRENCH));
+        assert_eq!(data.saved_audio_track(&path), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 5 : GIVEN `open_file_path` WHEN un fichier est ouvert THEN la piste audio sans langue retenue pour ce
+    /// fichier (`SetAudioTrackId`) et la langue audio generale (`SetAudioLanguage`) sont envoyees avant `Open`.
+    #[test]
+    fn given_open_file_path_when_opening_then_saved_audio_track_and_language_are_sent_before_open() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let rest = &source[source.find("fn open_file_path").expect("open_file_path")..];
+        let open = &rest[..rest[17..].find("\n    fn ").map_or(rest.len(), |end| end + 17)];
+
+        let read_track = open.find("self.data.borrow().saved_audio_track(&path)").expect("lecture saved_audio_track");
+        let send_track =
+            open.find("self.send(EngineCommand::SetAudioTrackId(file_audio_track));").expect("SetAudioTrackId");
+        let send_lang = open
+            .find("self.send(EngineCommand::SetAudioLanguage(self.preferred_audio_language()));")
+            .expect("SetAudioLanguage");
+        let send_open = open.find("self.send(EngineCommand::Open {").expect("EngineCommand::Open");
+
+        assert!(read_track < send_track, "saved_audio_track doit alimenter SetAudioTrackId");
+        assert!(send_track < send_open, "SetAudioTrackId doit etre envoye avant Open");
+        assert!(send_lang < send_open, "SetAudioLanguage doit etre envoye avant Open");
     }
 }

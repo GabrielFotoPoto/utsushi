@@ -694,11 +694,18 @@ impl Data {
 
     /// Piste audio sans langue gardée pour ce fichier (`track_id > 0`), à côté de la reprise (`resume.dat`).
     pub fn saved_audio_track(&self, path: &Path) -> Option<u32> {
+        if !self.preferences().remember_audio {
+            return None;
+        }
         self.store.as_ref()?.resume_audio_track(path)
     }
 
-    /// Retient la piste audio sans langue pour ce fichier seul (rien d'écrit en mode privé, dossier exclu ou reprise coupée).
+    /// Retient la piste audio sans langue pour ce fichier seul (rien d'écrit si la case est décochée, en mode privé,
+    /// dossier exclu ou reprise coupée).
     pub fn remember_audio_track(&mut self, path: &Path, track_id: u32, now: u64) {
+        if !self.preferences().remember_audio {
+            return;
+        }
         let Some(store) = self.store.as_mut() else { return };
         if store.save_audio_track(path, track_id, now).is_err() {
             store.report(Event::OperationFailed("resume-audio"));
@@ -1425,6 +1432,42 @@ pub(crate) mod tests {
         // Effacer l'historique supprime aussi la piste retenue.
         assert!(reopened.erase_history());
         assert_eq!(reopened.saved_audio_track(file_a), None);
+    }
+
+    /// Point 1 (Data) : GIVEN la case retenir decochee WHEN on choisit une piste sans langue THEN rien n'est ecrit ;
+    /// GIVEN une piste deja retenue et une position WHEN on decoche la case THEN la piste disparait du disque sans
+    /// perdre la position de reprise.
+    #[test]
+    fn given_remember_audio_unchecked_when_saving_or_reading_audio_track_then_ignored_and_cleared_on_disk() {
+        let dir = TempDir::new();
+        let file_a = std::path::Path::new(r"C:\ZZ-TEST\decoche-data-a.mkv");
+        let file_b = std::path::Path::new(r"C:\ZZ-TEST\decoche-data-b.mkv");
+
+        let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        data.on_leave(file_a, 180 * SECOND, DURATION, false, NOW + 10);
+        data.remember_audio_track(file_a, 4, NOW + 20);
+        assert_eq!(data.saved_audio_track(file_a), Some(4));
+        assert_eq!(data.saved_position(file_a), Some(180));
+
+        // Decocher la case efface la piste sans langue mais conserve la position de reprise.
+        data.apply(Change::AudioRemember(false));
+        assert_eq!(data.saved_audio_track(file_a), None);
+        assert_eq!(data.saved_position(file_a), Some(180));
+
+        // Tant que la case est decochee, choisir une piste sans langue n'ecrit rien.
+        data.remember_audio_track(file_b, 3, NOW + 30);
+        assert_eq!(data.saved_audio_track(file_b), None);
+        drop(data);
+
+        // A la reouverture, la piste reste effacee meme si la case est recochee, et la position est intacte.
+        let mut reopened = dir.data(NOW + 60);
+        assert_eq!(reopened.saved_audio_track(file_a), None);
+        assert_eq!(reopened.saved_audio_track(file_b), None);
+        assert_eq!(reopened.saved_position(file_a), Some(180));
+        reopened.apply(Change::AudioRemember(true));
+        assert_eq!(reopened.saved_audio_track(file_a), None);
+        assert_eq!(reopened.saved_audio_track(file_b), None);
     }
 
     #[test]

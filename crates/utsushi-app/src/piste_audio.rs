@@ -56,16 +56,19 @@ pub fn plan_audio_with_preferences(
     let audio: Vec<(usize, &TrackInfo)> =
         tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Audio).collect();
     let default_rank = audio.iter().find(|(_, t)| t.default).or(audio.first()).map(|(rank, _)| *rank);
-    let matches_track_id =
-        |track: &TrackInfo| preferred_track_id.is_some_and(|wanted| wanted != 0 && track.track_id == wanted);
-    let matches_language = |track: &TrackInfo| {
-        preferred_language.is_some()
-            && track.language.and_then(|code| std::str::from_utf8(&code).ok().and_then(SubtitleLanguage::from_code))
-                == preferred_language
+    let track_language = |track: &TrackInfo| {
+        track.language.and_then(|code| std::str::from_utf8(&code).ok().and_then(SubtitleLanguage::from_code))
     };
+    let matches_track_id = |track: &TrackInfo| {
+        preferred_track_id.is_some_and(|wanted| wanted != 0 && track.track_id == wanted)
+            && track_language(track).is_none()
+    };
+    let matches_language =
+        |track: &TrackInfo| preferred_language.is_some() && track_language(track) == preferred_language;
     let mut order: Vec<(usize, &TrackInfo)> = Vec::with_capacity(audio.len());
     order.extend(audio.iter().filter(|(_, t)| matches_track_id(t)));
-    order.extend(audio.iter().filter(|(_, t)| !matches_track_id(t) && matches_language(t)));
+    order.extend(audio.iter().filter(|(_, t)| !matches_track_id(t) && matches_language(t) && t.default));
+    order.extend(audio.iter().filter(|(_, t)| !matches_track_id(t) && matches_language(t) && !t.default));
     order.extend(
         audio.iter().filter(|(rank, t)| Some(*rank) == default_rank && !matches_track_id(t) && !matches_language(t)),
     );
@@ -729,5 +732,54 @@ mod tests {
         let plan = plan_audio_with_preferences(&tracks, Some(99), None);
         assert_eq!(ranks(&plan), [0, 1]);
         assert!(!plan.default_skipped && !plan.none_readable);
+    }
+
+    /// Point 3 : GIVEN un fichier remplace au meme chemin ou le track_id retenu porte maintenant une langue
+    /// WHEN on planifie avec une langue retenue THEN le numero de piste est ignore et la langue retenue decide.
+    #[test]
+    fn given_replaced_file_where_saved_track_id_now_has_language_when_planning_then_preferred_language_wins() {
+        let tracks = [
+            audio_lang(Codec::Aac, true, 2, Some(b"fra")),
+            audio_lang(Codec::Aac, false, 3, Some(b"jpn")),
+            audio_lang(Codec::Aac, false, 4, Some(b"eng")),
+        ];
+        // track_id = 3 avait ete retenu sur un ancien fichier sans langue, mais porte maintenant `jpn`.
+        let plan = plan_audio_with_preferences(&tracks, Some(3), Some(utsushi_store::prefs::SubtitleLanguage::ENGLISH));
+        assert_eq!(ranks(&plan), [2, 0, 1]);
+        assert_eq!(plan.candidates[0].track_id, Some(4));
+        assert!(!plan.default_skipped);
+
+        // Si le track_id retenu reste sans langue (`None` ou `und`), il est toujours accepte.
+        let untagged = [audio_lang(Codec::Aac, true, 2, Some(b"eng")), audio_lang(Codec::Aac, false, 3, Some(b"und"))];
+        let plan_und =
+            plan_audio_with_preferences(&untagged, Some(3), Some(utsushi_store::prefs::SubtitleLanguage::ENGLISH));
+        assert_eq!(ranks(&plan_und), [1, 0]);
+        assert_eq!(plan_und.candidates[0].track_id, Some(3));
+    }
+
+    /// Point 4 : GIVEN plusieurs pistes dans la langue retenue WHEN on planifie
+    /// THEN la piste marquee par defaut l'emporte, sinon la premiere.
+    #[test]
+    fn given_multiple_tracks_in_preferred_language_when_planning_then_default_track_wins_otherwise_first() {
+        let with_default = [
+            audio_lang(Codec::Aac, false, 2, Some(b"fra")),
+            audio_lang(Codec::Aac, false, 3, Some(b"eng")),
+            audio_lang(Codec::Aac, true, 4, Some(b"fra")),
+        ];
+        let plan = plan_audio_with_language(&with_default, Some(utsushi_store::prefs::SubtitleLanguage::FRENCH));
+        assert_eq!(ranks(&plan), [2, 0, 1]);
+        assert_eq!(plan.candidates[0].track_id, Some(4));
+        assert!(!plan.default_skipped);
+
+        let without_default = [
+            audio_lang(Codec::Aac, false, 2, Some(b"fra")),
+            audio_lang(Codec::Aac, true, 3, Some(b"eng")),
+            audio_lang(Codec::Aac, false, 4, Some(b"fra")),
+        ];
+        let plan_first =
+            plan_audio_with_language(&without_default, Some(utsushi_store::prefs::SubtitleLanguage::FRENCH));
+        assert_eq!(ranks(&plan_first), [0, 2, 1]);
+        assert_eq!(plan_first.candidates[0].track_id, Some(2));
+        assert!(!plan_first.default_skipped);
     }
 }

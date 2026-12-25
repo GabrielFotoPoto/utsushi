@@ -229,6 +229,9 @@ impl Store {
         if old.resume && !new.resume {
             self.clear_resume()?;
         }
+        if old.remember_audio && !new.remember_audio {
+            self.clear_all_audio_tracks()?;
+        }
         if self.fault.is_some() {
             return Ok(SaveOutcome::NotWritten(NotWritten::FaultyFileKept));
         }
@@ -357,10 +360,10 @@ impl Store {
         self.resume.get(&id).map(|e| e.position_secs).filter(|&secs| secs > 0)
     }
 
-    /// Piste audio sans langue retenue pour ce fichier (`track_id > 0`). `None` si la reprise est désactivée,
-    /// en mode privé, pour un dossier exclu ou sans entrée.
+    /// Piste audio sans langue retenue pour ce fichier (`track_id > 0`). `None` si la mémorisation audio ou la
+    /// reprise est désactivée, en mode privé, pour un dossier exclu ou sans entrée.
     pub fn resume_audio_track(&self, path: &Path) -> Option<u32> {
-        if !self.resume_active() || self.exclusions.excludes(path) {
+        if !self.prefs.remember_audio || !self.resume_active() || self.exclusions.excludes(path) {
             return None;
         }
         let id = identify(self.key.as_ref()?, path).ok()?;
@@ -387,10 +390,11 @@ impl Store {
     }
 
     /// Enregistre la piste audio sans langue choisie pour ce fichier, à côté de sa position de reprise (`resume.dat`).
-    /// `Ok(false)` en mode privé, si la reprise est désactivée, pour un dossier exclu ou si les préférences sont refusées.
+    /// `Ok(false)` en mode privé, si la mémorisation audio ou la reprise est désactivée, pour un dossier exclu ou si
+    /// les préférences sont refusées.
     pub fn save_audio_track(&mut self, path: &Path, track_id: u32, now: u64) -> Result<bool, StoreError> {
         self.clock = now;
-        if !self.resume_active() || self.exclusions.excludes(path) {
+        if !self.prefs.remember_audio || !self.resume_active() || self.exclusions.excludes(path) {
             return Ok(false);
         }
         if track_id == 0 {
@@ -421,6 +425,15 @@ impl Store {
             self.resume.upsert(ResumeEntry { audio_track_id: None, ..existing });
         }
         self.persist_resume()
+    }
+
+    /// Efface uniquement `audio_track_id` sur toutes les entrées de `resume.dat`, sans perdre aucune position de
+    /// reprise ni aucun horodatage. En mode privé ou sur fichier refusé, rien n'est écrit sur disque.
+    pub fn clear_all_audio_tracks(&mut self) -> Result<(), StoreError> {
+        if self.resume.clear_all_audio_tracks() && !self.is_private() && self.fault.is_none() {
+            self.persist_resume()?;
+        }
+        Ok(())
     }
 
     /// Oublie l'entrée complète de ce fichier (position de reprise et piste audio retenue).

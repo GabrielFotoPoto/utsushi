@@ -69,6 +69,23 @@ impl ResumeCache {
         self.entries.len() != before
     }
 
+    /// Efface `audio_track_id` sur toutes les entrées en conservant intactes toutes les positions de reprise et leurs
+    /// horodatages (`saved_at`). Les entrées qui n'avaient pas de position (`position_secs == 0`) sont retirées.
+    /// Renvoie `true` si au moins une entrée a changé.
+    pub fn clear_all_audio_tracks(&mut self) -> bool {
+        let mut changed = false;
+        self.entries.retain_mut(|e| {
+            if e.audio_track_id.is_some() {
+                changed = true;
+                e.audio_track_id = None;
+                e.position_secs > 0
+            } else {
+                true
+            }
+        });
+        changed
+    }
+
     /// Purge au démarrage (C28) : entrées de plus de 365 jours ou datées de plus d'un jour dans le futur.
     /// Renvoie `true` si quelque chose a été retiré.
     pub fn purge(&mut self, now: u64) -> bool {
