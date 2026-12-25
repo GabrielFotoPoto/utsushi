@@ -462,7 +462,7 @@ impl Model {
     }
 
     /// Rien ne recouvre la vidéo : la souris et le clavier de lecture agissent (C40).
-    fn video_interactive(&self) -> bool {
+    pub fn video_interactive(&self) -> bool {
         self.has_video() && !self.preferences_open && self.notice.is_none()
     }
 

@@ -33,7 +33,11 @@ export component OsdWindow inherits Window {
     property <length> pad-x: 16px;
     property <length> pad-y: 6px;
     property <float> max-width-ratio: 0.62;
-    property <string> text: root.kind == "limited" ? Texts.limited(root.amount, root.requested)
+    // Message de taille (lot Z) : des phrases, jamais coupees, sur presque toute la largeur.
+    property <bool> wraps: root.kind == "scale-adapted" || root.kind == "scale-refused";
+    property <string> text: root.kind == "scale-adapted" ? Texts.scale-adapted(root.requested, root.amount)
+        : root.kind == "scale-refused" ? Texts.scale-refused(root.amount)
+        : root.kind == "limited" ? Texts.limited(root.amount, root.requested)
         : root.kind == "audio-track" ? Texts.audio-track(root.detail, root.amount, root.requested)
         : root.kind == "subtitle-track" ? Texts.subtitle-track(root.detail)
         : root.kind == "chapter" ? Texts.chapter(root.amount, root.requested, root.detail)
@@ -70,7 +74,7 @@ export component OsdWindow inherits Window {
     if root.text != "" : Rectangle {
         x: root.margin;
         y: root.margin;
-        width: min(label.preferred-width + 2 * (root.pad-x + root.border), root.width * root.max-width-ratio);
+        width: min(label.preferred-width + 2 * (root.pad-x + root.border), root.width * (root.wraps ? 0.9 : root.max-width-ratio));
         height: label.preferred-height + 2 * (root.pad-y + root.border);
         background: Theme.surface-raised;
         border-width: root.border;
@@ -86,8 +90,8 @@ export component OsdWindow inherits Window {
             color: Theme.text;
             font-size: Theme.font-size * 1.625;
             font-weight: 600;
-            overflow: elide;
-            wrap: no-wrap;
+            overflow: root.wraps ? clip : elide;
+            wrap: root.wraps ? word-wrap : no-wrap;
             accessible-role: none;
         }
     }

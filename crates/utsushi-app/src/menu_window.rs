@@ -165,6 +165,7 @@ impl MenuPopup {
                 badge_forced: item.badges.forced,
                 badge_sdh: item.badges.hearing_impaired,
                 badge_preferred: item.badges.preferred,
+                adapted: item.adapted,
             })
             .collect();
         // Les intitulés du début sont longs : même largeur que les pistes à pastilles.
@@ -175,6 +176,11 @@ impl MenuPopup {
 
     pub fn set_selected(&self, index: usize) {
         self.window.set_selected(i32::try_from(index).unwrap_or(0));
+    }
+
+    /// La hauteur de la zone de travail (pixels physiques) : les lignes se serrent pour que le menu y tienne.
+    pub fn set_available_height(&self, physical: i32, scale: f32) {
+        self.window.set_available_height(physical as f32 / scale);
     }
 
     /// La taille voulue en pixels physiques, pour l'échelle `scale` de l'écran (la fenêtre la donne en pixels logiques).

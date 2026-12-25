@@ -73,6 +73,10 @@ export component MainWindow inherits Window {
     in property <string> notice-resume;
     // Début du dossier passé à l'ouverture (lot D-b), en secondes, pour l'annonce ; 0 : rien à annoncer.
     in property <int> intro-skipped: 0;
+    // Derniere taille annoncee (lot Z3) : genre du message, pourcentage demande et obtenu.
+    in property <string> scale-notice-kind;
+    in property <int> scale-notice-requested;
+    in property <int> scale-notice-amount;
     in property <int> notice-lines: 0;
     in property <bool> cursor-hidden: false;
 
@@ -739,6 +743,19 @@ export component MainWindow inherits Window {
             reset-confirmed => { root.reset-confirmed(); }
             close => { root.action("close-preferences"); }
         }
+    }
+
+    // Annonce de la taille adaptee ou refusee (lot Z3), sans rien d'affiche.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 1px;
+        height: 1px;
+        accessible-role: text;
+        accessible-label: root.scale-notice-kind == "scale-adapted" ? Texts.scale-adapted(root.scale-notice-requested, root.scale-notice-amount)
+            : root.scale-notice-kind == "scale-refused" ? Texts.scale-refused(root.scale-notice-amount)
+            : "";
+        accessible-live-region: polite;
     }
 
     // Annonce du début passé (lot D-b), sans rien d'affiché : la superposition, jamais activée, ne serait pas lue.

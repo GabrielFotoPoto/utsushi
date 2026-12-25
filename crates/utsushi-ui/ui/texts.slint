@@ -128,6 +128,14 @@ export global Texts {
             + "\n" + @tr("" => "Touche Début : revenir à 0:00");
     }
 
+    // Taille de fenêtre (lot Z) : le message d'adaptation, en deux lignes, et la raison d'un refus.
+    public pure function scale-adapted(requested: int, percent: int) -> string {
+        return @tr("" => "{} % dépasse l'écran", requested) + "\n" + @tr("" => "Taille adaptée automatiquement : {} %", percent);
+    }
+    public pure function scale-refused(percent: int) -> string {
+        return @tr("" => "{} % : plus petit que la fenêtre minimale", percent);
+    }
+
     public pure function osd(kind: string, amount: int) -> string {
         if (kind == "intro-skipped") { return intro-skipped(amount); }
         if (kind == "intro-set") { return @tr("" => "Vidéos de ce dossier : début à {}", time-of(amount)); }
@@ -482,6 +490,16 @@ export global Texts {
     }
     public pure function menu-intro-forget(time: string) -> string {
         return time == "" ? @tr("" => "Ne plus passer le début") : @tr("" => "Ne plus passer le début ({})", time);
+    }
+    out property <string> menu-scale: @tr("" => "Taille de la fenêtre");
+    out property <string> menu-scale-adapted: @tr("" => "adapté à l'écran");
+    out property <string> menu-scale-too-small: @tr("" => "plus petit que la fenêtre minimale");
+    public pure function menu-scale-size(kind: string) -> string {
+        if (kind == "window-scale-quarter") { return @tr("" => "25 %"); }
+        if (kind == "window-scale-half") { return @tr("" => "50 %"); }
+        if (kind == "window-scale-original") { return @tr("" => "100 % (taille d'origine)"); }
+        if (kind == "window-scale-larger") { return @tr("" => "150 %"); }
+        return @tr("" => "200 %");
     }
     out property <string> menu-no-playlist: @tr("" => "aucune liste : ouvrez un dossier");
     out property <string> menu-properties: @tr("" => "Propriétés...");

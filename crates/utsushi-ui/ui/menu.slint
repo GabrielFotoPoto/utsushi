@@ -22,6 +22,8 @@ export struct MenuRow {
     badge-forced: bool,
     badge-sdh: bool,
     badge-preferred: bool,
+    // Taille de fenetre qui depasse l'ecran (lot Z) : la ligne reste active.
+    adapted: bool,
 }
 
 // Une pastille : un mot court dans un cadre, jamais la couleur seule.
@@ -57,7 +59,13 @@ export component MenuWindow inherits Window {
 
     // Taille voulue de la fenetre (pixels logiques) : le programme la pose et la cale dans l'ecran.
     out property <length> content-width: max(18 * Theme.font-size, root.shortcut-width + root.label-width + 5 * Theme.spacing + root.check-size);
-    out property <length> content-height: layout.preferred-height + 2 * root.border-size;
+    out property <length> content-height: max(min(layout.preferred-height + 2 * root.border-size, root.available-height),
+        root.rows.length * root.least-row + 4 * root.border-size);
+
+    // Hauteur offerte par l'ecran (pixels logiques), posee par le programme : la mise en page serre les lignes pour y tenir,
+    // sans jamais passer sous la hauteur normale de 44.
+    in property <length> available-height: 100000px;
+    property <length> least-row: min(Theme.control-height, 44px);
 
     property <length> border-size: 2px;
     property <length> check-size: Theme.font-size * 1.25;
@@ -77,6 +85,8 @@ export component MenuWindow inherits Window {
         : kind == "subtitles-submenu" ? Texts.menu-subtitles
         : kind == "intro-submenu" ? Texts.menu-intro
         : kind == "subtitles-off" ? Texts.menu-subtitles-off
+        : kind == "scale-submenu" ? Texts.menu-scale
+        : kind == "window-scale-quarter" || kind == "window-scale-half" || kind == "window-scale-original" || kind == "window-scale-larger" || kind == "window-scale-double" ? Texts.menu-scale-size(kind)
         : kind == "toggle-playlist" ? Texts.menu-show-playlist
         : kind == "properties" ? Texts.menu-properties
         : Texts.menu-shortcuts
@@ -91,12 +101,14 @@ export component MenuWindow inherits Window {
         : root.label-of(row.kind)
     }
 
-    // Les pastilles d'une piste, dites aussi au lecteur d'ecran (elles font partie du nom accessible de la ligne).
+    // Les marques d'une ligne (pastilles d'une piste, taille adaptee), dites aussi au lecteur d'ecran : elles font partie
+    // du nom accessible de la ligne.
     pure function badges-of(row: MenuRow) -> string {
         (row.badge-preferred ? ", " + Texts.menu-subtitles-preferred : "")
         + (row.badge-default ? ", " + Texts.menu-subtitles-default : "")
         + (row.badge-forced ? ", " + Texts.menu-subtitles-forced : "")
         + (row.badge-sdh ? ", " + Texts.menu-subtitles-sdh : "")
+        + (row.adapted ? ", " + Texts.menu-scale-adapted : "")
     }
 
     // Ligne de raison sous une ligne non activable.
@@ -104,7 +116,8 @@ export component MenuWindow inherits Window {
         row.kind == "audio-track" ? Texts.menu-track-note(row.reason, row.detail)
         : row.kind == "subtitles-embedded" ? Texts.menu-subtitle-note(row.reason, row.detail)
         : row.kind == "open-subtitles" ? Texts.menu-subtitles-need-video
-        : row.kind == "intro-submenu" ? Texts.menu-subtitles-need-video
+        : row.kind == "intro-submenu" || row.kind == "scale-submenu" ? Texts.menu-subtitles-need-video
+        : row.kind == "window-scale-quarter" || row.kind == "window-scale-half" || row.kind == "window-scale-original" || row.kind == "window-scale-larger" || row.kind == "window-scale-double" ? Texts.menu-scale-too-small
         : row.kind == "intro-set" ? Texts.menu-intro-range
         : row.kind == "intro-forget" ? Texts.menu-intro-none
         : Texts.menu-no-playlist
@@ -134,7 +147,7 @@ export component MenuWindow inherits Window {
             layout := VerticalLayout {
                 padding: root.border-size;
                 for row[index] in root.rows : Rectangle {
-                    min-height: Theme.control-height;
+                    min-height: root.least-row;
                     preferred-height: max(Theme.control-height, row-layout.preferred-height);
                     background: index == root.selected ? Theme.accent : transparent;
                     border-width: index == root.selected ? Theme.focus-width : 0px;
@@ -211,8 +224,16 @@ export component MenuWindow inherits Window {
                                 if row.badge-sdh : Pill { text: Texts.menu-subtitles-sdh; ink: ink; }
                             }
 
+                            if row.adapted : Text {
+                                text: Texts.menu-scale-adapted;
+                                color: index == root.selected ? Theme.on-accent : Theme.text-muted;
+                                font-size: Theme.font-size * 0.875;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+
                             Text {
-                                text: row.kind == "audio-submenu" || row.kind == "subtitles-submenu" || (row.kind == "intro-submenu" && !row.unavailable) ? row.shortcut + "  >" : row.shortcut;
+                                text: row.kind == "audio-submenu" || row.kind == "subtitles-submenu" || ((row.kind == "intro-submenu" || row.kind == "scale-submenu") && !row.unavailable) ? row.shortcut + "  >" : row.shortcut;
                                 color: index == root.selected ? Theme.on-accent : Theme.text-muted;
                                 font-size: Theme.font-size;
                                 vertical-alignment: center;
