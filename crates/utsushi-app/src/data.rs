@@ -117,6 +117,8 @@ pub enum Change {
     SubtitleLanguage(Option<SubtitleLanguage>),
     /// La case « Retenir mon choix de sous-titres ».
     SubtitleRemember(bool),
+    /// La case « Retenir la langue audio ».
+    AudioRemember(bool),
     /// « Réinitialiser le style » : le style revient au défaut (la langue préférée n'est pas touchée).
     SubtitleReset,
 }
@@ -188,6 +190,7 @@ impl Change {
                 _ => None,
             },
             "sub-remember" => flag().map(Change::SubtitleRemember),
+            "audio-remember" => flag().map(Change::AudioRemember),
             "sub-reset" => Some(Change::SubtitleReset),
             _ => None,
         }
@@ -222,6 +225,12 @@ impl Change {
                 prefs.remember_subtitles = on;
                 if !on {
                     prefs.subtitle_choice = None;
+                }
+            }
+            Change::AudioRemember(on) => {
+                prefs.remember_audio = on;
+                if !on {
+                    prefs.audio_language = None;
                 }
             }
             Change::SubtitleReset => prefs.subtitle = SubtitleStyle::default(),
@@ -393,11 +402,19 @@ pub struct Data {
     /// Choix de sous-titres qui ne doit pas être écrit (mode privé, dossier exclu, préférences refusées) : il vaut
     /// jusqu'à la fermeture du lecteur et ne rejoint jamais les réglages écrits.
     session_subtitles: Option<(Option<SubtitleLanguage>, Option<SubtitleChoice>)>,
+    /// Langue audio retenue en mémoire seulement (mode privé, dossier exclu, préférences refusées).
+    session_audio_language: Option<SubtitleLanguage>,
 }
 
 impl Data {
     pub fn new(store: Store) -> Data {
-        Data { store: Some(store), memory: Preferences::default(), is_held_elsewhere: false, session_subtitles: None }
+        Data {
+            store: Some(store),
+            memory: Preferences::default(),
+            is_held_elsewhere: false,
+            session_subtitles: None,
+            session_audio_language: None,
+        }
     }
 
     /// Sans dossier de données : réglages par défaut en mémoire, mode privé pour la session, rien n'est écrit.
@@ -407,6 +424,7 @@ impl Data {
             memory: Preferences { private_mode: true, ..Preferences::default() },
             is_held_elsewhere: false,
             session_subtitles: None,
+            session_audio_language: None,
         }
     }
 
@@ -429,6 +447,7 @@ impl Data {
             store: None,
             is_held_elsewhere: true,
             session_subtitles: None,
+            session_audio_language: None,
         }
     }
 
@@ -437,11 +456,14 @@ impl Data {
         self.store.is_none()
     }
 
-    /// Les réglages en vigueur : ceux du stockage, complétés du choix de sous-titres de la session.
+    /// Les réglages en vigueur : ceux du stockage, complétés des choix de session.
     pub fn preferences(&self) -> Preferences {
         let mut prefs = self.stored_preferences();
         if let Some((language, choice)) = self.session_subtitles {
             (prefs.subtitle_language, prefs.subtitle_choice) = (language, choice);
+        }
+        if let Some(language) = self.session_audio_language {
+            prefs.audio_language = Some(language);
         }
         prefs
     }
@@ -476,6 +498,24 @@ impl Data {
         pick.apply_to(&mut wanted);
         if let Some(store) = &mut self.store {
             // Un échec d'écriture laisse le choix appliqué à la session ; le stockage le note au journal.
+            let _ = store.remember_preferences(wanted);
+        }
+    }
+
+    /// Retient la langue audio choisie manuellement. Case décochée : rien. `off_disk` ou mode privé / préférences
+    /// refusées / liste d'exclusion illisible : retenue en mémoire pour la session seulement, rien d'écrit sur disque.
+    pub fn remember_audio_language(&mut self, language: SubtitleLanguage, off_disk: bool) {
+        if !self.preferences().remember_audio {
+            return;
+        }
+        if off_disk || self.keeps_choice_off_disk() {
+            self.session_audio_language = Some(language);
+            return;
+        }
+        self.session_audio_language = None;
+        let mut wanted = self.stored_preferences();
+        wanted.audio_language = Some(language);
+        if let Some(store) = &mut self.store {
             let _ = store.remember_preferences(wanted);
         }
     }
@@ -516,6 +556,9 @@ impl Data {
     pub fn apply(&mut self, change: Change) -> Saved {
         if matches!(change, Change::SubtitleLanguage(_) | Change::SubtitleRemember(_)) {
             self.session_subtitles = None;
+        }
+        if matches!(change, Change::AudioRemember(_)) {
+            self.session_audio_language = None;
         }
         let mut prefs = self.stored_preferences();
         change.apply_to(&mut prefs);
@@ -566,6 +609,7 @@ impl Data {
     /// « Réinitialiser les réglages », après confirmation (C33). `false` : le fichier n'a pas pu être supprimé.
     pub fn reset(&mut self, now: u64) -> bool {
         self.session_subtitles = None;
+        self.session_audio_language = None;
         match &mut self.store {
             Some(store) => store.reset_preferences(now).is_ok(),
             None => {
@@ -1269,6 +1313,48 @@ pub(crate) mod tests {
         assert_eq!(dir.read("preferences.toml"), before, "case décochée : rien n'est écrit");
         data.apply(Change::SubtitleLanguage(Some(SubtitleLanguage::ENGLISH)));
         assert_eq!(remembered(data.preferences()), (Some("eng"), None));
+    }
+
+    /// GIVEN la case « Retenir la langue audio » cochee hors mode prive WHEN l'utilisateur choisit `eng`
+    /// THEN `audio_language = "eng"` est ecrit et retrouve a la reouverture ; mode prive, dossier exclu ou case
+    /// decochee n'ecrivent rien.
+    #[test]
+    fn given_audio_language_choice_when_remembered_then_written_only_when_allowed() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        data.remember_audio_language(SubtitleLanguage::ENGLISH, false);
+        assert_eq!(dir.data(NOW + DAY).preferences().audio_language, Some(SubtitleLanguage::ENGLISH));
+        let text = String::from_utf8(dir.read("preferences.toml")).expect("texte");
+        assert!(text.contains("audio_language = \"eng\"\n") && !text.contains("ZZ-TEST"), "{text}");
+
+        // Case decochee : oublie la langue retenue et n'ecrit plus rien.
+        assert_eq!(Change::from_panel("audio-remember", 0), Some(Change::AudioRemember(false)));
+        data.apply(Change::AudioRemember(false));
+        assert_eq!(data.preferences().audio_language, None);
+        assert!(!data.preferences().remember_audio);
+        let before = dir.read("preferences.toml");
+        data.remember_audio_language(SubtitleLanguage::FRENCH, false);
+        assert_eq!(dir.read("preferences.toml"), before, "case decochee : rien n'est ecrit");
+        assert_eq!(data.preferences().audio_language, None);
+
+        // Mode prive, dossier exclu, preferences refusees : rien n'est ecrit sur disque.
+        for (label, file, excluded) in [
+            ("prive", "version = 4\nprivate_mode = true\n", false),
+            ("dossier exclu", "version = 4\ntheme = \"light\"\n", true),
+            ("fichier refuse", "version = 4\ninconnu = 1\n", false),
+        ] {
+            let dir = TempDir::new();
+            dir.put("preferences.toml", file.as_bytes());
+            let before = dir.read("preferences.toml");
+            let mut data = dir.data(NOW);
+            data.remember_audio_language(SubtitleLanguage::ENGLISH, excluded);
+            assert_eq!(data.preferences().audio_language, Some(SubtitleLanguage::ENGLISH), "{label}");
+            assert_eq!(dir.read("preferences.toml"), before, "{label}");
+            data.apply(Change::Theme(Theme::HighContrast));
+            let after = String::from_utf8(dir.read("preferences.toml")).expect("texte");
+            assert!(!after.contains("audio_language"), "{label} : ne doit pas fuir\n{after}");
+        }
     }
 
     #[test]

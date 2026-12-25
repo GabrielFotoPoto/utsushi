@@ -34,8 +34,10 @@ use crate::audio_sync::{AUDIBLE_RATES, AudioSyncState, SpeedMute};
 use crate::data::{intro_target_us, resume_target_us};
 use crate::map;
 use crate::piste_audio::{
-    AudioRetry, AudioStart, AudioTracks, NextTrack, Pending, Relaunches, SKIP_PAST_STUCK_US, SKIPPED_NOTICE, plan_audio,
+    AudioRetry, AudioStart, AudioTracks, NextTrack, Pending, Relaunches, SKIP_PAST_STUCK_US, SKIPPED_NOTICE,
+    plan_audio_with_language,
 };
+use utsushi_store::prefs::SubtitleLanguage;
 
 /// La bascule vers la piste `index` a abouti : elle est annoncée et cochée au menu.
 fn announce_track(tracks: &mut AudioTracks, index: usize, sink: &Sink, serial: u32) {
@@ -44,7 +46,7 @@ fn announce_track(tracks: &mut AudioTracks, index: usize, sink: &Sink, serial: u
         let position = u8::try_from(index + 1).unwrap_or(u8::MAX);
         let total = u8::try_from(tracks.len()).unwrap_or(u8::MAX);
         let label = utsushi_ui::osd::HiddenText(entry.label.clone());
-        sink(Event::AudioTrack { index: position, total, label, serial });
+        sink(Event::AudioTrack { index: position, total, label, language: entry.language, serial });
     }
     sink(Event::AudioTracks { entries: tracks.menu_entries(), serial });
 }
@@ -130,6 +132,8 @@ pub enum Command {
     SelectAudioTrack {
         track_id: u32,
     },
+    /// Langue audio retenue à appliquer à l'ouverture des prochains fichiers (`None` : règle du fichier).
+    SetAudioLanguage(Option<SubtitleLanguage>),
     Shutdown,
 }
 
@@ -156,6 +160,7 @@ impl std::fmt::Debug for Command {
             Self::SelectAudioTrack { track_id } => {
                 f.debug_struct("SelectAudioTrack").field("track_id", track_id).finish()
             }
+            Self::SetAudioLanguage(lang) => f.debug_tuple("SetAudioLanguage").field(&lang.is_some()).finish(),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -183,8 +188,14 @@ pub enum Event {
     /// (C75).
     Bitrate(Option<u32>),
     /// La piste audio `index` sur `total` (rangs à partir de 1) joue désormais ; `label` est son intitulé brut, assaini
-    /// et tronqué (lot M.1).
-    AudioTrack { index: u8, total: u8, label: utsushi_ui::osd::HiddenText, serial: u32 },
+    /// et tronqué (lot M.1), `language` sa langue normalisée si connue.
+    AudioTrack {
+        index: u8,
+        total: u8,
+        label: utsushi_ui::osd::HiddenText,
+        language: Option<SubtitleLanguage>,
+        serial: u32,
+    },
     /// Il n'y a pas d'autre piste audio lisible : rien n'a changé (lot M.1).
     AudioTrackSingle { serial: u32 },
     /// Le son vient d'être coupé parce que la vitesse appliquée, `percent`, n'est pas 1x.
@@ -222,8 +233,8 @@ impl std::fmt::Debug for Event {
                 f.debug_struct("AudioNotice").field("error", error).field("serial", serial).finish()
             }
             Self::Bitrate(bitrate) => f.debug_tuple("Bitrate").field(bitrate).finish(),
-            // Sans l'intitulé de la piste (texte venu du fichier, C29).
-            Self::AudioTrack { index, total, label, serial } => f
+            // Sans l'intitulé ni la langue de la piste (texte venu du fichier, C29).
+            Self::AudioTrack { index, total, label, serial, .. } => f
                 .debug_struct("AudioTrack")
                 .field("index", index)
                 .field("total", total)
@@ -573,6 +584,8 @@ struct Worker {
     origin: Instant,
     /// Volume de la session, en pour cent ; transmis au pipeline audio de chaque fichier (2.13).
     volume: i32,
+    /// Langue audio retenue pour l'ouverture des fichiers.
+    audio_language: Option<SubtitleLanguage>,
 }
 
 impl Worker {
@@ -588,6 +601,7 @@ impl Worker {
             serial: 0,
             origin: Instant::now(),
             volume: 100,
+            audio_language: None,
         }
     }
 
@@ -668,6 +682,9 @@ impl Worker {
                 if let Phase::Playing(play) = &mut self.phase {
                     play.request_audio_track(track_id, &self.sink, self.serial);
                 }
+            }
+            Command::SetAudioLanguage(language) => {
+                self.audio_language = language;
             }
             Command::Seek { target_us, serial } => {
                 self.serial = serial;
@@ -781,9 +798,9 @@ impl Worker {
         let file_size = analysis.file.metadata().ok().map(|meta| meta.len());
         let (start_us, from_intro) = start_position(analysis.resume_secs, analysis.intro_secs, duration_us);
         (self.sink)(Event::Probed { serial: self.serial, info: Box::new(info.clone()), file_size });
-        // R4 : la piste audio est choisie sur la sonde (règle « lisible » partagée) ; si le fils la refuse à l'ouverture,
-        // les suivantes sont essayées (quatre essais au plus), un seul avis.
-        let mut plan = plan_audio(&info.tracks);
+        // R4 + langue audio retenue : la piste audio est choisie sur la sonde (langue retenue si présente, sinon règle
+        // habituelle) et ouverte directement au démarrage ; si le fils la refuse, les suivantes sont essayées.
+        let mut plan = plan_audio_with_language(&info.tracks, self.audio_language);
         let mut audio_tracks = AudioTracks::from_probe(&info.tracks);
         let mut audio_retry = None;
         let mut audio = None;
@@ -3840,6 +3857,7 @@ mod son_s3_tests {
                 index: 3,
                 total: 3,
                 label: utsushi_ui::osd::HiddenText("eng - Commentary".to_owned()),
+                language: Some(SubtitleLanguage::ENGLISH),
                 serial: 1
             }]
         );

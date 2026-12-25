@@ -313,6 +313,7 @@ export component PreferencesPanel inherits Rectangle {
     in property <int> subtitle-active-language: 0;
     // La case « Retenir mon choix » n'existe que sur les systemes qui activent la piste retenue (Windows).
     in property <bool> remember-available: false;
+    in property <bool> audio-remember: true;
     private property <bool> remembering: remember-available && subtitle.remember;
     // Nom d'une langue de la liste fermee des sous-titres (rang de 1 a 6).
     pure function language-name(index: int) -> string {
@@ -838,6 +839,13 @@ export component PreferencesPanel inherits Rectangle {
                                 focused(y, h) => { scroller.reveal(y, h); }
                             }
                         }
+                        if root.remember-available : Toggle {
+                            text: Texts.audio-remember;
+                            checked: root.audio-remember;
+                            toggled => { root.set("audio-remember", root.audio-remember ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        if root.remember-available && root.audio-remember : Hint { text: Texts.audio-remember-hint; }
                         if root.remember-available : Toggle {
                             text: Texts.sub-remember;
                             checked: root.subtitle.remember;

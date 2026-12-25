@@ -5,6 +5,8 @@ Statut : **cadrage et maquette validés par l'utilisateur le 16/12/2026 (section
 Base de l'état relevé : `main` au commit `7e0b191`.
 
 > **R4 livré** (bascule automatique à l'ouverture, `crates/utsushi-app/src/piste_audio.rs`) : voir CHANGELOG.
+>
+> **Décision mise à jour (retour d'essai `0.4.0-rc.1`, pour la `0.4.0-rc.2`)** : remplace P9a/P9b et la décision 2 du 16/12/2026. Le choix manuel d'une piste audio (menu Audio ou raccourci « piste audio suivante ») retient automatiquement sa langue ISO 639-2 normalisée (`fre`/`fra`, `ger`/`deu` équivalents) dans `preferences.toml` (schéma v4 inchangé, clés facultatives `audio_language` et `audio_remember`), contrôlée par la case « Retenir la langue audio d'un fichier à l'autre » dans les Préférences (cochée par défaut). À l'ouverture du fichier suivant, une piste jouable dans cette langue s'ouvre directement au démarrage ; sinon la règle habituelle s'applique. Un choix automatique ne retient rien ; mode privé, dossier exclu, préférences refusées ou case décochée n'écrivent rien sur disque.
 
 ## 1. Ce qui existe (état réel, `main`)
 

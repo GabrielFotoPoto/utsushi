@@ -1170,6 +1170,7 @@ impl App {
         self.main.set_intro_skipped(0);
         let resume_secs = self.data.borrow().saved_position(&path);
         let intro_secs = self.data.borrow().intro_start(&path);
+        self.send(EngineCommand::SetAudioLanguage(self.preferred_audio_language()));
         self.send(EngineCommand::Open { path, serial, resume_secs, intro_secs });
         self.apply(effects);
     }
@@ -1413,8 +1414,13 @@ impl App {
                 }
             }
             // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
-            Event::AudioTrack { index, total, label, serial } => {
+            Event::AudioTrack { index, total, label, language, serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
+                    if let Some(language) = language {
+                        let excluded = self.file_excluded.get();
+                        self.data.borrow_mut().remember_audio_language(language, excluded);
+                        self.send(EngineCommand::SetAudioLanguage(self.preferred_audio_language()));
+                    }
                     self.main.set_audio_track_index(i32::from(index));
                     self.main.set_audio_track_total(i32::from(total));
                     self.main.set_audio_track_label(label.0.as_str().into());
@@ -1811,6 +1817,7 @@ impl App {
             *self.theme.borrow_mut() = theme;
         }
         self.send(EngineCommand::SetColor(color_setting_of(prefs.color_matrix)));
+        self.send(EngineCommand::SetAudioLanguage(self.preferred_audio_language()));
         // La langue change à chaud, sans redémarrage (C23) : en cas d'échec le texte courant reste lisible.
         if Language::resolve(language_of(prefs.language), system_language()).apply().is_err() {
             self.data.borrow_mut().language_not_applied();
@@ -1845,6 +1852,7 @@ impl App {
         main.set_pref_magnetic_edges(prefs.magnetic_edges);
         main.set_pref_subtitle(crate::subtitle_style::view_of(&prefs));
         main.set_pref_subtitle_remember_available(true);
+        main.set_pref_audio_remember(prefs.remember_audio);
         snapping::set_enabled(prefs.magnetic_edges);
         main.set_private_mode(data.is_private());
         main.set_storage_unavailable(data.storage_unavailable() && !self.storage_notice_hidden.get());
@@ -2985,6 +2993,11 @@ impl App {
         if self.file_choice.borrow_mut().leave(&mut self.data.borrow_mut(), excluded) {
             self.sync_data();
         }
+    }
+
+    fn preferred_audio_language(&self) -> Option<utsushi_store::prefs::SubtitleLanguage> {
+        let prefs = self.data.borrow().preferences();
+        prefs.remember_audio.then_some(prefs.audio_language).flatten()
     }
 
     /// Choisit une piste de sous-titres intégrée (lot ST.10) : refusée avec un avis si elle est inconnue ou illisible, la
