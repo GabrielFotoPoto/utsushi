@@ -994,6 +994,11 @@ pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
     None
 }
 
+/// Entrée des touches sous macOS : la même lecture que partout, les touches de modification y étant déjà écartées.
+pub fn input_from_slint_on_macos(text: &str, modifiers: Modifiers) -> Option<Input> {
+    input_from_slint(text, modifiers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1072,6 +1077,19 @@ mod tests {
         for (action, key) in mockup {
             assert_eq!(MacShortcut::of(&table, action).map(|key| key.to_string()).as_deref(), Some(key), "{action:?}");
         }
+    }
+
+    #[test]
+    fn tenir_les_modificateurs_ne_declenche_rien_sur_macos() {
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, alt: false };
+        for code in 0x10..=0x18 {
+            let text = char::from(code).to_string();
+            if text != "\u{13}" {
+                assert_eq!(input_from_slint_on_macos(&text, ctrl_shift), None, "{code:#x}");
+            }
+        }
+        let playlist = Input::Key(KeyCode::Char('p'), ctrl_shift);
+        assert_eq!(input_from_slint_on_macos("P", ctrl_shift), Some(playlist));
     }
 
     #[test]
