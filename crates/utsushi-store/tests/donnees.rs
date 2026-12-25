@@ -396,7 +396,7 @@ fn c28_le_cache_est_borne_en_nombre_d_entrees() {
     let key = [7u8; 32];
     for i in 0..(resume::MAX_ENTRIES + 5) {
         let id = identify(&key, Path::new(&format!(r"C:\ZZ-TEST-{i}.mp4"))).expect("id");
-        cache.upsert(resume::ResumeEntry { id, position_secs: 1, saved_at: i as u64 });
+        cache.upsert(resume::ResumeEntry { id, position_secs: 1, saved_at: i as u64, audio_track_id: None });
     }
     assert_eq!(cache.len(), resume::MAX_ENTRIES);
     let first = identify(&key, Path::new(r"C:\ZZ-TEST-0.mp4")).expect("id");

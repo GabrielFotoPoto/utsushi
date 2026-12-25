@@ -35,7 +35,7 @@ use crate::data::{intro_target_us, resume_target_us};
 use crate::map;
 use crate::piste_audio::{
     AudioRetry, AudioStart, AudioTracks, NextTrack, Pending, Relaunches, SKIP_PAST_STUCK_US, SKIPPED_NOTICE,
-    plan_audio_with_language,
+    plan_audio_with_preferences,
 };
 use utsushi_store::prefs::SubtitleLanguage;
 
@@ -46,7 +46,14 @@ fn announce_track(tracks: &mut AudioTracks, index: usize, sink: &Sink, serial: u
         let position = u8::try_from(index + 1).unwrap_or(u8::MAX);
         let total = u8::try_from(tracks.len()).unwrap_or(u8::MAX);
         let label = utsushi_ui::osd::HiddenText(entry.label.clone());
-        sink(Event::AudioTrack { index: position, total, label, language: entry.language, serial });
+        sink(Event::AudioTrack {
+            index: position,
+            total,
+            label,
+            language: entry.language,
+            track_id: entry.track_id,
+            serial,
+        });
     }
     sink(Event::AudioTracks { entries: tracks.menu_entries(), serial });
 }
@@ -134,6 +141,8 @@ pub enum Command {
     },
     /// Langue audio retenue à appliquer à l'ouverture des prochains fichiers (`None` : règle du fichier).
     SetAudioLanguage(Option<SubtitleLanguage>),
+    /// Piste audio sans langue retenue pour le prochain fichier ouvert (`None` : aucune).
+    SetAudioTrackId(Option<u32>),
     Shutdown,
 }
 
@@ -161,6 +170,7 @@ impl std::fmt::Debug for Command {
                 f.debug_struct("SelectAudioTrack").field("track_id", track_id).finish()
             }
             Self::SetAudioLanguage(lang) => f.debug_tuple("SetAudioLanguage").field(&lang.is_some()).finish(),
+            Self::SetAudioTrackId(id) => f.debug_tuple("SetAudioTrackId").field(id).finish(),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -188,12 +198,13 @@ pub enum Event {
     /// (C75).
     Bitrate(Option<u32>),
     /// La piste audio `index` sur `total` (rangs à partir de 1) joue désormais ; `label` est son intitulé brut, assaini
-    /// et tronqué (lot M.1), `language` sa langue normalisée si connue.
+    /// et tronqué (lot M.1), `language` sa langue normalisée si connue, `track_id` son identifiant de conteneur.
     AudioTrack {
         index: u8,
         total: u8,
         label: utsushi_ui::osd::HiddenText,
         language: Option<SubtitleLanguage>,
+        track_id: Option<u32>,
         serial: u32,
     },
     /// Il n'y a pas d'autre piste audio lisible : rien n'a changé (lot M.1).
@@ -586,6 +597,8 @@ struct Worker {
     volume: i32,
     /// Langue audio retenue pour l'ouverture des fichiers.
     audio_language: Option<SubtitleLanguage>,
+    /// Piste audio sans langue retenue pour le fichier en cours d'ouverture (consommée une fois).
+    audio_track_id: Option<u32>,
 }
 
 impl Worker {
@@ -602,6 +615,7 @@ impl Worker {
             origin: Instant::now(),
             volume: 100,
             audio_language: None,
+            audio_track_id: None,
         }
     }
 
@@ -685,6 +699,9 @@ impl Worker {
             }
             Command::SetAudioLanguage(language) => {
                 self.audio_language = language;
+            }
+            Command::SetAudioTrackId(track_id) => {
+                self.audio_track_id = track_id;
             }
             Command::Seek { target_us, serial } => {
                 self.serial = serial;
@@ -798,9 +815,9 @@ impl Worker {
         let file_size = analysis.file.metadata().ok().map(|meta| meta.len());
         let (start_us, from_intro) = start_position(analysis.resume_secs, analysis.intro_secs, duration_us);
         (self.sink)(Event::Probed { serial: self.serial, info: Box::new(info.clone()), file_size });
-        // R4 + langue audio retenue : la piste audio est choisie sur la sonde (langue retenue si présente, sinon règle
-        // habituelle) et ouverte directement au démarrage ; si le fils la refuse, les suivantes sont essayées.
-        let mut plan = plan_audio_with_language(&info.tracks, self.audio_language);
+        // R4 + langue audio retenue + piste sans langue par fichier : priorité choix propre au fichier, puis langue
+        // générale retenue, puis règle habituelle ; ouverte directement au démarrage.
+        let mut plan = plan_audio_with_preferences(&info.tracks, self.audio_track_id.take(), self.audio_language);
         let mut audio_tracks = AudioTracks::from_probe(&info.tracks);
         let mut audio_retry = None;
         let mut audio = None;
@@ -3858,6 +3875,7 @@ mod son_s3_tests {
                 total: 3,
                 label: utsushi_ui::osd::HiddenText("eng - Commentary".to_owned()),
                 language: Some(SubtitleLanguage::ENGLISH),
+                track_id: Some(4),
                 serial: 1
             }]
         );

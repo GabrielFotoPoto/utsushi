@@ -1170,6 +1170,8 @@ impl App {
         self.main.set_intro_skipped(0);
         let resume_secs = self.data.borrow().saved_position(&path);
         let intro_secs = self.data.borrow().intro_start(&path);
+        let file_audio_track = self.data.borrow().saved_audio_track(&path);
+        self.send(EngineCommand::SetAudioTrackId(file_audio_track));
         self.send(EngineCommand::SetAudioLanguage(self.preferred_audio_language()));
         self.send(EngineCommand::Open { path, serial, resume_secs, intro_secs });
         self.apply(effects);
@@ -1414,12 +1416,19 @@ impl App {
                 }
             }
             // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
-            Event::AudioTrack { index, total, label, language, serial } => {
+            Event::AudioTrack { index, total, label, language, track_id, serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     if let Some(language) = language {
                         let excluded = self.file_excluded.get();
                         self.data.borrow_mut().remember_audio_language(language, excluded);
+                        if let Some(path) = self.current.borrow().as_ref() {
+                            self.data.borrow_mut().clear_audio_track(path);
+                        }
                         self.send(EngineCommand::SetAudioLanguage(self.preferred_audio_language()));
+                    } else if let Some(track_id) = track_id
+                        && let Some(path) = self.current.borrow().as_ref()
+                    {
+                        self.data.borrow_mut().remember_audio_track(path, track_id, unix_now());
                     }
                     self.main.set_audio_track_index(i32::from(index));
                     self.main.set_audio_track_total(i32::from(total));

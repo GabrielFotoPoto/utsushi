@@ -692,6 +692,27 @@ impl Data {
         self.store.as_ref()?.resume_position(path)
     }
 
+    /// Piste audio sans langue gardée pour ce fichier (`track_id > 0`), à côté de la reprise (`resume.dat`).
+    pub fn saved_audio_track(&self, path: &Path) -> Option<u32> {
+        self.store.as_ref()?.resume_audio_track(path)
+    }
+
+    /// Retient la piste audio sans langue pour ce fichier seul (rien d'écrit en mode privé, dossier exclu ou reprise coupée).
+    pub fn remember_audio_track(&mut self, path: &Path, track_id: u32, now: u64) {
+        let Some(store) = self.store.as_mut() else { return };
+        if store.save_audio_track(path, track_id, now).is_err() {
+            store.report(Event::OperationFailed("resume-audio"));
+        }
+    }
+
+    /// Efface la piste audio sans langue retenue pour ce fichier (ex. choix ultérieur d'une piste avec langue).
+    pub fn clear_audio_track(&mut self, path: &Path) {
+        let Some(store) = self.store.as_mut() else { return };
+        if store.clear_audio_track(path).is_err() {
+            store.report(Event::OperationFailed("resume-audio"));
+        }
+    }
+
     /// Le début à passer pour ce fichier, en secondes (lot D-b).
     pub fn intro_start(&self, path: &Path) -> Option<u32> {
         self.store.as_ref()?.intro_start(path)
@@ -780,7 +801,7 @@ impl Data {
             if floor.is_unwatched(position_us) { Leave::Forget } else { on_leave(position_us, duration_us, ended) };
         let (what, done) = match leave {
             Leave::Keep(secs) => ("resume-save", store.save_position(path, secs, now).map(|_| ())),
-            Leave::Forget => ("resume-clear", store.clear_position(path)),
+            Leave::Forget => ("resume-clear", store.clear_position_only(path)),
         };
         if done.is_err() {
             store.report(Event::OperationFailed(what));
@@ -1355,6 +1376,33 @@ pub(crate) mod tests {
             let after = String::from_utf8(dir.read("preferences.toml")).expect("texte");
             assert!(!after.contains("audio_language"), "{label} : ne doit pas fuir\n{after}");
         }
+    }
+
+    /// Criteres 1, 2, 3, 4 (Data) : piste audio sans langue retenue par fichier a cote de resume.dat,
+    /// survit a une fermeture < 5s, n'affecte pas un autre fichier ni la langue globale, et disparait a l'effacement.
+    #[test]
+    fn given_unlabelled_audio_track_in_data_when_left_and_reopened_then_scoped_to_file_and_cleared_with_history() {
+        let dir = TempDir::new();
+        let file_a = std::path::Path::new(r"C:\ZZ-TEST\sans-langue-a.mkv");
+        let file_b = std::path::Path::new(r"C:\ZZ-TEST\sans-langue-b.mkv");
+
+        let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        data.remember_audio_language(SubtitleLanguage::ENGLISH, false);
+        data.remember_audio_track(file_a, 4, NOW);
+        // Fermeture apres 2 s (< 5 s = Leave::Forget pour la position) : la piste audio du fichier reste.
+        data.on_leave(file_a, 2_000_000, 120_000_000, false, NOW + 2);
+        drop(data);
+
+        let mut reopened = dir.data(NOW + 60);
+        assert_eq!(reopened.saved_audio_track(file_a), Some(4));
+        assert_eq!(reopened.saved_position(file_a), None);
+        assert_eq!(reopened.saved_audio_track(file_b), None);
+        assert_eq!(reopened.preferences().audio_language, Some(SubtitleLanguage::ENGLISH));
+
+        // Effacer l'historique supprime aussi la piste retenue.
+        assert!(reopened.erase_history());
+        assert_eq!(reopened.saved_audio_track(file_a), None);
     }
 
     #[test]

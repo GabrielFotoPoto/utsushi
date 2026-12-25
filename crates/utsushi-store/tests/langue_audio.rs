@@ -128,3 +128,103 @@ fn given_v3_v4_or_corrupt_audio_keys_when_opened_then_no_loss_and_no_crash() {
         assert!(parsed.remember_audio, "{extra}");
     }
 }
+
+/// Critere 1 & 2 (stockage) : GIVEN un fichier dont la 2e piste audio n'a pas de langue WHEN enregistree
+/// dans resume.dat THEN retrouvee a la reouverture pour CE fichier seulement, sans toucher a l'autre fichier
+/// ni a la langue generale retenue.
+#[test]
+fn given_unlabelled_audio_track_when_saved_in_resume_then_restored_for_that_file_only() {
+    let dir = TempDir::new();
+    let file_a = std::path::Path::new(r"C:\ZZ-TEST\film-a.mkv");
+    let file_b = std::path::Path::new(r"C:\ZZ-TEST\film-b.mkv");
+
+    let mut store = Store::open(dir.path(), NOW);
+    store.acknowledge_first_use().expect("first use");
+    assert_eq!(store.save_audio_track(file_a, 3, NOW), Ok(true));
+    assert_eq!(store.resume_audio_track(file_a), Some(3));
+    assert_eq!(store.resume_audio_track(file_b), None);
+    assert_eq!(store.resume_position(file_a), None, "aucune position de reprise ne doit etre inventee");
+    assert_eq!(store.preferences().audio_language, None, "langue generale inchangee");
+    drop(store);
+
+    let reopened = Store::open(dir.path(), NOW + 60);
+    assert_eq!(reopened.resume_audio_track(file_a), Some(3));
+    assert_eq!(reopened.resume_audio_track(file_b), None);
+    assert_eq!(reopened.resume_position(file_a), None);
+    assert_eq!(reopened.preferences().audio_language, None);
+}
+
+/// Critere 3 : GIVEN le mode prive ou l'historique de reprise desactive WHEN une piste sans langue est choisie
+/// THEN rien n'est ecrit dans resume.dat.
+#[test]
+fn given_private_mode_or_resume_disabled_when_saving_audio_track_then_nothing_is_written() {
+    let file_a = std::path::Path::new(r"C:\ZZ-TEST\film-prive.mkv");
+    for (label, prefs_text) in
+        [("mode prive", "version = 4\nprivate_mode = true\n"), ("reprise desactivee", "version = 4\nresume = false\n")]
+    {
+        let dir = TempDir::new();
+        dir.put("preferences.toml", prefs_text.as_bytes());
+        let mut store = Store::open(dir.path(), NOW);
+        assert_eq!(store.save_audio_track(file_a, 3, NOW), Ok(false), "{label}");
+        assert_eq!(store.resume_audio_track(file_a), None, "{label}");
+        assert!(!dir.path().join("resume.dat").exists(), "{label} : resume.dat ne doit pas etre cree");
+    }
+}
+
+/// Critere 4 : GIVEN l'historique efface (en entier ou pour ce fichier) THEN la piste retenue disparait avec lui.
+#[test]
+fn given_history_erased_all_or_for_file_when_reopened_then_saved_audio_track_is_gone() {
+    let file_a = std::path::Path::new(r"C:\ZZ-TEST\film-efface-a.mkv");
+    let file_b = std::path::Path::new(r"C:\ZZ-TEST\film-efface-b.mkv");
+
+    let dir = TempDir::new();
+    let mut store = Store::open(dir.path(), NOW);
+    store.acknowledge_first_use().expect("first use");
+    store.save_audio_track(file_a, 2, NOW).expect("a");
+    store.save_audio_track(file_b, 4, NOW).expect("b");
+
+    // Effacement pour ce fichier seulement.
+    store.clear_position(file_a).expect("clear a");
+    assert_eq!(store.resume_audio_track(file_a), None);
+    assert_eq!(store.resume_audio_track(file_b), Some(4));
+
+    // Effacement complet de l'historique.
+    store.erase_playback_data().expect("erase all");
+    assert_eq!(store.resume_audio_track(file_b), None);
+    assert!(!dir.path().join("resume.dat").exists());
+}
+
+/// Critere 5 & compatibilite 0.3.0 / 0.4.0-rc.1 :
+/// - Une ligne 3 colonnes (0.3.0 / 0.4.0-rc.1) est relue sans perte avec audio_track_id = None.
+/// - Une 4e colonne illisible (abc, 0, -1, trop longue) retombe sur None sans erreur ni perte de la position.
+/// - Un resume.dat structurellement corrompu est jete proprement sans erreur.
+#[test]
+fn given_legacy_or_corrupt_resume_dat_when_parsed_then_compatible_and_safe() {
+    use utsushi_store::resume::ResumeCache;
+
+    let id = "a".repeat(64);
+    // Format 0.3.0 / 0.4.0-rc.1 (3 colonnes)
+    let legacy = format!("utsushi-resume 1\n{id} 120 {NOW}\n");
+    let parsed = ResumeCache::parse(legacy.as_bytes()).expect("legacy 3 colonnes");
+    assert_eq!(parsed.len(), 1);
+    let rendered = parsed.render();
+    assert_eq!(rendered, legacy, "une entree sans audio_track_id garde le format exact 3 colonnes");
+
+    // 4e colonne valide
+    let with_track = format!("utsushi-resume 1\n{id} 120 {NOW} 3\n");
+    let parsed_track = ResumeCache::parse(with_track.as_bytes()).expect("4 colonnes");
+    assert_eq!(parsed_track.render(), with_track);
+
+    // 4e colonne illisible -> piste ignoree (None), position conservee, pas d'erreur
+    for bad_col in ["0", "abc", "-1", "99999999999999", "\u{202e}3"] {
+        let raw = format!("utsushi-resume 1\n{id} 120 {NOW} {bad_col}\n");
+        let parsed = ResumeCache::parse(raw.as_bytes()).expect("4e colonne illisible ne doit pas planter");
+        assert_eq!(parsed.render(), legacy, "repli sans piste pour {bad_col:?}");
+    }
+
+    // Fichier completement corrompu -> Store::open jette sans erreur
+    let dir = TempDir::new();
+    dir.put("resume.dat", b"corrompu-ZZ-TEST\n");
+    let store = Store::open(dir.path(), NOW);
+    assert_eq!(store.resume_audio_track(std::path::Path::new(r"C:\ZZ-TEST\x.mkv")), None);
+}
