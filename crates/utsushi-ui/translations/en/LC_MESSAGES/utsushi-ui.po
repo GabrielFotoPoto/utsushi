@@ -1294,3 +1294,18 @@ msgstr "Opening skipped: {}:{}"
 
 msgid "Touche Début : revenir à 0:00"
 msgstr "Home key: back to 0:00"
+
+msgid "Fenêtre à 25 % de la vidéo"
+msgstr "Window at 25% of the video"
+
+msgid "Fenêtre à 50 % de la vidéo"
+msgstr "Window at 50% of the video"
+
+msgid "Fenêtre à 100 % de la vidéo"
+msgstr "Window at 100% of the video"
+
+msgid "Fenêtre à 150 % de la vidéo"
+msgstr "Window at 150% of the video"
+
+msgid "Fenêtre à 200 % de la vidéo"
+msgstr "Window at 200% of the video"

@@ -1294,3 +1294,18 @@ msgstr "Début passé : {}:{}"
 
 msgid "Touche Début : revenir à 0:00"
 msgstr "Touche Début : revenir à 0:00"
+
+msgid "Fenêtre à 25 % de la vidéo"
+msgstr "Fenêtre à 25 % de la vidéo"
+
+msgid "Fenêtre à 50 % de la vidéo"
+msgstr "Fenêtre à 50 % de la vidéo"
+
+msgid "Fenêtre à 100 % de la vidéo"
+msgstr "Fenêtre à 100 % de la vidéo"
+
+msgid "Fenêtre à 150 % de la vidéo"
+msgstr "Fenêtre à 150 % de la vidéo"
+
+msgid "Fenêtre à 200 % de la vidéo"
+msgstr "Fenêtre à 200 % de la vidéo"
