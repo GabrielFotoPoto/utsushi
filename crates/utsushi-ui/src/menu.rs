@@ -181,6 +181,27 @@ pub struct IntroMenu {
     pub retained: Option<u32>,
 }
 
+/// Ce que donnerait une taille du sous-menu « Taille de la fenêtre » (lot Z3) : le programme le tire du même calcul que
+/// le redimensionnement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScaleChoice {
+    /// La taille demandée, ou rien à en dire (fenêtre non mesurable, plein écran).
+    #[default]
+    Fits,
+    /// Elle dépasse l'écran : elle y sera adaptée.
+    Adapted,
+    /// Plus petite que la fenêtre minimale : ligne barrée.
+    TooSmall,
+}
+
+const SCALES: [ActionId; 5] = [
+    ActionId::WindowScale25,
+    ActionId::WindowScale50,
+    ActionId::WindowScale100,
+    ActionId::WindowScale150,
+    ActionId::WindowScale200,
+];
+
 /// Ce qu'une ligne déclenche.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuTarget {
@@ -193,6 +214,8 @@ pub enum MenuTarget {
     SubtitleSubmenu,
     /// La ligne « Début des vidéos du dossier » : ouvre le sous-menu (lot D-b3).
     IntroSubmenu,
+    /// La ligne « Taille de la fenêtre » : ouvre le sous-menu (lot Z3).
+    ScaleSubmenu,
     /// « Commencer les vidéos de ce dossier ici », avec la position montrée.
     IntroSet(u32),
     /// « Ne plus passer le début ».
@@ -239,6 +262,8 @@ pub struct MenuItem {
     pub subtitle_reason: Option<SubtitleMenuReason>,
     /// Pastilles d'une piste de sous-titres.
     pub badges: Badges,
+    /// Taille de fenêtre qui dépasse l'écran : « adapté à l'écran », ligne active.
+    pub adapted: bool,
 }
 
 impl std::fmt::Debug for MenuItem {
@@ -266,6 +291,7 @@ impl MenuItem {
             detail: String::new(),
             subtitle_reason: None,
             badges: Badges::default(),
+            adapted: false,
         }
     }
 
@@ -280,6 +306,7 @@ impl MenuItem {
             detail: String::new(),
             subtitle_reason: None,
             badges: Badges::default(),
+            adapted: false,
         }
     }
 
@@ -293,6 +320,7 @@ impl MenuItem {
             MenuTarget::IntroSubmenu => "intro-submenu",
             MenuTarget::IntroSet(_) => "intro-set",
             MenuTarget::IntroForget => "intro-forget",
+            MenuTarget::ScaleSubmenu => "scale-submenu",
             MenuTarget::SubtitleOff => "subtitles-off",
             MenuTarget::SubtitleEmbedded(_) => "subtitles-embedded",
             MenuTarget::SubtitleTrack => "subtitles-track",
@@ -348,6 +376,7 @@ pub enum MenuLevel {
     Audio,
     Subtitles,
     Intro,
+    Scale,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,6 +385,9 @@ pub struct ContextMenu {
     audio: Vec<MenuItem>,
     subtitles: Vec<MenuItem>,
     intro: Vec<MenuItem>,
+    scale: Vec<MenuItem>,
+    /// Touches des cinq tailles (aucune sur macOS), lues dans la table à l'ouverture.
+    scale_shortcuts: [String; 5],
     level: MenuLevel,
     selected: usize,
     /// Ligne sélectionnée du premier niveau, rendue au retour du sous-menu.
@@ -396,6 +428,12 @@ impl ContextMenu {
             audio,
             subtitles: Vec::new(),
             intro: Vec::new(),
+            scale: Vec::new(),
+            // Les caractères AZERTY sont la même touche que le chiffre : seul le chiffre est montré.
+            scale_shortcuts: SCALES.map(|action| {
+                let inputs = table.inputs_of(action).into_iter().map(|input| input.to_string());
+                inputs.into_iter().find(|keys| keys.ends_with(|c: char| c.is_ascii_digit())).unwrap_or_default()
+            }),
             level: MenuLevel::Main,
             selected: 0,
             main_selected: 0,
@@ -444,6 +482,24 @@ impl ContextMenu {
         self
     }
 
+    /// Ajoute la ligne « Taille de la fenêtre » (lot Z3) ; `None` quand il n'y a pas de vidéo : la ligne est alors barrée
+    /// et n'ouvre rien. Aucune ligne n'est cochée : c'est une commande, rien n'est gardé.
+    pub fn with_scale(mut self, choices: Option<[ScaleChoice; 5]>) -> ContextMenu {
+        self.main.push(MenuItem::row(MenuTarget::ScaleSubmenu, String::new(), false, choices.is_none()));
+        let Some(choices) = choices else { return self };
+        self.scale = SCALES
+            .into_iter()
+            .zip(self.scale_shortcuts.clone())
+            .zip(choices)
+            .map(|((action, shortcut), choice)| {
+                let mut item = MenuItem::action(action, shortcut, false, choice == ScaleChoice::TooSmall);
+                item.adapted = choice == ScaleChoice::Adapted;
+                item
+            })
+            .collect();
+        self
+    }
+
     fn subtitle_item(entry: SubtitleTrackMenuEntry) -> MenuItem {
         let reason = entry.reason.or(entry.track_id.is_none().then_some(SubtitleMenuReason::Unknown));
         let mut item = MenuItem::row(
@@ -483,6 +539,7 @@ impl ContextMenu {
             MenuLevel::Audio => &self.audio,
             MenuLevel::Subtitles => &self.subtitles,
             MenuLevel::Intro => &self.intro,
+            MenuLevel::Scale => &self.scale,
         }
     }
 
@@ -528,6 +585,7 @@ impl ContextMenu {
             MenuTarget::AudioSubmenu => Some(MenuLevel::Audio),
             MenuTarget::SubtitleSubmenu => Some(MenuLevel::Subtitles),
             MenuTarget::IntroSubmenu if !item.unavailable => Some(MenuLevel::Intro),
+            MenuTarget::ScaleSubmenu if !item.unavailable => Some(MenuLevel::Scale),
             _ => None,
         };
         let target = match key {
@@ -567,6 +625,7 @@ impl ContextMenu {
                     | MenuTarget::IntroSet(_)
                     | MenuTarget::IntroForget
                     | MenuTarget::IntroSubmenu
+                    | MenuTarget::ScaleSubmenu
                         if item.unavailable =>
                     {
                         MenuStep::Stay
@@ -585,6 +644,7 @@ impl ContextMenu {
                     MenuTarget::IntroSubmenu => self.open_level(MenuLevel::Intro),
                     MenuTarget::IntroSet(secs) => MenuStep::SetIntro(secs),
                     MenuTarget::IntroForget => MenuStep::ForgetIntro,
+                    MenuTarget::ScaleSubmenu => self.open_level(MenuLevel::Scale),
                 };
             }
             MenuPress::Close => {

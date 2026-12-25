@@ -50,6 +50,10 @@ pub enum OsdMessage {
     IntroSet { secs: u32, session: bool },
     /// Le début du dossier n'est plus passé ; `session` : pour cette session seulement.
     IntroForgotten { session: bool },
+    /// La taille de fenêtre demandée dépassait l'écran (lot Z) : `percent` est celle réellement obtenue.
+    ScaleAdapted { requested: u32, percent: u32 },
+    /// Taille de fenêtre plus petite que la fenêtre minimale (lot Z).
+    ScaleRefused { percent: u32 },
     /// Bascule du mode aleatoire de la liste de lecture (vrai : aleatoire, faux : sequentiel).
     PlaylistShuffle { enabled: bool },
 }
@@ -101,6 +105,10 @@ impl std::fmt::Debug for OsdMessage {
             }
             Self::SubtitlesOff => write!(f, "SubtitlesOff"),
             Self::NoSubtitleTrack => write!(f, "NoSubtitleTrack"),
+            Self::ScaleAdapted { requested, percent } => {
+                f.debug_struct("ScaleAdapted").field("requested", requested).field("percent", percent).finish()
+            }
+            Self::ScaleRefused { percent } => f.debug_struct("ScaleRefused").field("percent", percent).finish(),
             Self::PlaylistShuffle { enabled } => f.debug_struct("PlaylistShuffle").field("enabled", enabled).finish(),
         }
     }
@@ -142,6 +150,8 @@ impl OsdMessage {
             Self::IntroSet { session: true, .. } => "intro-set-session",
             Self::IntroForgotten { session: false } => "intro-cleared",
             Self::IntroForgotten { session: true } => "intro-cleared-session",
+            Self::ScaleAdapted { .. } => "scale-adapted",
+            Self::ScaleRefused { .. } => "scale-refused",
             Self::PlaylistShuffle { enabled: true } => "playlist-shuffle-on",
             Self::PlaylistShuffle { enabled: false } => "playlist-shuffle-off",
         }
@@ -150,8 +160,10 @@ impl OsdMessage {
     /// Combien de temps ce retour reste affiché.
     pub fn duration(&self) -> Duration {
         match self {
-            // Deux lignes à lire (lot D-b).
-            Self::IntroSkipped { .. }
+            // Deux lignes ou une phrase à lire (lots D-b et Z).
+            Self::ScaleAdapted { .. }
+            | Self::ScaleRefused { .. }
+            | Self::IntroSkipped { .. }
             | Self::IntroSet { session: true, .. }
             | Self::IntroForgotten { session: true } => Duration::from_secs(3),
             _ => OSD_DURATION,
@@ -167,6 +179,9 @@ impl OsdMessage {
             Self::Volume { percent } => *percent,
             Self::IntroSkipped { secs } | Self::IntroSet { secs, .. } => i32::try_from(*secs).unwrap_or(i32::MAX),
             Self::IntroForgotten { .. } => 0,
+            Self::ScaleAdapted { percent, .. } | Self::ScaleRefused { percent } => {
+                i32::try_from(*percent).unwrap_or(i32::MAX)
+            }
             Self::Muted
             | Self::SingleAudioTrack
             | Self::SubtitleTrack { .. }
@@ -184,6 +199,7 @@ impl OsdMessage {
             Self::Limited { requested, .. } => *requested,
             Self::Chapter { total, .. } => i32::from(*total),
             Self::AudioTrack { total, .. } => i32::from(*total),
+            Self::ScaleAdapted { requested, .. } => i32::try_from(*requested).unwrap_or(i32::MAX),
             _ => 0,
         }
     }
@@ -361,6 +377,15 @@ mod tests {
         osd.show(message.clone(), MS(0));
         assert_eq!(osd.current(MS(2_999)), Some(message));
         assert_eq!(osd.current(MS(3_000)), None);
+    }
+
+    #[test]
+    fn given_a_window_size_message_when_described_then_it_stays_three_seconds() {
+        let adapted = OsdMessage::ScaleAdapted { requested: 200, percent: 79 };
+        assert_eq!((adapted.kind(), adapted.requested(), adapted.amount()), ("scale-adapted", 200, 79));
+        let refused = OsdMessage::ScaleRefused { percent: 50 };
+        assert_eq!((refused.kind(), refused.amount()), ("scale-refused", 50));
+        assert_eq!((adapted.duration(), refused.duration()), (MS(3_000), MS(3_000)));
     }
 
     #[test]

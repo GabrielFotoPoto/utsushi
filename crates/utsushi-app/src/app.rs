@@ -24,7 +24,8 @@ use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, inpu
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
 use utsushi_ui::menu::{
-    AudioMenuEntry, ContextMenu, IntroMenu, MenuPress, MenuStep, SubtitleMenu, SubtitleMenuEntry, display_label,
+    AudioMenuEntry, ContextMenu, IntroMenu, MenuPress, MenuStep, ScaleChoice, SubtitleMenu, SubtitleMenuEntry,
+    display_label,
 };
 use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::osd::{Osd, OsdMessage};
@@ -1132,6 +1133,8 @@ impl App {
     /// Ouvre un fichier média unique (utilisé aussi par chaque entrée de la liste de lecture). Le chemin va au
     /// moteur, qui l'ouvre ; il ne figure dans aucun message ni journal (C29) et n'est jamais transmis aux fils (C14).
     fn open_file_path(&self, path: PathBuf) {
+        // Un menu ouvert décrit le fichier qu'on quitte (pistes, début, taille).
+        self.close_menu(true);
         self.clear_folder_notice();
         self.main.set_error_ignored_count(0);
         self.main.set_audio_notice_id("".into());
@@ -1249,6 +1252,7 @@ impl App {
     /// Ferme le fichier sans quitter le lecteur (C84) : la reprise est enregistrée comme à tout changement de fichier,
     /// le décodeur est arrêté, l'anti-veille libéré par le rafraîchissement, et la fenêtre revient à l'accueil.
     fn close_file(&self) {
+        self.close_menu(true);
         sizing::set_aspect(None);
         self.leave_current();
         self.file.borrow_mut().closed();
@@ -1291,6 +1295,8 @@ impl App {
                 let Some(path) = self.opening.borrow_mut().started(started.serial) else {
                     return;
                 };
+                // Ouvert pendant le chargement, il montrerait encore l'état « sans vidéo ».
+                self.close_menu(true);
                 self.model.borrow_mut().started_at(started.duration_us, started.start_us);
                 let chapters = started
                     .chapters
@@ -1351,6 +1357,7 @@ impl App {
                 if !self.opening.borrow().accepts_failure(serial) {
                     return;
                 }
+                self.close_menu(true);
                 if let Some(idx) = self.playlist_opening_index.take()
                     && !self.playlist_paths.borrow().is_empty()
                 {
@@ -1914,6 +1921,7 @@ impl App {
         self.main.set_notice_resume(resume.unwrap_or_default().into());
         // Remis à zéro à chaque fichier : la même annonce doit pouvoir être dite de nouveau.
         self.main.set_intro_skipped(0);
+        self.main.set_scale_notice_kind("".into());
     }
 
     fn show_video(&self, visible: bool) {
@@ -1949,7 +1957,31 @@ impl App {
 
     // --- Taille en pourcentage de la vidéo (lot Z2) -----------------------------------------------------------------
 
+    /// Ce que le menu dit des cinq tailles, par le même calcul que le redimensionnement. Plein écran ou fenêtre
+    /// agrandie : l'entourage de la fenêtre normale n'est pas mesurable à l'avance, pas de mention « adapté ».
+    fn scale_choices(&self, fullscreen: bool) -> [ScaleChoice; 5] {
+        let video = self.scale_video.get();
+        let shape = if fullscreen { self.before_fullscreen.get() } else { self.shape() };
+        let window = shape.and_then(|shape| shape.window(self.main_hwnd));
+        let known = !fullscreen && !scaling::zoomed(self.main_hwnd);
+        [25, 50, 100, 150, 200].map(|percent| match video.map(|video| window_scale::step(percent, video, window)) {
+            Some(Step::Refused) => ScaleChoice::TooSmall,
+            Some(Step::Resize { adapted: Some(_), .. }) if known => ScaleChoice::Adapted,
+            _ => ScaleChoice::Fits,
+        })
+    }
+
+    /// Le message de taille, sur la vidéo et pour le lecteur d'écran (la superposition, jamais activée, n'est pas lue).
+    fn announce_scale(&self, message: OsdMessage) {
+        self.main.set_scale_notice_kind(message.kind().into());
+        self.main.set_scale_notice_requested(message.requested());
+        self.main.set_scale_notice_amount(message.amount());
+        self.show_osd(message);
+    }
+
     fn ask_scale(&self, percent: u32) {
+        // La même annonce doit pouvoir être dite de nouveau.
+        self.main.set_scale_notice_kind("".into());
         self.arm_scale(Scaling { percent, pass: 0 });
     }
 
@@ -1984,21 +2016,26 @@ impl App {
         }
         let shape = if fullscreen { self.before_fullscreen.get() } else { self.shape() };
         let window = shape.and_then(|shape| shape.window(self.main_hwnd));
-        let target = match window_scale::step(percent, video, window) {
-            Step::Resize(rect) => Some(rect),
-            Step::Unmeasured => None,
+        let (target, adapted) = match window_scale::step(percent, video, window) {
+            Step::Resize { rect, adapted } => (Some(rect), adapted),
+            Step::Unmeasured => (None, None),
+            Step::Refused => return self.announce_scale(OsdMessage::ScaleRefused { percent }),
             Step::Keep => return,
         };
+        let adapted = adapted.map(|real| OsdMessage::ScaleAdapted { requested: percent, percent: real });
         if fullscreen {
             self.leave_fullscreen_to(target);
         } else if let Some(rect) = target {
             if !scaling::zoomed(self.main_hwnd) && rect == rect_of(self.main_hwnd) {
-                return;
+                // La fenêtre est à sa place : le pourcentage est celui de la mise en page définitive.
+                return adapted.into_iter().for_each(|message| self.announce_scale(message));
             }
             scaling::apply(self.main_hwnd, rect);
         }
         if pass < SCALE_CHECKS {
             self.arm_scale(Scaling { percent, pass: pass + 1 });
+        } else if let Some(message) = adapted {
+            self.announce_scale(message);
         }
     }
 
@@ -2303,6 +2340,7 @@ impl App {
             ContextMenu::open_with_audio(model.playlist(), model.table(), self.audio_entries.borrow().clone())
                 .with_subtitles(model.has_video().then(|| self.subtitle_menu()))
                 .with_intro(self.intro_menu(&model))
+                .with_scale(model.video_interactive().then(|| self.scale_choices(model.is_fullscreen())))
         };
         if self.menu.borrow().is_none() && !self.create_menu() {
             return;
@@ -2328,9 +2366,11 @@ impl App {
     /// La taille du menu connue, le menu se pose près de son ancrage, entièrement dans l'écran, et prend le clavier.
     fn place_menu(&self, anchor: Anchor) -> bool {
         let Some(rect) = self.menu.borrow().as_ref().map(|popup| {
-            let size = popup.physical_size(self.main.window().scale_factor());
+            let scale = self.main.window().scale_factor();
             let (x, y) = anchor.point();
             let work = work_area_near((x, y, 1, 1)).unwrap_or((i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2));
+            popup.set_available_height(work.3.saturating_sub(work.1), scale);
+            let size = popup.physical_size(scale);
             let (left, top) = place_in(work, size, anchor);
             (left, top, size.0, size.1)
         }) else {
@@ -3206,6 +3246,7 @@ impl App {
     /// Le retour a duré son temps : la fenêtre se cache (Win32, jamais par `hide()` de Slint).
     fn expire_osd(&self) {
         if self.osd.borrow_mut().expire(self.now()) {
+            self.main.set_scale_notice_kind("".into());
             self.hide_overlay();
         }
     }
@@ -3443,6 +3484,23 @@ fn sandbox_repair_ui_error(err: &utsushi_process::RepairError) -> (i32, String, 
 
 #[cfg(test)]
 mod tests {
+    /// Lot Z3 : un menu ouvert décrit le fichier affiché ; il se ferme quand ce fichier part (suivant, fermeture,
+    /// échec). Garde de régression sur la source.
+    #[test]
+    fn given_an_open_menu_when_the_shown_file_changes_then_it_is_closed() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        for (from, to) in [
+            ("fn open_file_path", "self.send(EngineCommand::Open"),
+            ("fn close_file", "self.send(EngineCommand::Close"),
+            ("Event::Started(started) =>", "sizing::set_aspect"),
+            ("Event::Failed { error, serial }", "playlist_opening_index"),
+        ] {
+            let rest = &source[source.find(from).expect(from)..];
+            assert!(rest[..rest.find(to).expect(to)].contains("self.close_menu(true)"), "{from}");
+        }
+    }
+
     /// Une piste gardée choisie pendant la lecture n'annule pas celle-ci, et la piste que la lecture attendait encore
     /// ne vient pas remplacer le choix. Garde de régression sur la source.
     #[test]

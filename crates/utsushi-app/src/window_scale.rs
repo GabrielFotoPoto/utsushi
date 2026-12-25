@@ -50,11 +50,17 @@ pub enum Plan {
 /// La suite à donner à une demande de taille.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// Rien ne change, pas même le plein écran : taille refusée ou dimension de la vidéo inconnue.
+    /// Rien ne change, pas même le plein écran : dimension de la vidéo inconnue.
     Keep,
+    /// Taille plus petite que la fenêtre minimale : rien ne change non plus, et la raison est dite.
+    Refused,
     /// Zone vidéo pas encore mesurable : sortir du plein écran, poser la taille au contrôle suivant.
     Unmeasured,
-    Resize(Rect),
+    Resize {
+        rect: Rect,
+        /// La demande dépassait l'écran : le pourcentage réellement obtenu.
+        adapted: Option<u32>,
+    },
 }
 
 /// `window` : `None` tant que la zone vidéo n'est pas mesurable.
@@ -64,8 +70,9 @@ pub fn step(percent: u32, video: Video, window: Option<Window>) -> Step {
     }
     let Some(window) = window else { return Step::Unmeasured };
     match plan(percent, video, window) {
-        Some(Plan::Resize { rect, .. }) => Step::Resize(rect),
-        Some(Plan::TooSmall) | None => Step::Keep,
+        Some(Plan::Resize { rect, adapted, .. }) => Step::Resize { rect, adapted },
+        Some(Plan::TooSmall) => Step::Refused,
+        None => Step::Keep,
     }
 }
 
@@ -267,8 +274,10 @@ mod tests {
     #[test]
     fn given_a_known_video_when_a_size_is_asked_then_an_unmeasured_window_is_distinct_from_a_refusal() {
         assert_eq!(step(100, HD, None), Step::Unmeasured);
-        assert_eq!(step(25, HD, Some(window(144, (100, 100, 1200, 800), WORK))), Step::Keep);
-        assert_eq!(step(50, HD, Some(usual())), Step::Resize(resized(50, HD, usual()).0));
+        assert_eq!(step(25, HD, Some(window(144, (100, 100, 1200, 800), WORK))), Step::Refused);
+        assert_eq!(step(50, HD, Some(usual())), Step::Resize { rect: resized(50, HD, usual()).0, adapted: None });
+        let (rect, ..) = resized(200, FULL_HD, usual());
+        assert_eq!(step(200, FULL_HD, Some(usual())), Step::Resize { rect, adapted: Some(73) });
     }
 
     #[test]
