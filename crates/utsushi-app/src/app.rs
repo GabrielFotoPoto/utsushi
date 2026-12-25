@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::clock::{local_date, unix_now};
 use crate::current::CurrentFile;
-use crate::data::{Change, Data, ExclusionNote, PanelNote, fault_code, starts_fullscreen};
+use crate::data::{Change, Data, ExclusionNote, IntroFloor, PanelNote, fault_code, starts_fullscreen};
 use crate::dialog::{self, FilterNames, SubtitleFilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
 use crate::factory::{self, Rect, WindowSpec};
@@ -426,6 +426,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         theme: RefCell::new(theme),
         data: RefCell::new(data),
         current: RefCell::default(),
+        intro_floor: Cell::default(),
         file: RefCell::default(),
         file_excluded: Cell::new(false),
         sandbox_retry_path: RefCell::default(),
@@ -609,6 +610,8 @@ struct App {
     data: RefCell<Data>,
     /// Le fichier dont la première image est affichée (reprise à sa fermeture) et celui qu'on vient de demander.
     current: RefCell<Option<PathBuf>>,
+    /// Début du dossier passé à l'ouverture du fichier courant (lot D-b), pour sa reprise.
+    intro_floor: Cell<IntroFloor>,
     /// Le fichier affiché, connu jusqu'à l'ouverture d'un autre (même après la fin du flux) : 2.4 et 2.7 le lisent.
     file: RefCell<CurrentFile>,
     opening: RefCell<Opening>,
@@ -1281,6 +1284,7 @@ impl App {
                 }
                 sizing::set_aspect(Some(started.aspect));
                 self.on_file_started(path);
+                self.intro_floor.set(IntroFloor::opened_at(started.start_us, started.from_intro));
                 // Le moteur a ouvert à la position gardée (D1) : rien à déplacer, seulement le dire.
                 let resume = resumed_at(&started).map(format_time);
                 self.set_notice(matrix_notice(&started), resume);
@@ -1304,6 +1308,10 @@ impl App {
                     self.sync_data();
                 }
                 effects.extend(self.model.borrow_mut().position(us, serial));
+                // La position du modèle, pas `us` : une position d'avant un saut ne doit rien changer.
+                let mut floor = self.intro_floor.get();
+                floor.moved(self.model.borrow().position_us());
+                self.intro_floor.set(floor);
                 self.refresh_subtitle(us);
             }
             Event::Limited { percent, requested } => effects = self.model.borrow_mut().limited(percent, requested),
@@ -1477,7 +1485,15 @@ impl App {
         if !model.has_video() {
             return;
         }
-        self.data.borrow_mut().on_leave(&path, model.position_us(), model.duration_us(), model.is_ended(), unix_now());
+        let (position_us, duration_us, ended) = (model.position_us(), model.duration_us(), model.is_ended());
+        self.data.borrow_mut().on_leave_from(
+            &path,
+            position_us,
+            duration_us,
+            ended,
+            self.intro_floor.get(),
+            unix_now(),
+        );
     }
 
     fn wire_data(&self, weak: &Weak<App>) {
@@ -3472,6 +3488,17 @@ mod tests {
             matrix_guessed: guessed,
             chapters: Vec::new(),
         }
+    }
+
+    /// Tous les chemins qui écrivent la position passent par `leave_current` : le plancher du début doit y arriver.
+    #[test]
+    fn given_the_intro_floor_when_the_source_is_read_then_start_position_and_leaving_use_it() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("#[cfg(test)]\nmod").unwrap_or(source.len())];
+        assert!(source.contains("IntroFloor::opened_at(started.start_us, started.from_intro)"), "à l'ouverture");
+        assert!(source.contains("floor.moved(self.model.borrow().position_us())"), "à chaque position");
+        assert!(source.contains(".on_leave_from("), "en quittant");
+        assert_eq!(source.matches(".on_leave(").count(), 0, "aucun autre chemin");
     }
 
     #[test]

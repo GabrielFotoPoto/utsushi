@@ -60,6 +60,28 @@ pub fn on_leave(position_us: i64, duration_us: i64, ended: bool) -> Leave {
     }
 }
 
+/// Lot D-b : le début passé à l'ouverture, tant que la lecture n'est pas revenue avant lui. Les 5 s minimales de la
+/// reprise se comptent alors depuis ce début : sinon ouvrir puis refermer écrirait une reprise que personne n'a regardée.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IntroFloor(i64);
+
+impl IntroFloor {
+    pub fn opened_at(start_us: i64, from_intro: bool) -> Self {
+        Self(if from_intro { start_us } else { 0 })
+    }
+
+    /// Une position atteinte : revenir avant le début (touche Début, saut) rétablit la règle ordinaire.
+    pub fn moved(&mut self, position_us: i64) {
+        if position_us < self.0 {
+            self.0 = 0;
+        }
+    }
+
+    fn is_unwatched(self, position_us: i64) -> bool {
+        self.0 > 0 && (self.0..self.0 + i64::from(RESUME_MIN_SECS) * MICROS).contains(&position_us)
+    }
+}
+
 /// Le lecteur s'ouvre en plein écran : par la préférence, ou par `--fullscreen`, qui l'emporte (C89). L'option n'a pas
 /// de contraire : une case décochée ne peut pas annuler la ligne de commande.
 pub fn starts_fullscreen(command_line: bool, prefs: &Preferences) -> bool {
@@ -657,8 +679,23 @@ impl Data {
 
     /// On quitte un fichier (fermeture, autre fichier, fin du flux) : sa position est gardée ou oubliée.
     pub fn on_leave(&mut self, path: &Path, position_us: i64, duration_us: i64, ended: bool, now: u64) {
+        self.on_leave_from(path, position_us, duration_us, ended, IntroFloor::default(), now);
+    }
+
+    /// Comme [`Data::on_leave`], pour un fichier ouvert après le début de son dossier.
+    pub fn on_leave_from(
+        &mut self,
+        path: &Path,
+        position_us: i64,
+        duration_us: i64,
+        ended: bool,
+        floor: IntroFloor,
+        now: u64,
+    ) {
         let Some(store) = &mut self.store else { return };
-        let (what, done) = match on_leave(position_us, duration_us, ended) {
+        let leave =
+            if floor.is_unwatched(position_us) { Leave::Forget } else { on_leave(position_us, duration_us, ended) };
+        let (what, done) = match leave {
             Leave::Keep(secs) => ("resume-save", store.save_position(path, secs, now).map(|_| ())),
             Leave::Forget => ("resume-clear", store.clear_position(path)),
         };
@@ -1398,6 +1435,40 @@ pub(crate) mod tests {
         data.note_intro_used(&film(), NOW + 2 * DAY);
         assert_ne!(dir.read("intro.dat"), before);
         assert!(!contains(&dir.read("intro.dat"), MARKER) && !contains(&dir.read("intro.dat"), "Videos"));
+    }
+
+    /// Ouvre le film à 0:42 par le début du dossier, passe par `positions`, le quitte à la dernière et rend la reprise.
+    fn resume_after_intro_open(positions: &[i64]) -> Option<u32> {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let mut floor = IntroFloor::opened_at(42 * SECOND, true);
+        for &position in positions {
+            floor.moved(position);
+        }
+        let last = *positions.last().expect("position");
+        data.on_leave_from(&film(), last, DURATION, false, floor, NOW);
+        data.saved_position(&film())
+    }
+
+    #[test]
+    fn given_a_file_opened_after_the_intro_when_it_is_left_within_5_seconds_then_no_resume_is_written() {
+        assert_eq!(resume_after_intro_open(&[42 * SECOND]), None);
+        assert_eq!(resume_after_intro_open(&[42 * SECOND, 44 * SECOND]), None);
+        assert_eq!(resume_after_intro_open(&[47 * SECOND - 1]), None);
+        assert_eq!(resume_after_intro_open(&[47 * SECOND]), Some(47));
+        assert_eq!(resume_after_intro_open(&[42 * SECOND, 50 * SECOND]), Some(50));
+    }
+
+    #[test]
+    fn given_a_return_before_the_intro_when_the_file_is_left_then_the_ordinary_rule_applies() {
+        assert_eq!(resume_after_intro_open(&[42 * SECOND, 0, 20 * SECOND]), Some(20));
+        assert_eq!(resume_after_intro_open(&[42 * SECOND, 0, 44 * SECOND]), Some(44), "regardé depuis le début");
+        assert_eq!(resume_after_intro_open(&[42 * SECOND, 0, 2 * SECOND]), None);
+    }
+
+    #[test]
+    fn given_a_file_not_opened_by_the_intro_when_left_then_the_minimum_counts_from_zero() {
+        assert_eq!(IntroFloor::opened_at(42 * SECOND, false), IntroFloor::default(), "reprise");
     }
 
     #[test]
