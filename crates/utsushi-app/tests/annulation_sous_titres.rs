@@ -21,6 +21,8 @@ use utsushi_process::Timeouts;
 /// Variable qui fait du processus d'essai le « lecteur » fermé en pleine lecture.
 const PLAYER: &str = "UTSUSHI_ESSAI_LECTEUR_FERME";
 const LIMIT: Duration = Duration::from_secs(1);
+/// Ce que fait l'utilisateur pendant la lecture.
+type Action = fn(&SubtitleJobs);
 
 /// 1,5 million de petits blocs vidéo : plusieurs secondes de balayage.
 fn long_mkv(path: &Path) {
@@ -84,7 +86,7 @@ fn given_a_reading_under_way_when_it_is_no_longer_wanted_then_it_stops_within_a_
     let video = dir.path("ZZ-TEST-long.mkv");
     long_mkv(&video);
 
-    let actions: [(&str, fn(&SubtitleJobs)); 3] = [
+    let actions: [(&str, Action); 3] = [
         ("autre piste", |jobs| {
             jobs.next_reading();
         }),
