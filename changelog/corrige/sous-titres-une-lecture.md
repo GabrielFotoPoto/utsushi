@@ -1,1 +1,0 @@
-- Sous-titres intégrés (MKV) : changer de piste n'attend plus une relecture du fichier. Les pistes texte sont lues en une seule fois et gardées en mémoire jusqu'à la fermeture du fichier (protocole interne version 10).

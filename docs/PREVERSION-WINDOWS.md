@@ -1,11 +1,14 @@
 # Notice Windows (x64)
 
-Cette release fournit Utsushi pour **Windows 11 (64 bits)** sous deux formes : l'installateur `utsushi-<version>-windows-x64-setup.exe` (installation par utilisateur, sans droits administrateur) et l'archive portable `utsushi-<version>-windows-x64.zip`, ou `<version>` vaut par exemple `0.3.0`.
+Cette release fournit Utsushi pour **Windows 11 (64 bits)** sous deux formes : l'installateur `utsushi-<version>-windows-x64-setup.exe` (installation par utilisateur, sans droits administrateur) et l'archive portable `utsushi-<version>-windows-x64.zip`, ou `<version>` vaut par exemple `0.4.0-rc.1`.
 **Windows 10 est non teste.**
 
-- **Version `0.3.0`** : version finale. Depuis la `0.2.0` : sous-titres, choix de la piste audio, AVI Xvid/DivX, chapitres, et un paquet macOS decrit dans sa propre notice (`docs/PREVERSION-MACOS.md`) ; le detail est dans le journal des changements. Aucun paquet Linux.
-- **Preferences** : la version 0.3.0 reprend les reglages de la 0.2.0, qui ne sait plus relire le fichier une fois reecrit.
-- **Non verifie** : AVI de plus de 2 Go essaye seulement sur un fichier fabrique.
+**A savoir**
+
+- **Pre-version `0.4.0-rc.1`** : depuis la `0.3.0`, son qui suit la vitesse de 0,5x a 2x (Windows et macOS), debut des videos retenu par dossier, tailles de fenetre `Alt+1` a `Alt+5`, choix de sous-titres retenu d'un fichier a l'autre, reprise directe a la position gardee et correctifs son/pistes/sous-titres ; le detail est dans le journal des changements. Paquet macOS decrit dans `docs/PREVERSION-MACOS.md` ; aucun paquet Linux.
+- **Preferences et retour en arriere vers `0.3.0`** : `preferences.toml` passe en version 4 (choix de sous-titres retenu) et un fichier `intro.dat` est cree si un debut par dossier est regle. La `0.4.0-rc.1` reprend les reglages de la `0.3.0`, mais la `0.3.0` refuse un fichier reecrit en version 4 : elle le laisse intact sans l'ecraser, demarre avec ses valeurs par defaut (mode prive desactive) et demande de choisir (`intro.dat` est ignore par la `0.3.0`). Gardez une copie de `preferences.toml` avant essai si vous comptez revenir en `0.3.0`.
+- **Essaye sur des versions de developpement (pas sur cette pre-version)** : sur MacBook Pro (Apple Silicon) le 25/12, le son suit la vitesse (#331) et, apres la fin d'une piste audio, la suivante se fait entendre et l'image continue (#342).
+- **Non verifie** : changement de piste tres rapide, bref gel d'image, bip eventuel apres la derniere image, sortie Bluetooth, AVI de plus de 2 Go (essaye seulement sur un fichier fabrique), Windows 10, macOS 15.
 
 ## 1. Contenu du paquet
 
@@ -90,7 +93,7 @@ L'utilisation de certains formats peut relever de brevets dans certains pays ; c
 
 ## 7. Limites connues et vie privee
 
-- **Vitesse de lecture** (apres la 0.3.0) : de 0,5x a 2x le son suit la vitesse sans changer de hauteur, avec environ 0,3 s de silence a chaque changement ; en dehors il est coupe et l'ecran le dit. Dans la 0.3.0, il est coupe hors de 1x.
+- **Vitesse de lecture** : de 0,5x a 2x le son suit la vitesse sans changer de hauteur, avec environ 0,3 s de silence a chaque changement ; en dehors il est coupe et l'ecran le dit.
 - **Sous-titres** : texte simple seulement ; les sous-titres en image (PGS, VobSub) ne sont pas affiches.
 - **Perte du GPU en lecture (TDR)** : une reinitialisation du pilote graphique pendant la lecture n'est pas recuperee automatiquement ; la lecture s'arrete avec un message lisible et rouvrir le fichier recree le rendu sans fermer le lecteur.
 - **Systeme** : Windows 11 64 bits officiellement ; Windows 10 non teste ; prerequis sur un poste neuf sans Visual Studio (runtime Visual C++) non encore verifie sur machine vierge.

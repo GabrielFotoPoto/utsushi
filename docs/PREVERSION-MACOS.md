@@ -1,6 +1,12 @@
 # Notice macOS (Apple Silicon)
 
-Utsushi 0.3.0 pour les Mac Apple Silicon, premiere version finale sur Mac, non signee par Apple. Version minimale annoncee : macOS 15, **jamais essayee** ; essaye seulement sur macOS 27.
+Utsushi `0.4.0-rc.1` pour les Mac Apple Silicon, pre-version non signee par Apple. Version minimale annoncee : macOS 15, **jamais essayee** ; essaye seulement sur macOS 27.
+
+**A savoir**
+
+- **Preferences et retour en arriere vers `0.3.0`** : `preferences.toml` passe en version 4 (et un fichier `intro.dat` peut etre ajoute). La `0.4.0-rc.1` reprend les reglages de la `0.3.0`, mais la `0.3.0` refuse un fichier reecrit en version 4 : elle le laisse intact sans l'ecraser, demarre avec ses valeurs par defaut (mode prive desactive) et demande de choisir (`intro.dat` est ignore par la `0.3.0`). Gardez une copie de `preferences.toml` avant essai si vous comptez revenir en `0.3.0`.
+- **Essaye sur des versions de developpement (pas sur cette pre-version)** : sur MacBook Pro (Apple Silicon) le 25/12, le son suit la vitesse (#331) et, apres la fin d'une piste audio, la suivante se fait entendre et l'image continue (#342).
+- **Non verifie** : changement de piste tres rapide, bref gel d'image, bip eventuel apres la derniere image, sortie Bluetooth, macOS 15.
 
 ## 1. Contenu
 
@@ -33,7 +39,7 @@ Ne desactivez pas Gatekeeper pour tout le Mac.
 - Son : AAC (decode par macOS), AC-3, E-AC-3, MP3, FLAC, Vorbis et PCM. Une piste non prise en charge donne un avis, la video continue.
 - Dans un AVI, seul le son MP3 est lu ; sinon la video se joue sans son, avec un avis.
 - **Pas encore de sous-titres** sur macOS.
-- **Vitesse de lecture** (apres la 0.3.0) : de 0,5x a 2x le son suit la vitesse sans changer de hauteur, avec environ 0,3 s de silence a chaque changement ; en dehors il est coupe et l'ecran le dit. Dans la 0.3.0, il est coupe hors de 1x.
+- **Vitesse de lecture** : de 0,5x a 2x le son suit la vitesse sans changer de hauteur, avec environ 0,3 s de silence a chaque changement ; en dehors il est coupe et l'ecran le dit.
 - L'utilisation de certains formats peut relever de brevets dans certains pays ; ce logiciel n'est pas un avis juridique.
 
 ## 5. Vie privee et donnees

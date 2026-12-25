@@ -1,1 +1,0 @@
-- Windows : `Alt+1` à `Alt+5` mettent la fenêtre à 25, 50, 100, 150 ou 200 % de la vidéo (un pixel de la vidéo pour un pixel de l'écran à 100 %). Depuis le plein écran ou une fenêtre agrandie, elle revient en fenêtre normale. Une taille plus grande que l'écran est réduite pour y tenir ; une taille sous le minimum de la fenêtre est ignorée.
