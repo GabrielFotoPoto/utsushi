@@ -3332,6 +3332,8 @@ impl App {
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
         self.flush_volume();
+        // Le fils de sous-titres s'arrête tout de suite, sans attendre la fin du moteur ni celle du processus.
+        self.subtitle_jobs.cancel_all();
         // Le tube se ferme d'abord : plus aucune commande ne peut arriver pendant l'arrêt. Le drapeau libère d'abord le
         // serveur s'il attend une réponse de ce fil, sans quoi `Server::drop` (qui l'attend) patienterait jusqu'au délai.
         self.instance_closing.store(true, Ordering::SeqCst);
@@ -3625,6 +3627,10 @@ mod tests {
             );
         }
         assert!(body_of("fn next_subtitle_job", 300).contains("subtitle_jobs.next()"));
+        assert!(
+            body_of("fn shutdown(&self)", 500).contains("subtitle_jobs.cancel_all()"),
+            "fermer le lecteur annule la lecture avant d'arrêter le moteur"
+        );
         let disable = body_of("fn set_subtitles_enabled", 700);
         assert!(
             disable.contains("cancel_all()") && disable.contains("sync_subtitle_info()"),
