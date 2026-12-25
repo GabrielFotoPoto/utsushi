@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use utsushi_ui::menu::{ContextMenu, MenuPress, MenuStep};
-use utsushi_ui::shortcuts::{ShortcutGroup, ShortcutsPress, entries_from_table, is_listed};
+use utsushi_ui::shortcuts::{ShortcutGroup, ShortcutsPress, entries_from_table};
 use utsushi_ui::{ActionId, ActionTable, ContextState, Effect, Input, KeyCode, Model, Modifiers};
 
 const T0: Duration = Duration::ZERO;
@@ -39,7 +39,7 @@ fn given_standard_table_when_shortcuts_built_then_every_bound_action_appears_onc
         assert!(seen.insert(entry.action), "{} apparaît deux fois", entry.action.name());
     }
     for action in ActionId::ALL {
-        if is_listed(action) && !table.inputs_of(action).is_empty() {
+        if !table.inputs_of(action).is_empty() {
             assert!(seen.contains(&action), "action liée absente de l'écran raccourcis : {}", action.name());
         }
     }
@@ -67,7 +67,7 @@ fn given_standard_table_when_shortcuts_built_then_every_bound_action_appears_onc
 #[test]
 fn given_texts_slint_when_checked_then_every_action_has_a_translated_label() {
     let texts = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/texts.slint")).expect("texts.slint");
-    for action in ActionId::ALL.into_iter().filter(|action| is_listed(*action)) {
+    for action in ActionId::ALL {
         let needle = format!("kind == \"{}\"", action.name());
         assert!(texts.contains(&needle), "libellé manquant dans texts.slint pour {}", action.name());
     }
