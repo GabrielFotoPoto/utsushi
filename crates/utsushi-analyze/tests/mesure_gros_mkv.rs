@@ -7,7 +7,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use utsushi_analyze::corpus_subtitles::{MkvSubtitleTrack, build_mkv_subtitles};
 use utsushi_analyze::demux::mkv::{MkvDemuxer, ScanLimits};
@@ -37,7 +39,10 @@ fn write_film(path: &PathBuf) {
     head.splice(at..at + width, [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
     let mut out = BufWriter::new(File::create(path).expect("fichier"));
     out.write_all(&head).expect("en-tête");
-    let video = vec![0u8; 16 * 1024];
+    // Une unité NAL dont la longueur couvre toute l'image, comme le démultiplexeur l'attend.
+    let mut video = vec![0u8; 16 * 1024];
+    video[..4].copy_from_slice(&(16 * 1024u32 - 4).to_be_bytes());
+    video[4] = 0x65;
     let audio = vec![0u8; 768];
     for second in 0..6660u32 {
         let mut body = element(&[0xE7], &(10_000 + second * 1000).to_be_bytes());
@@ -113,6 +118,55 @@ fn mesure_du_balayage_d_un_gros_mkv() {
             started.elapsed().as_millis(),
             calls.get(),
             bytes.get() / 1_000_000
+        );
+    }
+}
+
+/// Images lues à 24 par seconde sur le même fichier : durée de la lecture la plus lente, seule puis pendant un balayage.
+/// Une image lue en plus de 41 ms (sa durée) serait en retard sans aucune avance de lecture.
+#[test]
+#[ignore = "mesure manuelle : poser UTSUSHI_MESURE_DOSSIER"]
+fn mesure_de_la_video_pendant_le_balayage() {
+    let path = PathBuf::from(std::env::var_os("UTSUSHI_MESURE_DOSSIER").expect("dossier")).join("ZZ-TEST-gros.mkv");
+    if !path.exists() {
+        write_film(&path);
+    }
+    for with_scan in [false, true] {
+        purge(&path);
+        let mut video = MkvDemuxer::open(File::open(&path).expect("vidéo")).expect("MKV");
+        // La lecture reprend au milieu du film, loin du balayage qui part du début.
+        video.seek(1_772_000_000).expect("reprise");
+        let running = Arc::new(AtomicBool::new(true));
+        let scan = with_scan.then(|| {
+            let (path, running) = (path.clone(), Arc::clone(&running));
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let file = File::open(path).expect("sous-titres");
+                let mut demux = MkvDemuxer::open(file).expect("MKV");
+                let limits = ScanLimits { max_elements: u32::MAX, max_duration: Duration::from_secs(600) };
+                demux.read_subtitle_blocks_with(2, limits).expect("balayage");
+                running.store(false, Ordering::Release);
+                started.elapsed()
+            })
+        });
+        let frame = Duration::from_micros(41_667);
+        let started = Instant::now();
+        let mut times = Vec::new();
+        while running.load(Ordering::Acquire) && (with_scan || started.elapsed() < Duration::from_secs(20)) {
+            let due = frame * u32::try_from(times.len()).expect("images");
+            std::thread::sleep(due.saturating_sub(started.elapsed()));
+            let read = Instant::now();
+            video.next_packet().expect("image").expect("image suivante");
+            times.push(read.elapsed());
+        }
+        let late = times.iter().filter(|time| **time > frame).count();
+        times.sort();
+        let scanned = scan.map(|scan| scan.join().expect("balayage").as_millis());
+        eprintln!(
+            "video avec balayage={with_scan} : {} images, p99 {:?}, pire {:?}, {late} au-delà de 41 ms, balayage {scanned:?} ms",
+            times.len(),
+            times[times.len() * 99 / 100],
+            times[times.len() - 1]
         );
     }
 }
