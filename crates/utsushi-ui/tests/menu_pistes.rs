@@ -91,13 +91,18 @@ fn given_the_submenu_when_up_and_down_then_every_row_is_reached_including_the_un
 }
 
 /// 5.2 GIVEN le sous-menu WHEN Entrée sur la piste 2 THEN elle est sélectionnée (par son identifiant) ; sur la piste 3
-/// (illisible) rien ne change, le menu reste ouvert ; sur la piste active, le menu se ferme sans rien demander.
+/// (illisible) rien ne change, le menu reste ouvert ; sur la piste active, `SelectAudioTrack` est émis (ex. pour retenir
+/// un choix explicite).
 #[test]
 fn given_the_submenu_when_enter_then_a_readable_track_is_selected_and_an_unreadable_one_is_not() {
     let mut menu = menu_with(three_tracks());
     menu.on_key(MenuPress::Last);
     menu.on_key(MenuPress::Right);
-    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Close, "la piste active : rien à demander");
+    assert_eq!(
+        menu.on_key(MenuPress::Activate),
+        MenuStep::SelectAudioTrack(1),
+        "la piste active est re-sélectionnable"
+    );
     menu.on_key(MenuPress::Down);
     assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::SelectAudioTrack(2));
     menu.on_key(MenuPress::Down);
@@ -154,7 +159,7 @@ fn given_a_hostile_label_when_listed_then_it_is_sanitized_and_truncated() {
 }
 
 /// Un menu à une seule piste : « Audio » existe, le sous-menu a une ligne (la piste jouée, cochée), Bas et Haut
-/// restent sur elle, Entrée ferme sans rien demander.
+/// restent sur elle, Entrée émet `SelectAudioTrack` (l'application ferme le menu sur cette étape).
 #[test]
 fn given_a_single_audio_track_when_the_submenu_is_used_then_one_checked_row_and_enter_closes() {
     let mut menu = menu_with(vec![entry(7, "fra - Seule", true)]);
@@ -164,7 +169,7 @@ fn given_a_single_audio_track_when_the_submenu_is_used_then_one_checked_row_and_
     assert!(menu.items()[0].checked);
     assert_eq!(menu.on_key(MenuPress::Down), MenuStep::Select(0));
     assert_eq!(menu.on_key(MenuPress::Up), MenuStep::Select(0));
-    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Close);
+    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::SelectAudioTrack(7));
 }
 
 /// Chaque raison d'une piste non activable (codec, disposition, fréquence, refusée, non désignable) est portée par la
@@ -209,4 +214,39 @@ fn given_a_track_label_when_debug_printed_then_it_is_never_copied() {
     menu.on_key(MenuPress::Right);
     assert!(!format!("{menu:?}").contains("secret"));
     assert!(!format!("{:?}", entry(1, "secret-DEMO-titre", true)).contains("secret"));
+}
+
+/// PR #352 : GIVEN la piste audio cochee WHEN je la rechoisis THEN `SelectAudioTrack` part une fois (le menu se ferme
+/// a la reception de `SelectAudioTrack`) ; GIVEN les sous-titres coches THEN rien de change (`MenuStep::Close`).
+#[test]
+fn given_checked_audio_track_when_reselected_then_select_audio_track_is_emitted_while_subtitles_stay_close() {
+    use utsushi_ui::menu::{SubtitleMenu, SubtitleTrackMenuEntry};
+
+    let mut audio_menu = menu_with(three_tracks());
+    audio_menu.on_key(MenuPress::Last);
+    audio_menu.on_key(MenuPress::Right);
+    assert!(audio_menu.items()[0].checked);
+    assert_eq!(audio_menu.on_key(MenuPress::Activate), MenuStep::SelectAudioTrack(1));
+    assert_eq!(audio_menu.activate(0), MenuStep::SelectAudioTrack(1));
+
+    let sub_track = SubtitleTrackMenuEntry {
+        track_id: Some(4),
+        label: "fra - ZZ-TEST".to_owned(),
+        active: true,
+        reason: None,
+        codec: "SRT".to_owned(),
+        default: false,
+        forced: false,
+        hearing_impaired: false,
+        preferred: false,
+    };
+    let m = model();
+    let mut sub_menu = ContextMenu::open(m.playlist(), m.table())
+        .with_subtitles(Some(SubtitleMenu { tracks: vec![sub_track], external: None }));
+    let sub_row =
+        sub_menu.items().iter().position(|item| item.target == MenuTarget::SubtitleSubmenu).expect("Sous-titres");
+    sub_menu.select(sub_row);
+    assert_eq!(sub_menu.on_key(MenuPress::Right), MenuStep::Reshape);
+    assert!(sub_menu.items()[1].checked);
+    assert_eq!(sub_menu.activate(1), MenuStep::Close, "sous-titres coches : comportement inchange");
 }

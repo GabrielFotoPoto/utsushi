@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use utsushi_store::prefs::{self, SubtitleLanguage};
-use utsushi_store::{ColorChoice, Language, Preferences, Store, Theme, WindowPlacement};
+use utsushi_store::{
+    ColorChoice, Language, NotWritten, Preferences, SaveOutcome, Store, StoreError, Theme, WindowPlacement,
+};
 
 const NOW: u64 = 1_760_000_000;
 
@@ -326,4 +328,203 @@ fn given_excluded_folder_when_saving_unlabelled_audio_track_then_nothing_is_writ
     assert_eq!(store.save_audio_track(&excluded_file, 3, NOW), Ok(false));
     assert_eq!(store.resume_audio_track(&excluded_file), None);
     assert!(!dir.path().join("resume.dat").exists(), "resume.dat ne doit pas etre cree pour un dossier exclu");
+}
+
+/// PR #352 point 2a : GIVEN une piste retenue et le mode prive WHEN je decoche THEN elle est effacee du disque,
+/// sans perdre aucune position (comme `clear_resume` en mode prive), et `preferences.toml` n'est pas modifie.
+#[test]
+fn given_private_mode_when_remember_audio_unchecked_then_saved_tracks_are_cleared_on_disk_and_positions_kept() {
+    let dir = TempDir::new();
+    let with_pos = std::path::Path::new(r"C:\ZZ-TEST\prive-avec-pos.mkv");
+    let track_only = std::path::Path::new(r"C:\ZZ-TEST\prive-piste-seule.mkv");
+
+    // 1. Session normale : enregistrer une position + piste et une piste seule.
+    {
+        let mut store = Store::open(dir.path(), NOW);
+        store.acknowledge_first_use().expect("first use");
+        assert_eq!(store.save_position(with_pos, 240, NOW + 10), Ok(true));
+        assert_eq!(store.save_audio_track(with_pos, 4, NOW + 15), Ok(true));
+        assert_eq!(store.save_audio_track(track_only, 2, NOW + 20), Ok(true));
+    }
+    let prefs_before = dir.read("preferences.toml");
+
+    // 2. Passage en mode prive et decochage de remember_audio.
+    let mut store = Store::open(dir.path(), NOW + 30);
+    let mut private_prefs = *store.preferences();
+    private_prefs.private_mode = true;
+    assert_eq!(store.set_preferences(private_prefs), Ok(SaveOutcome::NotWritten(NotWritten::PrivateMode)));
+
+    let mut unchecked = *store.preferences();
+    unchecked.remember_audio = false;
+    assert_eq!(store.set_preferences(unchecked), Ok(SaveOutcome::NotWritten(NotWritten::PrivateMode)));
+    drop(store);
+
+    // preferences.toml reste intact (mode prive) ; resume.dat n'a plus aucune piste audio, position intacte.
+    assert_eq!(dir.read("preferences.toml"), prefs_before, "preferences.toml intact en mode prive");
+    let after_raw = String::from_utf8(dir.read("resume.dat")).expect("utf8");
+    let data_lines: Vec<&str> = after_raw.lines().skip(1).collect();
+    assert_eq!(data_lines.len(), 1, "seule l'entree avec position reste :\n{after_raw}");
+    assert_eq!(data_lines[0].split(' ').count(), 3, "aucune 4e colonne : {}", data_lines[0]);
+    assert!(data_lines[0].contains(" 240 "), "position conservee : {}", data_lines[0]);
+
+    let reopened = Store::open(dir.path(), NOW + 60);
+    assert_eq!(reopened.resume_audio_track(with_pos), None);
+    assert_eq!(reopened.resume_audio_track(track_only), None);
+    assert_eq!(reopened.resume_position(with_pos), Some(240));
+}
+
+/// PR #352 point 2b : GIVEN `resume.dat` avec des pistes et la case decochee WHEN le lecteur demarre (`Store::open`)
+/// THEN les pistes sont purgees sur disque et en memoire, positions intactes.
+#[test]
+fn given_resume_dat_with_audio_tracks_and_remember_unchecked_when_store_opens_then_tracks_are_purged_and_positions_kept()
+ {
+    let dir = TempDir::new();
+    let with_pos = std::path::Path::new(r"C:\ZZ-TEST\boot-avec-pos.mkv");
+    let track_only = std::path::Path::new(r"C:\ZZ-TEST\boot-piste-seule.mkv");
+
+    {
+        let mut store = Store::open(dir.path(), NOW);
+        store.acknowledge_first_use().expect("first use");
+        assert_eq!(store.save_position(with_pos, 310, NOW + 10), Ok(true));
+        assert_eq!(store.save_audio_track(with_pos, 5, NOW + 15), Ok(true));
+        assert_eq!(store.save_audio_track(track_only, 3, NOW + 20), Ok(true));
+    }
+    // Simule un preferences.toml deja decoche alors que resume.dat contient encore des pistes.
+    dir.put("preferences.toml", b"version = 4\naudio_remember = false\n");
+
+    let store = Store::open(dir.path(), NOW + 40);
+    assert!(!store.preferences().remember_audio);
+    assert_eq!(store.resume_audio_track(with_pos), None);
+    assert_eq!(store.resume_audio_track(track_only), None);
+    assert_eq!(store.resume_position(with_pos), Some(310));
+    drop(store);
+
+    let after_raw = String::from_utf8(dir.read("resume.dat")).expect("utf8");
+    let data_lines: Vec<&str> = after_raw.lines().skip(1).collect();
+    assert_eq!(data_lines.len(), 1, "entree piste-seule purgee, position gardee :\n{after_raw}");
+    assert_eq!(data_lines[0].split(' ').count(), 3, "aucune 4e colonne restante : {}", data_lines[0]);
+    assert!(data_lines[0].contains(" 310 "), "position intacte : {}", data_lines[0]);
+}
+
+/// PR #352 point 2c : GIVEN un fichier `preferences.toml` refuse (`fault`) et `resume.dat` avec pistes
+/// WHEN `Store::open` ou decochage THEN `resume.dat` et `preferences.toml` restent intacts sur disque.
+#[test]
+fn given_faulty_preferences_when_store_opens_or_unchecked_then_resume_dat_stays_intact() {
+    let dir = TempDir::new();
+    let with_pos = std::path::Path::new(r"C:\ZZ-TEST\fault-avec-pos.mkv");
+
+    {
+        let mut store = Store::open(dir.path(), NOW);
+        store.acknowledge_first_use().expect("first use");
+        assert_eq!(store.save_position(with_pos, 150, NOW + 10), Ok(true));
+        assert_eq!(store.save_audio_track(with_pos, 4, NOW + 15), Ok(true));
+    }
+    let resume_before = dir.read("resume.dat");
+    let faulty_prefs = b"version = 999\n";
+    dir.put("preferences.toml", faulty_prefs);
+
+    let mut store = Store::open(dir.path(), NOW + 30);
+    assert!(store.prefs_fault().is_some());
+    let mut unchecked = *store.preferences();
+    unchecked.remember_audio = false;
+    assert_eq!(store.set_preferences(unchecked), Ok(SaveOutcome::NotWritten(NotWritten::FaultyFileKept)));
+    drop(store);
+
+    assert_eq!(dir.read("resume.dat"), resume_before, "resume.dat intact sous fault");
+    assert_eq!(dir.read("preferences.toml"), faulty_prefs, "preferences.toml intact sous fault");
+}
+
+/// PR #352 point 3 : GIVEN `resume.dat` non modifiable WHEN je decoche THEN `preferences.toml` enregistre quand meme
+/// `audio_remember = false`, l'erreur d'ecriture de `resume.dat` est signalee, et la purge au demarrage suivant
+/// rattrape l'effacement une fois `resume.dat` redevenu modifiable.
+#[test]
+fn given_readonly_resume_dat_when_remember_audio_unchecked_then_prefs_saved_error_reported_and_startup_purges_once_writable()
+ {
+    struct RestoreGuard {
+        #[cfg(windows)]
+        path: PathBuf,
+        #[cfg(windows)]
+        original: std::fs::Permissions,
+        #[cfg(not(windows))]
+        blocker: PathBuf,
+        active: bool,
+    }
+
+    impl RestoreGuard {
+        fn lock(dir: &std::path::Path) -> Self {
+            #[cfg(windows)]
+            {
+                let path = dir.join("resume.dat");
+                let original = std::fs::metadata(&path).expect("meta resume.dat").permissions();
+                let mut perms = original.clone();
+                perms.set_readonly(true);
+                std::fs::set_permissions(&path, perms).expect("readonly resume.dat");
+                Self { path, original, active: true }
+            }
+            #[cfg(not(windows))]
+            {
+                let blocker = dir.join("resume.dat.tmp");
+                std::fs::create_dir(&blocker).expect("dossier bloquant resume.dat.tmp");
+                Self { blocker, active: true }
+            }
+        }
+
+        fn unlock(&mut self) {
+            if !self.active {
+                return;
+            }
+            self.active = false;
+            #[cfg(windows)]
+            {
+                let _ = std::fs::set_permissions(&self.path, self.original.clone());
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::fs::remove_dir(&self.blocker);
+            }
+        }
+    }
+
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            self.unlock();
+        }
+    }
+
+    let dir = TempDir::new();
+    let with_pos = std::path::Path::new(r"C:\ZZ-TEST\readonly-avec-pos.mkv");
+
+    let mut store = Store::open(dir.path(), NOW);
+    store.acknowledge_first_use().expect("first use");
+    assert_eq!(store.save_position(with_pos, 500, NOW + 10), Ok(true));
+    assert_eq!(store.save_audio_track(with_pos, 6, NOW + 15), Ok(true));
+
+    let mut guard = RestoreGuard::lock(&dir.path());
+
+    let mut unchecked = *store.preferences();
+    unchecked.remember_audio = false;
+    let res = store.set_preferences(unchecked);
+    assert!(matches!(res, Err(StoreError::Io(_))), "l'erreur d'ecriture de resume.dat doit etre signalee : {res:?}");
+
+    // Le reglage decoche est quand meme enregistre dans preferences.toml.
+    let prefs_text = String::from_utf8(dir.read("preferences.toml")).expect("utf8");
+    assert!(
+        prefs_text.contains("audio_remember = false"),
+        "preferences.toml doit enregistrer le decochage :\n{prefs_text}"
+    );
+    drop(store);
+
+    // Une fois resume.dat redevenu modifiable, le demarrage suivant rattrape l'effacement des pistes audio.
+    guard.unlock();
+    let reopened = Store::open(dir.path(), NOW + 60);
+    assert!(!reopened.preferences().remember_audio);
+    assert_eq!(reopened.resume_audio_track(with_pos), None);
+    assert_eq!(reopened.resume_position(with_pos), Some(500));
+    drop(reopened);
+
+    let after_raw = String::from_utf8(dir.read("resume.dat")).expect("utf8");
+    let data_lines: Vec<&str> = after_raw.lines().skip(1).collect();
+    assert_eq!(data_lines.len(), 1, "{after_raw}");
+    assert_eq!(data_lines[0].split(' ').count(), 3, "piste audio purgee au demarrage suivant : {}", data_lines[0]);
+    assert!(data_lines[0].contains(" 500 "), "position conservee : {}", data_lines[0]);
 }

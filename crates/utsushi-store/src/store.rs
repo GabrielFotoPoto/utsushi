@@ -229,17 +229,19 @@ impl Store {
         if old.resume && !new.resume {
             self.clear_resume()?;
         }
-        if old.remember_audio && !new.remember_audio {
-            self.clear_all_audio_tracks()?;
-        }
+        let audio_clear =
+            if old.remember_audio && !new.remember_audio { self.clear_all_audio_tracks() } else { Ok(()) };
         if self.fault.is_some() {
+            audio_clear?;
             return Ok(SaveOutcome::NotWritten(NotWritten::FaultyFileKept));
         }
         if new.private_mode {
+            audio_clear?;
             return Ok(SaveOutcome::NotWritten(NotWritten::PrivateMode));
         }
         self.write_preferences()?;
         self.first_use = false;
+        audio_clear?;
         Ok(SaveOutcome::Written)
     }
 
@@ -428,9 +430,10 @@ impl Store {
     }
 
     /// Efface uniquement `audio_track_id` sur toutes les entrées de `resume.dat`, sans perdre aucune position de
-    /// reprise ni aucun horodatage. En mode privé ou sur fichier refusé, rien n'est écrit sur disque.
+    /// reprise ni aucun horodatage (même en mode privé, comme `clear_resume`). Sur fichier refusé (`fault`), rien
+    /// n'est touché sur disque.
     pub fn clear_all_audio_tracks(&mut self) -> Result<(), StoreError> {
-        if self.resume.clear_all_audio_tracks() && !self.is_private() && self.fault.is_none() {
+        if self.fault.is_none() && self.resume.clear_all_audio_tracks() {
             self.persist_resume()?;
         }
         Ok(())
@@ -803,7 +806,9 @@ impl Store {
             },
             Loaded::TooLarge | Loaded::Unreadable => self.discard(CacheKind::Resume),
         }
-        if self.resume.purge(self.clock) && self.recording_allowed() {
+        let audio_cleared = !self.prefs.remember_audio && self.resume.clear_all_audio_tracks();
+        let purged = self.resume.purge(self.clock) && self.recording_allowed();
+        if audio_cleared || purged {
             let _ = self.persist_resume();
         }
     }
