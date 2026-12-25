@@ -308,8 +308,12 @@ impl Harness {
 
     /// Ouvre un fichier qui a une position de reprise gardée.
     pub fn open_resuming(&mut self, path: &Path, resume_secs: Option<u32>) {
+        self.open_at(path, resume_secs, None);
+    }
+
+    pub fn open_at(&mut self, path: &Path, resume_secs: Option<u32>, intro_secs: Option<u32>) {
         self.serial += 1;
-        self.engine.send(Command::Open { path: path.to_path_buf(), serial: self.serial, resume_secs });
+        self.engine.send(Command::Open { path: path.to_path_buf(), serial: self.serial, resume_secs, intro_secs });
     }
 
     pub fn seek(&mut self, target_us: i64) {

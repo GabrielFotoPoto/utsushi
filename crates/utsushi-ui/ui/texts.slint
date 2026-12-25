@@ -118,7 +118,14 @@ export global Texts {
         if (title == "") { return @tr("" => "Chap. {}/{}", index, total); }
         return @tr("" => "Chap. {}/{} : {}", index, total, title);
     }
+    // Début retenu pour le dossier, passé à l'ouverture (lot D-b) : deux lignes.
+    pure function intro-skipped(secs: int) -> string {
+        return @tr("" => "Début passé : {}:{}", Math.floor(secs / 60), (Math.mod(secs, 60) < 10 ? "0" : "") + Math.mod(secs, 60))
+            + "\n" + @tr("" => "Touche Début : revenir à 0:00");
+    }
+
     public pure function osd(kind: string, amount: int) -> string {
+        if (kind == "intro-skipped") { return intro-skipped(amount); }
         if (kind == "rate") { return speed(amount); }
         if (kind == "bound") { return @tr("" => "Limite de vitesse : {}x", speed-number(amount)); }
         if (kind == "forward") { return @tr("" => "+{} s", amount); }

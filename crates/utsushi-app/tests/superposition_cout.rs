@@ -173,7 +173,7 @@ fn measure_the_cost_of_the_overlay_while_a_1080p60_video_plays() {
     .expect("moteur");
     let bench = Bench { main, video, engine, _events: events, overlay: Rc::default(), theme };
     bench.fit_video();
-    bench.engine.send(Command::Open { path: film, serial: 1, resume_secs: None });
+    bench.engine.send(Command::Open { path: film, serial: 1, resume_secs: None, intro_secs: None });
 
     println!(
         "\n=== Coût de la superposition (1080p60 de synthèse, processus du lecteur, sans les fils de décodage) ==="

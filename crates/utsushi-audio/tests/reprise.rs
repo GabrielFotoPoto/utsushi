@@ -55,3 +55,17 @@ fn given_a_truly_corrupt_file_when_opened_at_a_position_then_it_is_still_reporte
         assert_eq!(opened.err(), Some(ErrorCode::CorruptMedia), "{start_us}");
     }
 }
+
+/// Lot D-b : GIVEN un début à passer WHEN on ouvre à cette position THEN aucun bloc de son d'avant elle n'est rendu.
+#[test]
+fn given_a_start_position_when_opened_there_then_no_sound_block_comes_from_before_it() {
+    for name in ["ZZ-TEST-son-court.mp4", "ZZ-TEST-son-court.mkv"] {
+        for start_us in [5_000_000, 8_000_000] {
+            let mut session = open(name, start_us).unwrap_or_else(|code| panic!("{name} : {code:?}"));
+            let mut block = Vec::new();
+            while let Some((_, pts)) = session.next_block(&mut block).expect(name) {
+                assert!(pts >= start_us, "{name} : bloc à {pts} avant {start_us}");
+            }
+        }
+    }
+}

@@ -1289,6 +1289,12 @@ msgstr "Drag a video file here, or open one. Formats played: MP4 and AVI (H.264)
 msgid "Cette version lit les fichiers MP4 et AVI (H.264), ainsi que MKV et MOV (H.264, HEVC). Ce fichier est dans un autre format (par exemple WebM, DivX ou AV1)."
 msgstr "This version plays MP4 and AVI (H.264), as well as MKV and MOV (H.264, HEVC). This file uses another format (for example WebM, DivX, or AV1)."
 
+msgid "Début passé : {}:{}"
+msgstr "Opening skipped: {}:{}"
+
+msgid "Touche Début : revenir à 0:00"
+msgstr "Home key: back to 0:00"
+
 msgid "Fenêtre à 25 % de la vidéo"
 msgstr "Window at 25% of the video"
 

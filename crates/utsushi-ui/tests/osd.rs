@@ -186,4 +186,17 @@ fn given_the_overlay_window_when_drawn_without_a_screen_then_the_banner_is_opaqu
         "le message « vitesse réelle » est montré, et plus long que « vitesse »"
     );
     Language::French.apply().expect("langue");
+
+    // Lot D-b : « début passé » tient sur deux lignes, dans les deux langues.
+    let french = texts.invoke_osd("intro-skipped".into(), 42);
+    assert_eq!(french, "Début passé : 0:42\nTouche Début : revenir à 0:00");
+    assert_eq!(texts.invoke_osd("intro-skipped".into(), 300).lines().next(), Some("Début passé : 5:00"));
+    Language::English.apply().expect("langue");
+    assert_eq!(texts.invoke_osd("intro-skipped".into(), 65), "Opening skipped: 1:05\nHome key: back to 0:00");
+    Language::French.apply().expect("langue");
+    osd.set_kind("rate".into());
+    let one_line = draw(&osd, &stash, 640, 360);
+    osd.set_kind("intro-skipped".into());
+    let two_lines = draw(&osd, &stash, 640, 360);
+    assert!(two_lines.bottom_edge(20) > one_line.bottom_edge(20), "le bandeau grandit d'une ligne");
 }

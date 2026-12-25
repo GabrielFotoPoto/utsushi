@@ -27,7 +27,7 @@ use utsushi_ui::menu::{
     AudioMenuEntry, ContextMenu, MenuPress, MenuStep, SubtitleMenu, SubtitleMenuEntry, display_label,
 };
 use utsushi_ui::model::{Effect, Model, Screen};
-use utsushi_ui::osd::{OSD_DURATION, Osd, OsdMessage};
+use utsushi_ui::osd::{Osd, OsdMessage};
 use utsushi_ui::power::{SleepGuard, WindowsExecutionState};
 use utsushi_ui::shortcuts::ShortcutsPress;
 use utsushi_ui::subtitles::SubtitleTrack;
@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::clock::{local_date, unix_now};
 use crate::current::CurrentFile;
-use crate::data::{Change, Data, ExclusionNote, PanelNote, fault_code, starts_fullscreen};
+use crate::data::{Change, Data, ExclusionNote, IntroFloor, PanelNote, fault_code, starts_fullscreen};
 use crate::dialog::{self, FilterNames, SubtitleFilterNames};
 use crate::engine::{Command as EngineCommand, Engine, EngineConfig, Event, Started, VideoTarget};
 use crate::factory::{self, Rect, WindowSpec};
@@ -443,6 +443,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         theme: RefCell::new(theme),
         data: RefCell::new(data),
         current: RefCell::default(),
+        intro_floor: Cell::default(),
         file: RefCell::default(),
         file_excluded: Cell::new(false),
         sandbox_retry_path: RefCell::default(),
@@ -633,6 +634,8 @@ struct App {
     data: RefCell<Data>,
     /// Le fichier dont la première image est affichée (reprise à sa fermeture) et celui qu'on vient de demander.
     current: RefCell<Option<PathBuf>>,
+    /// Début du dossier passé à l'ouverture du fichier courant (lot D-b), pour sa reprise.
+    intro_floor: Cell<IntroFloor>,
     /// Le fichier affiché, connu jusqu'à l'ouverture d'un autre (même après la fin du flux) : 2.4 et 2.7 le lisent.
     file: RefCell<CurrentFile>,
     opening: RefCell<Opening>,
@@ -1161,8 +1164,10 @@ impl App {
             (effects, model.seek_serial())
         };
         self.opening.borrow_mut().begin(path.clone(), serial);
+        self.main.set_intro_skipped(0);
         let resume_secs = self.data.borrow().saved_position(&path);
-        self.send(EngineCommand::Open { path, serial, resume_secs });
+        let intro_secs = self.data.borrow().intro_start(&path);
+        self.send(EngineCommand::Open { path, serial, resume_secs, intro_secs });
         self.apply(effects);
     }
 
@@ -1303,8 +1308,9 @@ impl App {
                 sizing::set_aspect(Some(started.aspect));
                 self.scale_video.set(Some(window_scale::Video { height: started.height, aspect: started.aspect }));
                 self.on_file_started(path);
+                self.intro_floor.set(IntroFloor::opened_at(started.start_us, started.from_intro));
                 // Le moteur a ouvert à la position gardée (D1) : rien à déplacer, seulement le dire.
-                let resume = (started.start_us > 0).then(|| format_time(started.start_us));
+                let resume = resumed_at(&started).map(format_time);
                 self.set_notice(matrix_notice(&started), resume);
                 // Déjà en plein écran (commande d'un second lancement) : ne pas en sortir.
                 let wants_fullscreen = self.fullscreen_on_start.replace(false);
@@ -1313,6 +1319,9 @@ impl App {
                 }
                 // La zone vidéo devient visible et se redessine avec la première image.
                 self.show_video(true);
+                if started.from_intro {
+                    self.on_intro_skipped(started.start_us);
+                }
                 if let Some(engine) = self.engine.borrow().as_ref() {
                     let size = self.video_size();
                     engine.send(EngineCommand::Resize { width: size.0, height: size.1 });
@@ -1323,6 +1332,10 @@ impl App {
                     self.sync_data();
                 }
                 effects.extend(self.model.borrow_mut().position(us, serial));
+                // La position du modèle, pas `us` : une position d'avant un saut ne doit rien changer.
+                let mut floor = self.intro_floor.get();
+                floor.moved(self.model.borrow().position_us());
+                self.intro_floor.set(floor);
                 self.refresh_subtitle(us);
             }
             Event::Limited { percent, requested } => effects = self.model.borrow_mut().limited(percent, requested),
@@ -1470,6 +1483,17 @@ impl App {
         self.restore_remembered_subtitles();
     }
 
+    /// Lot D-b : le fichier s'est ouvert après le début retenu pour son dossier. Le message passe par la superposition
+    /// et, pour le lecteur d'écran qui ne la lit pas, par une annonce de la fenêtre principale.
+    fn on_intro_skipped(&self, start_us: i64) {
+        if let Some(path) = self.current.borrow().as_ref() {
+            self.data.borrow_mut().note_intro_used(path, unix_now());
+        }
+        let secs = u32::try_from(start_us / 1_000_000).unwrap_or(0);
+        self.main.set_intro_skipped(i32::try_from(secs).unwrap_or(0));
+        self.show_osd(OsdMessage::IntroSkipped { secs });
+    }
+
     fn refresh_file_excluded(&self) {
         let excluded = self.file.borrow().path().is_some_and(|path| self.data.borrow().is_excluded(path));
         self.file_excluded.set(excluded);
@@ -1485,7 +1509,15 @@ impl App {
         if !model.has_video() {
             return;
         }
-        self.data.borrow_mut().on_leave(&path, model.position_us(), model.duration_us(), model.is_ended(), unix_now());
+        let (position_us, duration_us, ended) = (model.position_us(), model.duration_us(), model.is_ended());
+        self.data.borrow_mut().on_leave_from(
+            &path,
+            position_us,
+            duration_us,
+            ended,
+            self.intro_floor.get(),
+            unix_now(),
+        );
     }
 
     fn wire_data(&self, weak: &Weak<App>) {
@@ -1880,6 +1912,8 @@ impl App {
         self.main.set_notice_matrix(matrix.into());
         self.main.set_notice_lines(lines);
         self.main.set_notice_resume(resume.unwrap_or_default().into());
+        // Remis à zéro à chaque fichier : la même annonce doit pouvoir être dite de nouveau.
+        self.main.set_intro_skipped(0);
     }
 
     fn show_video(&self, visible: bool) {
@@ -3087,8 +3121,8 @@ impl App {
         video.as_ref().map(|video| rect_of(HWND(video.hwnd() as *mut _))).filter(|rect| rect.2 > 0 && rect.3 > 0)
     }
 
-    /// Montre un retour à l'écran pour 1,5 s ; un second remplace le premier. Sans superposition (création impossible),
-    /// le lecteur continue sans retour (C62).
+    /// Montre un retour à l'écran pour sa durée (1,5 s en général) ; un second remplace le premier. Sans superposition
+    /// (création impossible), le lecteur continue sans retour (C62).
     fn show_osd(&self, message: OsdMessage) {
         if self.overlay_unavailable.get() {
             return;
@@ -3097,6 +3131,7 @@ impl App {
         if self.overlay.borrow().is_none() && !self.create_overlay(rect) {
             return;
         }
+        let duration = message.duration();
         self.osd.borrow_mut().show(message.clone(), self.now());
         let ready = self.overlay.borrow().as_ref().is_some_and(|overlay| {
             overlay.set_message(Some(message));
@@ -3107,7 +3142,7 @@ impl App {
             self.settle_overlay(0);
         }
         let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
-        self.osd_timer.start(TimerMode::SingleShot, OSD_DURATION, move || {
+        self.osd_timer.start(TimerMode::SingleShot, duration, move || {
             if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
                 app.expire_osd();
             }
@@ -3342,6 +3377,11 @@ fn accept_drop(last_drop: &mut Option<Instant>, now: Instant, path: PathBuf) -> 
     if recent { None } else { Some(path) }
 }
 
+/// La position à laquelle la lecture a repris, pour la note de la fenêtre ; rien si c'est le début du dossier (D6).
+fn resumed_at(started: &Started) -> Option<i64> {
+    (started.start_us > 0 && !started.from_intro).then_some(started.start_us)
+}
+
 /// Matrice de couleur devinée (C5) : jamais silencieuse. `None` quand le fichier la déclare ; sinon le nom de la
 /// matrice et la hauteur de l'image, que l'interface met en phrase dans la langue courante.
 fn matrix_notice(started: &Started) -> Option<(&'static str, i32)> {
@@ -3537,6 +3577,7 @@ mod tests {
         Started {
             serial: 1,
             start_us: 0,
+            from_intro: false,
             duration_us: 1,
             width: 1920,
             height: 1080,
@@ -3545,6 +3586,28 @@ mod tests {
             matrix_guessed: guessed,
             chapters: Vec::new(),
         }
+    }
+
+    /// Tous les chemins qui écrivent la position passent par `leave_current` : le plancher du début doit y arriver.
+    #[test]
+    fn given_the_intro_floor_when_the_source_is_read_then_start_position_and_leaving_use_it() {
+        // Fins de ligne normalisées : sous Windows, git peut écrire le fichier en CRLF.
+        let source = include_str!("app.rs").replace("\r\n", "\n");
+        let source = &source[..source.find("#[cfg(test)]\nmod").expect("modules d'essais")];
+        assert!(source.contains("IntroFloor::opened_at(started.start_us, started.from_intro)"), "à l'ouverture");
+        assert!(source.contains("floor.moved(self.model.borrow().position_us())"), "à chaque position");
+        assert!(source.contains(".on_leave_from("), "en quittant");
+        assert_eq!(source.matches(".on_leave(").count(), 0, "aucun autre chemin");
+    }
+
+    #[test]
+    fn given_a_start_position_when_it_comes_from_the_folder_intro_then_no_resume_note_is_shown() {
+        let mut opened = started(false, Matrix::Bt709);
+        assert_eq!(resumed_at(&opened), None);
+        opened.start_us = 42_000_000;
+        assert_eq!(resumed_at(&opened), Some(42_000_000));
+        opened.from_intro = true;
+        assert_eq!(resumed_at(&opened), None, "D4");
     }
 
     #[test]

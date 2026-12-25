@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use commun::*;
 use utsushi_app::engine::{Command, Event};
+use utsushi_media::synth::Spec;
 use utsushi_ui::ErrorKind;
 
 const GPU: &str = "exige un GPU et les fils construits (scripts/verify.ps1)";
@@ -52,6 +53,19 @@ fn given_a_saved_position_beyond_the_duration_when_opened_then_it_starts_at_the_
     events.extend(harness.collect(Duration::from_secs(1)));
     assert!(!events.iter().any(is_failed), "{events:?}");
     assert_eq!(positions(&events).first(), Some(&0));
+}
+
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_folder_intro_when_opened_then_no_image_comes_from_before_it() {
+    let mut harness = Harness::new();
+    // Il doit rester 30 s après le début passé : la vidéo est plus longue que les autres.
+    harness.open_at(&video(Spec { frames: 1200, ..LONG }), None, Some(8));
+    let mut events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(matches!(events.last(), Some(Event::Started(s)) if s.from_intro && s.start_us == seconds(8)), "{events:?}");
+    events.extend(harness.collect(Duration::from_secs(1)));
+    let positions = positions(&events);
+    assert!(positions.first() == Some(&seconds(8)) && positions.iter().all(|&us| us >= seconds(8)), "{positions:?}");
 }
 
 // --- C1, C2 : lecture, pause, reprise ---------------------------------------------------------------------------

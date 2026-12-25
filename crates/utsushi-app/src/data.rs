@@ -24,6 +24,15 @@ pub const RESUME_END_MARGIN_SECS: u32 = 5;
 
 const MICROS: i64 = 1_000_000;
 
+/// S'il resterait moins que cela après le début, on ne le passe pas.
+const INTRO_MIN_REMAINING_SECS: u32 = 30;
+
+/// Position après le début à passer (lot D-b). `None` : vidéo trop courte, on l'ouvre au début.
+pub fn intro_target_us(secs: u32, duration_us: i64) -> Option<i64> {
+    let target = i64::from(secs) * MICROS;
+    (target + i64::from(INTRO_MIN_REMAINING_SECS) * MICROS <= duration_us).then_some(target)
+}
+
 /// Position où reprendre un fichier de `duration_us`, d'après la position gardée. `None` : repartir du début.
 pub fn resume_target_us(saved_secs: u32, duration_us: i64) -> Option<i64> {
     let target = i64::from(saved_secs) * MICROS;
@@ -48,6 +57,28 @@ pub fn on_leave(position_us: i64, duration_us: i64, ended: bool) -> Leave {
         Leave::Forget
     } else {
         Leave::Keep(secs)
+    }
+}
+
+/// Lot D-b : le début passé à l'ouverture, tant que la lecture n'est pas revenue avant lui. Les 5 s minimales de la
+/// reprise se comptent alors depuis ce début : sinon ouvrir puis refermer écrirait une reprise que personne n'a regardée.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IntroFloor(i64);
+
+impl IntroFloor {
+    pub fn opened_at(start_us: i64, from_intro: bool) -> Self {
+        Self(if from_intro { start_us } else { 0 })
+    }
+
+    /// Une position atteinte : revenir avant le début (touche Début, saut) rétablit la règle ordinaire.
+    pub fn moved(&mut self, position_us: i64) {
+        if position_us < self.0 {
+            self.0 = 0;
+        }
+    }
+
+    fn is_unwatched(self, position_us: i64) -> bool {
+        self.0 > 0 && (self.0..self.0 + i64::from(RESUME_MIN_SECS) * MICROS).contains(&position_us)
     }
 }
 
@@ -615,6 +646,19 @@ impl Data {
         self.store.as_ref()?.resume_position(path)
     }
 
+    /// Le début à passer pour ce fichier, en secondes (lot D-b).
+    pub fn intro_start(&self, path: &Path) -> Option<u32> {
+        self.store.as_ref()?.intro_start(path)
+    }
+
+    /// Le début vient de servir : repousse sa purge.
+    pub fn note_intro_used(&mut self, path: &Path, now: u64) {
+        let Some(store) = self.store.as_mut() else { return };
+        if store.note_intro_used(path, now).is_err() {
+            store.report(Event::OperationFailed("intro"));
+        }
+    }
+
     /// La première image du fichier vient d'être présentée : il entre dans les récents (C25).
     /// Les échecs du stockage ne gênent pas la lecture : ils ne sont ni affichés ni accompagnés d'un chemin, mais
     /// un événement fixe va au journal.
@@ -635,8 +679,23 @@ impl Data {
 
     /// On quitte un fichier (fermeture, autre fichier, fin du flux) : sa position est gardée ou oubliée.
     pub fn on_leave(&mut self, path: &Path, position_us: i64, duration_us: i64, ended: bool, now: u64) {
+        self.on_leave_from(path, position_us, duration_us, ended, IntroFloor::default(), now);
+    }
+
+    /// Comme [`Data::on_leave`], pour un fichier ouvert après le début de son dossier.
+    pub fn on_leave_from(
+        &mut self,
+        path: &Path,
+        position_us: i64,
+        duration_us: i64,
+        ended: bool,
+        floor: IntroFloor,
+        now: u64,
+    ) {
         let Some(store) = &mut self.store else { return };
-        let (what, done) = match on_leave(position_us, duration_us, ended) {
+        let leave =
+            if floor.is_unwatched(position_us) { Leave::Forget } else { on_leave(position_us, duration_us, ended) };
+        let (what, done) = match leave {
             Leave::Keep(secs) => ("resume-save", store.save_position(path, secs, now).map(|_| ())),
             Leave::Forget => ("resume-clear", store.clear_position(path)),
         };
@@ -1327,6 +1386,89 @@ pub(crate) mod tests {
         private.on_leave(&film(), model.position_us(), model.duration_us(), model.is_ended(), NOW);
         assert_eq!(quiet.names(), before);
         assert!(!before.contains(&"resume.dat".to_owned()));
+    }
+
+    // --- Début retenu par dossier (lot D-b) ---
+
+    fn set_intro(data: &mut Data, secs: u32, now: u64) -> bool {
+        data.store.as_mut().expect("stockage").set_intro(&film(), secs, now).expect("début")
+    }
+
+    #[test]
+    fn given_an_intro_when_less_than_30_seconds_would_remain_then_the_file_is_opened_at_the_beginning() {
+        assert_eq!(intro_target_us(42, 72 * SECOND), Some(42 * SECOND), "30 s restantes");
+        assert_eq!(intro_target_us(42, 72 * SECOND - 1), None);
+        assert_eq!(intro_target_us(42, 60 * SECOND), None, "D7");
+        assert_eq!(intro_target_us(42, 0), None);
+        assert_eq!(intro_target_us(42, -1), None);
+    }
+
+    #[test]
+    fn given_a_retained_intro_when_the_app_restarts_then_it_applies_to_its_folder_only() {
+        let dir = TempDir::new();
+        assert!(set_intro(&mut dir.data(NOW), 42, NOW), "écrit");
+        let data = dir.data(NOW + DAY);
+        assert_eq!(data.intro_start(&video("autre.mp4")), Some(42));
+        assert_eq!(data.intro_start(&video("sous-dossier").join("autre.mp4")), None, "D13");
+    }
+
+    #[test]
+    fn given_private_mode_or_an_excluded_folder_when_an_intro_is_retained_then_only_the_session_sees_it() {
+        let dir = TempDir::new();
+        assert!(set_intro(&mut dir.data(NOW), 42, NOW));
+        let mut private = dir.data(NOW);
+        private.apply(Change::Private(true));
+        assert_eq!(private.intro_start(&film()), None, "la valeur écrite n'est pas appliquée");
+        let before = (dir.names(), dir.read("intro.dat"));
+        assert!(!set_intro(&mut private, 60, NOW + DAY));
+        private.note_intro_used(&film(), NOW + 3 * DAY);
+        assert_eq!(private.intro_start(&film()), Some(60));
+        assert_eq!((dir.names(), dir.read("intro.dat")), before, "D10 : rien d'écrit");
+    }
+
+    #[test]
+    fn given_an_applied_intro_when_it_is_noted_then_its_last_use_is_refreshed() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        set_intro(&mut data, 42, NOW);
+        let before = dir.read("intro.dat");
+        data.note_intro_used(&film(), NOW + 2 * DAY);
+        assert_ne!(dir.read("intro.dat"), before);
+        assert!(!contains(&dir.read("intro.dat"), MARKER) && !contains(&dir.read("intro.dat"), "Videos"));
+    }
+
+    /// Ouvre le film à 0:42 par le début du dossier, passe par `positions`, le quitte à la dernière et rend la reprise.
+    fn resume_after_intro_open(positions: &[i64]) -> Option<u32> {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        let mut floor = IntroFloor::opened_at(42 * SECOND, true);
+        for &position in positions {
+            floor.moved(position);
+        }
+        let last = *positions.last().expect("position");
+        data.on_leave_from(&film(), last, DURATION, false, floor, NOW);
+        data.saved_position(&film())
+    }
+
+    #[test]
+    fn given_a_file_opened_after_the_intro_when_it_is_left_within_5_seconds_then_no_resume_is_written() {
+        assert_eq!(resume_after_intro_open(&[42 * SECOND]), None);
+        assert_eq!(resume_after_intro_open(&[42 * SECOND, 44 * SECOND]), None);
+        assert_eq!(resume_after_intro_open(&[47 * SECOND - 1]), None);
+        assert_eq!(resume_after_intro_open(&[47 * SECOND]), Some(47));
+        assert_eq!(resume_after_intro_open(&[42 * SECOND, 50 * SECOND]), Some(50));
+    }
+
+    #[test]
+    fn given_a_return_before_the_intro_when_the_file_is_left_then_the_ordinary_rule_applies() {
+        assert_eq!(resume_after_intro_open(&[42 * SECOND, 0, 20 * SECOND]), Some(20));
+        assert_eq!(resume_after_intro_open(&[42 * SECOND, 0, 44 * SECOND]), Some(44), "regardé depuis le début");
+        assert_eq!(resume_after_intro_open(&[42 * SECOND, 0, 2 * SECOND]), None);
+    }
+
+    #[test]
+    fn given_a_file_not_opened_by_the_intro_when_left_then_the_minimum_counts_from_zero() {
+        assert_eq!(IntroFloor::opened_at(42 * SECOND, false), IntroFloor::default(), "reprise");
     }
 
     #[test]

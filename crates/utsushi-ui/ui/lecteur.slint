@@ -71,6 +71,8 @@ export component MainWindow inherits Window {
     in property <string> notice-matrix;
     // Position de reprise (mm:ss) : vide si la lecture n'a pas repris (C25).
     in property <string> notice-resume;
+    // Début du dossier passé à l'ouverture (lot D-b), en secondes, pour l'annonce ; 0 : rien à annoncer.
+    in property <int> intro-skipped: 0;
     in property <int> notice-lines: 0;
     in property <bool> cursor-hidden: false;
 
@@ -739,6 +741,16 @@ export component MainWindow inherits Window {
         }
     }
 
+    // Annonce du début passé (lot D-b), sans rien d'affiché : la superposition, jamais activée, ne serait pas lue.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 1px;
+        height: 1px;
+        accessible-role: text;
+        accessible-label: root.intro-skipped > 0 ? Texts.osd("intro-skipped", root.intro-skipped) : "";
+        accessible-live-region: polite;
+    }
 }
 
 // Barre du plein ecran : une vraie fenetre Slint, possedee par MainWindow et creee sans activation (C37).
