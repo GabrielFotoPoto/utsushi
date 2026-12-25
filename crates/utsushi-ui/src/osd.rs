@@ -56,6 +56,8 @@ pub enum OsdMessage {
     ScaleRefused { percent: u32 },
     /// Bascule du mode aleatoire de la liste de lecture (vrai : aleatoire, faux : sequentiel).
     PlaylistShuffle { enabled: bool },
+    /// Lecture d'une piste de sous-titres encore en cours après une seconde : reste jusqu'à son résultat.
+    SubtitlesLoading,
 }
 
 /// Texte brut venu d'un fichier (intitulé de piste) : son `Debug` n'en montre que la taille (C29).
@@ -110,6 +112,7 @@ impl std::fmt::Debug for OsdMessage {
             }
             Self::ScaleRefused { percent } => f.debug_struct("ScaleRefused").field("percent", percent).finish(),
             Self::PlaylistShuffle { enabled } => f.debug_struct("PlaylistShuffle").field("enabled", enabled).finish(),
+            Self::SubtitlesLoading => write!(f, "SubtitlesLoading"),
         }
     }
 }
@@ -154,6 +157,7 @@ impl OsdMessage {
             Self::ScaleRefused { .. } => "scale-refused",
             Self::PlaylistShuffle { enabled: true } => "playlist-shuffle-on",
             Self::PlaylistShuffle { enabled: false } => "playlist-shuffle-off",
+            Self::SubtitlesLoading => "subtitle-loading",
         }
     }
 
@@ -166,6 +170,8 @@ impl OsdMessage {
             | Self::IntroSkipped { .. }
             | Self::IntroSet { session: true, .. }
             | Self::IntroForgotten { session: true } => Duration::from_secs(3),
+            // Retirée par le résultat de la lecture, dont c'est la durée maximale.
+            Self::SubtitlesLoading => Duration::from_secs(600),
             _ => OSD_DURATION,
         }
     }
@@ -187,7 +193,8 @@ impl OsdMessage {
             | Self::SubtitleTrack { .. }
             | Self::SubtitlesOff
             | Self::NoSubtitleTrack
-            | Self::PlaylistShuffle { .. } => 0,
+            | Self::PlaylistShuffle { .. }
+            | Self::SubtitlesLoading => 0,
             Self::Chapter { index, .. } => i32::from(*index),
             Self::AudioTrack { index, .. } => i32::from(*index),
         }
@@ -257,6 +264,15 @@ impl Osd {
         false
     }
 
+    /// Efface l'attente des sous-titres si elle est montrée, sans toucher un autre retour. Vrai si elle a disparu.
+    pub fn clear_subtitles_loading(&mut self) -> bool {
+        if matches!(self.shown, Some((OsdMessage::SubtitlesLoading, _))) {
+            self.shown = None;
+            return true;
+        }
+        false
+    }
+
     /// Efface tout, échu ou non (autre fichier, plein écran quitté, fenêtre indisponible). Vrai s'il y avait un retour.
     pub fn clear(&mut self) -> bool {
         self.shown.take().is_some()
@@ -279,6 +295,17 @@ mod tests {
     fn given_a_backward_jump_when_described_then_the_sign_is_in_the_kind_and_the_amount_is_positive() {
         let message = OsdMessage::skip(-30_000_000).expect("un saut");
         assert_eq!((message.kind(), message.amount()), ("back", 30));
+    }
+
+    // GIVEN l'attente des sous-titres à l'écran WHEN le résultat arrive THEN elle disparaît, et elle seule.
+    #[test]
+    fn given_the_subtitle_wait_when_the_result_arrives_then_only_that_message_is_removed() {
+        let mut osd = Osd::default();
+        osd.show(OsdMessage::SubtitlesLoading, MS(0));
+        assert!(!osd.expire(MS(60_000)), "elle reste tant que la lecture dure");
+        assert!(osd.clear_subtitles_loading());
+        osd.show(OsdMessage::Muted, MS(0));
+        assert!(!osd.clear_subtitles_loading(), "un autre retour n'est pas touché");
     }
 
     #[test]

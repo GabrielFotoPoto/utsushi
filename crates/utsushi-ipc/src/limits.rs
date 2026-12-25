@@ -80,6 +80,23 @@ pub const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
 /// Fragments de style cumulés (l'analyseur plafonne les balises d'un fichier à 100 000).
 pub const MAX_SUBTITLE_SPANS: usize = 200_000;
 
+/// Balises (`\\`) d'une piste ASS intégrée au plus : 20 par événement à [`MAX_SUBTITLE_CUES`] événements. Le temps reste
+/// borné par les 8 Mio de texte (65 ms mesurées pour 8 millions de barres obliques).
+pub const MAX_ASS_TRACK_TAGS: usize = 1_000_000;
+
+/// Temps laissé à la lecture d'une piste de sous-titres d'un conteneur, quel que soit sa taille.
+pub const SUBTITLE_SCAN_BASE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Débit minimal supposé d'un disque lent (clé USB 2, disque dur occupé) : hypothèse prudente, non mesurée.
+pub const SUBTITLE_SCAN_MIN_BYTES_PER_SECOND: u64 = 20_000_000;
+/// Au-delà, la lecture est abandonnée quelle que soit la taille annoncée du fichier.
+pub const SUBTITLE_SCAN_MAX: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Temps laissé à la lecture d'une piste de sous-titres d'un fichier de `file_len` octets.
+pub fn subtitle_scan_budget(file_len: u64) -> std::time::Duration {
+    let transfer = std::time::Duration::from_secs(file_len / SUBTITLE_SCAN_MIN_BYTES_PER_SECOND);
+    SUBTITLE_SCAN_BASE.saturating_add(transfer).min(SUBTITLE_SCAN_MAX)
+}
+
 /// Pistes texte envoyées en plus de la piste choisie, au plus (v10, lot S-a).
 pub const MAX_SUBTITLE_EXTRA_TRACKS: usize = 32;
 /// Plafonds de l'ensemble (piste choisie comprise, v10) ; au-delà, les autres pistes sont lues à la demande.

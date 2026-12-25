@@ -685,7 +685,7 @@ fn given_a_hostile_pgs_track_when_decoded_then_the_live_byte_budget_holds() {
 }
 
 /// Les compteurs de balises et de blocs valent pour toute la piste, pas pour un bloc : 3 000 blocs de 50 balises passent
-/// chacun sous le plafond d'un bloc, mais pas celui de la piste ; 20 001 événements ASS dépassent `MAX_EVENTS`.
+/// chacun sous le plafond d'un bloc, mais pas celui de la piste ; 50 001 événements ASS dépassent le plafond des cues.
 #[test]
 fn given_a_text_track_over_the_global_caps_when_served_then_a_typed_too_large_error() {
     let mut body = String::new();
@@ -698,15 +698,15 @@ fn given_a_text_track_over_the_global_caps_when_served_then_a_typed_too_large_er
     assert_eq!(replies[1], Message::Error { code: ErrorCode::SubtitleTooLarge });
 
     let header = b"[Script Info]\n\n[V4+ Styles]\nFormat: Name, PrimaryColour, Bold, Italic, Underline, Alignment\nStyle: Default, &H00FFFFFF, 0, 0, 0, 2\n".to_vec();
-    let blocks: Vec<TrackBlock> = (0..20_001u64).map(|n| block(n * 100, 50, b"1,0,Default,,0,0,0,,x")).collect();
+    let blocks: Vec<TrackBlock> = (0..50_001u64).map(|n| block(n * 100, 50, b"1,0,Default,,0,0,0,,x")).collect();
     let track = TrackData { codec: Codec::Ass, codec_private: header.clone(), blocks };
     let replies = serve_track(Codec::Ass, 2, Ok(track), &[]);
-    assert_eq!(replies[1], Message::Error { code: ErrorCode::SubtitleTooLarge });
+    assert_eq!(replies[1], Message::Error { code: ErrorCode::SubtitleEventLimit });
     // À la limite exacte : servi.
-    let blocks: Vec<TrackBlock> = (0..20_000u64).map(|n| block(n * 100, 50, b"1,0,Default,,0,0,0,,x")).collect();
+    let blocks: Vec<TrackBlock> = (0..50_000u64).map(|n| block(n * 100, 50, b"1,0,Default,,0,0,0,,x")).collect();
     let track = TrackData { codec: Codec::Ass, codec_private: header, blocks };
     let replies = serve_track(Codec::Ass, 2, Ok(track), &[]);
-    assert_eq!(cues_of(&replies).len(), 20_000);
+    assert_eq!(cues_of(&replies).len(), 50_000);
 }
 
 /// Les plafonds du fil (lots, fragments, octets, cues) sont vérifiés avant l'envoi : un dépassement est une erreur typée.

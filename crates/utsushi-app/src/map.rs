@@ -39,7 +39,10 @@ pub fn kind_of_code_for_codec(code: ErrorCode, codec: Option<Codec>) -> ErrorKin
         ErrorCode::UnsupportedChroma => ErrorKind::UnsupportedChroma,
         // Avis distincts par format de sous-titres : lots d'interface suivants (ST.0 ne fait que transporter le code).
         ErrorCode::UnsupportedSubtitle => ErrorKind::Unsupported,
-        ErrorCode::SubtitleTooLarge => ErrorKind::LimitExceeded,
+        ErrorCode::SubtitleTooLarge
+        | ErrorCode::SubtitleEventLimit
+        | ErrorCode::SubtitleTagLimit
+        | ErrorCode::SubtitleElementLimit => ErrorKind::LimitExceeded,
     }
 }
 

@@ -5,9 +5,10 @@
 //!
 //! Aucune erreur ne porte d'extrait du fichier : un `ErrorCode` seulement.
 
+use utsushi_ipc::limits::MAX_ASS_TRACK_TAGS;
 use utsushi_ipc::{Codec, ErrorCode};
 
-use super::ass::{AssError, MAX_EVENTS, parse_ass, parse_ass_header, parse_mkv_ass_block};
+use super::ass::{AssError, parse_ass, parse_ass_header, parse_mkv_ass_block};
 use super::cue::{Cue, MAX_CUE_DURATION_MS, MAX_CUES, MAX_TIME_MS};
 use super::image::ImageCue;
 use super::pgs::{MAX_PGS_STREAM_BYTES, PgsDecoder, PgsError, parse_pgs_sup};
@@ -232,7 +233,7 @@ pub fn track_cues(track: &TrackData) -> Result<TrackCues, ErrorCode> {
             Ok(TrackCues::Text(text_blocks(track)))
         }
         Codec::Ass => {
-            check_text_caps(track, total, MAX_EVENTS, b'\\')?;
+            check_ass_caps(track, total)?;
             let header = parse_ass_header(&track.codec_private).map_err(|e| ass_code(&e))?;
             let mut cues = Vec::new();
             for block in &track.blocks {
@@ -260,8 +261,7 @@ pub fn track_cues(track: &TrackData) -> Result<TrackCues, ErrorCode> {
 }
 
 /// Plafonds **cumulés sur toute la piste**, comme ceux d'un fichier externe : les analyseurs de bloc repartent de zéro à
-/// chaque bloc, le total se contrôle donc ici. Octets de texte (8 Mio), nombre de blocs (`max_blocks` : 50 000 cues, ou
-/// 20 000 événements ASS) et nombre de balises (au plus `MAX_TAGS_PER_FILE` ; `marker` est l'octet qui ouvre une balise
+/// chaque bloc, le total se contrôle donc ici. Octets de texte (8 Mio), nombre de blocs (`max_blocks`) et nombre de balises (au plus `MAX_TAGS_PER_FILE` ; `marker` est l'octet qui ouvre une balise
 /// du format, compté largement : un octet de plus que de balises, jamais moins). Dépassement : `LimitExceeded`.
 fn check_text_caps(track: &TrackData, total: usize, max_blocks: usize, marker: u8) -> Result<(), ErrorCode> {
     if total > MAX_TEXT_BYTES || track.blocks.len() > max_blocks {
@@ -272,6 +272,22 @@ fn check_text_caps(track: &TrackData, total: usize, max_blocks: usize, marker: u
         if markers > MAX_TAGS_PER_FILE {
             return Err(ErrorCode::LimitExceeded);
         }
+    }
+    Ok(())
+}
+
+/// Plafonds cumulés d'une piste ASS intégrée. Les effets image par image d'un épisode dépassent ceux d'un fichier externe
+/// ([`super::ass::MAX_EVENTS`], [`MAX_TAGS_PER_FILE`]) : le nombre d'événements est celui des cues du contrat.
+fn check_ass_caps(track: &TrackData, total: usize) -> Result<(), ErrorCode> {
+    if total > MAX_TEXT_BYTES {
+        return Err(ErrorCode::LimitExceeded);
+    }
+    if track.blocks.len() > MAX_CUES {
+        return Err(ErrorCode::SubtitleEventLimit);
+    }
+    let tags: usize = track.blocks.iter().map(|b| b.data.iter().filter(|&&byte| byte == b'\\').count()).sum();
+    if tags > MAX_ASS_TRACK_TAGS {
+        return Err(ErrorCode::SubtitleTagLimit);
     }
     Ok(())
 }

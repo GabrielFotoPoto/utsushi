@@ -688,3 +688,40 @@ fn given_des_pistes_au_plafond_d_ensemble_when_le_fils_les_lit_then_le_pic_memoi
     assert!(peak <= SUBTITLE_MEMORY_LIMIT_BYTES, "pic {peak} octets > plafond");
     eprintln!("pic mémoire du fils : {} Mio, {extras} autre(s) piste(s)", peak / (1024 * 1024));
 }
+
+/// Au plafond d'une piste ASS intégrée (50 000 événements, près de 8 Mio, 200 000 fragments), le vrai fils reste sous le
+/// plafond mémoire de son Job Object.
+#[test]
+#[ignore = "lance le fils confiné réel : exige target/debug lisible par AppContainer (scripts/verify.ps1)"]
+fn given_une_piste_ass_au_plafond_when_le_fils_la_lit_then_le_pic_memoire_reste_sous_le_plafond_du_job() {
+    use utsushi_analyze::corpus_subtitles::{MkvSubtitleBlock, MkvSubtitleTrack, build_mkv_subtitles};
+
+    let dir = Scratch::new("st-memoire-ass");
+    let text =
+        format!("0,0,Default,,0,0,0,,{}", r"{\pos(100,200)\fs40\i1}ZZ-TEST{\i0\frz12\blur0.6} panneau ".repeat(2));
+    let mut track = MkvSubtitleTrack::ass(2, "fra", "ZZ-TEST plafond");
+    track.blocks = (0..50_000)
+        .map(|_| MkvSubtitleBlock { timestamp_ms: 0, duration_ms: Some(10), data: text.clone().into_bytes() })
+        .collect();
+    let file = File::open(dir.write("ZZ-TEST-plafond.mkv", &build_mkv_subtitles(&[track]))).expect("MKV");
+    let (_supervisor, mut child) = spawn_subtitles_child();
+    let started = std::time::Instant::now();
+    child.open_subtitles(&file, 1, 2, Codec::Ass).expect("OpenSubtitles");
+    let events = wait_for(&mut child, |e| matches!(e, Event::Message(Message::SubtitleTracksDone)));
+    let cues: usize = events
+        .iter()
+        .map(|e| match e {
+            Event::Message(Message::SubtitleCues { cues, .. }) => cues.len(),
+            _ => 0,
+        })
+        .sum();
+    let peak = child.peak_memory_bytes().expect("pic mesuré");
+    eprintln!(
+        "ASS au plafond : {} Mio, {cues} cues, {} ms, {} octets de blocs",
+        peak / (1024 * 1024),
+        started.elapsed().as_millis(),
+        50_000 * text.len()
+    );
+    assert_eq!(cues, 50_000);
+    assert!(peak <= SUBTITLE_MEMORY_LIMIT_BYTES, "pic {peak} octets > plafond {SUBTITLE_MEMORY_LIMIT_BYTES}");
+}

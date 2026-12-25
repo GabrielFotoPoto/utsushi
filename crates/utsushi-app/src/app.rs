@@ -2869,6 +2869,8 @@ impl App {
         };
         self.file_choice.borrow_mut().keep_user_choice();
         let serial = self.next_subtitle_job();
+        // La lecture intégrée abandonnée ne doit pas laisser son message d'attente à l'écran.
+        self.end_subtitle_wait();
         if self.subtitle_loading.take().is_some() {
             self.file_choice.borrow_mut().load_failed();
         }
@@ -2892,6 +2894,7 @@ impl App {
         if !self.subtitle_jobs.is_current(serial) {
             return;
         }
+        self.end_subtitle_wait();
         match result {
             Ok(track) => {
                 if self.subtitle_loading.get().is_none() {
@@ -3026,6 +3029,8 @@ impl App {
         }
         let serial = self.subtitle_jobs.next_reading();
         self.subtitle_loading.set(Some(index));
+        self.end_subtitle_wait();
+        self.announce_slow_subtitles(serial, index);
         let generation = self.subtitle_cache.borrow().generation();
         let cancel = self.subtitle_jobs.token();
         let config = self.subtitle_config.clone();
@@ -3103,12 +3108,37 @@ impl App {
         self.show_osd(OsdMessage::SubtitleTrack { label });
     }
 
+    /// Une lecture encore attendue après une seconde le dit à l'écran (retour discret, visible aussi en plein écran).
+    fn announce_slow_subtitles(&self, serial: u32, index: usize) {
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        Timer::single_shot(Duration::from_secs(1), move || {
+            let Some(app) = weak.as_ref().and_then(Weak::upgrade) else { return };
+            if app.subtitle_jobs.is_current(serial) && app.subtitle_loading.get() == Some(index) {
+                app.show_osd(OsdMessage::SubtitlesLoading);
+            }
+        });
+    }
+
+    fn end_subtitle_wait(&self) {
+        if self.osd.borrow_mut().clear_subtitles_loading() {
+            self.osd_timer.stop();
+            self.hide_overlay();
+        }
+    }
+
     /// Un seul avis traduit, sans chemin ni texte du fichier ; la lecture continue.
     fn subtitle_notice(&self, error: SubtitleError) {
+        if let Some(limit) = error.limit_name() {
+            self.data.borrow_mut().subtitle_limit(limit);
+        }
         let kind = match error {
             SubtitleError::Unreadable => utsushi_ui::ErrorKind::SubtitlesUnreadable,
             SubtitleError::Network => utsushi_ui::ErrorKind::SubtitlesNetwork,
-            SubtitleError::TooLarge => utsushi_ui::ErrorKind::SubtitlesTooLarge,
+            SubtitleError::TooLarge
+            | SubtitleError::TooManyEvents
+            | SubtitleError::TooManyTags
+            | SubtitleError::TooManyElements => utsushi_ui::ErrorKind::SubtitlesTooLarge,
+            SubtitleError::TooSlow => utsushi_ui::ErrorKind::SubtitlesTooSlow,
             SubtitleError::Invalid => utsushi_ui::ErrorKind::SubtitlesInvalid,
             SubtitleError::Unsupported => utsushi_ui::ErrorKind::SubtitlesUnsupported,
             SubtitleError::Failed => utsushi_ui::ErrorKind::SubtitlesFailed,
@@ -3122,6 +3152,7 @@ impl App {
             // Désactiver annule le chargement en vol : son arrivée tardive est jetée, jamais de réactivation d'office.
             self.subtitle_jobs.cancel_all();
             self.subtitle_loading.set(None);
+            self.end_subtitle_wait();
         }
         self.sync_subtitle_info();
         self.refresh_subtitle(self.model.borrow().position_us());
@@ -3130,6 +3161,7 @@ impl App {
     /// Oublie la piste externe (autre fichier, fermeture) : rien n'est gardé d'un fichier à l'autre.
     fn clear_subtitles(&self) {
         self.next_subtitle_job();
+        self.end_subtitle_wait();
         self.subtitle_loading.set(None);
         self.subtitle_cache.borrow_mut().clear();
         *self.subtitle_tracks.borrow_mut() = SubtitleTracks::default();
@@ -3326,6 +3358,8 @@ impl App {
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
         self.flush_volume();
+        // Le fils de sous-titres s'arrête tout de suite, sans attendre la fin du moteur ni celle du processus.
+        self.subtitle_jobs.cancel_all();
         // Le tube se ferme d'abord : plus aucune commande ne peut arriver pendant l'arrêt. Le drapeau libère d'abord le
         // serveur s'il attend une réponse de ce fil, sans quoi `Server::drop` (qui l'attend) patienterait jusqu'au délai.
         self.instance_closing.store(true, Ordering::SeqCst);
@@ -3619,6 +3653,19 @@ mod tests {
             );
         }
         assert!(body_of("fn next_subtitle_job", 300).contains("subtitle_jobs.next()"));
+        assert!(
+            body_of("fn shutdown(&self)", 500).contains("subtitle_jobs.cancel_all()"),
+            "fermer le lecteur annule la lecture avant d'arrêter le moteur"
+        );
+        // Attente visible : une seconde après le lancement d'une lecture toujours voulue, retirée par son résultat.
+        let wait = body_of("fn announce_slow_subtitles", 700);
+        assert!(wait.contains("Duration::from_secs(1)") && wait.contains("is_current(serial)"));
+        assert!(wait.contains("OsdMessage::SubtitlesLoading"));
+        assert!(body_of("fn select_subtitle_track", 4500).contains("self.announce_slow_subtitles(serial, index)"));
+        assert!(body_of("fn subtitles_loaded", 600).contains("self.end_subtitle_wait()"));
+        assert!(body_of("fn set_subtitles_enabled", 700).contains("self.end_subtitle_wait()"));
+        assert!(body_of("fn clear_subtitles", 900).contains("self.end_subtitle_wait()"));
+        assert!(body_of("fn load_subtitles", 900).contains("self.end_subtitle_wait()"));
         let disable = body_of("fn set_subtitles_enabled", 700);
         assert!(
             disable.contains("cancel_all()") && disable.contains("sync_subtitle_info()"),
