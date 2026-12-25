@@ -134,6 +134,15 @@ Section Audio (lot M.2) : quand le fichier a des pistes audio, une quatrième li
 - **Fermeture** : Échap, un choix, un clic ailleurs ou la perte du premier plan, un déplacement ou un redimensionnement du lecteur. Le clic gauche qui ferme le menu (au plus 400 ms après la perte du premier plan) ne déclenche ni pause ni plein écran.
 - Le clic droit est lu sur la fenêtre système (`WindowEvent::MouseInput`) et résolu par la table (`RightClick`) : il agit sur tout écran, sans la règle C40 des autres gestes.
 
+## Début des vidéos du dossier (lot D-b)
+
+Une dernière ligne « Début des vidéos du dossier » (Windows) : sans vidéo, barrée avec « ouvrez d'abord une vidéo », atteignable au clavier, Entrée et Droite n'ouvrent rien. Sur une vidéo, elle ouvre un sous-menu de deux lignes, sans touche dédiée ni saisie en secondes :
+
+1. **« Commencer les vidéos de ce dossier ici (m:ss) »** : la position à l'ouverture du menu. Hors de 0:05 à 5:00, la ligne est barrée avec « placez-vous entre 0:05 et 5:00 », atteignable au clavier, Entrée ne fait rien. La vidéo en cours ne bouge pas ; un message confirme (« Vidéos de ce dossier : début à 0:42 », ou « Début à 0:42 / Pour cette session seulement » quand rien n'est écrit).
+2. **« Ne plus passer le début (m:ss) »** : barrée avec « aucun début retenu pour ce dossier » quand aucun ne s'applique. En mode privé ou dossier exclu, seule la valeur de la session est montrée et retirée ; celle du disque reste (voir `DONNEES-LOCALES.md`).
+
+À l'ouverture d'une autre vidéo du dossier (hors reprise, et s'il reste 30 s au moins), la lecture commence à cet instant, sans image ni son d'avant ; « Début passé : m:ss / Touche Début : revenir à 0:00 » reste 3 s et est annoncé au lecteur d'écran.
+
 ## Sous-titres externes (lot T.2b)
 
 « Ouvrir un fichier de sous-titres... » (action `open-subtitles`, sans touche propre : elle se choisit dans le menu contextuel, Menu ou Maj+F10, flèches, Entrée) ouvre un sélecteur de fichier (`dialog::pick_subtitle_file`). Chaîne : `subtitles::open_subtitle_file` (local, ordinaire, 8 Mio au plus, UNC refusé) puis `subtitles::analyse_file` sur un fil de travail (jamais celui de l'interface) : le fils `utsushi-analyze-child --subtitles` (confiné, `utsushi_analyze::serve_subtitles`) reçoit la poignée en lecture seule dans `Open`, lit au plus 8 Mio, analyse et renvoie `SubtitleCues` ; le principal revalide (`utsushi_ipc::subtitle::revalidate_cues`), joint les lignes (`subtitles::timed_text`) et `utsushi_ui::subtitles::SubtitleTrack::text_at(position)` rend le texte de la cue courante (début inclus, fin exclue ; toutes les cues actives, 16 au plus). Le texte s'affiche dans `OsdWindow` (propriété `subtitle`), la même fenêtre de superposition que les retours à l'écran, cachée seulement quand ni sous-titre ni retour n'est à montrer.

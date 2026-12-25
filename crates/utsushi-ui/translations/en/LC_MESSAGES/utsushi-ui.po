@@ -298,8 +298,8 @@ msgstr "No setting or playback data is saved during this session."
 msgid "Effacer l'historique..."
 msgstr "Clear history..."
 
-msgid "Effacer la liste des fichiers récents et les positions de reprise ? Les réglages sont conservés."
-msgstr "Clear the list of recent files and the resume positions? Your settings are kept."
+msgid "Effacer la liste des fichiers récents, les positions de reprise et les débuts retenus par dossier ? Les réglages sont conservés."
+msgstr "Delete the recent file list, the resume positions and the saved folder starts? Settings are kept."
 
 msgid "Effacer"
 msgstr "Clear"
@@ -310,8 +310,8 @@ msgstr "Cancel"
 msgid "Réinitialiser les réglages..."
 msgstr "Reset settings..."
 
-msgid "Supprimer le fichier de préférences et revenir aux valeurs par défaut ?"
-msgstr "Delete the preferences file and go back to the default values?"
+msgid "Supprimer le fichier de préférences et les débuts retenus par dossier, et revenir aux valeurs par défaut ?"
+msgstr "Delete the preferences file and the saved folder starts, and go back to the default values?"
 
 msgid "Réinitialiser"
 msgstr "Reset"
@@ -1294,6 +1294,33 @@ msgstr "Opening skipped: {}:{}"
 
 msgid "Touche Début : revenir à 0:00"
 msgstr "Home key: back to 0:00"
+
+msgid "Début des vidéos du dossier"
+msgstr "Start of the videos in this folder"
+
+msgid "placez-vous entre 0:05 et 5:00"
+msgstr "move between 0:05 and 5:00"
+
+msgid "aucun début retenu pour ce dossier"
+msgstr "no start saved for this folder"
+
+msgid "Commencer les vidéos de ce dossier ici ({})"
+msgstr "Start the videos in this folder here ({})"
+
+msgid "Ne plus passer le début"
+msgstr "Stop skipping the opening"
+
+msgid "Ne plus passer le début ({})"
+msgstr "Stop skipping the opening ({})"
+
+msgid "Vidéos de ce dossier : début à {}"
+msgstr "Videos in this folder: start at {}"
+
+msgid "Début à {}"
+msgstr "Start at {}"
+
+msgid "Pour cette session seulement"
+msgstr "For this session only"
 
 msgid "Fenêtre à 25 % de la vidéo"
 msgstr "Window at 25% of the video"

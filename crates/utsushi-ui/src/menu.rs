@@ -170,6 +170,17 @@ pub struct Badges {
     pub preferred: bool,
 }
 
+/// Ce que le sous-menu « Début des vidéos du dossier » doit savoir (lot D-b3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntroMenu {
+    /// Position de la vidéo à l'ouverture du menu, en secondes entières.
+    pub position_secs: u32,
+    /// Elle est dans les bornes d'un début.
+    pub settable: bool,
+    /// Le début qui s'applique aujourd'hui à ce dossier.
+    pub retained: Option<u32>,
+}
+
 /// Ce qu'une ligne déclenche.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuTarget {
@@ -180,6 +191,12 @@ pub enum MenuTarget {
     AudioTrack(u32),
     /// La ligne « Sous-titres » : ouvre le sous-menu (ST.11).
     SubtitleSubmenu,
+    /// La ligne « Début des vidéos du dossier » : ouvre le sous-menu (lot D-b3).
+    IntroSubmenu,
+    /// « Commencer les vidéos de ce dossier ici », avec la position montrée.
+    IntroSet(u32),
+    /// « Ne plus passer le début ».
+    IntroForget,
     /// « Désactivés » : plus aucun sous-titre à l'écran.
     SubtitleOff,
     /// Une piste de sous-titres intégrée, par son identifiant de conteneur.
@@ -273,6 +290,9 @@ impl MenuItem {
             MenuTarget::AudioSubmenu => "audio-submenu",
             MenuTarget::AudioTrack(_) => "audio-track",
             MenuTarget::SubtitleSubmenu => "subtitles-submenu",
+            MenuTarget::IntroSubmenu => "intro-submenu",
+            MenuTarget::IntroSet(_) => "intro-set",
+            MenuTarget::IntroForget => "intro-forget",
             MenuTarget::SubtitleOff => "subtitles-off",
             MenuTarget::SubtitleEmbedded(_) => "subtitles-embedded",
             MenuTarget::SubtitleTrack => "subtitles-track",
@@ -313,6 +333,10 @@ pub enum MenuStep {
     SelectSubtitleTrack(u32),
     /// Fermer le menu et ne plus afficher aucun sous-titre.
     DisableSubtitles,
+    /// Fermer le menu et retenir ce début pour le dossier.
+    SetIntro(u32),
+    /// Fermer le menu et ne plus passer le début du dossier.
+    ForgetIntro,
     /// Fermer le menu sans rien faire.
     Close,
 }
@@ -323,6 +347,7 @@ pub enum MenuLevel {
     Main,
     Audio,
     Subtitles,
+    Intro,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,6 +355,7 @@ pub struct ContextMenu {
     main: Vec<MenuItem>,
     audio: Vec<MenuItem>,
     subtitles: Vec<MenuItem>,
+    intro: Vec<MenuItem>,
     level: MenuLevel,
     selected: usize,
     /// Ligne sélectionnée du premier niveau, rendue au retour du sous-menu.
@@ -369,6 +395,7 @@ impl ContextMenu {
             main,
             audio,
             subtitles: Vec::new(),
+            intro: Vec::new(),
             level: MenuLevel::Main,
             selected: 0,
             main_selected: 0,
@@ -397,6 +424,23 @@ impl ContextMenu {
         root.shortcut = self.table_shortcut.clone();
         self.main.push(root);
         self.subtitles = rows;
+        self
+    }
+
+    /// Ajoute la ligne « Début des vidéos du dossier » (lot D-b3) ; `None` quand il n'y a pas de vidéo : la ligne est
+    /// alors barrée et n'ouvre rien (maquette 1.2).
+    pub fn with_intro(mut self, menu: Option<IntroMenu>) -> ContextMenu {
+        let Some(menu) = menu else {
+            self.main.push(MenuItem::row(MenuTarget::IntroSubmenu, String::new(), false, true));
+            return self;
+        };
+        let time = |secs: u32| format!("{}:{:02}", secs / 60, secs % 60);
+        let retained = menu.retained.map(time);
+        self.intro = vec![
+            MenuItem::row(MenuTarget::IntroSet(menu.position_secs), time(menu.position_secs), false, !menu.settable),
+            MenuItem::row(MenuTarget::IntroForget, retained.unwrap_or_default(), false, menu.retained.is_none()),
+        ];
+        self.main.push(MenuItem::row(MenuTarget::IntroSubmenu, String::new(), false, false));
         self
     }
 
@@ -438,6 +482,7 @@ impl ContextMenu {
             MenuLevel::Main => &self.main,
             MenuLevel::Audio => &self.audio,
             MenuLevel::Subtitles => &self.subtitles,
+            MenuLevel::Intro => &self.intro,
         }
     }
 
@@ -478,9 +523,11 @@ impl ContextMenu {
 
     pub fn on_key(&mut self, key: MenuPress) -> MenuStep {
         let last = self.items().len() - 1;
-        let submenu = match self.items()[self.selected].target {
+        let item = &self.items()[self.selected];
+        let submenu = match item.target {
             MenuTarget::AudioSubmenu => Some(MenuLevel::Audio),
             MenuTarget::SubtitleSubmenu => Some(MenuLevel::Subtitles),
+            MenuTarget::IntroSubmenu if !item.unavailable => Some(MenuLevel::Intro),
             _ => None,
         };
         let target = match key {
@@ -514,7 +561,12 @@ impl ContextMenu {
                 return match item.target {
                     MenuTarget::AudioSubmenu => self.open_level(MenuLevel::Audio),
                     MenuTarget::SubtitleSubmenu => self.open_level(MenuLevel::Subtitles),
-                    MenuTarget::Action(_) | MenuTarget::AudioTrack(_) | MenuTarget::SubtitleEmbedded(_)
+                    MenuTarget::Action(_)
+                    | MenuTarget::AudioTrack(_)
+                    | MenuTarget::SubtitleEmbedded(_)
+                    | MenuTarget::IntroSet(_)
+                    | MenuTarget::IntroForget
+                    | MenuTarget::IntroSubmenu
                         if item.unavailable =>
                     {
                         MenuStep::Stay
@@ -530,6 +582,9 @@ impl ContextMenu {
                     MenuTarget::AudioTrack(track_id) => MenuStep::SelectAudioTrack(track_id),
                     MenuTarget::SubtitleEmbedded(track_id) => MenuStep::SelectSubtitleTrack(track_id),
                     MenuTarget::SubtitleOff => MenuStep::DisableSubtitles,
+                    MenuTarget::IntroSubmenu => self.open_level(MenuLevel::Intro),
+                    MenuTarget::IntroSet(secs) => MenuStep::SetIntro(secs),
+                    MenuTarget::IntroForget => MenuStep::ForgetIntro,
                 };
             }
             MenuPress::Close => {

@@ -98,6 +98,7 @@ De gauche à droite : le temps écoulé, la position (un curseur), la durée (en
 
 - **Liste de lecture** (`Ctrl+Maj+O` pour ouvrir un dossier, `Ctrl+Maj+P` ou bouton « Liste » pour afficher/replier le panneau) : charge les vidéos prises en charge du dossier dans l'ordre naturel (sans récursion, liens symboliques et chemins réseau UNC refusés), compte les fichiers ignorés, repère l'épisode en cours et saute un fichier illisible (jusqu'à 5 échecs consécutifs). La liste reste en mémoire uniquement : rien n'est écrit sur le disque.
 - **Menu contextuel** (`Clic droit`, touche `Menu` ou `Maj+F10`) : propose « Ouvrir un fichier... », « Ouvrir un dossier... » et « Afficher la liste de lecture » (barré avec sa raison quand aucun dossier n'est ouvert), navigable au clavier (`Haut`, `Bas`, `Début`, `Fin`, `Entrée`, `Échap`).
+- **Passer le début des vidéos d'un dossier** (Windows) : pendant une vidéo, placez-vous après le générique puis choisissez au menu contextuel « Début des vidéos du dossier », « Commencer les vidéos de ce dossier ici (0:42) » (de 0:05 à 5:00). Les autres vidéos du même dossier (pas des sous-dossiers) s'ouvrent alors à cet instant, avec un message ; la reprise l'emporte, et rien n'est passé s'il resterait moins de 30 s. La touche `Début` revient à 0:00. « Ne plus passer le début » l'annule.
 
 ### Plein écran
 
@@ -182,7 +183,7 @@ Tout reste dans `%LOCALAPPDATA%\Utsushi\` : aucun envoi réseau. Rien n'est cré
 
 ![Lecture reprise à 00:11](docs/captures/lecteur-reprise.png)
 
-À la réouverture d'un fichier, la lecture reprend là où elle s'était arrêtée (si c'est à 5 s au moins du début et de la fin) et une note le dit. Pour ne rien garder : décocher la reprise ou les récents (cela **efface** leurs données), activer le **mode privé** (aucune écriture, pour la session), exclure un dossier, « Effacer l'historique... », « Réinitialiser les réglages... », ou supprimer le dossier `Utsushi`. La liste « Documents récents » de Windows n'est jamais alimentée par le dialogue d'ouverture d'Utsushi. Détail, bornes et limites : [docs/DONNEES-LOCALES.md](docs/DONNEES-LOCALES.md).
+À la réouverture d'un fichier, la lecture reprend là où elle s'était arrêtée (si c'est à 5 s au moins du début et de la fin) et une note le dit. Pour ne rien garder : décocher la reprise ou les récents (cela **efface** leurs données), activer le **mode privé** (aucune écriture, pour la session), exclure un dossier, « Effacer l'historique... », « Réinitialiser les réglages... », ou supprimer le dossier `Utsushi`. La liste « Documents récents » de Windows n'est jamais alimentée par le dialogue d'ouverture d'Utsushi. Le début retenu par dossier suit les mêmes règles : seule une empreinte du dossier et un nombre de secondes sont écrits ; en mode privé, dans un dossier exclu ou reprise décochée, il ne vaut que jusqu'à la fermeture. « Effacer l'historique... » et « Réinitialiser les réglages... » l'effacent aussi. Détail, bornes et limites : [docs/DONNEES-LOCALES.md](docs/DONNEES-LOCALES.md).
 
 ### Nettoyer toutes les données
 

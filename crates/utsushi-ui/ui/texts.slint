@@ -118,6 +118,10 @@ export global Texts {
         if (title == "") { return @tr("" => "Chap. {}/{}", index, total); }
         return @tr("" => "Chap. {}/{} : {}", index, total, title);
     }
+    pure function time-of(secs: int) -> string {
+        return Math.floor(secs / 60) + ":" + (Math.mod(secs, 60) < 10 ? "0" : "") + Math.mod(secs, 60);
+    }
+
     // Début retenu pour le dossier, passé à l'ouverture (lot D-b) : deux lignes.
     pure function intro-skipped(secs: int) -> string {
         return @tr("" => "Début passé : {}:{}", Math.floor(secs / 60), (Math.mod(secs, 60) < 10 ? "0" : "") + Math.mod(secs, 60))
@@ -126,6 +130,10 @@ export global Texts {
 
     public pure function osd(kind: string, amount: int) -> string {
         if (kind == "intro-skipped") { return intro-skipped(amount); }
+        if (kind == "intro-set") { return @tr("" => "Vidéos de ce dossier : début à {}", time-of(amount)); }
+        if (kind == "intro-set-session") { return @tr("" => "Début à {}", time-of(amount)) + "\n" + @tr("" => "Pour cette session seulement"); }
+        if (kind == "intro-cleared") { return @tr("" => "Vidéos de ce dossier : début à {}", time-of(0)); }
+        if (kind == "intro-cleared-session") { return @tr("" => "Début à {}", time-of(0)) + "\n" + @tr("" => "Pour cette session seulement"); }
         if (kind == "rate") { return speed(amount); }
         if (kind == "bound") { return @tr("" => "Limite de vitesse : {}x", speed-number(amount)); }
         if (kind == "forward") { return @tr("" => "+{} s", amount); }
@@ -292,11 +300,11 @@ export global Texts {
     out property <string> pref-private: @tr("" => "Mode privé");
     out property <string> private-hint: @tr("" => "Aucun réglage ni donnée de lecture n'est enregistré pendant cette session.");
     out property <string> erase-history: @tr("" => "Effacer l'historique...");
-    out property <string> erase-confirm: @tr("" => "Effacer la liste des fichiers récents et les positions de reprise ? Les réglages sont conservés.");
+    out property <string> erase-confirm: @tr("" => "Effacer la liste des fichiers récents, les positions de reprise et les débuts retenus par dossier ? Les réglages sont conservés.");
     out property <string> erase: @tr("" => "Effacer");
     out property <string> cancel: @tr("" => "Annuler");
     out property <string> reset-settings: @tr("" => "Réinitialiser les réglages...");
-    out property <string> reset-confirm: @tr("" => "Supprimer le fichier de préférences et revenir aux valeurs par défaut ?");
+    out property <string> reset-confirm: @tr("" => "Supprimer le fichier de préférences et les débuts retenus par dossier, et revenir aux valeurs par défaut ?");
     out property <string> reset: @tr("" => "Réinitialiser");
     out property <string> close-preferences: @tr("" => "Fermer les préférences");
     out property <string> recents-disabled: @tr("" => "Les fichiers récents sont désactivés.");
@@ -465,6 +473,16 @@ export global Texts {
     out property <string> menu-open-folder: @tr("" => "Ouvrir un dossier...");
     out property <string> menu-show-playlist: @tr("" => "Afficher la liste de lecture");
     out property <string> menu-shortcuts: @tr("" => "Raccourcis clavier");
+    // Sous-menu du début (lot D-b3).
+    out property <string> menu-intro: @tr("" => "Début des vidéos du dossier");
+    out property <string> menu-intro-range: @tr("" => "placez-vous entre 0:05 et 5:00");
+    out property <string> menu-intro-none: @tr("" => "aucun début retenu pour ce dossier");
+    public pure function menu-intro-set(time: string) -> string {
+        return @tr("" => "Commencer les vidéos de ce dossier ici ({})", time);
+    }
+    public pure function menu-intro-forget(time: string) -> string {
+        return time == "" ? @tr("" => "Ne plus passer le début") : @tr("" => "Ne plus passer le début ({})", time);
+    }
     out property <string> menu-no-playlist: @tr("" => "aucune liste : ouvrez un dossier");
     out property <string> menu-properties: @tr("" => "Propriétés...");
 

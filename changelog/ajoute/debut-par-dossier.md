@@ -1,0 +1,1 @@
+- Windows : « passer le début » par dossier. Au menu contextuel, « Début des vidéos du dossier » retient l'instant où commencent les vidéos du dossier (de 0:05 à 5:00) ; la reprise l'emporte. « Effacer l'historique » et « Réinitialiser les réglages » l'effacent.

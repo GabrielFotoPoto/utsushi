@@ -167,7 +167,8 @@ impl MenuPopup {
                 badge_preferred: item.badges.preferred,
             })
             .collect();
-        self.window.set_with_badges(menu.level() == MenuLevel::Subtitles);
+        // Les intitulés du début sont longs : même largeur que les pistes à pastilles.
+        self.window.set_with_badges(matches!(menu.level(), MenuLevel::Subtitles | MenuLevel::Intro));
         set_menu_rows(&self.window, rows);
         self.set_selected(menu.selected());
     }
