@@ -1336,3 +1336,36 @@ msgstr "Fenêtre à 150 % de la vidéo"
 
 msgid "Fenêtre à 200 % de la vidéo"
 msgstr "Fenêtre à 200 % de la vidéo"
+
+msgid "{} % dépasse l'écran"
+msgstr "{} % dépasse l'écran"
+
+msgid "Taille adaptée automatiquement : {} %"
+msgstr "Taille adaptée automatiquement : {} %"
+
+msgid "{} % : plus petit que la fenêtre minimale"
+msgstr "{} % : plus petit que la fenêtre minimale"
+
+msgid "Taille de la fenêtre"
+msgstr "Taille de la fenêtre"
+
+msgid "adapté à l'écran"
+msgstr "adapté à l'écran"
+
+msgid "plus petit que la fenêtre minimale"
+msgstr "plus petit que la fenêtre minimale"
+
+msgid "25 %"
+msgstr "25 %"
+
+msgid "50 %"
+msgstr "50 %"
+
+msgid "100 % (taille d'origine)"
+msgstr "100 % (taille d'origine)"
+
+msgid "150 %"
+msgstr "150 %"
+
+msgid "200 %"
+msgstr "200 %"

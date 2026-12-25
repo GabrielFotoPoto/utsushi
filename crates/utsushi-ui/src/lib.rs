@@ -125,6 +125,7 @@ pub fn apply_theme_to_menu(window: &MenuWindow, theme: &Theme) {
 
 /// Remplace les lignes du menu contextuel ; au retour, `content-height` est celle des nouvelles lignes.
 pub fn set_menu_rows(window: &MenuWindow, rows: Vec<MenuRow>) {
+    window.set_with_mention(rows.iter().any(|row| row.adapted));
     window.set_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
     // Slint ne crée les lignes d'une liste qu'au rendu ou à un événement d'entrée, et une fenêtre cachée n'est jamais
     // rendue : la taille lue serait celle des anciennes lignes. « Pointeur sorti » les crée sans rien faire d'autre.
