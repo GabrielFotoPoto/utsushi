@@ -8,12 +8,12 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-utsushi-ipc = { path = "../utsushi-ipc", version = "0.4.0-rc.1" }
+utsushi-ipc = { path = "../utsushi-ipc", version = "0.4.0-rc.2" }
 
 # Surface DX12 et import des textures du décodeur : Windows seulement. Les calculs sans GPU (matrice, géométrie,
 # cadence, validation) restent portables et sont testés sur toutes les plates-formes.
 [target.'cfg(windows)'.dependencies]
-utsushi-process = { path = "../utsushi-process", version = "0.4.0-rc.1" }
+utsushi-process = { path = "../utsushi-process", version = "0.4.0-rc.2" }
 wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "wgsl", "std"] }
 # `windows` doit suivre la version de wgpu-hal (0.62 pour wgpu 30).
 windows = { version = "0.62", features = [
@@ -25,7 +25,7 @@ windows = { version = "0.62", features = [
 
 # Surface Metal et lecture des images du décodeur : macOS seulement, mêmes versions que celles tirées par wgpu.
 [target.'cfg(target_os = "macos")'.dependencies]
-utsushi-process = { path = "../utsushi-process", version = "0.4.0-rc.1" }
+utsushi-process = { path = "../utsushi-process", version = "0.4.0-rc.2" }
 wgpu = { version = "=30.0.2", default-features = false, features = ["metal", "wgsl", "std"] }
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSGraphics", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation", "objc2-quartz-core"] }
@@ -35,7 +35,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = ["std", 
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-metal"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-utsushi-process = { path = "../utsushi-process", version = "0.4.0-rc.1", features = ["test-faults"] }
+utsushi-process = { path = "../utsushi-process", version = "0.4.0-rc.2", features = ["test-faults"] }
 # Fenêtre de l'exemple `fenetre_nue`, comme sous Windows.
 winit = "0.30"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"] }

@@ -4,6 +4,23 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.4.0-rc.2] - 2026-12-25
+
+Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non signés. Apports depuis la `0.4.0-rc.1` (Windows seulement ; le paquet macOS suit le même numéro de version).
+
+**À savoir**
+
+- Retour en arrière vers `0.4.0-rc.1` ou `0.3.0` : la `0.4.0-rc.2` reprend les réglages et positions de reprise sans perte. En revanche, revenir à une version plus ancienne peut effacer les positions de reprise (`resume.dat` est rejeté et vidé par `0.3.0` et `0.4.0-rc.1` dès qu'une piste audio sans langue a été retenue pour un fichier) et faire refuser `preferences.toml` (`0.3.0` refuse tout fichier v4 ; `0.4.0-rc.1` refuse le fichier dès qu'une langue audio ou la case décochée y est écrite, en le laissant intact et en démarrant avec les valeurs par défaut). Gardez une copie de `preferences.toml` et `resume.dat` avant essai si vous comptez revenir en arrière.
+- Non essayé : disque lent réel et rendu vidéo pendant le chargement des sous-titres d'un gros MKV (les essais ne prouvent pas que le problème est résolu dans tous les cas), changement de piste très rapide, bref gel d'image, bip éventuel après la dernière image, sortie Bluetooth, Windows 10, macOS 15.
+
+### Ajouté
+
+- **Langue audio retenue d'un film à l'autre (Windows seulement)** : choisir manuellement une piste audio (menu ou raccourci) retient sa langue pour ouvrir une piste dans cette langue au film suivant, avec la case « Retenir la langue audio d'un fichier à l'autre » dans l'encadré « Audio » des Préférences (cochée par défaut ; rien n'est écrit en mode privé, dossier exclu ou case décochée). Si la piste choisie n'indique aucune langue, elle est retenue pour ce fichier seulement (effacée avec l'historique ; rien n'est écrit en mode privé ou reprise désactivée).
+
+### Corrigé
+
+- **Sous-titres des gros MKV (Windows seulement)** : moins de refus à tort sur les gros fichiers MKV et les pistes ASS chargées (moins d'appels système, délai adapté à la taille du fichier jusqu'à 10 minutes, plafonds relevés à 32 millions d'éléments parcourus, 50 000 événements et 1 000 000 de balises ; protocole interne version 11). Le message « Chargement des sous-titres... » s'affiche quand le chargement dépasse une seconde, et fermer le lecteur l'arrête aussitôt.
+
 ## [0.4.0-rc.1] - 2026-12-25
 
 Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non signés. Écrite pour une personne venant de la `0.3.0`.
