@@ -1,0 +1,1 @@
+- Windows : tenir `Ctrl` puis appuyer sur une autre touche de modification ne déclenche plus de raccourci (`Maj` ouvrait la liste de lecture, `Maj` de droite changeait de piste audio, la touche Windows fermait le fichier).
