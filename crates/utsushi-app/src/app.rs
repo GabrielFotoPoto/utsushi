@@ -71,7 +71,7 @@ use crate::snapping;
 use crate::subtitles::{
     SubtitleConfig, SubtitleError, SubtitleJobs, analyse_track, analyse_tracks, open_subtitle_file, timed_text,
 };
-use crate::window_scale::{self, Plan};
+use crate::window_scale::{self, Step};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -1950,10 +1950,10 @@ impl App {
         }
         let shape = if fullscreen { self.before_fullscreen.get() } else { self.shape() };
         let window = shape.and_then(|shape| shape.window(self.main_hwnd));
-        let target = match window.and_then(|window| window_scale::plan(percent, video, window)) {
-            Some(Plan::Resize { rect, .. }) => Some(rect),
-            Some(Plan::TooSmall) => return,
-            None => None,
+        let target = match window_scale::step(percent, video, window) {
+            Step::Resize(rect) => Some(rect),
+            Step::Unmeasured => None,
+            Step::Keep => return,
         };
         if fullscreen {
             self.leave_fullscreen_to(target);

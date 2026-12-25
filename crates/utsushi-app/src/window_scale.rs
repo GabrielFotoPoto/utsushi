@@ -14,6 +14,12 @@ pub struct Video {
     pub aspect: (u32, u32),
 }
 
+impl Video {
+    fn is_known(self) -> bool {
+        self.height != 0 && self.aspect.0 != 0 && self.aspect.1 != 0
+    }
+}
+
 /// La fenêtre au moment de la demande, mesurée comme pour le redimensionnement au ratio (`sizing`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window {
@@ -41,10 +47,32 @@ pub enum Plan {
     TooSmall,
 }
 
+/// La suite à donner à une demande de taille.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Rien ne change, pas même le plein écran : taille refusée ou dimension de la vidéo inconnue.
+    Keep,
+    /// Zone vidéo pas encore mesurable : sortir du plein écran, poser la taille au contrôle suivant.
+    Unmeasured,
+    Resize(Rect),
+}
+
+/// `window` : `None` tant que la zone vidéo n'est pas mesurable.
+pub fn step(percent: u32, video: Video, window: Option<Window>) -> Step {
+    if !video.is_known() {
+        return Step::Keep;
+    }
+    let Some(window) = window else { return Step::Unmeasured };
+    match plan(percent, video, window) {
+        Some(Plan::Resize { rect, .. }) => Step::Resize(rect),
+        Some(Plan::TooSmall) | None => Step::Keep,
+    }
+}
+
 /// Que faire pour afficher `video` à `percent` pour cent. `None` : rien à calculer (dimension inconnue).
 pub fn plan(percent: u32, video: Video, window: Window) -> Option<Plan> {
     let (aspect_width, aspect_height) = (u64::from(video.aspect.0), u64::from(video.aspect.1));
-    if video.height == 0 || aspect_width == 0 || aspect_height == 0 {
+    if !video.is_known() {
         return None;
     }
     let chrome = (window.rect.2.saturating_sub(window.zone.0), window.rect.3.saturating_sub(window.zone.1));
@@ -226,6 +254,21 @@ mod tests {
         let (rect, ..) = resized(100, FULL_HD, window(96, (-1500, -900, 1000, 700), work));
         assert!(rect.0 >= -1920 && rect.0 + 1432 <= 0, "{rect:?}");
         assert_eq!((rect.1, rect.3), (-1080, 1032));
+    }
+
+    #[test]
+    fn given_an_unknown_dimension_when_a_size_is_asked_then_the_window_is_kept_even_unmeasured() {
+        for video in [Video { height: 0, aspect: (16, 9) }, Video { height: 720, aspect: (0, 0) }] {
+            assert_eq!(step(100, video, Some(usual())), Step::Keep);
+            assert_eq!(step(100, video, None), Step::Keep, "le plein écran n'est pas quitté");
+        }
+    }
+
+    #[test]
+    fn given_a_known_video_when_a_size_is_asked_then_an_unmeasured_window_is_distinct_from_a_refusal() {
+        assert_eq!(step(100, HD, None), Step::Unmeasured);
+        assert_eq!(step(25, HD, Some(window(144, (100, 100, 1200, 800), WORK))), Step::Keep);
+        assert_eq!(step(50, HD, Some(usual())), Step::Resize(resized(50, HD, usual()).0));
     }
 
     #[test]
