@@ -419,8 +419,10 @@ export global Texts {
     }
     out property <string> sub-language-use-hint: @tr("" => "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue.");
     // Langue audio retenue d'un fichier à l'autre.
+    out property <string> pref-audio: @tr("" => "Audio");
     out property <string> audio-remember: @tr("" => "Retenir la langue audio d'un fichier à l'autre");
     out property <string> audio-remember-hint: @tr("" => "La langue choisie dans le menu Audio est retenue : au fichier suivant, une piste dans cette langue s'ouvre directement.");
+    out property <string> audio-remember-no-lang-hint: @tr("" => "Si la piste n'indique pas de langue, elle est retenue pour ce fichier seulement.");
     // Sous-titres retenus d'un fichier à l'autre (lot S-b).
     out property <string> sub-remember: @tr("" => "Retenir mon choix de sous-titres d'un fichier à l'autre");
     out property <string> sub-remember-hint: @tr("" => "La piste choisie dans le menu est retenue : au fichier suivant, celle de la même langue s'affiche seule.");

@@ -637,6 +637,17 @@ export component PreferencesPanel inherits Rectangle {
                             }
                         }
                     }
+                    if root.remember-available : Group {
+                        title: Texts.pref-audio;
+                        Toggle {
+                            text: Texts.audio-remember;
+                            checked: root.audio-remember;
+                            toggled => { root.set("audio-remember", root.audio-remember ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        if root.audio-remember : Hint { text: Texts.audio-remember-hint; }
+                        if root.audio-remember : Hint { text: Texts.audio-remember-no-lang-hint; }
+                    }
                     if root.note-code != 0 : Text {
                         text: Texts.pref-note(root.note-code);
                         color: Theme.text;
@@ -839,13 +850,6 @@ export component PreferencesPanel inherits Rectangle {
                                 focused(y, h) => { scroller.reveal(y, h); }
                             }
                         }
-                        if root.remember-available : Toggle {
-                            text: Texts.audio-remember;
-                            checked: root.audio-remember;
-                            toggled => { root.set("audio-remember", root.audio-remember ? 0 : 1); }
-                            focused(y, h) => { scroller.reveal(y, h); }
-                        }
-                        if root.remember-available && root.audio-remember : Hint { text: Texts.audio-remember-hint; }
                         if root.remember-available : Toggle {
                             text: Texts.sub-remember;
                             checked: root.subtitle.remember;

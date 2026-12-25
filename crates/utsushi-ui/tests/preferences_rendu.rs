@@ -87,7 +87,7 @@ fn given_preferences_panel_when_audio_remember_is_toggled_then_it_is_drawn_on_sc
         contrast_black: 57,
     });
 
-    let size = (1120, 1500);
+    let size = (1120, 1560);
     let checked = render_window(&stash, main.window(), size, Some("preferences-langue-audio.bmp"));
     main.set_pref_audio_remember(false);
     let unchecked = render_window(&stash, main.window(), size, None);

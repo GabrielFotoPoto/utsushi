@@ -1208,6 +1208,9 @@ msgstr "Retenir la langue audio d'un fichier à l'autre"
 msgid "La langue choisie dans le menu Audio est retenue : au fichier suivant, une piste dans cette langue s'ouvre directement."
 msgstr "La langue choisie dans le menu Audio est retenue : au fichier suivant, une piste dans cette langue s'ouvre directement."
 
+msgid "Si la piste n'indique pas de langue, elle est retenue pour ce fichier seulement."
+msgstr "Si la piste n'indique pas de langue, elle est retenue pour ce fichier seulement."
+
 msgid "La piste active est {}."
 msgstr "La piste active est {}."
 

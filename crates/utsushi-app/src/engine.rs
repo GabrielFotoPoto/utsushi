@@ -40,7 +40,7 @@ use crate::piste_audio::{
 use utsushi_store::prefs::SubtitleLanguage;
 
 /// La bascule vers la piste `index` a abouti : elle est annoncée et cochée au menu.
-fn announce_track(tracks: &mut AudioTracks, index: usize, sink: &Sink, serial: u32) {
+fn announce_track(tracks: &mut AudioTracks, index: usize, manual: bool, sink: &Sink, serial: u32) {
     tracks.set_active(index);
     if let Some(entry) = tracks.entries().get(index) {
         let position = u8::try_from(index + 1).unwrap_or(u8::MAX);
@@ -52,6 +52,7 @@ fn announce_track(tracks: &mut AudioTracks, index: usize, sink: &Sink, serial: u
             label,
             language: entry.language,
             track_id: entry.track_id,
+            manual,
             serial,
         });
     }
@@ -198,13 +199,15 @@ pub enum Event {
     /// (C75).
     Bitrate(Option<u32>),
     /// La piste audio `index` sur `total` (rangs à partir de 1) joue désormais ; `label` est son intitulé brut, assaini
-    /// et tronqué (lot M.1), `language` sa langue normalisée si connue, `track_id` son identifiant de conteneur.
+    /// et tronqué (lot M.1), `language` sa langue normalisée si connue, `track_id` son identifiant de conteneur,
+    /// `manual` vrai uniquement sur choix explicite de l'utilisateur (jamais sur relance, piste sautée ou secours).
     AudioTrack {
         index: u8,
         total: u8,
         label: utsushi_ui::osd::HiddenText,
         language: Option<SubtitleLanguage>,
         track_id: Option<u32>,
+        manual: bool,
         serial: u32,
     },
     /// Il n'y a pas d'autre piste audio lisible : rien n'a changé (lot M.1).
@@ -1194,7 +1197,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     && let Some(index) = self.pending_switch.take()
                 {
                     match result {
-                        Ok(_) => announce_track(&mut self.audio_tracks, index, sink, serial),
+                        Ok(_) => announce_track(&mut self.audio_tracks, index, true, sink, serial),
                         Err(kind) => {
                             if std::mem::take(&mut self.held_after_end) {
                                 audio.set_paused(self.speed_mute.paused(self.paused));
@@ -1210,7 +1213,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     }
                 }
                 if let Some(index) = announce {
-                    announce_track(&mut self.audio_tracks, index, sink, serial);
+                    announce_track(&mut self.audio_tracks, index, true, sink, serial);
                 }
                 // Le son joue sur une autre piste que celle par défaut : un seul avis, dès le premier bloc.
                 if audio.blocks_received() > 0
@@ -3876,6 +3879,7 @@ mod son_s3_tests {
                 label: utsushi_ui::osd::HiddenText("eng - Commentary".to_owned()),
                 language: Some(SubtitleLanguage::ENGLISH),
                 track_id: Some(4),
+                manual: true,
                 serial: 1
             }]
         );
@@ -4180,12 +4184,63 @@ mod son_s3_tests {
 
     #[test]
     fn given_a_decoder_stuck_before_any_sound_then_the_fallback_track_is_tried() {
-        let (sink, _events) = test_sink();
+        let (sink, events) = test_sink();
         let starts = Starts::default();
         let mut play = play_with_sound(&starts);
         play.audio.as_mut().expect("son").blocks = 0;
         stick(&mut play, &sink);
         assert_eq!(started(&starts).iter().map(|s| s.track_id).collect::<Vec<_>>(), [Some(7)]);
+        assert!(
+            track_events(&events).is_empty(),
+            "le secours automatique sur une autre piste ne doit jamais emettre Event::AudioTrack"
+        );
+    }
+
+    /// GIVEN l'utilisateur choisit EN, EN se bloque et le decodeur est relance (ou une piste demandee pendant la
+    /// relance est illisible et le moteur repart sur la piste active FR) THEN aucun Event::AudioTrack n'est emis pour
+    /// FR (seul le choix manuel EN porte manual: true).
+    #[test]
+    fn given_manual_choice_en_when_relaunch_or_unreadable_switch_falls_back_then_fr_is_never_announced() {
+        let (sink, events) = test_sink();
+        let starts = Starts::default();
+        let mut play = play_with_sound(&starts);
+
+        // 1. Choix manuel de EN (track_id = 4, index = 2) -> Event::AudioTrack { manual: true, language: ENGLISH }.
+        play.request_audio_track(4, &sink, 7);
+        play.audio.as_mut().expect("son").results.push_back(Ok(4));
+        play.poll_audio(&sink, 7);
+        assert_eq!(
+            track_events(&events),
+            [Event::AudioTrack {
+                index: 3,
+                total: 3,
+                label: utsushi_ui::osd::HiddenText("eng - Commentary".to_owned()),
+                language: Some(SubtitleLanguage::ENGLISH),
+                track_id: Some(4),
+                manual: true,
+                serial: 7,
+            }]
+        );
+
+        // 2. EN se bloque et le decodeur est relance -> aucun nouvel Event::AudioTrack.
+        events.lock().expect("events").clear();
+        stick(&mut play, &sink);
+        first_block(&mut play, &sink);
+        assert!(track_events(&events).is_empty(), "une relance du decodeur ne doit pas re-emettre Event::AudioTrack");
+
+        // 3. Pendant une nouvelle relance, l'utilisateur demande la piste 0 (FR), elle echoue (UnsupportedAudio) et le
+        // moteur repart sur la piste active (EN) sans annoncer ni FR ni EN.
+        stick(&mut play, &sink);
+        play.request_audio_track(2, &sink, 7);
+        let audio = play.audio.as_mut().expect("son");
+        audio.fail_poll = true;
+        audio.failure = Some(ErrorKind::UnsupportedAudio);
+        play.poll_audio(&sink, 7);
+        first_block(&mut play, &sink);
+        assert!(
+            track_events(&events).is_empty(),
+            "un repli apres piste illisible pendant relance ne doit pas emettre Event::AudioTrack"
+        );
     }
 
     #[test]
