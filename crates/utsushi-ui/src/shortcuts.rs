@@ -134,9 +134,8 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
     }
 }
 
-/// Les touches de taille de fenêtre sont lues mais ne changent rien encore (lot Z) : elles ne sont pas annoncées.
-pub fn is_listed(action: ActionId) -> bool {
-    !matches!(
+fn is_window_scale(action: ActionId) -> bool {
+    matches!(
         action,
         ActionId::WindowScale25
             | ActionId::WindowScale50
@@ -146,16 +145,20 @@ pub fn is_listed(action: ActionId) -> bool {
     )
 }
 
-/// Génère la liste ordonnée des raccourcis depuis `table` : chaque action liée et annoncée apparaît exactement une fois,
+/// Génère la liste ordonnée des raccourcis depuis `table` : chaque action liée apparaît exactement une fois,
 /// regroupée par catégorie.
 pub fn entries_from_table(table: &ActionTable) -> Vec<ShortcutEntry> {
     let mut entries = Vec::new();
     for group in ShortcutGroup::ALL {
         for action in ActionId::ALL {
-            if group_of(action) != group || !is_listed(action) {
+            if group_of(action) != group {
                 continue;
             }
-            let inputs = table.inputs_of(action);
+            let mut inputs = table.inputs_of(action);
+            if is_window_scale(action) {
+                // Les caractères AZERTY sont la même touche que le chiffre : un seul nom suffit à la lire.
+                inputs.retain(|input| input.to_string().ends_with(|c: char| c.is_ascii_digit()));
+            }
             if inputs.is_empty() {
                 continue;
             }

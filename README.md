@@ -139,6 +139,7 @@ Tout se fait au clavier ; `M` (muet) est la seule lettre seule liée (les autres
 | `Ctrl+E` | ouvrir l'emplacement : l'Explorateur montre le fichier |
 | `Ctrl+W` | fermer le fichier sans quitter le lecteur |
 | `F11`, `Alt+Entrée`, double clic | plein écran |
+| `Alt+1` à `Alt+5` (Windows) | fenêtre à 25, 50, 100, 150 ou 200 % de la vidéo, en pixels réels |
 | `Ctrl+virgule` | préférences |
 | `Ctrl+Maj+A` | « toujours au-dessus des autres fenêtres » |
 | `Ctrl+Maj+V` | vue minimale : la vidéo seule, sans barre ni ligne d'état (`Échap` pour en sortir) |

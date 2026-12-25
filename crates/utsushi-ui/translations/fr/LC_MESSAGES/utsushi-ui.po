@@ -1321,3 +1321,18 @@ msgstr "Début à {}"
 
 msgid "Pour cette session seulement"
 msgstr "Pour cette session seulement"
+
+msgid "Fenêtre à 25 % de la vidéo"
+msgstr "Fenêtre à 25 % de la vidéo"
+
+msgid "Fenêtre à 50 % de la vidéo"
+msgstr "Fenêtre à 50 % de la vidéo"
+
+msgid "Fenêtre à 100 % de la vidéo"
+msgstr "Fenêtre à 100 % de la vidéo"
+
+msgid "Fenêtre à 150 % de la vidéo"
+msgstr "Fenêtre à 150 % de la vidéo"
+
+msgid "Fenêtre à 200 % de la vidéo"
+msgstr "Fenêtre à 200 % de la vidéo"
