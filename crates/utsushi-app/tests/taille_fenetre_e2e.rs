@@ -164,8 +164,7 @@ impl Player {
     }
 
     fn ctrl_shift(self, key: (u16, isize)) {
-        // Maj avant Ctrl : sous Windows, Maj enfoncée après Ctrl est lue comme Ctrl+P (défaut antérieur au lot Z).
-        self.chord(&[VK_SHIFT.0, VK_LSHIFT.0, VK_CONTROL.0, VK_LCONTROL.0], &[key]);
+        self.chord(&[VK_CONTROL.0, VK_LCONTROL.0, VK_SHIFT.0, VK_LSHIFT.0], &[key]);
         pause();
     }
 
