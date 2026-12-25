@@ -86,9 +86,10 @@ fn reported_message(code: ErrorCode) -> &'static str {
             "Cette chrominance vidéo (hors 4:2:0) n'est pas prise en charge par cette version."
         }
         ErrorCode::UnsupportedSubtitle => "Ce format de sous-titres n'est pas pris en charge par cette version.",
-        ErrorCode::SubtitleTooLarge | ErrorCode::SubtitleEventLimit | ErrorCode::SubtitleTagLimit => {
-            "Ces sous-titres dépassent les limites prises en charge."
-        }
+        ErrorCode::SubtitleTooLarge
+        | ErrorCode::SubtitleEventLimit
+        | ErrorCode::SubtitleTagLimit
+        | ErrorCode::SubtitleElementLimit => "Ces sous-titres dépassent les limites prises en charge.",
     }
 }
 

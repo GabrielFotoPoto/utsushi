@@ -323,6 +323,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         self.cursor.grouped = true;
         let outcome = self.scan_segment(&mut scan);
         self.cursor.grouped = false;
+        if scan.elements > scan.limits.max_elements {
+            self.scan_cap = Some(ErrorCode::SubtitleElementLimit);
+        }
         let restored = self.rewind_to_first_cluster();
         match outcome {
             Ok(()) => {}

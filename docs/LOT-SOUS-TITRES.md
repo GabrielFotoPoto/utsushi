@@ -197,7 +197,9 @@ Vie privée : **donnée** : code de langue, type de piste, « affichés » ou no
 - **Appels système** : le balayage d'un MKV groupe la lecture des en-têtes, sans lire un octet de plus. Mesure sur un MKV fabriqué de 3,1 Go et 785 000 blocs : 9,8 millions d'appels et 11,3 s en cache avant, 2,6 millions et 2,7 s après ; environ 15 s à froid dans les deux cas (débit du disque).
 - **Échéance d'une piste intégrée** : 10 s plus la taille du fichier à 20 Mo/s (débit lent supposé, non mesuré), 600 s au plus ; le fils garde 5 s de plus. Dépassée : avis « trop longue », la piste peut être choisie de nouveau. Un fichier externe (8 Mio au plus) garde 10 s.
 - **ASS intégré** : 50 000 événements (les cues du contrat) et 1 000 000 de balises ; les 8 Mio de texte bornent le temps (65 ms mesurées sur des blocs hostiles). Fils réel au plafond : 57 Mio sur 256. Un ASS externe reste à 20 000 événements et 100 000 balises.
-- **Journal** : `subtitle-limit` suivi de `events`, `tags`, `size` ou `time`, sans nom de fichier ni texte ; rien en mode privé.
+- **Éléments parcourus** : 32 millions au plus (2 millions avant, qu'un film long avec une piste TrueHD dépasse : calcul). Mesure sur 10 millions de blocs fabriqués (1,1 Go) : 22,8 s et environ 1 Mio pour le fils.
+- **Attente** : après une seconde de lecture, « Chargement des sous-titres... » reste à l'écran jusqu'au résultat (un autre retour à l'écran le remplace). Une lecture abandonnée s'arrête en moins d'une seconde.
+- **Journal** : `subtitle-limit` suivi de `events`, `tags`, `elements`, `size` ou `time`, sans nom de fichier ni texte ; rien en mode privé.
 
 ## Latence au changement de piste (lot S-a)
 

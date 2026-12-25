@@ -3132,9 +3132,10 @@ impl App {
         let kind = match error {
             SubtitleError::Unreadable => utsushi_ui::ErrorKind::SubtitlesUnreadable,
             SubtitleError::Network => utsushi_ui::ErrorKind::SubtitlesNetwork,
-            SubtitleError::TooLarge | SubtitleError::TooManyEvents | SubtitleError::TooManyTags => {
-                utsushi_ui::ErrorKind::SubtitlesTooLarge
-            }
+            SubtitleError::TooLarge
+            | SubtitleError::TooManyEvents
+            | SubtitleError::TooManyTags
+            | SubtitleError::TooManyElements => utsushi_ui::ErrorKind::SubtitlesTooLarge,
             SubtitleError::TooSlow => utsushi_ui::ErrorKind::SubtitlesTooSlow,
             SubtitleError::Invalid => utsushi_ui::ErrorKind::SubtitlesInvalid,
             SubtitleError::Unsupported => utsushi_ui::ErrorKind::SubtitlesUnsupported,

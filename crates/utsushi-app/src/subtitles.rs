@@ -37,6 +37,8 @@ pub enum SubtitleError {
     TooManyEvents,
     /// Piste ASS intégrée de plus de balises que le plafond (même avis, journal distinct).
     TooManyTags,
+    /// Conteneur de plus d'éléments que le plafond du balayage (même avis, journal distinct).
+    TooManyElements,
     /// La lecture n'a pas fini dans le temps accordé (disque lent) : on peut réessayer.
     TooSlow,
     /// Le contenu n'est pas du SRT.
@@ -53,6 +55,7 @@ impl SubtitleError {
         match self {
             SubtitleError::TooManyEvents => Some("events"),
             SubtitleError::TooManyTags => Some("tags"),
+            SubtitleError::TooManyElements => Some("elements"),
             SubtitleError::TooLarge => Some("size"),
             SubtitleError::TooSlow => Some("time"),
             _ => None,
@@ -64,7 +67,10 @@ impl SubtitleError {
         match self {
             SubtitleError::Unreadable => "unreadable",
             SubtitleError::Network => "network",
-            SubtitleError::TooLarge | SubtitleError::TooManyEvents | SubtitleError::TooManyTags => "too-large",
+            SubtitleError::TooLarge
+            | SubtitleError::TooManyEvents
+            | SubtitleError::TooManyTags
+            | SubtitleError::TooManyElements => "too-large",
             SubtitleError::TooSlow => "too-slow",
             SubtitleError::Invalid => "invalid",
             SubtitleError::Unsupported => "unsupported",
@@ -81,6 +87,7 @@ impl std::fmt::Display for SubtitleError {
             SubtitleError::TooLarge => "fichier de sous-titres trop grand",
             SubtitleError::TooManyEvents => "piste de sous-titres avec trop d'événements",
             SubtitleError::TooManyTags => "piste de sous-titres avec trop de balises",
+            SubtitleError::TooManyElements => "fichier avec trop d'éléments à parcourir",
             SubtitleError::TooSlow => "lecture des sous-titres trop lente",
             SubtitleError::Invalid => "fichier de sous-titres invalide",
             SubtitleError::Unsupported => "piste de sous-titres non prise en charge",
@@ -367,6 +374,7 @@ fn error_of(failure: &Failure) -> SubtitleError {
         Failure::Reported(ErrorCode::LimitExceeded | ErrorCode::SubtitleTooLarge) => SubtitleError::TooLarge,
         Failure::Reported(ErrorCode::SubtitleEventLimit) => SubtitleError::TooManyEvents,
         Failure::Reported(ErrorCode::SubtitleTagLimit) => SubtitleError::TooManyTags,
+        Failure::Reported(ErrorCode::SubtitleElementLimit) => SubtitleError::TooManyElements,
         Failure::ProbeTimeout => SubtitleError::TooSlow,
         Failure::Reported(ErrorCode::UnsupportedSubtitle) => SubtitleError::Unsupported,
         Failure::Reported(ErrorCode::CorruptMedia) => SubtitleError::Invalid,
@@ -447,6 +455,7 @@ mod tests {
             (Failure::ProbeTimeout, SubtitleError::TooSlow),
             (Failure::Reported(ErrorCode::SubtitleEventLimit), SubtitleError::TooManyEvents),
             (Failure::Reported(ErrorCode::SubtitleTagLimit), SubtitleError::TooManyTags),
+            (Failure::Reported(ErrorCode::SubtitleElementLimit), SubtitleError::TooManyElements),
             (Failure::HandshakeTimeout, SubtitleError::Failed),
             (Failure::Lost, SubtitleError::Failed),
             (Failure::Exited(3), SubtitleError::Failed),
