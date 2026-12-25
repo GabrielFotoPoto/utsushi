@@ -194,6 +194,15 @@ fn given_the_overlay_window_when_drawn_without_a_screen_then_the_banner_is_opaqu
     Language::English.apply().expect("langue");
     assert_eq!(texts.invoke_osd("intro-skipped".into(), 65), "Opening skipped: 1:05\nHome key: back to 0:00");
     Language::French.apply().expect("langue");
+    // Lot D-b3 : confirmations du sous-menu.
+    assert_eq!(texts.invoke_osd("intro-set".into(), 42), "Vidéos de ce dossier : début à 0:42");
+    assert_eq!(texts.invoke_osd("intro-set-session".into(), 42), "Début à 0:42\nPour cette session seulement");
+    assert_eq!(texts.invoke_osd("intro-cleared".into(), 0), "Vidéos de ce dossier : début à 0:00");
+    assert_eq!(texts.invoke_osd("intro-cleared-session".into(), 0), "Début à 0:00\nPour cette session seulement");
+    Language::English.apply().expect("langue");
+    assert_eq!(texts.invoke_osd("intro-set".into(), 42), "Videos in this folder: start at 0:42");
+    assert_eq!(texts.invoke_osd("intro-set-session".into(), 42), "Start at 0:42\nFor this session only");
+    Language::French.apply().expect("langue");
     osd.set_kind("rate".into());
     let one_line = draw(&osd, &stash, 640, 360);
     osd.set_kind("intro-skipped".into());

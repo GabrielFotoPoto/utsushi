@@ -75,6 +75,7 @@ export component MenuWindow inherits Window {
         : kind == "open-subtitles" ? Texts.menu-open-subtitles
         : kind == "audio-submenu" ? Texts.menu-audio
         : kind == "subtitles-submenu" ? Texts.menu-subtitles
+        : kind == "intro-submenu" ? Texts.menu-intro
         : kind == "subtitles-off" ? Texts.menu-subtitles-off
         : kind == "toggle-playlist" ? Texts.menu-show-playlist
         : kind == "properties" ? Texts.menu-properties
@@ -85,6 +86,8 @@ export component MenuWindow inherits Window {
     pure function text-of(row: MenuRow) -> string {
         row.kind == "audio-track" || row.kind == "subtitles-embedded" ? row.label
         : row.kind == "subtitles-track" ? row.label + " (" + Texts.menu-subtitles-external + ")"
+        : row.kind == "intro-set" ? Texts.menu-intro-set(row.label)
+        : row.kind == "intro-forget" ? Texts.menu-intro-forget(row.label)
         : root.label-of(row.kind)
     }
 
@@ -101,6 +104,8 @@ export component MenuWindow inherits Window {
         row.kind == "audio-track" ? Texts.menu-track-note(row.reason, row.detail)
         : row.kind == "subtitles-embedded" ? Texts.menu-subtitle-note(row.reason, row.detail)
         : row.kind == "open-subtitles" ? Texts.menu-subtitles-need-video
+        : row.kind == "intro-set" ? Texts.menu-intro-range
+        : row.kind == "intro-forget" ? Texts.menu-intro-none
         : Texts.menu-no-playlist
     }
 
@@ -206,7 +211,7 @@ export component MenuWindow inherits Window {
                             }
 
                             Text {
-                                text: row.kind == "audio-submenu" || row.kind == "subtitles-submenu" ? row.shortcut + "  >" : row.shortcut;
+                                text: row.kind == "audio-submenu" || row.kind == "subtitles-submenu" || row.kind == "intro-submenu" ? row.shortcut + "  >" : row.shortcut;
                                 color: index == root.selected ? Theme.on-accent : Theme.text-muted;
                                 font-size: Theme.font-size;
                                 vertical-alignment: center;

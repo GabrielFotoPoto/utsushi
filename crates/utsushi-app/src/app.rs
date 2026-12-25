@@ -24,7 +24,7 @@ use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, inpu
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
 use utsushi_ui::menu::{
-    AudioMenuEntry, ContextMenu, MenuPress, MenuStep, SubtitleMenu, SubtitleMenuEntry, display_label,
+    AudioMenuEntry, ContextMenu, IntroMenu, MenuPress, MenuStep, SubtitleMenu, SubtitleMenuEntry, display_label,
 };
 use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::osd::{Osd, OsdMessage};
@@ -2173,6 +2173,13 @@ impl App {
         }
     }
 
+    /// Le sous-menu du début (lot D-b3), tant qu'une vidéo est affichée.
+    fn intro_menu(&self, model: &Model) -> Option<IntroMenu> {
+        let file = self.file.borrow();
+        let path = file.path().filter(|_| model.has_video())?;
+        Some(self.data.borrow().intro_menu(path, model.position_us()))
+    }
+
     fn open_context_menu(&self) {
         if self.menu_unavailable.get() {
             return;
@@ -2181,6 +2188,7 @@ impl App {
             let model = self.model.borrow();
             ContextMenu::open_with_audio(model.playlist(), model.table(), self.audio_entries.borrow().clone())
                 .with_subtitles(model.has_video().then(|| self.subtitle_menu()))
+                .with_intro(self.intro_menu(&model))
         };
         if self.menu.borrow().is_none() && !self.create_menu() {
             return;
@@ -2494,6 +2502,20 @@ impl App {
                 self.close_menu(true);
                 self.send(EngineCommand::SelectAudioTrack { track_id });
             }
+            MenuStep::SetIntro(secs) => {
+                self.close_menu(true);
+                let written = self.on_shown_file(|data, path| data.set_intro(path, secs, unix_now()));
+                if let Some(written) = written {
+                    self.show_osd(OsdMessage::IntroSet { secs, session: !written });
+                }
+            }
+            MenuStep::ForgetIntro => {
+                self.close_menu(true);
+                let written = self.on_shown_file(|data, path| data.clear_intro(path));
+                if let Some(written) = written {
+                    self.show_osd(OsdMessage::IntroForgotten { session: !written });
+                }
+            }
             // Le menu se ferme **avant** l'action : un sélecteur modal ne s'ouvre pas sous lui (M0.8).
             MenuStep::Perform(action) => {
                 self.close_menu(true);
@@ -2501,6 +2523,12 @@ impl App {
                 self.apply(effects);
             }
         }
+    }
+
+    /// Applique `change` aux données pour le fichier affiché ; `None` sans fichier.
+    fn on_shown_file<T>(&self, change: impl FnOnce(&mut Data, &Path) -> Option<T>) -> Option<T> {
+        let path = self.file.borrow().path().map(Path::to_path_buf)?;
+        change(&mut self.data.borrow_mut(), &path)
     }
 
     /// Cache le menu. `give_back` : le premier plan et le clavier reviennent à la fenêtre du lecteur.

@@ -7,7 +7,9 @@
 //! affichés à l'utilisateur lui-même (liste des récents), jamais journalisés (C29).
 
 use std::path::{Path, PathBuf};
+use utsushi_ui::menu::IntroMenu;
 
+use utsushi_store::intro;
 use utsushi_store::prefs::{
     MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE, MIN_SUBTITLE_SIZE, SubtitleBackColor, SubtitleChoice, SubtitleFill,
     SubtitleKind, SubtitleLanguage, SubtitlePosition, SubtitleStyle, SubtitleTextColor,
@@ -634,6 +636,42 @@ impl Data {
         let Some(store) = self.store.as_mut() else { return };
         if store.note_intro_used(path, now).is_err() {
             store.report(Event::OperationFailed("intro"));
+        }
+    }
+
+    /// Ce que le sous-menu du début montre pour ce fichier arrêté à `position_us`.
+    pub fn intro_menu(&self, path: &Path, position_us: i64) -> IntroMenu {
+        let position_secs = u32::try_from(position_us / MICROS).unwrap_or(0);
+        IntroMenu {
+            position_secs,
+            settable: (intro::MIN_SECS..=intro::MAX_SECS).contains(&position_secs),
+            retained: self.intro_start(path),
+        }
+    }
+
+    /// Retient le début. `Some(true)` : écrit ; `Some(false)` : pour cette session seulement ; `None` : rien retenu.
+    pub fn set_intro(&mut self, path: &Path, secs: u32, now: u64) -> Option<bool> {
+        let store = self.store.as_mut()?;
+        match store.set_intro(path, secs, now) {
+            Ok(written) => Some(written),
+            Err(StoreError::OutOfRange | StoreError::NotRecordable) => None,
+            // L'écriture a échoué : le début reste en mémoire jusqu'à la fermeture.
+            Err(_) => {
+                store.report(Event::OperationFailed("intro"));
+                Some(false)
+            }
+        }
+    }
+
+    /// « Ne plus passer le début ». Mêmes valeurs que [`Data::set_intro`].
+    pub fn clear_intro(&mut self, path: &Path) -> Option<bool> {
+        let store = self.store.as_mut()?;
+        match store.clear_intro(path) {
+            Ok(written) => Some(written),
+            Err(_) => {
+                store.report(Event::OperationFailed("intro"));
+                None
+            }
         }
     }
 
@@ -1354,7 +1392,52 @@ pub(crate) mod tests {
     // --- Début retenu par dossier (lot D-b) ---
 
     fn set_intro(data: &mut Data, secs: u32, now: u64) -> bool {
-        data.store.as_mut().expect("stockage").set_intro(&film(), secs, now).expect("début")
+        data.set_intro(&film(), secs, now).expect("début")
+    }
+
+    #[test]
+    fn given_a_position_when_the_intro_menu_is_built_then_only_0_05_to_5_00_can_be_retained() {
+        let dir = TempDir::new();
+        let data = dir.data(NOW);
+        let menu = |position_us| data.intro_menu(&film(), position_us);
+        assert_eq!((menu(42 * SECOND + 900_000).position_secs, menu(42 * SECOND).retained), (42, None));
+        for (secs, settable) in [(3, false), (4, false), (5, true), (300, true), (301, false)] {
+            assert_eq!(menu(secs * SECOND).settable, settable, "D8 : {secs} s");
+        }
+        assert!(!menu(-SECOND).settable);
+    }
+
+    #[test]
+    fn given_a_retained_intro_when_it_is_forgotten_then_it_leaves_the_disk() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        set_intro(&mut data, 42, NOW);
+        assert_eq!(data.intro_menu(&film(), 0).retained, Some(42));
+        assert_eq!(data.clear_intro(&film()), Some(true));
+        assert_eq!((data.intro_start(&film()), dir.data(NOW).intro_start(&film())), (None, None), "D9");
+        assert!(!dir.names().contains(&"intro.dat".to_owned()));
+    }
+
+    #[test]
+    fn given_private_mode_when_the_menu_is_used_then_it_shows_and_changes_the_session_value_only() {
+        let dir = TempDir::new();
+        assert!(set_intro(&mut dir.data(NOW), 42, NOW));
+        let mut private = dir.data(NOW);
+        private.apply(Change::Private(true));
+        let before = (dir.names(), dir.read("intro.dat"));
+        assert_eq!(private.intro_menu(&film(), 0).retained, None, "D10 : la valeur écrite n'est pas montrée");
+        assert_eq!(private.set_intro(&film(), 60, NOW + DAY), Some(false));
+        assert_eq!(private.intro_menu(&film(), 0).retained, Some(60));
+        assert_eq!(private.clear_intro(&film()), Some(false));
+        assert_eq!(private.intro_menu(&film(), 0).retained, None);
+        assert_eq!((dir.names(), dir.read("intro.dat")), before);
+    }
+
+    #[test]
+    fn given_a_path_that_cannot_be_recorded_when_an_intro_is_set_then_nothing_is_retained() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert_eq!(data.set_intro(Path::new("sans-dossier.mp4"), 42, NOW), None);
     }
 
     #[test]

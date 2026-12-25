@@ -46,6 +46,10 @@ pub enum OsdMessage {
     NoSubtitleTrack,
     /// Début retenu pour le dossier, passé à l'ouverture (lot D-b) : en secondes.
     IntroSkipped { secs: u32 },
+    /// Début retenu pour le dossier (lot D-b3) ; `session` : rien n'est écrit.
+    IntroSet { secs: u32, session: bool },
+    /// Le début du dossier n'est plus passé ; `session` : pour cette session seulement.
+    IntroForgotten { session: bool },
     /// Bascule du mode aleatoire de la liste de lecture (vrai : aleatoire, faux : sequentiel).
     PlaylistShuffle { enabled: bool },
 }
@@ -73,6 +77,10 @@ impl std::fmt::Debug for OsdMessage {
             Self::Debit { kbps } => f.debug_struct("Debit").field("kbps", kbps).finish(),
             Self::Volume { percent } => f.debug_struct("Volume").field("percent", percent).finish(),
             Self::IntroSkipped { secs } => f.debug_struct("IntroSkipped").field("secs", secs).finish(),
+            Self::IntroSet { secs, session } => {
+                f.debug_struct("IntroSet").field("secs", secs).field("session", session).finish()
+            }
+            Self::IntroForgotten { session } => f.debug_struct("IntroForgotten").field("session", session).finish(),
             Self::Muted => write!(f, "Muted"),
             Self::SoundOff { percent } => f.debug_struct("SoundOff").field("percent", percent).finish(),
             Self::Chapter { index, total, title } => f
@@ -130,6 +138,10 @@ impl OsdMessage {
             Self::SubtitlesOff => "subtitle-off",
             Self::NoSubtitleTrack => "subtitle-none",
             Self::IntroSkipped { .. } => "intro-skipped",
+            Self::IntroSet { session: false, .. } => "intro-set",
+            Self::IntroSet { session: true, .. } => "intro-set-session",
+            Self::IntroForgotten { session: false } => "intro-cleared",
+            Self::IntroForgotten { session: true } => "intro-cleared-session",
             Self::PlaylistShuffle { enabled: true } => "playlist-shuffle-on",
             Self::PlaylistShuffle { enabled: false } => "playlist-shuffle-off",
         }
@@ -139,7 +151,9 @@ impl OsdMessage {
     pub fn duration(&self) -> Duration {
         match self {
             // Deux lignes à lire (lot D-b).
-            Self::IntroSkipped { .. } => Duration::from_secs(3),
+            Self::IntroSkipped { .. }
+            | Self::IntroSet { session: true, .. }
+            | Self::IntroForgotten { session: true } => Duration::from_secs(3),
             _ => OSD_DURATION,
         }
     }
@@ -151,7 +165,8 @@ impl OsdMessage {
             OsdMessage::Skip { seconds } => i32::try_from(seconds.unsigned_abs()).unwrap_or(i32::MAX),
             OsdMessage::Debit { kbps } => kbps.and_then(|kbps| i32::try_from(kbps).ok()).unwrap_or(0),
             Self::Volume { percent } => *percent,
-            Self::IntroSkipped { secs } => i32::try_from(*secs).unwrap_or(i32::MAX),
+            Self::IntroSkipped { secs } | Self::IntroSet { secs, .. } => i32::try_from(*secs).unwrap_or(i32::MAX),
+            Self::IntroForgotten { .. } => 0,
             Self::Muted
             | Self::SingleAudioTrack
             | Self::SubtitleTrack { .. }
@@ -326,6 +341,16 @@ mod tests {
         assert_eq!(osd.current(MS(1000)), Some(message.clone()));
         assert_eq!(osd.current(MS(1000) + OSD_DURATION - MS(1)), Some(message));
         assert_eq!(osd.current(MS(1000) + OSD_DURATION), None, "échu à la durée exacte");
+    }
+
+    #[test]
+    fn given_an_intro_confirmation_when_it_is_session_only_then_it_says_so_and_stays_three_seconds() {
+        let written = OsdMessage::IntroSet { secs: 42, session: false };
+        assert_eq!((written.kind(), written.amount(), written.duration()), ("intro-set", 42, OSD_DURATION));
+        let session = OsdMessage::IntroSet { secs: 42, session: true };
+        assert_eq!((session.kind(), session.duration()), ("intro-set-session", MS(3_000)));
+        assert_eq!(OsdMessage::IntroForgotten { session: false }.kind(), "intro-cleared");
+        assert_eq!(OsdMessage::IntroForgotten { session: true }.kind(), "intro-cleared-session");
     }
 
     #[test]
