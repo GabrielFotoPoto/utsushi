@@ -215,8 +215,9 @@ export global Texts {
         if (kind == "folder-network-refused") { return @tr("" => "Dossier réseau refusé"); }
         if (kind == "subtitles-unreadable") { return @tr("" => "Sous-titres illisibles"); }
         if (kind == "subtitles-network") { return @tr("" => "Sous-titres sur le réseau refusés"); }
-        if (kind == "subtitles-too-large") { return @tr("" => "Fichier de sous-titres trop grand"); }
+        if (kind == "subtitles-too-large") { return @tr("" => "Sous-titres trop volumineux"); }
         if (kind == "subtitles-invalid") { return @tr("" => "Fichier de sous-titres invalide"); }
+        if (kind == "subtitles-too-slow") { return @tr("" => "Lecture des sous-titres trop longue"); }
         if (kind == "subtitles-failed") { return @tr("" => "Sous-titres indisponibles"); }
         if (kind == "subtitles-unsupported") { return @tr("" => "Piste de sous-titres non prise en charge"); }
         return @tr("" => "Erreur interne");
@@ -256,8 +257,9 @@ export global Texts {
         if (kind == "folder-network-refused") { return @tr("" => "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."); }
         if (kind == "subtitles-unreadable") { return @tr("" => "Le fichier de sous-titres n'a pas pu être lu. Vérifiez qu'il existe encore et que vous avez le droit de le lire."); }
         if (kind == "subtitles-network") { return @tr("" => "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."); }
-        if (kind == "subtitles-too-large") { return @tr("" => "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."); }
+        if (kind == "subtitles-too-large") { return @tr("" => "Ces sous-titres dépassent les limites prises en charge (taille, nombre de répliques ou d'effets). La vidéo continue."); }
         if (kind == "subtitles-invalid") { return @tr("" => "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."); }
+        if (kind == "subtitles-too-slow") { return @tr("" => "Le fichier est trop long à lire depuis ce disque. La vidéo continue ; choisissez de nouveau la piste pour réessayer."); }
         if (kind == "subtitles-failed") { return @tr("" => "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."); }
         if (kind == "subtitles-unsupported") { return @tr("" => "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."); }
         return @tr("" => "Utsushi a rencontré une erreur inattendue. Rouvrez le fichier ou choisissez-en un autre.");

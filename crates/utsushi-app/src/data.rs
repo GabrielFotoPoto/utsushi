@@ -766,6 +766,13 @@ impl Data {
         }
     }
 
+    /// Des sous-titres ont atteint un plafond : son nom fixe va au journal (ni fichier ni texte), jamais en mode privé.
+    pub fn subtitle_limit(&mut self, limit: &'static str) {
+        if let Some(store) = &self.store {
+            store.report(Event::SubtitleLimit(limit));
+        }
+    }
+
     /// Trace une tentative de reparation des droits du confinement (V2) : identifiant fixe uniquement,
     /// jamais de chemin ni de donnee personnelle, jamais ecrit en mode prive.
     pub fn sandbox_repair_event(&mut self, outcome: &'static str) {
@@ -964,6 +971,21 @@ pub(crate) mod tests {
         let mut private = quiet.data(NOW);
         private.apply(Change::Private(true));
         private.smtc_unavailable();
+        assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
+    }
+
+    #[test]
+    fn given_a_subtitle_cap_when_reported_then_only_its_name_is_logged_and_nothing_in_private_mode() {
+        let dir = TempDir::new();
+        dir.data(NOW).subtitle_limit("events");
+        let log = log_text(&dir);
+        assert!(log.contains("subtitle-limit events"), "journal : {log}");
+        assert!(!contains(log.as_bytes(), MARKER), "C29 : le journal ne porte aucun chemin");
+
+        let quiet = TempDir::new();
+        let mut private = quiet.data(NOW);
+        private.apply(Change::Private(true));
+        private.subtitle_limit("tags");
         assert!(!quiet.names().contains(&"utsushi.log".to_owned()), "mode privé : rien n'est écrit, journal compris");
     }
 

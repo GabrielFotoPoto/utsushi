@@ -161,7 +161,18 @@ struct EbmlCursor<R> {
     pos_known: bool,
     len: u64,
     poisoned: Option<DemuxError>,
+    /// Lectures groupées (balayage des sous-titres) : un appel système pour plusieurs octets, sans en lire un de trop.
+    grouped: bool,
+    /// Octets déjà lus, pas encore consommés : `ahead[ahead_from..ahead_to]`, à partir de `pos`.
+    ahead: [u8; AHEAD_BYTES],
+    ahead_from: usize,
+    ahead_to: usize,
 }
+
+/// Au plus la suite d'une taille EBML (7 octets) et le début d'un bloc (numéro de piste, décalage, drapeaux).
+const AHEAD_BYTES: usize = 16;
+/// Ce qu'un `SimpleBlock` fait toujours lire après sa taille.
+const BLOCK_PREFIX_BYTES: usize = 4;
 
 impl<R: Read + Seek> EbmlCursor<R> {
     fn new(mut reader: R) -> Result<Self, DemuxError> {
@@ -170,7 +181,18 @@ impl<R: Read + Seek> EbmlCursor<R> {
         if start != 0 {
             return Err(DemuxError::Io(ErrorKind::InvalidData));
         }
-        Ok(Self { reader, pos: 0, pos_known: true, len, poisoned: None })
+        let ahead = [0; AHEAD_BYTES];
+        Ok(Self {
+            reader,
+            pos: 0,
+            pos_known: true,
+            len,
+            poisoned: None,
+            grouped: false,
+            ahead,
+            ahead_from: 0,
+            ahead_to: 0,
+        })
     }
 
     fn check_usable(&self) -> Result<(), DemuxError> {
@@ -212,6 +234,7 @@ impl<R: Read + Seek> EbmlCursor<R> {
             self.poisoned = Some(err);
             return Err(err);
         }
+        (self.ahead_from, self.ahead_to) = (0, 0);
         // Le contrat de `std::io::Seek` ne garantit pas la position après une erreur :
         // tout échec invalide la position et marque le curseur inutilisable jusqu'à une
         // restauration réussie et prouvée via `restore`.
@@ -240,6 +263,14 @@ impl<R: Read + Seek> EbmlCursor<R> {
         if end > limit {
             return Err(DemuxError::Truncated);
         }
+        let held = self.ahead.get(self.ahead_from..self.ahead_to).unwrap_or_default();
+        let taken = held.len().min(buf.len());
+        if let (Some(to), Some(from)) = (buf.get_mut(..taken), held.get(..taken)) {
+            to.copy_from_slice(from);
+        }
+        self.ahead_from += taken;
+        self.pos += taken as u64;
+        buf = &mut buf[taken..];
         // On n'utilise pas `Read::read_exact` qui boucle indéfiniment sur `ErrorKind::Interrupted` :
         // une annulation doit remonter immédiatement (`DemuxError::Cancelled`).
         while !buf.is_empty() {
@@ -249,6 +280,29 @@ impl<R: Read + Seek> EbmlCursor<R> {
                     self.pos += n as u64;
                     buf = &mut buf[n..];
                 }
+                Err(e) => return Err(DemuxError::from(e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// En lectures groupées, lit d'un coup ce qui manque pour avoir `wanted` octets d'avance, sans passer `limit`.
+    /// `wanted` ne compte que des octets que l'appelant lira de toute façon ; une fin de fichier est signalée par la
+    /// lecture qui les demande.
+    fn prefetch(&mut self, wanted: usize, limit: u64) -> Result<(), DemuxError> {
+        if !self.grouped {
+            return Ok(());
+        }
+        self.check_usable()?;
+        self.ahead.copy_within(self.ahead_from..self.ahead_to, 0);
+        (self.ahead_from, self.ahead_to) = (0, self.ahead_to - self.ahead_from);
+        let room = usize::try_from(limit.min(self.len).saturating_sub(self.pos)).unwrap_or(usize::MAX);
+        let wanted = wanted.min(room).min(AHEAD_BYTES);
+        while self.ahead_to < wanted {
+            let Some(slot) = self.ahead.get_mut(self.ahead_to..wanted) else { break };
+            match self.reader.read(slot) {
+                Ok(0) => break,
+                Ok(n) => self.ahead_to += n,
                 Err(e) => return Err(DemuxError::from(e)),
             }
         }
@@ -292,8 +346,16 @@ impl<R: Read + Seek> EbmlCursor<R> {
     }
 
     fn read_header(&mut self, limit: u64) -> Result<(u32, Option<u64>), DemuxError> {
+        // Un en-tête a au moins deux octets.
+        self.prefetch(2, limit)?;
         let id = self.read_vint(limit, false)?.ok_or(DemuxError::MalformedData)?;
         let id = u32::try_from(id).map_err(|_| DemuxError::MalformedData)?;
+        if self.grouped {
+            self.prefetch(1, limit)?;
+            let width = self.ahead.get(self.ahead_from).map_or(1, |first| first.leading_zeros() as usize + 1);
+            let block = if id == ID_SIMPLE_BLOCK { BLOCK_PREFIX_BYTES } else { 0 };
+            self.prefetch(width.min(8) + block, limit)?;
+        }
         let size = self.read_vint(limit, true)?;
         Ok((id, size))
     }
@@ -356,6 +418,8 @@ pub struct MkvDemuxer<R> {
     config: VideoTrackConfig,
     tracks: Vec<TrackInfo>,
     subtitle_tracks: Box<[MkvSubtitleTrack]>,
+    /// Plafond nommé qui a arrêté la dernière lecture de sous-titres (code seul).
+    scan_cap: Option<utsushi_ipc::ErrorCode>,
     chapters: Vec<ChapterInfo>,
     video_track_number: u64,
     header_strip: Vec<u8>,
@@ -616,6 +680,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             config: track.config,
             tracks: parsed_tracks,
             subtitle_tracks: parsed_subtitles.into_boxed_slice(),
+            scan_cap: None,
             chapters: parsed_chapters,
             video_track_number: track.track_number,
             header_strip: track.header_strip,

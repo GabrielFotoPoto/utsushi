@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use std::fmt;
 
-use utsushi_ipc::limits::{MAX_POSITION_US, MAX_SUBTITLE_EXTRA_TRACKS, MAX_SUBTITLE_SET_BYTES, MAX_SUBTITLE_SET_CUES};
-use utsushi_ipc::{Codec, TrackInfo};
+use utsushi_ipc::limits::{
+    MAX_POSITION_US, MAX_SUBTITLE_EXTRA_TRACKS, MAX_SUBTITLE_SET_BYTES, MAX_SUBTITLE_SET_CUES, subtitle_scan_budget,
+};
+use utsushi_ipc::{Codec, ErrorCode, TrackInfo};
 
 use super::{
     DemuxError, ID_ATTACHMENTS, ID_BLOCK, ID_BLOCK_DURATION, ID_BLOCK_GROUP, ID_CHAPTERS, ID_CLUSTER,
@@ -26,6 +28,9 @@ use crate::limits::{
     MAX_SUBTITLE_CUES, MAX_SUBTITLE_IMAGE_BLOCK_BYTES, MAX_SUBTITLE_IMAGE_TOTAL_BYTES, MAX_SUBTITLE_SCAN_ELEMENTS,
     MAX_SUBTITLE_SCAN_TIME_MS, MAX_SUBTITLE_TEXT_BLOCK_BYTES, MAX_SUBTITLE_TEXT_TOTAL_BYTES,
 };
+
+/// Temps laissé au fils après l'échéance du principal.
+const CHILD_SCAN_MARGIN: Duration = Duration::from_secs(5);
 
 /// Durée d'une cue au plus : une heure, en microsecondes.
 const MAX_BLOCK_DURATION_US: i64 = 3_600_000_000;
@@ -225,6 +230,11 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         &self.subtitle_tracks
     }
 
+    /// Le plafond nommé qui a arrêté la dernière lecture, s'il y en a un.
+    pub fn scan_cap(&self) -> Option<ErrorCode> {
+        self.scan_cap
+    }
+
     /// Lit les blocs de la piste `track_number` avec les plafonds par défaut.
     pub fn read_subtitle_blocks(&mut self, track_number: u64) -> Result<SubtitleScan, DemuxError> {
         self.read_subtitle_blocks_with(track_number, ScanLimits::default())
@@ -270,8 +280,13 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             });
             tracks.extend(others.take(MAX_SUBTITLE_EXTRA_TRACKS).cloned());
         }
+        // Le principal coupe à `subtitle_scan_budget` et dit « trop lent » ; la marge le laisse parler le premier.
+        let limits = ScanLimits {
+            max_duration: subtitle_scan_budget(self.cursor.len) + CHILD_SCAN_MARGIN,
+            ..ScanLimits::default()
+        };
         let started = Instant::now();
-        self.scan_tracks(tracks, ScanLimits::default(), move || started.elapsed())
+        self.scan_tracks(tracks, limits, move || started.elapsed())
     }
 
     fn readable_track(&self, track_number: u64) -> Result<MkvSubtitleTrack, DemuxError> {
@@ -302,9 +317,12 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         elapsed: impl FnMut() -> Duration,
     ) -> Result<Vec<(u64, SubtitleScan)>, DemuxError> {
         self.cursor.check_usable()?;
+        self.scan_cap = None;
         let slots = tracks.into_iter().map(Slot::new).collect();
         let mut scan = Scan { slots, limits, elapsed, elements: 0 };
+        self.cursor.grouped = true;
         let outcome = self.scan_segment(&mut scan);
+        self.cursor.grouped = false;
         let restored = self.rewind_to_first_cluster();
         match outcome {
             Ok(()) => {}
@@ -456,6 +474,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let new_total = slot.total_bytes.checked_add(size).ok_or(Stop::Fatal(DemuxError::LimitExceeded))?;
         if size > block_cap || new_total > total_cap || slot.blocks.len() >= MAX_SUBTITLE_CUES {
             if index == 0 {
+                if slot.track.codec == Codec::Ass && slot.blocks.len() >= MAX_SUBTITLE_CUES {
+                    self.scan_cap = Some(ErrorCode::SubtitleEventLimit);
+                }
                 return Err(Stop::Fatal(DemuxError::LimitExceeded));
             }
             scan.slots.remove(index);

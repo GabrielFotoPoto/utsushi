@@ -3105,10 +3105,16 @@ impl App {
 
     /// Un seul avis traduit, sans chemin ni texte du fichier ; la lecture continue.
     fn subtitle_notice(&self, error: SubtitleError) {
+        if let Some(limit) = error.limit_name() {
+            self.data.borrow_mut().subtitle_limit(limit);
+        }
         let kind = match error {
             SubtitleError::Unreadable => utsushi_ui::ErrorKind::SubtitlesUnreadable,
             SubtitleError::Network => utsushi_ui::ErrorKind::SubtitlesNetwork,
-            SubtitleError::TooLarge => utsushi_ui::ErrorKind::SubtitlesTooLarge,
+            SubtitleError::TooLarge | SubtitleError::TooManyEvents | SubtitleError::TooManyTags => {
+                utsushi_ui::ErrorKind::SubtitlesTooLarge
+            }
+            SubtitleError::TooSlow => utsushi_ui::ErrorKind::SubtitlesTooSlow,
             SubtitleError::Invalid => utsushi_ui::ErrorKind::SubtitlesInvalid,
             SubtitleError::Unsupported => utsushi_ui::ErrorKind::SubtitlesUnsupported,
             SubtitleError::Failed => utsushi_ui::ErrorKind::SubtitlesFailed,

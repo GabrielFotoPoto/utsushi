@@ -192,6 +192,13 @@ Le dernier choix fait sur un fichier (piste, type complet, « Forcés » ou SDH,
 
 Vie privée : **donnée** : code de langue, type de piste, « affichés » ou non, état de la case ; **pourquoi** : ne pas rechoisir à chaque épisode ; **qui la voit** : le compte Windows local, rien n'est envoyé ni journalisé ; **durée** : jusqu'au prochain choix ; **effacement** : « Réinitialiser » ou suppression de `preferences.toml` ; décocher la case retire le type et « affichés », « Aucune préférence » retire la langue affichée d'office. Ni nom, ni chemin, ni titre de piste.
 
+## Gros fichiers et pistes chargées
+
+- **Appels système** : le balayage d'un MKV groupe la lecture des en-têtes, sans lire un octet de plus. Mesure sur un MKV fabriqué de 3,1 Go et 785 000 blocs : 9,8 millions d'appels et 11,3 s en cache avant, 2,6 millions et 2,7 s après ; environ 15 s à froid dans les deux cas (débit du disque).
+- **Échéance d'une piste intégrée** : 10 s plus la taille du fichier à 20 Mo/s (débit lent supposé, non mesuré), 600 s au plus ; le fils garde 5 s de plus. Dépassée : avis « trop longue », la piste peut être choisie de nouveau. Un fichier externe (8 Mio au plus) garde 10 s.
+- **ASS intégré** : 50 000 événements (les cues du contrat) et 1 000 000 de balises ; les 8 Mio de texte bornent le temps (65 ms mesurées sur des blocs hostiles). Fils réel au plafond : 57 Mio sur 256. Un ASS externe reste à 20 000 événements et 100 000 balises.
+- **Journal** : `subtitle-limit` suivi de `events`, `tags`, `size` ou `time`, sans nom de fichier ni texte ; rien en mode privé.
+
 ## Latence au changement de piste (lot S-a)
 
 - Le balayage des pistes MKV lit sans tampon (un tampon de 256 Kio relisait 1,7 à 1,9 fois le fichier, au risque de dépasser les 10 s sur un disque lent) et lit **en un passage** la piste choisie puis les autres pistes texte (`docs/IPC.md`, v10). Le principal les garde en mémoire jusqu'à la fermeture du fichier : un changement suivant ne relance aucun fils.

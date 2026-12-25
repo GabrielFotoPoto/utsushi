@@ -207,7 +207,10 @@ fn read_magic(reader: &mut (impl Read + Seek)) -> Result<([u8; 8], usize), Error
 
 fn read_mkv_subtitle_tracks<R: Read + Seek>(reader: R, track_id: u32) -> Result<TrackSet, ErrorCode> {
     let mut demux = MkvDemuxer::open(reader).map_err(mkv_subtitle_error)?;
-    let scans = demux.read_subtitle_blocks_with_others(u64::from(track_id)).map_err(mkv_subtitle_error)?;
+    let scans = match demux.read_subtitle_blocks_with_others(u64::from(track_id)) {
+        Ok(scans) => scans,
+        Err(error) => return Err(demux.scan_cap().unwrap_or_else(|| mkv_subtitle_error(error))),
+    };
     let mut tracks = scans.into_iter().filter_map(|(number, scan)| {
         let track = demux.subtitle_tracks().iter().find(|t| t.track_number == number)?;
         Some((u32::try_from(number).ok()?, track_data(track, scan)))

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use utsushi_ipc::limits::MAX_SUBTITLE_BYTES;
+use utsushi_ipc::limits::{MAX_SUBTITLE_BYTES, subtitle_scan_budget};
 use utsushi_ipc::subtitle::revalidate_cues;
 use utsushi_ipc::{Codec, ErrorCode, Message, Peer, SubtitleCue, is_image_subtitle_codec};
 use utsushi_process::{AppContainerProfile, ChildSpec, Confinement, Event, Failure, Policies, Supervisor, Timeouts};
@@ -33,6 +33,12 @@ pub enum SubtitleError {
     Network,
     /// Fichier de plus de 8 Mio, ou analyseur qui dépasse une borne (cues, balises, lignes).
     TooLarge,
+    /// Piste ASS intégrée de plus d'événements que le plafond (même avis que [`Self::TooLarge`], journal distinct).
+    TooManyEvents,
+    /// Piste ASS intégrée de plus de balises que le plafond (même avis, journal distinct).
+    TooManyTags,
+    /// La lecture n'a pas fini dans le temps accordé (disque lent) : on peut réessayer.
+    TooSlow,
     /// Le contenu n'est pas du SRT.
     Invalid,
     /// Piste que cette version ne sait pas lire (codec, conteneur pas encore pris en charge) : un avis, la précédente reste.
@@ -42,12 +48,24 @@ pub enum SubtitleError {
 }
 
 impl SubtitleError {
+    /// Nom fixe du plafond atteint, pour le journal local ; `None` si l'échec n'est pas un plafond.
+    pub fn limit_name(self) -> Option<&'static str> {
+        match self {
+            SubtitleError::TooManyEvents => Some("events"),
+            SubtitleError::TooManyTags => Some("tags"),
+            SubtitleError::TooLarge => Some("size"),
+            SubtitleError::TooSlow => Some("time"),
+            _ => None,
+        }
+    }
+
     /// Identifiant stable de l'avis, traduit par `Texts` (`ui/texts.slint`).
     pub fn id(self) -> &'static str {
         match self {
             SubtitleError::Unreadable => "unreadable",
             SubtitleError::Network => "network",
-            SubtitleError::TooLarge => "too-large",
+            SubtitleError::TooLarge | SubtitleError::TooManyEvents | SubtitleError::TooManyTags => "too-large",
+            SubtitleError::TooSlow => "too-slow",
             SubtitleError::Invalid => "invalid",
             SubtitleError::Unsupported => "unsupported",
             SubtitleError::Failed => "failed",
@@ -61,6 +79,9 @@ impl std::fmt::Display for SubtitleError {
             SubtitleError::Unreadable => "fichier de sous-titres illisible",
             SubtitleError::Network => "fichier de sous-titres sur le réseau refusé",
             SubtitleError::TooLarge => "fichier de sous-titres trop grand",
+            SubtitleError::TooManyEvents => "piste de sous-titres avec trop d'événements",
+            SubtitleError::TooManyTags => "piste de sous-titres avec trop de balises",
+            SubtitleError::TooSlow => "lecture des sous-titres trop lente",
             SubtitleError::Invalid => "fichier de sous-titres invalide",
             SubtitleError::Unsupported => "piste de sous-titres non prise en charge",
             SubtitleError::Failed => "analyse des sous-titres interrompue",
@@ -163,6 +184,11 @@ pub fn final_path(file: &File) -> Option<PathBuf> {
     // SAFETY : `file` est une poignée de fichier valide pour la durée de l'appel ; `buf` est un tampon de sortie local.
     let len = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, FILE_NAME_OPENED) } as usize;
     (len > 0 && len < buf.len()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
+}
+
+/// Délais du fils pour une lecture : une piste intégrée parcourt tout le conteneur, son échéance suit la taille du fichier.
+fn session_timeouts(base: Timeouts, file_len: u64, is_track: bool) -> Timeouts {
+    if is_track { Timeouts { probe: subtitle_scan_budget(file_len).max(base.probe), ..base } } else { base }
 }
 
 const POLL: Duration = Duration::from_millis(50);
@@ -271,7 +297,10 @@ fn run_session(
         policies: Policies::STRICT,
         confinement: Confinement::AppContainer(AppContainerProfile::ANALYZE),
     };
-    let mut child = supervisor.spawn(&spec, Peer::Subtitles, config.timeouts).map_err(|_| SubtitleError::Failed)?;
+    // Taille illisible : l'échéance courte.
+    let file_len = file.metadata().map_or(0, |meta| meta.len());
+    let timeouts = session_timeouts(config.timeouts, file_len, track.is_some());
+    let mut child = supervisor.spawn(&spec, Peer::Subtitles, timeouts).map_err(|_| SubtitleError::Failed)?;
     let mut cues: Vec<SubtitleCue> = Vec::new();
     // La piste en cours de réception : `None` pour la piste demandée.
     let mut current: Option<u32> = None;
@@ -336,6 +365,9 @@ fn error_of(failure: &Failure) -> SubtitleError {
     match failure {
         Failure::Reported(ErrorCode::OpenFailed) => SubtitleError::Unreadable,
         Failure::Reported(ErrorCode::LimitExceeded | ErrorCode::SubtitleTooLarge) => SubtitleError::TooLarge,
+        Failure::Reported(ErrorCode::SubtitleEventLimit) => SubtitleError::TooManyEvents,
+        Failure::Reported(ErrorCode::SubtitleTagLimit) => SubtitleError::TooManyTags,
+        Failure::ProbeTimeout => SubtitleError::TooSlow,
         Failure::Reported(ErrorCode::UnsupportedSubtitle) => SubtitleError::Unsupported,
         Failure::Reported(ErrorCode::CorruptMedia) => SubtitleError::Invalid,
         _ => SubtitleError::Failed,
@@ -392,6 +424,17 @@ mod tests {
         assert_eq!(seen, [None]);
     }
 
+    // GIVEN un gros fichier WHEN une piste intégrée est lue THEN l'échéance suit la taille, sous un maximum.
+    #[test]
+    fn given_a_large_file_when_an_embedded_track_is_read_then_the_deadline_follows_its_size_up_to_a_cap() {
+        let base = Timeouts::default();
+        let probe = |len, is_track| session_timeouts(base, len, is_track).probe;
+        assert_eq!(probe(1_000, true), base.probe);
+        assert_eq!(probe(3_000_000_000, true), Duration::from_secs(160));
+        assert_eq!(probe(u64::MAX, true), Duration::from_secs(600), "fichier hostile ou démesuré : borné");
+        assert_eq!(probe(u64::MAX, false), base.probe, "un fichier externe (8 Mio au plus) garde l'échéance courte");
+    }
+
     #[test]
     fn given_every_child_failure_when_mapped_then_a_notice_without_detail_comes_out() {
         let cases = [
@@ -401,7 +444,9 @@ mod tests {
             (Failure::Reported(ErrorCode::UnsupportedSubtitle), SubtitleError::Unsupported),
             (Failure::Reported(ErrorCode::SubtitleTooLarge), SubtitleError::TooLarge),
             (Failure::Reported(ErrorCode::Internal), SubtitleError::Failed),
-            (Failure::ProbeTimeout, SubtitleError::Failed),
+            (Failure::ProbeTimeout, SubtitleError::TooSlow),
+            (Failure::Reported(ErrorCode::SubtitleEventLimit), SubtitleError::TooManyEvents),
+            (Failure::Reported(ErrorCode::SubtitleTagLimit), SubtitleError::TooManyTags),
             (Failure::HandshakeTimeout, SubtitleError::Failed),
             (Failure::Lost, SubtitleError::Failed),
             (Failure::Exited(3), SubtitleError::Failed),
