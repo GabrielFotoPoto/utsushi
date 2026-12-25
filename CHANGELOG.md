@@ -12,7 +12,7 @@ Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non sign�
 
 - Préférences et retour en arrière vers `0.3.0` : `preferences.toml` passe en version 4 (clés facultatives `subtitle_remember`, `subtitle_kind`, `subtitle_shown`) et un fichier `intro.dat` est ajouté dès qu'un début par dossier est réglé. La `0.4.0-rc.1` reprend les réglages de la `0.3.0` sans perte. En revanche, une fois `preferences.toml` réécrit par la `0.4.0-rc.1`, la `0.3.0` le refuse (`version = 4` supérieure à sa version 3) : elle le laisse intact sans l'écraser, démarre avec ses réglages par défaut (mode privé désactivé) et demande de choisir ; si vous remplacez alors le fichier, le mode privé est perdu et l'historique est de nouveau enregistré. Gardez une copie de `preferences.toml` avant essai si vous comptez revenir en `0.3.0`. Le fichier `intro.dat` est ignoré par la `0.3.0`.
 - Vitesse de lecture : de 0,5x à 2x le son suit la vitesse (Windows et macOS) sans changer de hauteur, avec environ 0,3 s de silence au changement ; en dehors il est coupé et l'écran le dit.
-- Essayé par l'utilisateur sur MacBook Pro (Apple Silicon) le 25/12 sur des versions de développement (pas sur cette pré-version) : le son suit la vitesse (#331) ; après la fin d'une piste audio, la suivante se fait entendre et l'image continue (#342).
+- Essayé à l'oreille sur un MacBook Pro (Apple Silicon) le 25/12, sur des versions de développement (non sur cette pré-version) : le son suit la vitesse (#331) ; après la fin d'une piste audio, la suivante se fait entendre et l'image continue (#342).
 - Non vérifié : changement de piste très rapide, bref gel d'image, bip éventuel après la dernière image, sortie Bluetooth, Windows 10, macOS 15.
 
 ### Ajouté

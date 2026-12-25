@@ -4,8 +4,8 @@ Utsushi `0.4.0-rc.1` pour les Mac Apple Silicon, pre-version non signee par Appl
 
 **A savoir**
 
-- **Preferences et retour en arriere vers `0.3.0`** : `preferences.toml` passe en version 4 (et un fichier `intro.dat` peut etre ajoute). La `0.4.0-rc.1` reprend les reglages de la `0.3.0`, mais la `0.3.0` refuse un fichier reecrit en version 4 : elle le laisse intact sans l'ecraser, demarre avec ses valeurs par defaut (mode prive desactive) et demande de choisir (`intro.dat` est ignore par la `0.3.0`). Gardez une copie de `preferences.toml` avant essai si vous comptez revenir en `0.3.0`.
-- **Essaye sur des versions de developpement (pas sur cette pre-version)** : sur MacBook Pro (Apple Silicon) le 25/12, le son suit la vitesse (#331) et, apres la fin d'une piste audio, la suivante se fait entendre et l'image continue (#342).
+- **Preferences et retour en arriere vers `0.3.0`** : `preferences.toml` passe en version 4. La `0.4.0-rc.1` reprend les reglages de la `0.3.0`, mais la `0.3.0` refuse un fichier reecrit en version 4 : elle le laisse intact sans l'ecraser, demarre avec ses valeurs par defaut (mode prive desactive) et demande de choisir. Gardez une copie de `preferences.toml` avant essai si vous comptez revenir en `0.3.0`.
+- **Essaye a l'oreille sur un MacBook Pro (Apple Silicon) le 25/12, sur des versions de developpement** (non sur cette pre-version) : le son suit la vitesse (#331) et, apres la fin d'une piste audio, la suivante se fait entendre et l'image continue (#342).
 - **Non verifie** : changement de piste tres rapide, bref gel d'image, bip eventuel apres la derniere image, sortie Bluetooth, macOS 15.
 
 ## 1. Contenu
