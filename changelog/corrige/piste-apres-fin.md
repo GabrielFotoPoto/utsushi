@@ -1,1 +1,0 @@
-- Choisir une autre piste audio après la fin de l'image ne la fait plus entendre sur la dernière image : la piste est retenue et le son revient au prochain saut ou à la relecture (Windows).

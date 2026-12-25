@@ -9,7 +9,7 @@ exclude = ["spikes", "fuzz"]
 oxideav-core = { git = "https://github.com/GabrielFotoPoto/oxideav-core", rev = "698fa021dab5b67eaceec1b1d02ccb957833b429" }
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0-rc.1"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"

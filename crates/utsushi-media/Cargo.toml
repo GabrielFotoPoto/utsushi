@@ -26,8 +26,8 @@ path = "src/bin/reaper_test_decode.rs"
 required-features = ["synth"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
-utsushi-ipc = { version = "0.3.0", path = "../utsushi-ipc" }
-utsushi-process = { version = "0.3.0", path = "../utsushi-process" }
+utsushi-ipc = { version = "0.4.0-rc.1", path = "../utsushi-ipc" }
+utsushi-process = { version = "0.4.0-rc.1", path = "../utsushi-process" }
 # Décodage par VideoToolbox (sous-lot M.5c de docs/LOT-MACOS.md) : API C seulement, sans Objective-C.
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFData", "CFDictionary", "CFNumber", "CFString"] }
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "bitflags"] }
@@ -36,16 +36,16 @@ objc2-io-surface = { version = "0.3.2", default-features = false, features = ["s
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "VTBase", "VTCompressionProperties", "VTCompressionSession", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "VTSession", "bitflags", "objc2-core-media", "objc2-core-video"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-utsushi-media = { path = ".", version = "0.3.0", features = ["synth"] }
-utsushi-analyze = { path = "../utsushi-analyze", version = "0.3.0", features = ["corpus"] }
-utsushi-process = { version = "0.3.0", path = "../utsushi-process", features = ["test-faults"] }
+utsushi-media = { path = ".", version = "0.4.0-rc.1", features = ["synth"] }
+utsushi-analyze = { path = "../utsushi-analyze", version = "0.4.0-rc.1", features = ["corpus"] }
+utsushi-process = { version = "0.4.0-rc.1", path = "../utsushi-process", features = ["test-faults"] }
 # Affiche les images du vrai fils (M.6) : seul essai qui réunit les deux processus et le GPU.
-utsushi-render = { version = "0.3.0", path = "../utsushi-render" }
+utsushi-render = { version = "0.4.0-rc.1", path = "../utsushi-render" }
 
 [target.'cfg(windows)'.dependencies]
-utsushi-ipc = { version = "0.3.0", path = "../utsushi-ipc" }
+utsushi-ipc = { version = "0.4.0-rc.1", path = "../utsushi-ipc" }
 # Le fils appelle `child_side::restrict_dll_search` (C17) sans dépendre du principal.
-utsushi-process = { version = "0.3.0", path = "../utsushi-process" }
+utsushi-process = { version = "0.4.0-rc.1", path = "../utsushi-process" }
 # Imposée par la macro `implement` (elle écrit `::windows_core`) pour l'`IStream` sur la poignée :
 # déjà dans l'arbre par `windows`, même dépôt et même version (voir spikes/s12a-poignee/RAPPORT.md).
 windows-core = "0.62"
@@ -77,9 +77,9 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(windows)'.dev-dependencies]
 # Active le générateur de vidéos de synthèse et les crochets de test pour les tests d'intégration sans les exposer par défaut.
-utsushi-media = { path = ".", version = "0.3.0", features = ["synth", "test-hooks"] }
+utsushi-media = { path = ".", version = "0.4.0-rc.1", features = ["synth", "test-hooks"] }
 # Corpus de fichiers MP4 corrompus généré par du code (1.5), rejoué contre le décodeur (C10).
-utsushi-analyze = { path = "../utsushi-analyze", version = "0.3.0", features = ["corpus"] }
+utsushi-analyze = { path = "../utsushi-analyze", version = "0.4.0-rc.1", features = ["corpus"] }
 windows = { version = "0.62", features = [
   "Win32_Security_Authorization",
   "Win32_Security_Isolation",

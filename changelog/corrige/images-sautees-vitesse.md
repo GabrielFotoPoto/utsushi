@@ -1,1 +1,0 @@
-- Avec le son à 1,5x et 2x, moins d'images sautées : la position du son est estimée entre deux mesures.

@@ -1,2 +1,0 @@
-- Sous-titres : une piste nommée « Forced » mais non marquée n'est plus choisie à la place des sous-titres complets.
-- Tant que le message de première utilisation n'est pas acquitté, changer le volume ou les sous-titres ne crée plus le fichier de préférences.

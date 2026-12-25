@@ -4,6 +4,42 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.4.0-rc.1] - 2026-12-25
+
+Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non signés. Écrite pour une personne venant de la `0.3.0`.
+
+**À savoir**
+
+- Préférences et retour en arrière vers `0.3.0` : `preferences.toml` passe en version 4 (clés facultatives `subtitle_remember`, `subtitle_kind`, `subtitle_shown`) et un fichier `intro.dat` est ajouté dès qu'un début par dossier est réglé. La `0.4.0-rc.1` reprend les réglages de la `0.3.0` sans perte. En revanche, une fois `preferences.toml` réécrit par la `0.4.0-rc.1`, la `0.3.0` le refuse (`version = 4` supérieure à sa version 3) : elle le laisse intact sans l'écraser, démarre avec ses réglages par défaut (mode privé désactivé) et demande de choisir ; si vous remplacez alors le fichier, le mode privé est perdu et l'historique est de nouveau enregistré. Gardez une copie de `preferences.toml` avant essai si vous comptez revenir en `0.3.0`. Le fichier `intro.dat` est ignoré par la `0.3.0`.
+- Vitesse de lecture : de 0,5x à 2x le son suit la vitesse (Windows et macOS) sans changer de hauteur, avec environ 0,3 s de silence au changement ; en dehors il est coupé et l'écran le dit.
+- Essayé à l'oreille sur un MacBook Pro (Apple Silicon) le 25/12, sur des versions de développement (non sur cette pré-version) : le son suit la vitesse (#331) ; après la fin d'une piste audio, la suivante se fait entendre et l'image continue (#342).
+- Non vérifié : changement de piste très rapide, bref gel d'image, bip éventuel après la dernière image, sortie Bluetooth, Windows 10, macOS 15.
+
+### Ajouté
+
+- **Son à la vitesse de lecture (Windows et macOS)** : de 0,5x à 2x, le son suit la vitesse et garde sa hauteur ; chaque changement de vitesse donne environ 0,3 s de silence. En dehors de ces vitesses il est coupé et l'écran le dit. Sur macOS, si le décodeur ne tient pas la vitesse demandée, elle est ramenée à ce qu'il tient, aussi quand il y a du son.
+- **Passer le début par dossier (Windows)** : au menu contextuel, « Début des vidéos du dossier » retient l'instant où commencent les vidéos du dossier (de 0:05 à 5:00) dans `intro.dat` ; la reprise l'emporte. « Effacer l'historique » et « Réinitialiser les réglages » l'effacent.
+- **Tailles de fenêtre (Windows)** : `Alt+1` à `Alt+5` et le sous-menu « Taille de la fenêtre » au menu contextuel mettent la fenêtre à 25, 50, 100, 150 ou 200 % de la vidéo (un pixel de la vidéo pour un pixel de l'écran à 100 %), avec « adapté à l'écran » ou la raison d'un refus. Depuis le plein écran ou une fenêtre agrandie, elle revient en fenêtre normale. Une taille plus grande que l'écran est réduite pour y tenir ; une taille sous le minimum de la fenêtre est refusée ; dans les deux cas la vidéo et le lecteur d'écran le disent. Le menu contextuel se ferme quand le fichier affiché change, et ses lignes se serrent sur un écran bas (contraste élevé, Windows à 200 %).
+
+### Modifié
+
+- **Sous-titres retenus d'un fichier à l'autre (Windows)** : la piste choisie dans le menu (ou « Désactivés ») est retenue quand on quitte le fichier, et la piste de la même langue et du même type s'affiche seule au suivant. Coché par défaut ; la case est dans les préférences. Jusqu'ici, aucune piste n'était activée d'office et le choix dans le menu n'écrivait rien.
+- Les pistes MKV notées `fre` ou `ger` sont reconnues comme françaises et allemandes.
+
+### Corrigé
+
+- **Changement de piste audio** : la nouvelle piste repart de ce qu'on entend, l'image ne saute plus en avant (jusqu'à 1,4 s à la vitesse 2x) ; plus d'erreur « son arrêté » près de la fin du film ou vers une piste plus courte ; Windows et macOS permettent de quitter une piste audio finie avant la fin du film ou jamais entendue (sur macOS, deux demandes coup sur coup mènent à la dernière piste voulue) ; sous Windows, choisir une piste après la fin de l'image ne la joue plus sur la dernière image.
+- **Reprise de lecture** : ouverture directe à la position gardée sans image ni son du début avant le saut ; le son ne se perd plus quand la position dépasse la fin d'une piste ; la position gardée n'est plus effacée si on quitte aussitôt ; une pause au démarrage montre bien l'image.
+- **Son et vitesse** : si le son est perdu en cours de film, l'image ne se fige plus au retour à 1x après un passage hors de 1x ; moins d'images sautées à 1,5x et 2x (position du son estimée entre deux mesures) ; MP4, MOV et M4A ne sont plus muets après un saut au-delà de la fin d'une autre piste plus courte ; sous Windows, un son abîmé qui bloquait le décodeur AAC est relancé sur la même piste après environ 2 s (au plus trois fois de suite, compteur remis à zéro après une minute normale) sans refiger l'image.
+- **Sous-titres (Windows)** : les pistes texte intégrées (MKV) sont lues en une seule fois et gardées en mémoire jusqu'à la fermeture (protocole interne version 10) ; une piste nommée « Forced » mais non marquée n'est plus choisie à la place des sous-titres complets.
+- **Clavier et préférences (Windows)** : tenir `Ctrl` puis appuyer sur une autre touche de modification ne déclenche plus de raccourci ; tant que le message de première utilisation n'est pas acquitté, changer le volume ou les sous-titres ne crée plus `preferences.toml`.
+
+### Code, tests et cadrage
+
+- Essais du son au vrai moteur : attente jusqu'à 40 s pour la disparition des fils, avec affichage au-delà de 10 s.
+- Essais de poignées (`cf2a_3` H.264, décodeur MPEG-4, changement de piste audio, orchestration) : mesure isolée dans un processus à part et 36 sauts de confirmation sur `cf2a_3`.
+- macOS : essai de la fenêtre vérifiant que la position de reprise est gardée quand on quitte ou change de vidéo juste après l'ouverture.
+
 ## [0.3.0] - 2026-12-23
 
 Version finale pour Windows (64 bits) et, pour la première fois, macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 (minimum annoncé) jamais essayé. Elle reprend le code de la 0.3.0-rc.5 et regroupe ici, vus depuis la 0.2.0, les apports des pré-versions 0.3.0-rc.1 à 0.3.0-rc.5 ; le détail de chacune reste dans le journal de son tag.
