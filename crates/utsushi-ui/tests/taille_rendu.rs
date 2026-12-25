@@ -74,6 +74,36 @@ fn row(kind: &str, shortcut: &str, unavailable: bool, adapted: bool) -> MenuRow 
     MenuRow { kind: kind.into(), shortcut: shortcut.into(), unavailable, adapted, ..MenuRow::default() }
 }
 
+/// Le rectangle des pixels qui diffèrent entre deux rendus de même taille.
+fn changed(a: &[PremultipliedRgbaColor], b: &[PremultipliedRgbaColor], width: u32) -> Option<(u32, u32)> {
+    let columns =
+        a.iter().zip(b).enumerate().filter(|(_, (a, b))| (a.red, a.green, a.blue) != (b.red, b.green, b.blue));
+    let columns: Vec<u32> = columns.map(|(index, _)| index as u32 % width).collect();
+    Some((*columns.iter().min()?, *columns.iter().max()?))
+}
+
+/// Chaque touche du sous-menu est dessinée en entier, y compris à côté de « adapté à l'écran » : ce que retirer la
+/// touche d'une ligne change à l'image a la largeur et le bord droit de celle d'une ligne sans mention.
+fn assert_keys_are_drawn(stash: &Stash, menu: &MenuWindow, what: &str) {
+    set_menu_rows(menu, scale_rows());
+    let size = (menu.get_content_width().ceil() as u32, menu.get_content_height().ceil() as u32);
+    let shown = capture(stash, menu.window(), size, &format!("menu-taille-{what}.bmp"));
+    let key = |line: usize| {
+        let mut rows = scale_rows();
+        rows[line].shortcut = "".into();
+        set_menu_rows(menu, rows);
+        let without = capture(stash, menu.window(), size, "sans-touche.bmp");
+        changed(&shown, &without, size.0).unwrap_or_else(|| panic!("{what} : touche de la ligne {line} invisible"))
+    };
+    let plain = key(2);
+    for line in [3, 4] {
+        let adapted = key(line);
+        assert!(adapted.1.abs_diff(plain.1) <= 3, "{what} : ligne {line} coupée à droite ({adapted:?}, {plain:?})");
+        let widths = (adapted.1 - adapted.0, plain.1 - plain.0);
+        assert!(widths.0.abs_diff(widths.1) <= 4, "{what} : ligne {line} coupée ({widths:?})");
+    }
+}
+
 /// Les neuf lignes d'une vidéo avec pistes, et une dixième (le lot P).
 fn main_rows() -> Vec<MenuRow> {
     let kinds = [
@@ -113,10 +143,11 @@ fn given_the_real_windows_when_rendered_then_the_menu_fits_and_the_message_is_no
     for (id, label) in [(ThemeId::Light, "clair"), (ThemeId::HighContrast, "contraste")] {
         apply_theme_to_menu(&menu, &Theme::builtin(id).expect("thème"));
         menu.set_available_height(10_000.0);
-        set_menu_rows(&menu, scale_rows());
-        menu.set_with_badges(false);
-        let size = (menu.get_content_width().ceil() as u32, menu.get_content_height().ceil() as u32);
-        capture(&stash, menu.window(), size, &format!("menu-taille-{label}.bmp"));
+        for (language, code) in [(Language::French, ""), (Language::English, "-en")] {
+            language.apply().expect("langue");
+            assert_keys_are_drawn(&stash, &menu, &format!("{label}{code}"));
+        }
+        Language::French.apply().expect("français");
 
         // 492 pixels logiques : Windows à 200 % sur un écran de 1080 lignes, barre des tâches retirée.
         let free = {

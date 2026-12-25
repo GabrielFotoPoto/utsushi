@@ -58,7 +58,16 @@ export component MenuWindow inherits Window {
     in property <bool> with-badges: false;
 
     // Taille voulue de la fenetre (pixels logiques) : le programme la pose et la cale dans l'ecran.
-    out property <length> content-width: max(18 * Theme.font-size, root.shortcut-width + root.label-width + 5 * Theme.spacing + root.check-size);
+    // Une ligne « adapte a l'ecran » porte la mention en plus de sa touche : la fenetre s'elargit d'autant.
+    in property <bool> with-mention: false;
+    out property <length> content-width: max(18 * Theme.font-size, root.shortcut-width + root.label-width + 5 * Theme.spacing + root.check-size)
+        + (root.with-mention ? mention.preferred-width + Theme.spacing + 2 * root.border-size : 0px);
+    mention := Text {
+        visible: false;
+        text: Texts.menu-scale-adapted;
+        font-size: Theme.font-size * 0.875;
+        accessible-role: none;
+    }
     out property <length> content-height: max(min(layout.preferred-height + 2 * root.border-size, root.available-height),
         root.rows.length * root.least-row + 4 * root.border-size);
 

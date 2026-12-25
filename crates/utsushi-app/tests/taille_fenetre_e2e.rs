@@ -20,7 +20,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardState, SetKeyboardState, VK_CONTROL, VK_F11, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_SHIFT,
+    GetKeyboardState, SetKeyboardState, VK_APPS, VK_CONTROL, VK_F11, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
+    VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GW_OWNER, GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
@@ -54,8 +55,13 @@ fn area(hwnd: HWND) -> Area {
 }
 
 fn player_window(pid: u32) -> Option<HWND> {
+    window_titled(pid, "Utsushi")
+}
+
+fn window_titled(pid: u32, wanted: &'static str) -> Option<HWND> {
     struct Search {
         pid: u32,
+        wanted: &'static str,
         found: Option<HWND>,
     }
     unsafe extern "system" fn each(hwnd: HWND, search: LPARAM) -> BOOL {
@@ -70,12 +76,12 @@ fn player_window(pid: u32) -> Option<HWND> {
         };
         let title = String::from_utf16_lossy(&title[..usize::try_from(len).unwrap_or(0)]);
         // SAFETY : fenêtre énumérée par le système.
-        if owner == search.pid && title == "Utsushi" && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if owner == search.pid && title == search.wanted && unsafe { IsWindowVisible(hwnd) }.as_bool() {
             search.found = Some(hwnd);
         }
         BOOL(1)
     }
-    let mut search = Search { pid, found: None };
+    let mut search = Search { pid, wanted, found: None };
     // SAFETY : le rappel ne touche que `search`, qui survit à l'appel.
     let _ = unsafe { EnumWindows(Some(each), LPARAM(std::ptr::from_mut(&mut search) as isize)) };
     search.found
@@ -115,6 +121,10 @@ fn overlay_shown(player: HWND) -> bool {
     // SAFETY : le rappel ne touche que `search`, qui survit à l'appel.
     let _ = unsafe { EnumWindows(Some(each), LPARAM(std::ptr::from_mut(&mut search) as isize)) };
     search.found
+}
+
+fn menu_shown(pid: u32) -> bool {
+    ["Menu contextuel", "Context menu"].iter().any(|title| window_titled(pid, title).is_some())
 }
 
 /// La touche à poster pour un modificateur tenu (les variantes gauches ne servent qu'à l'état clavier).
@@ -358,6 +368,30 @@ fn given_a_refused_or_oversized_size_when_asked_then_a_message_shows_on_the_vide
             assert!(!overlay_shown(player.window), "parti après 3 s");
         });
     }
+}
+
+/// Lot Z3 : un menu ouvert se ferme quand la vidéo suivante démarre seule (un dossier ouvert enchaîne).
+#[test]
+#[ignore = "affiche de vraies fenêtres ; exige un GPU et les fils construits"]
+fn given_an_open_menu_when_the_next_video_starts_by_itself_then_the_menu_closes() {
+    let env = Env::new("suivant", Spec::new(VideoCodec::H264, 640, 360, 10, 100));
+    std::fs::copy(&env.video, env.folder().join("ZZ-TEST-taille2.mp4")).expect("seconde vidéo");
+    env.session(env.folder(), |player| {
+        // SAFETY : fenêtre vivante de notre processus fils.
+        let pid = unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(player.window, Some(&mut pid));
+            pid
+        };
+        player.post(WM_KEYDOWN, (VK_APPS.0, 0x5D), false);
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(menu_shown(pid), "menu ouvert pendant la première vidéo");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while menu_shown(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!menu_shown(pid), "menu fermé au démarrage de la suivante");
+    });
 }
 
 #[test]
