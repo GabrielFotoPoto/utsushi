@@ -154,6 +154,8 @@ pub enum Effect {
     SetShortcutsOpen(bool),
     /// Ouvrir la fenêtre Propriétés (lot T2, Ctrl+P ou menu contextuel).
     OpenProperties,
+    /// Mettre la fenêtre à ce pourcentage de la vidéo (lot Z) : le programme mesure la fenêtre et l'écran.
+    ScaleWindow(u32),
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -854,6 +856,11 @@ impl Model {
                 self.pick_playlist_index(index)
             }
             ActionId::Properties => vec![Effect::OpenProperties],
+            ActionId::WindowScale25 => self.on_video(Effect::ScaleWindow(25)),
+            ActionId::WindowScale50 => self.on_video(Effect::ScaleWindow(50)),
+            ActionId::WindowScale100 => self.on_video(Effect::ScaleWindow(100)),
+            ActionId::WindowScale150 => self.on_video(Effect::ScaleWindow(150)),
+            ActionId::WindowScale200 => self.on_video(Effect::ScaleWindow(200)),
             ActionId::CloseProperties => Vec::new(),
         }
     }

@@ -990,6 +990,8 @@ impl App {
                 Effect::OpenSubtitleDialog => self.open_subtitle_dialog(),
                 Effect::SelectSubtitleTrack(track_id) => self.choose_subtitle_track(track_id),
                 Effect::NextSubtitleTrack => self.next_subtitle_track(),
+                // Lot Z2 : appliquer `window_scale::plan` à la fenêtre.
+                Effect::ScaleWindow(_) => {}
             }
         }
         self.refresh();

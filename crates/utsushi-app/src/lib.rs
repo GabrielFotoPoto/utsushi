@@ -75,3 +75,5 @@ pub mod snapping;
 pub mod subtitle_style;
 #[cfg(windows)]
 pub mod subtitles;
+#[cfg(windows)]
+pub mod window_scale;
