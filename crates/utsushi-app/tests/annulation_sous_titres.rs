@@ -108,7 +108,9 @@ fn given_a_reading_under_way_when_it_is_no_longer_wanted_then_it_stops_within_a_
 
     let output = std::process::Command::new(std::env::current_exe().expect("essai"))
         .args(["--ignored", "--exact", "--nocapture"])
-        .arg("given_a_reading_under_way_when_it_is_no_longer_wanted_then_it_stops_within_a_second_and_the_child_is_gone")
+        .arg(
+            "given_a_reading_under_way_when_it_is_no_longer_wanted_then_it_stops_within_a_second_and_the_child_is_gone",
+        )
         .env(PLAYER, &video)
         .output()
         .expect("lecteur factice");

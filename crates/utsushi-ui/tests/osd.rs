@@ -144,7 +144,9 @@ fn given_the_overlay_window_when_drawn_without_a_screen_then_the_banner_is_opaqu
     assert_eq!(texts.invoke_osd("back".into(), 30), "-30 s");
     assert_eq!(texts.invoke_osd("muted".into(), 0), "Muet");
     assert_eq!(texts.invoke_osd("inconnu".into(), 5), "");
+    assert_eq!(texts.invoke_osd("subtitle-loading".into(), 0), "Chargement des sous-titres...");
     Language::English.apply().expect("langue");
+    assert_eq!(texts.invoke_osd("subtitle-loading".into(), 0), "Loading subtitles...");
     assert_eq!(texts.invoke_osd("forward".into(), 5), "+5 sec");
     assert_eq!(texts.invoke_osd("back".into(), 30), "-30 sec");
     assert_eq!(texts.invoke_osd("muted".into(), 0), "Muted");

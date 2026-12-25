@@ -1172,6 +1172,9 @@ msgstr "Subtitle track not supported"
 msgid "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
 msgstr "This version of Utsushi cannot read this subtitle track yet. The video keeps playing, with the previous subtitle track if there was one."
 
+msgid "Chargement des sous-titres..."
+msgstr "Loading subtitles..."
+
 msgid "Sous-titres : désactivés"
 msgstr "Subtitles: off"
 
