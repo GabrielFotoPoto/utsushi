@@ -597,6 +597,17 @@ export component PreferencesPanel inherits Rectangle {
                             }
                         }
                     }
+                    if root.remember-available : Group {
+                        title: Texts.pref-audio;
+                        Toggle {
+                            text: Texts.audio-remember;
+                            checked: root.audio-remember;
+                            toggled => { root.set("audio-remember", root.audio-remember ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        if root.audio-remember : Hint { text: Texts.audio-remember-hint; }
+                        if root.audio-remember : Hint { text: Texts.audio-remember-no-lang-hint; }
+                    }
                     if !root.asking-reset : HorizontalLayout {
                         alignment: start;
                         Button {
@@ -636,17 +647,6 @@ export component PreferencesPanel inherits Rectangle {
                                 }
                             }
                         }
-                    }
-                    if root.remember-available : Group {
-                        title: Texts.pref-audio;
-                        Toggle {
-                            text: Texts.audio-remember;
-                            checked: root.audio-remember;
-                            toggled => { root.set("audio-remember", root.audio-remember ? 0 : 1); }
-                            focused(y, h) => { scroller.reveal(y, h); }
-                        }
-                        if root.audio-remember : Hint { text: Texts.audio-remember-hint; }
-                        if root.audio-remember : Hint { text: Texts.audio-remember-no-lang-hint; }
                     }
                     if root.note-code != 0 : Text {
                         text: Texts.pref-note(root.note-code);

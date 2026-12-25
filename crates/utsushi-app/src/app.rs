@@ -1416,7 +1416,7 @@ impl App {
                 }
             }
             // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
-            Event::AudioTrack { index, total, label, language, track_id, manual, serial } => {
+            Event::AudioTrack { index, total, label, language, track_id, serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     let excluded = self.file_excluded.get();
                     let current = self.current.borrow();
@@ -1426,7 +1426,6 @@ impl App {
                         excluded,
                         language,
                         track_id,
-                        manual,
                         unix_now(),
                     ) {
                         self.send(EngineCommand::SetAudioLanguage(self.preferred_audio_language()));
@@ -3505,7 +3504,8 @@ fn sandbox_repair_ui_error(err: &utsushi_process::RepairError) -> (i32, String, 
     }
 }
 
-/// Mémorise la langue audio (ou la piste sans langue pour ce fichier seul) suite à `Event::AudioTrack`.
+/// Mémorise la langue audio (ou la piste sans langue pour ce fichier seul) suite à `Event::AudioTrack`
+/// (émis seulement pour une piste demandée par l'utilisateur).
 /// Renvoie `true` si la langue générale a pu changer (nécessite `SetAudioLanguage` au moteur).
 fn remember_audio_from_event(
     data: &mut Data,
@@ -3513,12 +3513,8 @@ fn remember_audio_from_event(
     excluded: bool,
     language: Option<utsushi_store::SubtitleLanguage>,
     track_id: Option<u32>,
-    manual: bool,
     now: u64,
 ) -> bool {
-    if !manual {
-        return false;
-    }
     if let Some(language) = language {
         data.remember_audio_language(language, excluded);
         if let Some(path) = current {
@@ -3980,42 +3976,43 @@ mod tests {
     }
 
     #[test]
-    fn given_english_remembered_when_automatic_fallback_announces_french_then_language_stays_english() {
-        let dir = std::env::temp_dir().join(format!("utsushi-app-audio-manual-{}", std::process::id()));
+    fn given_english_remembered_when_untagged_track_is_chosen_then_file_remembers_it_without_changing_language() {
+        let dir = std::env::temp_dir().join(format!("utsushi-app-audio-remember-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut data = Data::from_dir(Ok(dir.clone()), 1_700_000_000);
-        let path = PathBuf::from(r"C:\Videos\ZZ-TEST-fallback.mkv");
+        let path = PathBuf::from(r"C:\Videos\ZZ-TEST-audio.mkv");
 
-        // Choix manuel EN : memorise EN.
+        // Choix EN : memorise EN comme langue generale.
         assert!(remember_audio_from_event(
             &mut data,
             Some(&path),
             false,
             Some(utsushi_store::SubtitleLanguage::ENGLISH),
             Some(4),
-            true,
             1_700_000_001,
         ));
         assert_eq!(data.preferences().audio_language, Some(utsushi_store::SubtitleLanguage::ENGLISH));
+        assert_eq!(data.saved_audio_track(&path), None);
 
-        // Secours automatique / relance / piste sautee vers FR (`manual: false`) : ne doit PAS ecraser EN.
-        assert!(!remember_audio_from_event(
+        // Piste sans langue : retenue uniquement pour ce fichier, sans toucher a la langue generale EN.
+        assert!(!remember_audio_from_event(&mut data, Some(&path), false, None, Some(9), 1_700_000_002));
+        assert_eq!(
+            data.preferences().audio_language,
+            Some(utsushi_store::SubtitleLanguage::ENGLISH),
+            "une piste sans langue ne doit pas ecraser la langue generale EN"
+        );
+        assert_eq!(data.saved_audio_track(&path), Some(9));
+
+        // Nouveau choix avec langue (FR) : met a jour la langue generale et efface la piste sans langue du fichier.
+        assert!(remember_audio_from_event(
             &mut data,
             Some(&path),
             false,
             Some(utsushi_store::SubtitleLanguage::FRENCH),
             Some(2),
-            false,
-            1_700_000_002,
+            1_700_000_003,
         ));
-        assert_eq!(
-            data.preferences().audio_language,
-            Some(utsushi_store::SubtitleLanguage::ENGLISH),
-            "un basculement non manuel ne doit pas remplacer EN par FR"
-        );
-
-        // Secours automatique sur une piste sans langue (`manual: false`) : rien n'est ecrit dans resume.dat.
-        assert!(!remember_audio_from_event(&mut data, Some(&path), false, None, Some(9), false, 1_700_000_003));
+        assert_eq!(data.preferences().audio_language, Some(utsushi_store::SubtitleLanguage::FRENCH));
         assert_eq!(data.saved_audio_track(&path), None);
 
         let _ = std::fs::remove_dir_all(&dir);
