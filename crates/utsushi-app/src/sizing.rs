@@ -13,10 +13,13 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, M
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, WM_NCDESTROY, WM_SIZING};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetWindowRect, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_NCDESTROY, WM_SIZING, WM_WINDOWPOSCHANGING,
+};
 
 use utsushi_ui::actions::SHIFT_CODE;
 
+use crate::factory::Rect;
 use crate::placement::MIN_SIZE;
 use crate::ratio::{Constraint, Edge, constrain, physical_min};
 
@@ -31,11 +34,13 @@ struct State {
     suspended: bool,
     /// La fenêtre fille de la vidéo : sa taille donne la zone vidéo, donc ce que la fenêtre ajoute autour.
     video: isize,
+    /// Place imposée à tout déplacement de la fenêtre, le temps de quitter le plein écran (lot Z2).
+    held: Option<Rect>,
 }
 
 thread_local! {
     // Le fil de l'interface est le seul à recevoir `WM_SIZING` et à mettre à jour l'état.
-    static STATE: Cell<State> = const { Cell::new(State { aspect: None, suspended: false, video: 0 }) };
+    static STATE: Cell<State> = const { Cell::new(State { aspect: None, suspended: false, video: 0, held: None }) };
 }
 
 /// Branche la sous-classe sur la fenêtre principale ; `video` est la fenêtre fille de la vidéo.
@@ -57,6 +62,12 @@ pub fn set_suspended(suspended: bool) {
     STATE.with(|state| state.set(State { suspended, ..state.get() }));
 }
 
+/// Tant que `held` est donnée, la fenêtre ne peut aller qu'à cette place : la sortie du plein écran, qui remettrait
+/// l'ancienne taille, mène alors droit à la taille demandée (lot Z2). `None` : la fenêtre redevient libre.
+pub fn hold_rect(held: Option<Rect>) {
+    STATE.with(|state| state.set(State { held, ..state.get() }));
+}
+
 unsafe extern "system" fn subclass_proc(
     hwnd: HWND,
     message: u32,
@@ -70,6 +81,16 @@ unsafe extern "system" fn subclass_proc(
         if unsafe { adjust(hwnd, wparam, lparam) } {
             // Rectangle modifié : le message est traité (TRUE), sans le déléguer.
             return LRESULT(1);
+        }
+    } else if message == WM_WINDOWPOSCHANGING
+        && let Some((x, y, width, height)) = STATE.with(Cell::get).held
+    {
+        // SAFETY : pour `WM_WINDOWPOSCHANGING`, `lparam` pointe sur le `WINDOWPOS` en cours, modifiable.
+        if let Some(position) = unsafe { (lparam.0 as *mut WINDOWPOS).as_mut() } {
+            (position.x, position.y) = (x, y);
+            (position.cx, position.cy) =
+                (i32::try_from(width).unwrap_or(i32::MAX), i32::try_from(height).unwrap_or(i32::MAX));
+            position.flags &= !(SWP_NOMOVE | SWP_NOSIZE);
         }
     } else if message == WM_NCDESTROY {
         // SAFETY : la sous-classe est retirée avant la destruction de la fenêtre, avec les mêmes identifiants.

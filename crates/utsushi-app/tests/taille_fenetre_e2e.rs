@@ -30,6 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 const HD: Spec = Spec::new(VideoCodec::H264, 1280, 720, 10, 900);
+/// Assez petite pour que 25 % soit refusé à toute échelle de Windows.
+const SD: Spec = Spec::new(VideoCodec::H264, 640, 360, 10, 900);
 const UHD: Spec = Spec::new(VideoCodec::H264, 3840, 2160, 5, 450);
 
 /// Touches de la rangée des chiffres (code virtuel, code de balayage).
@@ -93,6 +95,11 @@ fn video_child(player: HWND) -> Option<HWND> {
     found
 }
 
+/// La touche à poster pour un modificateur tenu (les variantes gauches ne servent qu'à l'état clavier).
+fn modifier(code: u16) -> Option<(u16, isize)> {
+    [(VK_MENU.0, 0x38), (VK_CONTROL.0, 0x1D), (VK_SHIFT.0, 0x2A)].into_iter().find(|&(key, _)| key == code)
+}
+
 #[derive(Clone, Copy)]
 struct Player {
     window: HWND,
@@ -132,8 +139,16 @@ impl Player {
             SetKeyboardState(&state).expect("état clavier");
             let alt = held.contains(&VK_MENU.0) && !held.contains(&VK_CONTROL.0);
             let (down, up) = if alt { (WM_SYSKEYDOWN, WM_SYSKEYUP) } else { (WM_KEYDOWN, WM_KEYUP) };
+            // Slint tient ses modificateurs à partir des appuis de ces touches, pas de l'état clavier.
+            let modifiers: Vec<(u16, isize)> = held.iter().filter_map(|&code| modifier(code)).collect();
+            for &key in &modifiers {
+                self.post(down, key, false);
+            }
             for &key in keys {
                 self.post(down, key, false);
+                self.post(up, key, true);
+            }
+            for &key in modifiers.iter().rev() {
                 self.post(up, key, true);
             }
             // Laisse le lecteur lire ses messages avant de relâcher les modificateurs.
@@ -149,7 +164,8 @@ impl Player {
     }
 
     fn ctrl_shift(self, key: (u16, isize)) {
-        self.chord(&[VK_CONTROL.0, VK_LCONTROL.0, VK_SHIFT.0, VK_LSHIFT.0], &[key]);
+        // Maj avant Ctrl : sous Windows, Maj enfoncée après Ctrl est lue comme Ctrl+P (défaut antérieur au lot Z).
+        self.chord(&[VK_SHIFT.0, VK_LSHIFT.0, VK_CONTROL.0, VK_LCONTROL.0], &[key]);
         pause();
     }
 
@@ -407,7 +423,7 @@ fn given_two_quick_sizes_when_typed_then_the_last_one_wins() {
 #[test]
 #[ignore = "affiche de vraies fenêtres ; exige un GPU et les fils construits"]
 fn given_a_refused_size_when_alt_1_then_the_window_does_not_move() {
-    let env = Env::new("refus", HD);
+    let env = Env::new("refus", SD);
     env.session(&env.video, |player| {
         for state in ["fenêtre", "agrandie", "plein écran"] {
             match state {
@@ -420,5 +436,38 @@ fn given_a_refused_size_when_alt_1_then_the_window_does_not_move() {
             pause();
             assert_eq!((area(player.window), player.zone()), before, "{state}");
         }
+    });
+}
+
+#[test]
+#[ignore = "affiche de vraies fenêtres ; exige un GPU et les fils construits"]
+fn given_a_video_larger_than_the_screen_when_alt_3_then_it_fits_the_work_area() {
+    let env = Env::new("adapte", UHD);
+    let work = monitors().into_iter().find(|m| m.primary).expect("écran principal").work;
+    env.session(&env.video, |player| {
+        let height = |zone: (i32, i32)| (area(player.window).3 - zone.1) as u32;
+        let room = work.3 - height(player.zone());
+        assert!(room < 2160, "écran trop grand pour cet essai : {work:?}");
+        player.scale(&[ORIGINAL]);
+        player.expect_zone(((u64::from(room) * 16 / 9) as i32, room as i32), "adaptée à l'écran");
+        let (_, top, _, outer) = area(player.window);
+        assert_eq!((top, outer as u32), (work.1, work.3), "toute la hauteur de la zone de travail");
+        println!("adaptée : zone {:?}, fenêtre {:?}, travail {work:?}", player.zone(), area(player.window));
+    });
+}
+
+#[test]
+#[ignore = "affiche de vraies fenêtres ; exige un GPU et les fils construits"]
+fn given_a_player_started_fullscreen_when_alt_3_then_the_video_zone_is_exact_with_the_playlist() {
+    let env = Env::new("demarrage", HD);
+    let mut prefs = env.prefs();
+    prefs.push_str("start_fullscreen = true\n");
+    std::fs::write(env.prefs_path(), prefs).expect("préférences");
+    env.session(env.folder(), |player| {
+        let full = area(player.window);
+        assert!(full.2 > 1600, "plein écran au lancement : {full:?}");
+        let seen = player.sizes_while_scaling(ORIGINAL);
+        player.expect_zone((1280, 720), "lancé en plein écran");
+        println!("lancé en plein écran {full:?} : {seen:?}");
     });
 }

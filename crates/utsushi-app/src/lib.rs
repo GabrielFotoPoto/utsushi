@@ -60,6 +60,8 @@ pub mod properties_window;
 #[cfg(windows)]
 pub mod ratio;
 #[cfg(windows)]
+pub mod scaling;
+#[cfg(windows)]
 pub mod shortcuts_window;
 #[cfg(windows)]
 pub mod single;

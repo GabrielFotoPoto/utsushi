@@ -31,6 +31,8 @@ Invoke-Step 'dialogue et Documents recents' { cargo test -p utsushi-app --locked
 # Superposition des retours a l'ecran (sous-lot 2.8) : vraies fenetres, une quinzaine de secondes a l'ecran ; le premier test n'utilise aucun GPU, le second lance le vrai utsushi.exe (touche postee sur sa fenetre seule).
 Invoke-Step 'superposition (vraies fenetres)' { cargo test -p utsushi-app --locked --test superposition -- --ignored --nocapture }
 Invoke-Step 'superposition de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test osd -- --ignored --nocapture }
+# Tailles de fenetre (lot Z2) : vrai utsushi.exe, Alt+1 a Alt+5, zone video mesuree ; videos sans son.
+Invoke-Step 'tailles de fenetre de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test taille_fenetre_e2e -- --ignored --test-threads=1 }
 Invoke-Step 'menu contextuel (vraies fenetres, spike de la voie A)' { cargo test -p utsushi-app --locked --test menu_contextuel -- --ignored --nocapture }
 Invoke-Step 'menu contextuel de bout en bout (vrai utsushi.exe)' { cargo test -p utsushi-app --locked --test menu_contextuel_e2e -- --ignored --nocapture }
 Invoke-Step 'sous-titres externes : fils confine reel (CT2, CT11, CT13, CT17, A3)' { cargo test -p utsushi-app --locked --test sous_titres -- --ignored --nocapture }
