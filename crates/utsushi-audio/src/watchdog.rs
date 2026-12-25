@@ -124,9 +124,27 @@ mod tests {
             CALLS.load(Ordering::Acquire) - before
         };
         // Une entrée et une sortie par appel.
-        assert_eq!(counted(&mut || drop(decoder.decode_packet(&[0; 8], &mut out))), 2, "decode_packet");
-        assert_eq!(counted(&mut || drop(decoder.finish(&mut out))), 2, "finish");
-        assert_eq!(counted(&mut || drop(decoder.reset())), 2, "reset");
+        assert_eq!(
+            counted(&mut || {
+                let _ = decoder.decode_packet(&[0; 8], &mut out);
+            }),
+            2,
+            "decode_packet"
+        );
+        assert_eq!(
+            counted(&mut || {
+                let _ = decoder.finish(&mut out);
+            }),
+            2,
+            "finish"
+        );
+        assert_eq!(
+            counted(&mut || {
+                let _ = decoder.reset();
+            }),
+            2,
+            "reset"
+        );
     }
 
     #[test]
