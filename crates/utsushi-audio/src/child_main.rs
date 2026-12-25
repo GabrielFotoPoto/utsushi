@@ -1,6 +1,7 @@
 //! Boucle du processus fils `utsushi-audio.exe` (lot son S.1).
 //!
 //! Codes de sortie : 0 fin propre, 2 erreur IPC/protocole, 3 erreur interne/tampon,
+//! 5 décodeur du système bloqué ([`crate::EXIT_DECODER_STUCK`]),
 //! 4 confinement AppContainer `utsushi.audio` ou politiques STRICT absents (aucun repli, CS3) ; sur macOS, profil
 //! Seatbelt audio refusé.
 #![allow(unsafe_code)]
@@ -181,6 +182,10 @@ fn serve(take_file: impl FnOnce(u64) -> Option<File>, take_ring: impl FnOnce() -
         let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::Internal });
         return ExitCode::from(3);
     };
+
+    // Le décodeur AAC de Windows peut ne jamais rendre la main, dès l'ouverture.
+    #[cfg(windows)]
+    crate::watchdog::arm();
 
     // 4. Ouverture du décodeur réel (Symphonia FLAC/Vorbis/WAV/MP3 ou AAC du système) sur la poignée RO.
     let mut session = match AudioDecoderSession::open_track(file, start_us, wanted_track) {
@@ -499,6 +504,14 @@ fn maybe_run_test_hook() -> Option<ExitCode> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--test-synth") {
         return Some(run_synth_hook());
+    }
+    if args.iter().any(|a| a == "--test-stuck-decoder") {
+        // Un appel au décodeur qui ne rend jamais la main, dans le vrai bac à sable.
+        crate::watchdog::arm();
+        let _call = crate::watchdog::enter();
+        loop {
+            std::hint::spin_loop();
+        }
     }
     if args.len() >= 3 && args[1] == "--test-fault" {
         return Some(run_fault_hook(&args[2]));

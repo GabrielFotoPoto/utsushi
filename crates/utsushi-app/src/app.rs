@@ -61,6 +61,7 @@ use crate::piste_soustitres::{
 };
 use crate::placement::{self, WindowState};
 use crate::properties_window::{PropertiesPopup, copy_text_to_clipboard};
+use crate::scaling::{self, Shape};
 use crate::shortcuts_window::{ShortcutsPopup, centered_rect};
 use crate::single::handoff::hand_over;
 use crate::single::{Commit, Listener, Server};
@@ -70,6 +71,7 @@ use crate::snapping;
 use crate::subtitles::{
     SubtitleConfig, SubtitleError, SubtitleJobs, analyse_track, analyse_tracks, open_subtitle_file, timed_text,
 };
+use crate::window_scale::{self, Step};
 
 /// Hauteur logique de la barre du plein écran et marge à son bord (C37).
 const BAR_HEIGHT: f32 = 72.0;
@@ -293,6 +295,17 @@ pub fn run_with_channel(command: Command, data: Data, channel: Option<Listener>)
     }
 }
 
+/// Délai avant de poser ou de contrôler une taille : le temps d'une mise en page.
+const SCALE_DELAY: Duration = Duration::from_millis(60);
+/// Contrôles après la pose, chacun pouvant la corriger.
+const SCALE_CHECKS: u8 = 2;
+
+#[derive(Debug, Clone, Copy)]
+struct Scaling {
+    percent: u32,
+    pass: u8,
+}
+
 /// Tout ce qu'il faut pour créer l'application une fois la fenêtre système disponible.
 struct Setup {
     main: MainWindow,
@@ -405,6 +418,10 @@ fn build(setup: Setup) -> Result<(), StartError> {
         pointer: Cell::new((0.0, 0.0)),
         menu_blurred_at: Cell::new(None),
         last_normal: Cell::new(None),
+        scale_video: Cell::new(None),
+        scaling: Cell::new(None),
+        scale_timer: Timer::default(),
+        before_fullscreen: Cell::new(None),
         properties: RefCell::new(None),
         properties_unavailable: Cell::new(false),
         properties_pending: Cell::new(false),
@@ -587,6 +604,13 @@ struct App {
     menu_blurred_at: Cell<Option<Instant>>,
     /// Dernière place de la fenêtre dans son état normal, pendant cette session.
     last_normal: Cell<Option<WindowPlacement>>,
+    /// La vidéo ouverte, pour les tailles en pourcentage (lot Z).
+    scale_video: Cell<Option<window_scale::Video>>,
+    /// Taille demandée et pas encore posée : la dernière demande remplace la précédente.
+    scaling: Cell<Option<Scaling>>,
+    scale_timer: Timer,
+    /// Forme de la fenêtre juste avant le plein écran, où la mise en page ne permet plus de la mesurer.
+    before_fullscreen: Cell<Option<Shape>>,
     /// Fenêtre Propriétés (lot T2) : créée à la première ouverture, au-dessus de la vidéo DX12.
     properties: RefCell<Option<PropertiesPopup>>,
     properties_unavailable: Cell<bool>,
@@ -990,8 +1014,7 @@ impl App {
                 Effect::OpenSubtitleDialog => self.open_subtitle_dialog(),
                 Effect::SelectSubtitleTrack(track_id) => self.choose_subtitle_track(track_id),
                 Effect::NextSubtitleTrack => self.next_subtitle_track(),
-                // Lot Z2 : appliquer `window_scale::plan` à la fenêtre.
-                Effect::ScaleWindow(_) => {}
+                Effect::ScaleWindow(percent) => self.ask_scale(percent),
             }
         }
         self.refresh();
@@ -1278,6 +1301,7 @@ impl App {
                     self.playlist_auto_advance.set(false);
                 }
                 sizing::set_aspect(Some(started.aspect));
+                self.scale_video.set(Some(window_scale::Video { height: started.height, aspect: started.aspect }));
                 self.on_file_started(path);
                 // Le moteur a ouvert à la position gardée (D1) : rien à déplacer, seulement le dire.
                 let resume = (started.start_us > 0).then(|| format_time(started.start_us));
@@ -1889,9 +1913,83 @@ impl App {
         })
     }
 
+    // --- Taille en pourcentage de la vidéo (lot Z2) -----------------------------------------------------------------
+
+    fn ask_scale(&self, percent: u32) {
+        self.arm_scale(Scaling { percent, pass: 0 });
+    }
+
+    /// La pose attend un tour de mise en page : la zone vidéo mesurée correspond alors à la fenêtre.
+    fn arm_scale(&self, scaling: Scaling) {
+        self.scaling.set(Some(scaling));
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        self.scale_timer.start(TimerMode::SingleShot, SCALE_DELAY, move || {
+            if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                app.scale_window();
+            }
+        });
+    }
+
+    fn shape(&self) -> Option<Shape> {
+        let video = self.video.borrow().as_ref().map(|video| HWND(video.hwnd() as *mut _))?;
+        Shape::measure(self.main_hwnd, video)
+    }
+
+    /// Pose la taille demandée, puis la contrôle sur la zone vidéo réellement obtenue (échelle fractionnaire, mise
+    /// en page différente à la sortie du plein écran). Une taille refusée ne change rien, pas même l'état.
+    fn scale_window(&self) {
+        let Some(Scaling { percent, pass }) = self.scaling.take() else { return };
+        let Some(video) = self.scale_video.get() else { return };
+        if !self.model.borrow().has_video() {
+            return;
+        }
+        let fullscreen = self.model.borrow().is_fullscreen();
+        // Plein écran ou agrandissement demandé depuis la pose : le contrôle ne le défait pas.
+        if pass > 0 && (fullscreen || scaling::zoomed(self.main_hwnd)) {
+            return;
+        }
+        let shape = if fullscreen { self.before_fullscreen.get() } else { self.shape() };
+        let window = shape.and_then(|shape| shape.window(self.main_hwnd));
+        let target = match window_scale::step(percent, video, window) {
+            Step::Resize(rect) => Some(rect),
+            Step::Unmeasured => None,
+            Step::Keep => return,
+        };
+        if fullscreen {
+            self.leave_fullscreen_to(target);
+        } else if let Some(rect) = target {
+            if !scaling::zoomed(self.main_hwnd) && rect == rect_of(self.main_hwnd) {
+                return;
+            }
+            scaling::apply(self.main_hwnd, rect);
+        }
+        if pass < SCALE_CHECKS {
+            self.arm_scale(Scaling { percent, pass: pass + 1 });
+        }
+    }
+
+    /// Sort du plein écran droit à `target`. L'appel à winit est immédiat, celui de Slint ne l'est pas.
+    fn leave_fullscreen_to(&self, target: Option<Rect>) {
+        // L'effet rendu par le modèle est appliqué ici, avec la place imposée.
+        let _ = self.model.borrow_mut().perform(ActionId::ExitFullscreen);
+        sizing::hold_rect(target);
+        self.main.window().with_winit_window(|winit| winit.set_fullscreen(None));
+        sizing::hold_rect(None);
+        self.set_fullscreen(false);
+        if let Some(rect) = target {
+            // Plein écran ouvert depuis une fenêtre agrandie : winit l'a remise dans cet état.
+            scaling::apply(self.main_hwnd, rect);
+        }
+        self.refresh();
+    }
+
     // --- Plein écran et barre (C37) ------------------------------------------------------------------------------------------
 
     fn set_fullscreen(&self, on: bool) {
+        // Slint n'applique le changement qu'au tour suivant de la boucle : la fenêtre est encore mesurable.
+        if on && !self.main.window().is_fullscreen() {
+            self.before_fullscreen.set(self.shape());
+        }
         self.main.window().set_fullscreen(on);
         let now = self.now();
         if on {

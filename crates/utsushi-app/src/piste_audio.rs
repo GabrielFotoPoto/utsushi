@@ -97,6 +97,11 @@ impl<S> AudioRetry<S> {
         None
     }
 
+    /// Relance un fils à la piste et à la position demandées, sans toucher aux pistes de repli.
+    pub fn relaunch(&mut self, start: AudioStart) -> Result<S, ErrorKind> {
+        (self.spawn)(start)
+    }
+
     /// L'avis « une autre piste est lue » est dû et n'a pas encore été donné.
     pub fn notice_due(&self) -> bool {
         self.notice_due
@@ -114,6 +119,58 @@ impl<S> AudioRetry<S> {
 
     pub fn remaining(&self) -> usize {
         self.remaining.len()
+    }
+}
+
+/// Relances d'un son au décodeur coincé, entre deux périodes de son normal : au-delà le son est abandonné.
+pub const MAX_RELAUNCHES: u32 = 3;
+/// Son normal après lequel le compte des relances repart de zéro.
+const HEALTHY_SOUND_US: i64 = 60_000_000;
+/// Un pas d'image plus grand est un saut, pas du temps de lecture.
+const MAX_IMAGE_STEP_US: i64 = 500_000;
+/// Un fils relancé part au moins aussi loin après le dernier son reçu (ou après le départ précédent, s'il n'a rien
+/// donné) : sinon il retombe sur le même paquet.
+pub const SKIP_PAST_STUCK_US: i64 = 2_000_000;
+
+/// Un fils relancé qui n'a pas encore donné de son.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pending {
+    /// Piste demandée pendant l'attente, à annoncer au premier son.
+    pub announce: Option<usize>,
+    /// Position demandée à ce fils, oubliée après un saut.
+    pub start_us: Option<i64>,
+}
+
+/// Ce que le moteur retient des relances du son d'un fichier.
+#[derive(Debug, Default)]
+pub struct Relaunches {
+    /// Le fichier a déjà donné du son.
+    pub heard: bool,
+    pub pending: Option<Pending>,
+    used: u32,
+    healthy_us: i64,
+    image_us: Option<i64>,
+}
+
+impl Relaunches {
+    /// `sounding` : le son joue normalement pendant que l'image est à `image_us`.
+    pub fn tick(&mut self, sounding: bool, image_us: i64) {
+        let step = self.image_us.replace(image_us).map_or(0, |last| image_us.saturating_sub(last));
+        if sounding && (0..=MAX_IMAGE_STEP_US).contains(&step) {
+            self.healthy_us = self.healthy_us.saturating_add(step);
+            if self.healthy_us >= HEALTHY_SOUND_US {
+                self.used = 0;
+            }
+        }
+    }
+
+    /// Prend une des relances permises ; faux s'il n'en reste pas.
+    pub fn allow(&mut self) -> bool {
+        if self.used >= MAX_RELAUNCHES {
+            return false;
+        }
+        (self.used, self.healthy_us) = (self.used + 1, 0);
+        true
     }
 }
 

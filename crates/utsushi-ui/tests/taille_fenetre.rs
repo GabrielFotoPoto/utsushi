@@ -57,10 +57,18 @@ fn given_no_video_when_a_size_key_is_typed_then_nothing_happens() {
 }
 
 #[test]
-fn given_the_window_is_not_resized_yet_when_the_shortcuts_are_listed_then_the_size_keys_are_absent() {
-    for table in [ActionTable::standard().expect("table"), ActionTable::macos().expect("table")] {
-        for entry in entries_from_table(&table) {
-            assert!(!entry.action.name().starts_with("window-scale"), "{}", entry.action.name());
-        }
+fn given_the_windows_table_when_the_shortcuts_are_listed_then_each_size_shows_its_digit_key() {
+    let listed: Vec<String> = entries_from_table(&ActionTable::standard().expect("table"))
+        .into_iter()
+        .filter(|entry| entry.action.name().starts_with("window-scale"))
+        .map(|entry| entry.keys)
+        .collect();
+    assert_eq!(listed, ["Alt+1", "Alt+2", "Alt+3", "Alt+4", "Alt+5"]);
+}
+
+#[test]
+fn given_the_macos_table_when_the_shortcuts_are_listed_then_the_size_keys_are_absent() {
+    for entry in entries_from_table(&ActionTable::macos().expect("table")) {
+        assert!(!entry.action.name().starts_with("window-scale"), "{}", entry.action.name());
     }
 }
