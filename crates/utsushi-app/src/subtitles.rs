@@ -516,6 +516,7 @@ mod tests {
             SubtitleError::Unreadable,
             SubtitleError::Network,
             SubtitleError::TooLarge,
+            SubtitleError::TooSlow,
             SubtitleError::Invalid,
             SubtitleError::Unsupported,
             SubtitleError::Failed,

@@ -2869,6 +2869,8 @@ impl App {
         };
         self.file_choice.borrow_mut().keep_user_choice();
         let serial = self.next_subtitle_job();
+        // La lecture intégrée abandonnée ne doit pas laisser son message d'attente à l'écran.
+        self.end_subtitle_wait();
         if self.subtitle_loading.take().is_some() {
             self.file_choice.borrow_mut().load_failed();
         }
@@ -3663,6 +3665,7 @@ mod tests {
         assert!(body_of("fn subtitles_loaded", 600).contains("self.end_subtitle_wait()"));
         assert!(body_of("fn set_subtitles_enabled", 700).contains("self.end_subtitle_wait()"));
         assert!(body_of("fn clear_subtitles", 900).contains("self.end_subtitle_wait()"));
+        assert!(body_of("fn load_subtitles", 900).contains("self.end_subtitle_wait()"));
         let disable = body_of("fn set_subtitles_enabled", 700);
         assert!(
             disable.contains("cancel_all()") && disable.contains("sync_subtitle_info()"),
