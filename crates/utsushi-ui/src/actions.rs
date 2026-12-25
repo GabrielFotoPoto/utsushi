@@ -940,6 +940,22 @@ pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
     use slint::platform::Key;
     let mut chars = text.chars();
     let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+    // Une touche de modification tenue a aussi son texte, un caractère de contrôle que la suite lirait comme Ctrl+lettre
+    // (Ctrl puis Maj ouvrirait la liste de lecture). Les lettres, elles, arrivent telles quelles.
+    let modifier_keys = [
+        Key::Shift,
+        Key::ShiftR,
+        Key::Control,
+        Key::ControlR,
+        Key::Alt,
+        Key::AltGr,
+        Key::CapsLock,
+        Key::Meta,
+        Key::MetaR,
+    ];
+    if modifier_keys.iter().any(|key| char::from(*key) == c) {
+        return None;
+    }
     // Ctrl+H arrive de Windows comme U+0008, le caractère de Key::Backspace : il est donc lu comme
     // Ctrl+Retour arrière (efface les repères A-B), conséquence acceptée de la touche recommandée par la maquette.
     let special = [
@@ -976,25 +992,6 @@ pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
         return Some(Input::Key(KeyCode::Char(c.to_lowercase().next().unwrap_or(c)), modifiers));
     }
     None
-}
-
-/// Comme [`input_from_slint`], pour macOS. Slint y annonce Maj ou ⌘ par un caractère de contrôle que Windows emploie pour
-/// Ctrl+P ou Ctrl+Q : tenir ⌘ puis Maj ouvrirait sinon la liste de lecture. macOS donne toujours la lettre elle-même.
-pub fn input_from_slint_on_macos(text: &str, modifiers: Modifiers) -> Option<Input> {
-    use slint::platform::Key;
-    let modifier_keys = [
-        Key::Shift,
-        Key::ShiftR,
-        Key::Control,
-        Key::ControlR,
-        Key::Alt,
-        Key::AltGr,
-        Key::CapsLock,
-        Key::Meta,
-        Key::MetaR,
-    ];
-    let is_modifier = modifier_keys.iter().any(|key| text == char::from(*key).to_string());
-    if is_modifier { None } else { input_from_slint(text, modifiers) }
 }
 
 #[cfg(test)]
@@ -1075,19 +1072,6 @@ mod tests {
         for (action, key) in mockup {
             assert_eq!(MacShortcut::of(&table, action).map(|key| key.to_string()).as_deref(), Some(key), "{action:?}");
         }
-    }
-
-    #[test]
-    fn tenir_les_modificateurs_ne_declenche_rien_sur_macos() {
-        let ctrl_shift = Modifiers { ctrl: true, shift: true, alt: false };
-        for code in 0x10..=0x18 {
-            let text = char::from(code).to_string();
-            if text != "\u{13}" {
-                assert_eq!(input_from_slint_on_macos(&text, ctrl_shift), None, "{code:#x}");
-            }
-        }
-        let playlist = Input::Key(KeyCode::Char('p'), ctrl_shift);
-        assert_eq!(input_from_slint_on_macos("P", ctrl_shift), Some(playlist));
     }
 
     #[test]
@@ -1635,14 +1619,45 @@ mod tests {
         }
     }
 
+    /// Les textes que Slint livre pour les touches tenues, sous Windows comme sous macOS.
+    fn pressed(texts: &[(&str, Modifiers)]) -> Vec<ActionId> {
+        let table = table();
+        let actions = |&(text, modifiers)| {
+            input_from_slint(text, modifiers).and_then(|input| table.resolve(input, ContextState::default()))
+        };
+        texts.iter().filter_map(actions).collect()
+    }
+
+    #[test]
+    fn given_ctrl_held_when_another_modifier_is_pressed_then_nothing_happens() {
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        for code in 0x10..=0x18_u8 {
+            let text = char::from(code).to_string();
+            for modifiers in [Modifiers::NONE, Modifiers::CTRL, ctrl_shift] {
+                assert_eq!(input_from_slint(&text, modifiers), None, "{code:#x} {modifiers:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn given_ctrl_then_shift_or_shift_then_ctrl_when_a_letter_is_typed_then_only_its_action_runs_once() {
+        let shift = Modifiers { ctrl: false, alt: false, shift: true };
+        let both = Modifiers { ctrl: true, alt: false, shift: true };
+        for (letter, action) in [("P", ActionId::TogglePlaylist), ("N", ActionId::NextSubtitleTrack)] {
+            let ctrl_first = [("\u{11}", Modifiers::CTRL), ("\u{10}", both), (letter, both)];
+            let shift_first = [("\u{10}", shift), ("\u{11}", both), (letter, both)];
+            assert_eq!(pressed(&ctrl_first), [action], "Ctrl puis Maj puis {letter}");
+            assert_eq!(pressed(&shift_first), [action], "Maj puis Ctrl puis {letter}");
+        }
+        assert_eq!(input_from_slint("P", both), Some(Input::Key(KeyCode::Char('p'), both)));
+    }
+
     #[test]
     fn given_ctrl_shift_letters_when_received_from_slint_then_the_letter_and_both_modifiers_are_kept() {
         let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
         let expected = Some(Input::Key(KeyCode::Char('t'), ctrl_shift));
         assert_eq!(input_from_slint("T", ctrl_shift), expected);
         assert_eq!(input_from_slint("t", ctrl_shift), expected);
-        // Le caractère de contrôle que Windows livre pour Ctrl+Maj+T (U+0014).
-        assert_eq!(input_from_slint("\u{14}", ctrl_shift), expected);
         // La limite connue : Ctrl+Maj+I arrive comme Tab et se lit comme Tab (voir la table : jamais liée).
         assert_eq!(input_from_slint("\t", ctrl_shift), Some(Input::Key(KeyCode::Tab, ctrl_shift)));
     }

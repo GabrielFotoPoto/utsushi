@@ -23,7 +23,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
 use utsushi_ipc::ProbeInfo;
 use utsushi_render::{LogicalRect, Matrix, VideoView, to_physical};
-use utsushi_ui::actions::input_from_slint_on_macos;
+use utsushi_ui::actions::input_from_slint;
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
 use utsushi_ui::osd::{OSD_DURATION, Osd, OsdMessage};
@@ -614,7 +614,7 @@ impl App {
         if self.is_control_held.get() {
             return false;
         }
-        let Some(input) = input_from_slint_on_macos(text, modifiers) else { return false };
+        let Some(input) = input_from_slint(text, modifiers) else { return false };
         {
             let mut model = self.model.borrow_mut();
             model.set_bar_focused(from_bar);
@@ -1433,7 +1433,7 @@ impl App {
         let weak = self.weak.clone();
         move |text, command, option, shift| {
             let Some(app) = weak.upgrade() else { return false };
-            let input = input_from_slint_on_macos(&text, Modifiers { ctrl: command, alt: option, shift });
+            let input = input_from_slint(&text, Modifiers { ctrl: command, alt: option, shift });
             let action = input.and_then(|input| app.model.borrow().table().resolve(input, state));
             if action != Some(close) {
                 return false;
