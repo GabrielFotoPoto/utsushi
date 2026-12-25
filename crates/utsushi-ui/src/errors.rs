@@ -74,12 +74,14 @@ pub enum ErrorKind {
     SubtitlesInvalid,
     /// Le processus d'analyse des sous-titres a échoué ou été arrêté : la lecture continue (lot T.2b, sous-titres externes).
     SubtitlesFailed,
+    /// Lecture de la piste trop lente : un nouvel essai est possible.
+    SubtitlesTooSlow,
     /// La piste de sous-titres choisie n'est pas lisible par cette version (codec, ou refusée par le fils) : la précédente reste (ST.10).
     SubtitlesUnsupported,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 34] = [
+    pub const ALL: [ErrorKind; 35] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -113,6 +115,7 @@ impl ErrorKind {
         ErrorKind::SubtitlesTooLarge,
         ErrorKind::SubtitlesInvalid,
         ErrorKind::SubtitlesFailed,
+        ErrorKind::SubtitlesTooSlow,
         ErrorKind::SubtitlesUnsupported,
     ];
 
@@ -151,6 +154,7 @@ impl ErrorKind {
             ErrorKind::SubtitlesTooLarge => "subtitles-too-large",
             ErrorKind::SubtitlesInvalid => "subtitles-invalid",
             ErrorKind::SubtitlesFailed => "subtitles-failed",
+            ErrorKind::SubtitlesTooSlow => "subtitles-too-slow",
             ErrorKind::SubtitlesUnsupported => "subtitles-unsupported",
             ErrorKind::FolderEmpty => "folder-empty",
             ErrorKind::FolderNetworkRefused => "folder-network-refused",
@@ -273,8 +277,8 @@ impl ErrorKind {
                 "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local.",
             ),
             ErrorKind::SubtitlesTooLarge => (
-                "Fichier de sous-titres trop grand",
-                "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit.",
+                "Sous-titres trop volumineux",
+                "Ces sous-titres dépassent les limites prises en charge (taille, nombre de répliques ou d'effets). La vidéo continue.",
             ),
             ErrorKind::SubtitlesInvalid => (
                 "Fichier de sous-titres invalide",
@@ -283,6 +287,10 @@ impl ErrorKind {
             ErrorKind::SubtitlesUnsupported => (
                 "Piste de sous-titres non prise en charge",
                 "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une.",
+            ),
+            ErrorKind::SubtitlesTooSlow => (
+                "Lecture des sous-titres trop longue",
+                "Le fichier est trop long à lire depuis ce disque. La vidéo continue ; choisissez de nouveau la piste pour réessayer.",
             ),
             ErrorKind::SubtitlesFailed => (
                 "Sous-titres indisponibles",

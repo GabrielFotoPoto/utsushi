@@ -1001,11 +1001,11 @@ msgstr "Subtitles on the network refused"
 msgid "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."
 msgstr "For security, Utsushi does not open subtitle files on the network. Copy the file to a local disk."
 
-msgid "Fichier de sous-titres trop grand"
-msgstr "Subtitle file too large"
+msgid "Sous-titres trop volumineux"
+msgstr "Subtitles too large"
 
-msgid "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."
-msgstr "This file exceeds the supported limits (size or number of subtitles). Choose a smaller one."
+msgid "Ces sous-titres dépassent les limites prises en charge (taille, nombre de répliques ou d'effets). La vidéo continue."
+msgstr "These subtitles exceed the supported limits (size, number of lines or effects). The video keeps playing."
 
 msgid "Fichier de sous-titres invalide"
 msgstr "Invalid subtitle file"
@@ -1013,8 +1013,14 @@ msgstr "Invalid subtitle file"
 msgid "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."
 msgstr "This is not a readable SRT subtitle file. Other formats will come in a later version."
 
+msgid "Lecture des sous-titres trop longue"
+msgstr "Reading the subtitles takes too long"
+
 msgid "Sous-titres indisponibles"
 msgstr "Subtitles unavailable"
+
+msgid "Le fichier est trop long à lire depuis ce disque. La vidéo continue ; choisissez de nouveau la piste pour réessayer."
+msgstr "This file takes too long to read from this disk. The video keeps playing; choose the track again to retry."
 
 msgid "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."
 msgstr "Reading the subtitle file stopped unexpectedly. The video keeps playing without subtitles."
@@ -1165,6 +1171,9 @@ msgstr "Subtitle track not supported"
 
 msgid "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
 msgstr "This version of Utsushi cannot read this subtitle track yet. The video keeps playing, with the previous subtitle track if there was one."
+
+msgid "Chargement des sous-titres..."
+msgstr "Loading subtitles..."
 
 msgid "Sous-titres : désactivés"
 msgstr "Subtitles: off"

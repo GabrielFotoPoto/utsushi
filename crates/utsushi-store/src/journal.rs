@@ -35,6 +35,8 @@ pub enum Event {
     SmtcUnavailable,
     /// Action de reparation des droits du confinement (lot pre-version Windows, V2) : issue fixe, aucun chemin.
     SandboxRepair(&'static str),
+    /// Plafond de sous-titres atteint : son nom fixe seul.
+    SubtitleLimit(&'static str),
 }
 
 impl Event {
@@ -53,6 +55,7 @@ impl Event {
             Self::InstancePipeRefused => "instance-pipe-refused".to_owned(),
             Self::SmtcUnavailable => "smtc-unavailable".to_owned(),
             Self::SandboxRepair(outcome) => format!("sandbox-repair {outcome}"),
+            Self::SubtitleLimit(limit) => format!("subtitle-limit {limit}"),
         }
     }
 }

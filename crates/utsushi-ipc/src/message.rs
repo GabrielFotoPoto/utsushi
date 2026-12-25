@@ -149,6 +149,12 @@ wire_enum! {
         UnsupportedSubtitle = 16,
         /// Sous-titres : fichier ou piste au-delà des plafonds (v8).
         SubtitleTooLarge = 17,
+        /// Sous-titres : piste ASS intégrée de plus d'événements que le plafond (v11).
+        SubtitleEventLimit = 18,
+        /// Sous-titres : piste ASS intégrée de plus de balises que le plafond (v11).
+        SubtitleTagLimit = 19,
+        /// Sous-titres : conteneur de plus d'éléments à parcourir que le plafond (v11).
+        SubtitleElementLimit = 20,
     }
 }
 

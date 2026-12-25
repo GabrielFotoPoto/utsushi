@@ -1001,11 +1001,11 @@ msgstr "Sous-titres sur le réseau refusés"
 msgid "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."
 msgstr "Utsushi n'ouvre pas les fichiers de sous-titres sur le réseau par sécurité. Copiez le fichier sur un disque local."
 
-msgid "Fichier de sous-titres trop grand"
-msgstr "Fichier de sous-titres trop grand"
+msgid "Sous-titres trop volumineux"
+msgstr "Sous-titres trop volumineux"
 
-msgid "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."
-msgstr "Ce fichier dépasse les limites prises en charge (taille ou nombre de sous-titres). Choisissez-en un plus petit."
+msgid "Ces sous-titres dépassent les limites prises en charge (taille, nombre de répliques ou d'effets). La vidéo continue."
+msgstr "Ces sous-titres dépassent les limites prises en charge (taille, nombre de répliques ou d'effets). La vidéo continue."
 
 msgid "Fichier de sous-titres invalide"
 msgstr "Fichier de sous-titres invalide"
@@ -1013,8 +1013,14 @@ msgstr "Fichier de sous-titres invalide"
 msgid "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."
 msgstr "Ce fichier n'est pas un fichier de sous-titres SRT lisible. Les autres formats viendront dans une prochaine version."
 
+msgid "Lecture des sous-titres trop longue"
+msgstr "Lecture des sous-titres trop longue"
+
 msgid "Sous-titres indisponibles"
 msgstr "Sous-titres indisponibles"
+
+msgid "Le fichier est trop long à lire depuis ce disque. La vidéo continue ; choisissez de nouveau la piste pour réessayer."
+msgstr "Le fichier est trop long à lire depuis ce disque. La vidéo continue ; choisissez de nouveau la piste pour réessayer."
 
 msgid "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."
 msgstr "L'analyse du fichier de sous-titres s'est arrêtée de façon inattendue. La vidéo continue sans sous-titres."
@@ -1165,6 +1171,9 @@ msgstr "Piste de sous-titres non prise en charge"
 
 msgid "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
 msgstr "Cette version d'Utsushi ne sait pas encore lire cette piste de sous-titres. La vidéo continue, avec la piste de sous-titres précédente s'il y en avait une."
+
+msgid "Chargement des sous-titres..."
+msgstr "Chargement des sous-titres..."
 
 msgid "Sous-titres : désactivés"
 msgstr "Sous-titres : désactivés"

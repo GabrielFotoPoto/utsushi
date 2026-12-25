@@ -87,8 +87,10 @@ pub const MAX_SUBTITLE_IMAGE_BLOCK_BYTES: usize = 1024 * 1024;
 /// Total d'octets de blocs lus pour une piste de sous-titres MKV en images (ST.7).
 pub const MAX_SUBTITLE_IMAGE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
-/// Éléments EBML parcourus au plus pour lire une piste de sous-titres MKV (ST.7 ; valeur provisoire, voir 7.5).
-pub const MAX_SUBTITLE_SCAN_ELEMENTS: u32 = 2_000_000;
+/// Éléments EBML parcourus au plus pour lire une piste de sous-titres MKV (ST.7). Un film de 3 h avec une piste TrueHD
+/// (environ 1 200 blocs par seconde, soit 13 millions) et plusieurs autres en compte moins de 20 millions (calcul). Le
+/// temps reste borné par l'échéance, la mémoire ne dépend pas de ce nombre.
+pub const MAX_SUBTITLE_SCAN_ELEMENTS: u32 = 32_000_000;
 
 /// Durée de lecture d'une piste de sous-titres MKV au plus, en millisecondes (ST.7 ; valeur provisoire, voir 7.5).
 pub const MAX_SUBTITLE_SCAN_TIME_MS: u64 = 10_000;
