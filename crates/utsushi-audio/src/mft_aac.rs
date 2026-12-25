@@ -324,6 +324,7 @@ impl MftAacDecoder {
         if packet.is_empty() {
             return Ok(());
         }
+        let _call = crate::watchdog::enter();
         let sample = create_input_sample(packet)?;
         // SAFETY : envoi du paquet AAC sur le flux d'entree 0.
         let hr = unsafe { self.transform.ProcessInput(0, &sample, 0) };
@@ -341,6 +342,7 @@ impl MftAacDecoder {
 
     /// Vide les derniers echantillons tamponnes en fin de flux.
     pub fn finish(&mut self, out: &mut Vec<f32>) -> Result<(), ErrorCode> {
+        let _call = crate::watchdog::enter();
         // SAFETY : signalement EOS + drainage de la MFT.
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
@@ -351,6 +353,7 @@ impl MftAacDecoder {
 
     /// Reinitialise l'etat interne du decodeur lors d'un `Seek`.
     pub fn reset(&mut self) -> Result<(), ErrorCode> {
+        let _call = crate::watchdog::enter();
         // SAFETY : vidage synchrone de la MFT pour repartir proprement au nouvel instant.
         unsafe {
             self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0).map_err(|_| ErrorCode::DecoderFailed)?;

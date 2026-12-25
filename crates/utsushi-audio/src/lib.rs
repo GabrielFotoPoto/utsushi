@@ -34,8 +34,13 @@ pub mod resample;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod ring;
 pub mod stretch;
+#[cfg(windows)]
+mod watchdog;
 
 pub use decode::{AudioDecoderSession, STREAM_BLOCK_FRAMES};
+
+/// Code de sortie du fils audio dont le décodeur du système ne rend pas la main (voir `watchdog.rs`).
+pub const EXIT_DECODER_STUCK: u32 = 5;
 pub use downmix::{Downmixer, downmix_to_stereo, is_supported_channel_count, soft_clip};
 #[cfg(any(windows, target_os = "macos"))]
 pub use output::{AudioOutputError, MAX_OUTPUT_LATENCY_US, StopGate, WasapiOutput};
