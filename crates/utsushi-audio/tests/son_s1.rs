@@ -365,6 +365,25 @@ fn cs1_poignee_de_main_v4_tampon_pcm_synthetique_et_zero_fuite() {
 }
 
 #[test]
+fn given_a_decoder_call_that_never_returns_when_watched_in_the_sandbox_then_the_child_exits_with_its_own_code() {
+    let staged = StagedExe::stage_audio("stuck");
+    let started = std::time::Instant::now();
+    let (mut child, _reader, _expected) = spawn_audio(staged.path(), &["--test-stuck-decoder"]);
+    loop {
+        match child.next_event(WAIT) {
+            Some(Event::Failed(Failure::Exited(code))) => {
+                assert_eq!(code, utsushi_audio::EXIT_DECODER_STUCK);
+                break;
+            }
+            Some(Event::Message(Message::Hello { .. })) => {}
+            other => panic!("sortie du fils bloqué attendue, reçu {other:?}"),
+        }
+    }
+    assert_eq!(child.exit_code(), Some(utsushi_audio::EXIT_DECODER_STUCK));
+    assert!(started.elapsed() >= Duration::from_millis(1_900), "{:?}", started.elapsed());
+}
+
+#[test]
 fn cs2_rejet_version_bornes_et_nan_inf() {
     let staged = StagedExe::stage_audio("cs2");
     let media = TempFile::create("son-cs2", b"ZZ-TEST-CS2");
