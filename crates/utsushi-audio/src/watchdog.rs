@@ -114,6 +114,22 @@ mod tests {
     }
 
     #[test]
+    fn chaque_appel_au_decodeur_aac_du_systeme_est_surveille() {
+        // AudioSpecificConfig AAC-LC 48 kHz stéréo ; le paquet de synthèse n'a pas besoin d'être décodable.
+        let mut decoder = crate::mft_aac::MftAacDecoder::new(48_000, 2, &[0x11, 0x90]).expect("décodeur AAC");
+        let mut out = Vec::new();
+        let counted = |call: &mut dyn FnMut()| {
+            let before = CALLS.load(Ordering::Acquire);
+            call();
+            CALLS.load(Ordering::Acquire) - before
+        };
+        // Une entrée et une sortie par appel.
+        assert_eq!(counted(&mut || drop(decoder.decode_packet(&[0; 8], &mut out))), 2, "decode_packet");
+        assert_eq!(counted(&mut || drop(decoder.finish(&mut out))), 2, "finish");
+        assert_eq!(counted(&mut || drop(decoder.reset())), 2, "reset");
+    }
+
+    #[test]
     fn un_appel_qui_boucle_est_bloque_apres_deux_secondes() {
         assert_eq!(stuck_at(100), Some(u64::from(BUSY_TICKS)));
     }

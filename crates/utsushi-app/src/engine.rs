@@ -3089,6 +3089,9 @@ mod son_s3_tests {
         seeks: Arc<Mutex<Vec<(u32, SeekMode, i64)>>>,
         sent: Vec<Message>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
+        exit_code: Option<u32>,
+        /// Le fils est mort : tout saut est refusé.
+        dead_on_seek: bool,
     }
 
     impl FakeAudioChild {
@@ -3101,6 +3104,8 @@ mod son_s3_tests {
                     seeks: Arc::new(Mutex::new(Vec::new())),
                     sent: Vec::new(),
                     stopped: Arc::clone(&stopped),
+                    exit_code: None,
+                    dead_on_seek: false,
                 },
                 stopped,
             )
@@ -3118,6 +3123,11 @@ mod son_s3_tests {
         }
 
         fn seek(&mut self, epoch: u32, mode: SeekMode, target_us: i64) -> Result<(), utsushi_process::SendError> {
+            if self.dead_on_seek {
+                return Err(utsushi_process::SendError::Dead(utsushi_process::Failure::Exited(
+                    utsushi_audio::EXIT_DECODER_STUCK,
+                )));
+            }
             self.seeks.lock().expect("seeks").push((epoch, mode, target_us));
             Ok(())
         }
@@ -3129,6 +3139,10 @@ mod son_s3_tests {
 
         fn stop(&mut self) {
             self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn exit_code(&self) -> Option<u32> {
+            self.exit_code
         }
     }
 
@@ -3448,6 +3462,10 @@ mod son_s3_tests {
     }
 
     fn make_play_with_scripted_audio(audio: ScriptedAudio) -> Play<ScriptedChild, DemuxChild, ScriptedAudio> {
+        make_play_of(audio)
+    }
+
+    fn make_play_of<S: AudioControl>(audio: S) -> Play<ScriptedChild, DemuxChild, S> {
         let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
         let mut seek = SeekState::new();
         let _ = seek.on_pool_ready();
@@ -4177,6 +4195,75 @@ mod son_s3_tests {
         assert!(play.audio_tracks.menu_entries()[2].reason.is_some(), "piste retirée du menu");
         first_block(&mut play, &sink);
         assert_eq!(play.audio_tracks.active(), Some(0));
+    }
+
+    /// Un vrai fil audio sur un faux fils, sorti avec le code du décodeur coincé.
+    fn exited_audio(events: Vec<ChildEvent>, dead_on_seek: bool) -> AudioThread {
+        let (mut child, _stopped) = FakeAudioChild::new(events);
+        (child.exit_code, child.dead_on_seek) = (Some(utsushi_audio::EXIT_DECODER_STUCK), dead_on_seek);
+        let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
+        AudioThread::spawn_from_parts(child, FakeRing::new(false), 42, open_fake_output, file, 0, false)
+            .expect("fil audio")
+    }
+
+    #[test]
+    fn given_a_child_exited_with_code_5_when_the_engine_polls_then_the_same_track_is_relaunched() {
+        let hello = || ChildEvent::Message(Message::Hello { role: Role::Audio });
+        let ring = ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+            epoch: 1,
+            handle: 42,
+            capacity_bytes: 256 * 1024,
+            sample_rate: 48_000,
+            channels: 2,
+            decoder: "test".to_owned(),
+        }));
+        let exited = ChildEvent::Failed(utsushi_process::Failure::Exited(utsushi_audio::EXIT_DECODER_STUCK));
+        // La mort est vue par le sondage du fils, ou par l'envoi d'une commande.
+        for by_command in [false, true] {
+            let events = if by_command { vec![hello(), ring.clone()] } else { vec![hello(), exited.clone()] };
+            let mut play = make_play_of(exited_audio(events, by_command));
+            play.audio_tracks = play_with_three_tracks().audio_tracks;
+            (play.relaunches.heard, play.resume_target_us, play.duration_us) = (true, 30_000_000, 3_600_000_000);
+            let starts = Starts::default();
+            let recorded = Arc::clone(&starts);
+            play.audio_retry = Some(AudioRetry::new(
+                VecDeque::from([AudioCandidate { rank: 1, track_id: Some(7) }]),
+                false,
+                Box::new(move |start| {
+                    recorded.lock().expect("starts").push(start);
+                    Ok(exited_audio(Vec::new(), false))
+                }),
+            ));
+            if by_command {
+                // Le tampon doit être prêt pour que le saut parte au fils.
+                std::thread::sleep(Duration::from_millis(300));
+                play.audio.as_mut().expect("son").seek(1_000_000).expect("saut demandé");
+            }
+            let (sink, events) = test_sink();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while started(&starts).is_empty() && Instant::now() < deadline {
+                play.poll_audio(&sink, 7);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let ids: Vec<_> = started(&starts).iter().map(|s| s.track_id).collect();
+            assert_eq!(ids, [play.audio_tracks.entries()[0].track_id], "par commande : {by_command}");
+            assert!(audio_notices(&events).is_empty());
+        }
+    }
+
+    #[test]
+    fn given_an_image_late_on_the_wall_clock_when_the_sound_is_relaunched_then_no_picture_is_dropped() {
+        let (sink, _events) = test_sink();
+        let starts = Starts::default();
+        let mut play = play_with_sound(&starts);
+        // L'origine de l'image date du son perdu ; il s'est figé, l'image a pris une seconde de retard.
+        let _ = play.pacer.decide(0, 0);
+        stick(&mut play, &sink);
+        let origin = Instant::now().checked_sub(Duration::from_secs(1)).expect("origine");
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        play.queue.push_back(Frame { slot: 0, fence_val: 1, pts_us: 40_000 });
+        play.present(&mut renderer, &sink, 7, origin).expect("présentation");
+        assert_eq!(renderer.shown, vec![0]);
     }
 
     /// 3.4 GIVEN une piste refusée à l'ouverture WHEN le son est interrogé THEN la piste suivante démarre à la
