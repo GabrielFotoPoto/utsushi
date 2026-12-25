@@ -427,9 +427,13 @@ impl ContextMenu {
         self
     }
 
-    /// Ajoute le sous-menu « Début des vidéos du dossier » (lot D-b3) ; `None` quand il n'y a pas de vidéo.
+    /// Ajoute la ligne « Début des vidéos du dossier » (lot D-b3) ; `None` quand il n'y a pas de vidéo : la ligne est
+    /// alors barrée et n'ouvre rien (maquette 1.2).
     pub fn with_intro(mut self, menu: Option<IntroMenu>) -> ContextMenu {
-        let Some(menu) = menu else { return self };
+        let Some(menu) = menu else {
+            self.main.push(MenuItem::row(MenuTarget::IntroSubmenu, String::new(), false, true));
+            return self;
+        };
         let time = |secs: u32| format!("{}:{:02}", secs / 60, secs % 60);
         let retained = menu.retained.map(time);
         self.intro = vec![
@@ -519,10 +523,11 @@ impl ContextMenu {
 
     pub fn on_key(&mut self, key: MenuPress) -> MenuStep {
         let last = self.items().len() - 1;
-        let submenu = match self.items()[self.selected].target {
+        let item = &self.items()[self.selected];
+        let submenu = match item.target {
             MenuTarget::AudioSubmenu => Some(MenuLevel::Audio),
             MenuTarget::SubtitleSubmenu => Some(MenuLevel::Subtitles),
-            MenuTarget::IntroSubmenu => Some(MenuLevel::Intro),
+            MenuTarget::IntroSubmenu if !item.unavailable => Some(MenuLevel::Intro),
             _ => None,
         };
         let target = match key {
@@ -556,12 +561,12 @@ impl ContextMenu {
                 return match item.target {
                     MenuTarget::AudioSubmenu => self.open_level(MenuLevel::Audio),
                     MenuTarget::SubtitleSubmenu => self.open_level(MenuLevel::Subtitles),
-                    MenuTarget::IntroSubmenu => self.open_level(MenuLevel::Intro),
                     MenuTarget::Action(_)
                     | MenuTarget::AudioTrack(_)
                     | MenuTarget::SubtitleEmbedded(_)
                     | MenuTarget::IntroSet(_)
                     | MenuTarget::IntroForget
+                    | MenuTarget::IntroSubmenu
                         if item.unavailable =>
                     {
                         MenuStep::Stay
@@ -577,6 +582,7 @@ impl ContextMenu {
                     MenuTarget::AudioTrack(track_id) => MenuStep::SelectAudioTrack(track_id),
                     MenuTarget::SubtitleEmbedded(track_id) => MenuStep::SelectSubtitleTrack(track_id),
                     MenuTarget::SubtitleOff => MenuStep::DisableSubtitles,
+                    MenuTarget::IntroSubmenu => self.open_level(MenuLevel::Intro),
                     MenuTarget::IntroSet(secs) => MenuStep::SetIntro(secs),
                     MenuTarget::IntroForget => MenuStep::ForgetIntro,
                 };

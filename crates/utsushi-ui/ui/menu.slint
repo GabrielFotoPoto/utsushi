@@ -104,6 +104,7 @@ export component MenuWindow inherits Window {
         row.kind == "audio-track" ? Texts.menu-track-note(row.reason, row.detail)
         : row.kind == "subtitles-embedded" ? Texts.menu-subtitle-note(row.reason, row.detail)
         : row.kind == "open-subtitles" ? Texts.menu-subtitles-need-video
+        : row.kind == "intro-submenu" ? Texts.menu-subtitles-need-video
         : row.kind == "intro-set" ? Texts.menu-intro-range
         : row.kind == "intro-forget" ? Texts.menu-intro-none
         : Texts.menu-no-playlist
@@ -211,7 +212,7 @@ export component MenuWindow inherits Window {
                             }
 
                             Text {
-                                text: row.kind == "audio-submenu" || row.kind == "subtitles-submenu" || row.kind == "intro-submenu" ? row.shortcut + "  >" : row.shortcut;
+                                text: row.kind == "audio-submenu" || row.kind == "subtitles-submenu" || (row.kind == "intro-submenu" && !row.unavailable) ? row.shortcut + "  >" : row.shortcut;
                                 color: index == root.selected ? Theme.on-accent : Theme.text-muted;
                                 font-size: Theme.font-size;
                                 vertical-alignment: center;

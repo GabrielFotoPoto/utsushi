@@ -18,9 +18,16 @@ fn open_submenu(position_secs: u32, settable: bool, retained: Option<u32>) -> Co
     menu
 }
 
+/// Maquette 1.2 : sans vidéo, la ligne est là, barrée avec sa raison.
 #[test]
-fn given_no_video_when_the_menu_opens_then_there_is_no_intro_row() {
-    assert!(!menu_with(None).items().iter().any(|item| item.target == MenuTarget::IntroSubmenu));
+fn given_no_video_when_the_intro_row_is_activated_then_nothing_opens() {
+    let mut menu = menu_with(None);
+    let row = menu.items().iter().position(|item| item.target == MenuTarget::IntroSubmenu).expect("ligne du début");
+    assert!(menu.items()[row].unavailable, "barrée");
+    menu.select(row);
+    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Stay);
+    assert_eq!(menu.on_key(MenuPress::Right), MenuStep::Stay);
+    assert_eq!((menu.level(), menu.selected()), (MenuLevel::Main, row));
 }
 
 #[test]

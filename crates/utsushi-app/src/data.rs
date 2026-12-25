@@ -677,10 +677,10 @@ impl Data {
         match store.set_intro(path, secs, now) {
             Ok(written) => Some(written),
             Err(StoreError::OutOfRange | StoreError::NotRecordable) => None,
-            // L'écriture a échoué : le début reste en mémoire jusqu'à la fermeture.
+            // La panne peut précéder la mise en mémoire (clé, empreinte) : ne dire que ce qui est vraiment retenu.
             Err(_) => {
                 store.report(Event::OperationFailed("intro"));
-                Some(false)
+                (store.intro_start(path) == Some(secs)).then_some(false)
             }
         }
     }
@@ -690,9 +690,10 @@ impl Data {
         let store = self.store.as_mut()?;
         match store.clear_intro(path) {
             Ok(written) => Some(written),
+            // Retiré de la mémoire mais pas du disque : vrai pour cette session seulement.
             Err(_) => {
                 store.report(Event::OperationFailed("intro"));
-                None
+                store.intro_start(path).is_none().then_some(false)
             }
         }
     }
@@ -1552,6 +1553,42 @@ pub(crate) mod tests {
     #[test]
     fn given_a_file_not_opened_by_the_intro_when_left_then_the_minimum_counts_from_zero() {
         assert_eq!(IntroFloor::opened_at(42 * SECOND, false), IntroFloor::default(), "reprise");
+    }
+
+    /// Un dossier à la place de `name` : l'écriture atomique de ce fichier échoue.
+    fn block_writes(dir: &TempDir, name: &str) {
+        if dir.0.join(name).is_file() {
+            fs::remove_file(dir.0.join(name)).expect("retrait");
+        }
+        fs::create_dir_all(dir.0.join(name).join("occupe")).expect("dossier");
+    }
+
+    #[test]
+    fn given_a_key_that_cannot_be_written_when_an_intro_is_set_then_nothing_is_announced() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        block_writes(&dir, "resume.key");
+        assert_eq!(data.set_intro(&film(), 42, NOW), None);
+        assert_eq!(data.intro_start(&film()), None);
+    }
+
+    #[test]
+    fn given_an_intro_file_that_cannot_be_written_when_an_intro_is_set_then_it_holds_for_the_session() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        block_writes(&dir, "intro.dat");
+        assert_eq!(data.set_intro(&film(), 42, NOW), Some(false));
+        assert_eq!(data.intro_start(&film()), Some(42));
+    }
+
+    #[test]
+    fn given_an_intro_file_that_cannot_be_written_when_the_intro_is_forgotten_then_it_says_session_only() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        set_intro(&mut data, 42, NOW);
+        block_writes(&dir, "intro.dat");
+        assert_eq!(data.clear_intro(&film()), Some(false));
+        assert_eq!(data.intro_start(&film()), None);
     }
 
     #[test]

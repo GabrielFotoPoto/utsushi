@@ -136,7 +136,7 @@ Section Audio (lot M.2) : quand le fichier a des pistes audio, une quatrième li
 
 ## Début des vidéos du dossier (lot D-b)
 
-Sur une vidéo, une dernière ligne « Début des vidéos du dossier > » (Windows) ouvre un sous-menu de deux lignes, sans touche dédiée ni saisie en secondes :
+Une dernière ligne « Début des vidéos du dossier » (Windows) : sans vidéo, barrée avec « ouvrez d'abord une vidéo », atteignable au clavier, Entrée et Droite n'ouvrent rien. Sur une vidéo, elle ouvre un sous-menu de deux lignes, sans touche dédiée ni saisie en secondes :
 
 1. **« Commencer les vidéos de ce dossier ici (m:ss) »** : la position à l'ouverture du menu. Hors de 0:05 à 5:00, la ligne est barrée avec « placez-vous entre 0:05 et 5:00 », atteignable au clavier, Entrée ne fait rien. La vidéo en cours ne bouge pas ; un message confirme (« Vidéos de ce dossier : début à 0:42 », ou « Début à 0:42 / Pour cette session seulement » quand rien n'est écrit).
 2. **« Ne plus passer le début (m:ss) »** : barrée avec « aucun début retenu pour ce dossier » quand aucun ne s'applique. En mode privé ou dossier exclu, seule la valeur de la session est montrée et retirée ; celle du disque reste (voir `DONNEES-LOCALES.md`).
