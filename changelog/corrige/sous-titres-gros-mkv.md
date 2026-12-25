@@ -1,4 +1,0 @@
-- Sous-titres intégrés (MKV) : un gros fichier n'est plus refusé à tort avec « arrêtée de façon inattendue ». La lecture fait près de quatre fois moins d'appels système et le temps accordé suit la taille du fichier (10 minutes au plus) ; s'il ne suffit pas, l'avis le dit et la piste peut être choisie de nouveau.
-- Films longs à nombreuses pistes audio (TrueHD) : jusqu'à 32 millions d'éléments parcourus au lieu de 2 millions.
-- Sous-titres ASS intégrés chargés en effets : jusqu'à 50 000 événements et 1 000 000 de balises (au lieu de 20 000 et 100 000). Le journal local nomme le plafond atteint (protocole interne version 11).
-- Pendant la lecture d'une piste de sous-titres intégrée de plus d'une seconde, « Chargement des sous-titres... » s'affiche. Fermer le lecteur arrête aussitôt cette lecture.
