@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Corrigé
+
+- **Menu Audio apres une panne du son (Windows)** : rechoisir dans le menu la piste audio deja cochee lorsque le son s'est arrete relance cette piste, ou signale que le son ne peut pas repartir au lieu de la re-annoncer sans son.
+
 ## [0.4.0] - 2026-12-27
 
 Version finale pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 (minimum annoncé) jamais essayé. Elle reprend le code de la 0.4.0-rc.2 et regroupe ici, vus depuis la 0.3.0, les apports des pré-versions 0.4.0-rc.1 et 0.4.0-rc.2 ; le détail de chacune reste dans le journal de son tag.
