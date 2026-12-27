@@ -210,3 +210,113 @@ fn given_external_wav_and_unsupported_raw_files_when_spawned_in_confined_child_t
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Point 3 (vrais processus sans GPU) : avec un fils actif en vie et un candidat remplace, attendre
+/// `exit_flag()` (le vrai `finished_flag` de `AudioThread`) avant de lancer le candidat suivant garantit
+/// qu'au plus 2 processus `utsushi-audio` coexistent, sans couper le son actif.
+#[test]
+fn given_real_confined_audio_children_when_waiting_exit_flag_before_respawn_then_at_most_two_live_and_active_stays_healthy()
+ {
+    use std::sync::atomic::Ordering;
+
+    let dir = std::env::temp_dir().join(format!("ZZ-TEST-ext-audio-max2-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("dossier de test");
+
+    let wav_active = dir.join("ZZ-TEST-actif.wav");
+    let wav_cand1 = dir.join("ZZ-TEST-cand1.wav");
+    let wav_cand2 = dir.join("ZZ-TEST-cand2.wav");
+    write_pcm_wav(&wav_active, 600);
+    write_pcm_wav(&wav_cand1, 300);
+    write_pcm_wav(&wav_cand2, 300);
+
+    let staged = StagedAudioExe::stage("max2");
+
+    let (active_file, _) = open_external_audio_file(&wav_active).expect("WAV actif");
+    let mut active = AudioThread::spawn_with_track(
+        Arc::clone(supervisor()),
+        staged.path.clone(),
+        Timeouts::default(),
+        &active_file,
+        0,
+        true,
+        80,
+        None,
+    )
+    .expect("fils actif");
+
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        active.poll(&active_file).expect("actif sain");
+        if active.blocks_received().load(Ordering::Acquire) > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(active.blocks_received().load(Ordering::Acquire) > 0, "le fils actif doit produire un bloc");
+
+    // Candidat 1 demarre (2 processus en vie : actif + cand1).
+    let (cand1_file, _) = open_external_audio_file(&wav_cand1).expect("WAV cand1");
+    let cand1 = AudioThread::spawn_with_track(
+        Arc::clone(supervisor()),
+        staged.path.clone(),
+        Timeouts::default(),
+        &cand1_file,
+        0,
+        true,
+        80,
+        None,
+    )
+    .expect("fils cand1");
+    let cand1_exit = AudioControl::exit_flag(&cand1).expect("AudioThread expose exit_flag");
+
+    // Arret asynchrone de cand1 : on attend la fin reelle avant de lancer cand2 (jamais 3 processus).
+    drop(cand1);
+    drop(cand1_file);
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    while !cand1_exit.load(Ordering::Acquire) && Instant::now() < stop_deadline {
+        // Pendant l'attente, le fils actif continue sans erreur ni coupure.
+        active.poll(&active_file).expect("fils actif intact pendant l'arret de cand1");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cand1_exit.load(Ordering::Acquire), "cand1 doit etre reellement termine avant le spawn de cand2");
+
+    // Candidat 2 demarre seulement maintenant (toujours <= 2 processus : actif + cand2).
+    let (cand2_file, _) = open_external_audio_file(&wav_cand2).expect("WAV cand2");
+    let mut cand2 = AudioThread::spawn_with_track(
+        Arc::clone(supervisor()),
+        staged.path.clone(),
+        Timeouts::default(),
+        &cand2_file,
+        0,
+        true,
+        80,
+        None,
+    )
+    .expect("fils cand2");
+    let deadline = Instant::now() + WAIT;
+    let mut cand2_ok = false;
+    while Instant::now() < deadline {
+        active.poll(&active_file).expect("fils actif toujours sain");
+        cand2.poll(&cand2_file).expect("fils cand2 sain");
+        if cand2.blocks_received().load(Ordering::Acquire) > 0 {
+            cand2_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(cand2_ok, "cand2 doit decoder au moins un bloc apres arret reel de cand1");
+
+    let active_exit = AudioControl::exit_flag(&active).expect("exit_flag actif");
+    let cand2_exit = AudioControl::exit_flag(&cand2).expect("exit_flag cand2");
+    drop(active);
+    drop(cand2);
+    let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+    while (!active_exit.load(Ordering::Acquire) || !cand2_exit.load(Ordering::Acquire))
+        && Instant::now() < cleanup_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(active_exit.load(Ordering::Acquire) && cand2_exit.load(Ordering::Acquire));
+    let _ = fs::remove_dir_all(&dir);
+}

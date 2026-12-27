@@ -83,8 +83,8 @@ impl ListError {
     }
 }
 
-/// Vrai si `path` designe un partage reseau UNC (`\\serveur\partage`, `\\?\UNC\...` ou `//serveur/partage`).
-/// Les chemins locaux etendus (`\\?\C:\...`) et de peripherique (`\\.\...`) ne sont pas des chemins reseau.
+/// Vrai si `path` designe un partage reseau UNC (`\\serveur\partage`, `\\?\UNC\...`, `\\.\UNC\...` ou `//serveur/partage`).
+/// Les chemins locaux etendus (`\\?\C:\...`) et de peripherique hors UNC (`\\.\COM1`) ne sont pas des chemins reseau.
 pub fn is_unc_path(path: &Path) -> bool {
     if let Some(Component::Prefix(prefix)) = path.components().next()
         && matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
@@ -92,13 +92,17 @@ pub fn is_unc_path(path: &Path) -> bool {
         return true;
     }
     let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        return rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\");
+    let bytes = text.as_bytes();
+    if bytes.len() >= 4
+        && matches!(bytes[0], b'\\' | b'/')
+        && matches!(bytes[1], b'\\' | b'/')
+        && matches!(bytes[2], b'?' | b'.')
+        && matches!(bytes[3], b'\\' | b'/')
+    {
+        let rest = &bytes[4..];
+        return rest.len() >= 4 && rest[..3].eq_ignore_ascii_case(b"UNC") && matches!(rest[3], b'\\' | b'/');
     }
-    if text.starts_with(r"\\.\") {
-        return false;
-    }
-    text.starts_with(r"\\") || text.starts_with("//")
+    bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')
 }
 
 /// Liste les fichiers video pris en charge d'un dossier, dans l'ordre naturel, sans recursion ni lien symbolique.
@@ -540,6 +544,25 @@ mod tests {
             assert!(!is_unc_path(Path::new(local)), "{local}");
         }
         assert_eq!(ListError::NetworkPath.kind(), ErrorKind::FolderNetworkRefused);
+    }
+
+    #[test]
+    fn given_device_namespace_unc_variants_when_checked_then_network_is_detected() {
+        for unc in [
+            r"\\.\UNC\serveur\partage\ZZ-TEST.flac",
+            r"\\.\unc\serveur\partage\ZZ-TEST.flac",
+            "//./UNC/serveur/partage/ZZ-TEST.flac",
+            r"\\.\UNC/serveur/partage/ZZ-TEST.flac",
+            "//?/unc/serveur/partage/ZZ-TEST.flac",
+            r"\\?\unc\serveur\partage\ZZ-TEST.flac",
+        ] {
+            let path = Path::new(unc);
+            assert!(is_unc_path(path), "{unc}");
+            assert_eq!(list_folder(path), Err(ListError::NetworkPath), "{unc}");
+        }
+        for non_unc in [r"\\.\NUL", r"\\.\COM1", r"\\.\C:\DEMO-Serie", "//./NUL"] {
+            assert!(!is_unc_path(Path::new(non_unc)), "{non_unc}");
+        }
     }
 
     #[test]

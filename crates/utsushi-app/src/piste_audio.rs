@@ -395,20 +395,104 @@ fn audio_label(track: &TrackInfo) -> String {
 /// Genre d'avis à donner quand le son démarre sur une autre piste que celle par défaut.
 pub const SKIPPED_NOTICE: ErrorKind = ErrorKind::AudioTrackSkipped;
 
-/// Ouvre un fichier audio externe en lecture seule après contrôle de sécurité (lot Son 0.5, CB2, CB3).
-///
-/// Réutilise les contrôles existants de `main` : `checked_path`, `is_unc_path` (chemins UNC `\\serveur\...`,
-/// `\\?\UNC\...`, `//serveur/...`) et `final_path` (`GetFinalPathNameByHandleW`, qui résout liens symboliques,
-/// jonctions et lecteurs réseau montés Windows en `\\?\UNC\...`). Ne renvoie jamais le chemin, uniquement la
-/// poignée RO et le nom de fichier assaini (`display_label`).
+/// Vrai si `path` utilise l'espace de noms de peripherique Win32 (`\\.\...` ou `//./...`).
 #[cfg(windows)]
-pub fn open_external_audio_file(path: &std::path::Path) -> Result<(std::fs::File, String), ErrorKind> {
+fn is_device_namespace_path(path: &std::path::Path) -> bool {
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    bytes.len() >= 4
+        && matches!(bytes[0], b'\\' | b'/')
+        && matches!(bytes[1], b'\\' | b'/')
+        && bytes[2] == b'.'
+        && matches!(bytes[3], b'\\' | b'/')
+}
+
+/// Vrai si un composant du chemin designe un peripherique DOS reserve Windows (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`..`COM9`, `LPT1`..`LPT9`, avec ou sans extension).
+#[cfg(windows)]
+fn has_reserved_windows_device_name(path: &std::path::Path) -> bool {
+    path.components().any(|component| {
+        let std::path::Component::Normal(part) = component else { return false };
+        let text = part.to_string_lossy();
+        let stem = text.split('.').next().unwrap_or("").trim_end_matches(' ');
+        is_reserved_dos_device_stem(stem)
+    })
+}
+
+#[cfg(windows)]
+fn is_reserved_dos_device_stem(stem: &str) -> bool {
+    let bytes = stem.as_bytes();
+    match bytes.len() {
+        3 => {
+            bytes.eq_ignore_ascii_case(b"CON")
+                || bytes.eq_ignore_ascii_case(b"PRN")
+                || bytes.eq_ignore_ascii_case(b"AUX")
+                || bytes.eq_ignore_ascii_case(b"NUL")
+        }
+        4 => {
+            (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+                && matches!(bytes[3], b'1'..=b'9')
+        }
+        _ => false,
+    }
+}
+
+/// Vrai si la racine de lecteur de `path` (ou le lecteur du dossier courant si `path` est relatif) est un lecteur
+/// reseau monte (`DRIVE_REMOTE = 4`), controle par `GetDriveTypeW` avant tout `File::open`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn is_remote_drive(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::PCWSTR;
+
+    // Constante Win32 `DRIVE_REMOTE` (evite d'ajouter la feature `Win32_System_WindowsProgramming`).
+    const DRIVE_REMOTE: u32 = 4;
+
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+                // SAFETY : `root` est une chaine UTF-16 terminee par NUL valide pour la duree de l'appel.
+                unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_REMOTE }
+            }
+            _ => false,
+        },
+        _ => {
+            // Chemin relatif ou racine sans lettre : `NULL` interroge le lecteur du repertoire courant.
+            // SAFETY : `PCWSTR::null()` est explicitement documente par `GetDriveTypeW`.
+            unsafe { GetDriveTypeW(PCWSTR::null()) == DRIVE_REMOTE }
+        }
+    }
+}
+
+/// Controles prealables a `File::open` pour un fichier audio externe : chemin valide, reseau UNC (dont `\\.\UNC\...`),
+/// lecteur reseau monte (`GetDriveTypeW`), espace de noms de peripherique (`\\.\...`) et noms DOS reserves.
+#[cfg(windows)]
+fn validate_external_audio_path_before_open(path: &std::path::Path) -> Result<(), ErrorKind> {
     if utsushi_ui::cmdline::checked_path(path.as_os_str().to_os_string()).is_err() {
         return Err(ErrorKind::ExternalAudioUnreadable);
     }
-    if crate::folder::is_unc_path(path) {
+    if crate::folder::is_unc_path(path) || is_remote_drive(path) {
         return Err(ErrorKind::ExternalAudioNetwork);
     }
+    if is_device_namespace_path(path) || has_reserved_windows_device_name(path) {
+        return Err(ErrorKind::ExternalAudioUnreadable);
+    }
+    Ok(())
+}
+
+/// Ouvre un fichier audio externe en lecture seule après contrôle de sécurité (lot Son 0.5, CB2, CB3).
+///
+/// Contrôles AVANT `File::open` : `checked_path`, `is_unc_path` (`\\serveur\...`, `\\?\UNC\...`, `\\.\UNC\...`,
+/// `//serveur/...`), `GetDriveTypeW` (lecteur réseau monté `Z:\` refusé avant ouverture), espace de noms de
+/// périphérique `\\.\...` et noms DOS réservés (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`).
+/// Contrôle APRÈS `File::open` : `final_path` (`GetFinalPathNameByHandleW`) pour refuser un lien symbolique ou une
+/// jonction locale pointant vers un partage réseau (limite : ce cas nécessite l'ouverture préalable de la poignée).
+/// Ne renvoie jamais le chemin, uniquement la poignée RO et le nom de fichier assaini (`display_label`).
+#[cfg(windows)]
+pub fn open_external_audio_file(path: &std::path::Path) -> Result<(std::fs::File, String), ErrorKind> {
+    validate_external_audio_path_before_open(path)?;
     let file = std::fs::File::open(path).map_err(|_| ErrorKind::ExternalAudioUnreadable)?;
     match crate::subtitles::final_path(&file) {
         Some(final_path) if crate::folder::is_unc_path(&final_path) => return Err(ErrorKind::ExternalAudioNetwork),
@@ -864,5 +948,54 @@ mod tests {
         assert!(label.starts_with("ZZ-TEST-") && label.ends_with(".flac"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn given_device_namespace_unc_or_device_paths_when_opening_external_audio_then_refused_before_open() {
+        use std::path::Path;
+        for unc in [
+            r"\\.\UNC\serveur\partage\ZZ-TEST.flac",
+            r"\\.\unc\serveur\partage\ZZ-TEST.flac",
+            "//./UNC/serveur/partage/ZZ-TEST.flac",
+        ] {
+            assert_eq!(
+                validate_external_audio_path_before_open(Path::new(unc)).unwrap_err(),
+                ErrorKind::ExternalAudioNetwork,
+                "refus avant File::open : {unc}"
+            );
+            assert_eq!(open_external_audio_file(Path::new(unc)).unwrap_err(), ErrorKind::ExternalAudioNetwork, "{unc}");
+        }
+        for device in [
+            r"\\.\NUL",
+            r"\\.\PhysicalDrive0",
+            r"\\.\pipe\ZZ-TEST",
+            "//./NUL",
+            "CON",
+            "con.flac",
+            "PRN",
+            "AUX",
+            "NUL",
+            "nul.wav",
+            "COM1",
+            "COM9.mp3",
+            "LPT1",
+            "LPT9.ogg",
+            r"C:\ZZ-TEST\NUL.flac",
+            r"C:\ZZ-TEST\CON   .wav",
+        ] {
+            assert_eq!(
+                validate_external_audio_path_before_open(Path::new(device)).unwrap_err(),
+                ErrorKind::ExternalAudioUnreadable,
+                "refus avant File::open : {device}"
+            );
+            assert_eq!(
+                open_external_audio_file(Path::new(device)).unwrap_err(),
+                ErrorKind::ExternalAudioUnreadable,
+                "{device}"
+            );
+        }
+        // Un chemin local ordinaire passe le pre-controle (meme si absent sur disque).
+        assert!(validate_external_audio_path_before_open(Path::new(r"C:\ZZ-TEST\normal.flac")).is_ok());
     }
 }

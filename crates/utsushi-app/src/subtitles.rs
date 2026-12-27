@@ -482,6 +482,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn given_device_namespace_unc_subtitle_when_opened_then_network_error_without_open() {
+        for unc in [
+            r"\\.\UNC\serveur\partage\ZZ-TEST.srt",
+            r"\\.\unc\serveur\partage\ZZ-TEST.srt",
+            "//./UNC/serveur/partage/ZZ-TEST.srt",
+        ] {
+            assert_eq!(open_subtitle_file(Path::new(unc)).unwrap_err(), SubtitleError::Network, "{unc}");
+        }
+    }
+
     /// Désactiver pendant un chargement : le travail est annulé, et son arrivée tardive est ignorée (jamais de réactivation).
     #[test]
     fn given_a_loading_track_when_disabled_then_the_job_is_cancelled_and_its_late_arrival_is_ignored() {

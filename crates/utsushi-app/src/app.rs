@@ -1448,26 +1448,25 @@ impl App {
             }
             // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
             Event::AudioTrack { index, total, label, language, track_id, serial } => {
-                if self.opening.borrow().accepts_failure(serial) {
-                    if let Some(ext) = self.external_audio_entry.borrow_mut().as_mut() {
-                        ext.active = false;
-                    }
-                    let excluded = self.file_excluded.get();
-                    let file = self.file.borrow();
-                    if remember_audio_from_event(
-                        &mut self.data.borrow_mut(),
-                        file.path(),
-                        excluded,
-                        language,
-                        track_id,
-                        unix_now(),
-                    ) {
+                let file = self.file.borrow();
+                let update = apply_audio_track_event(
+                    Event::AudioTrack { index, total, label, language, track_id, serial },
+                    &self.opening.borrow(),
+                    &mut self.data.borrow_mut(),
+                    file.path(),
+                    self.file_excluded.get(),
+                    &mut self.external_audio_entry.borrow_mut(),
+                    unix_now(),
+                );
+                drop(file);
+                if let Some(AudioTrackUiUpdate::Internal { index, total, label, language_changed }) = update {
+                    if language_changed {
                         self.send(EngineCommand::SetAudioLanguage(self.preferred_audio_language()));
                     }
                     self.main.set_audio_track_index(i32::from(index));
                     self.main.set_audio_track_total(i32::from(total));
-                    self.main.set_audio_track_label(label.0.as_str().into());
-                    self.show_osd(OsdMessage::AudioTrack { index, total, label: label.0 });
+                    self.main.set_audio_track_label(label.as_str().into());
+                    self.show_osd(OsdMessage::AudioTrack { index, total, label });
                 }
             }
             Event::AudioTracks { entries, serial } => {
@@ -1483,13 +1482,7 @@ impl App {
             }
             // Piste audio externe (lot Son 0.5) : ne touche jamais `audio_language` ni `resume.dat` (CB7).
             Event::ExternalAudioTrack { label, serial } => {
-                if self.opening.borrow().accepts_failure(serial) {
-                    *self.external_audio_entry.borrow_mut() =
-                        Some(ExternalAudioMenuEntry { label: label.0.clone(), active: true });
-                    self.main.set_audio_track_index(0);
-                    self.main.set_audio_notice_id("".into());
-                    self.show_osd(OsdMessage::ExternalAudioTrack { label: label.0 });
-                }
+                self.dispatch_external_audio_track_event(label, serial);
             }
             Event::AudioTrackSingle { serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
@@ -2926,25 +2919,57 @@ impl App {
     /// « Ouvrir un fichier audio... » : sélecteur natif (`FOS_DONTADDTORECENT`), ouverture RO locale puis remise de la
     /// poignée seule au moteur. Annulation (`Ok(None)`) : rien ne change (CB6).
     fn open_external_audio_dialog(&self) {
+        let session_serial = self.opening.borrow().session_serial();
         let texts = self.main.global::<Texts>();
         let names = dialog::AudioFilterNames {
             audio: texts.get_dialog_audio().to_string(),
             all_files: texts.get_dialog_all_files().to_string(),
         };
         match dialog::pick_audio_file(Some(self.main_hwnd), &names) {
-            Ok(Some(path)) => self.load_external_audio(&path),
+            Ok(Some(path)) => self.load_external_audio(&path, session_serial),
             Ok(None) => {}
             Err(_) => self.main.set_audio_notice_id(utsushi_ui::ErrorKind::ExternalAudioFailed.id().into()),
         }
     }
 
-    fn load_external_audio(&self, path: &Path) {
+    fn load_external_audio(&self, path: &Path, session_serial: u32) {
+        if self.opening.borrow().session_serial() != session_serial {
+            return;
+        }
         match crate::piste_audio::open_external_audio_file(path) {
             Ok((file, label)) => {
+                if self.opening.borrow().session_serial() != session_serial {
+                    return;
+                }
                 self.main.set_audio_notice_id("".into());
-                self.send(EngineCommand::OpenExternalAudio { file, label: utsushi_ui::osd::HiddenText(label) });
+                self.send(EngineCommand::OpenExternalAudio {
+                    file,
+                    label: utsushi_ui::osd::HiddenText(label),
+                    session_serial,
+                });
             }
             Err(kind) => self.main.set_audio_notice_id(kind.id().into()),
+        }
+    }
+
+    /// Applique un événement `ExternalAudioTrack` via `apply_audio_track_event` (jamais de modification de `data`).
+    fn dispatch_external_audio_track_event(&self, label: utsushi_ui::osd::HiddenText, serial: u32) {
+        let excluded = self.file_excluded.get();
+        let file = self.file.borrow();
+        let update = apply_audio_track_event(
+            Event::ExternalAudioTrack { label, serial },
+            &self.opening.borrow(),
+            &mut self.data.borrow_mut(),
+            file.path(),
+            excluded,
+            &mut self.external_audio_entry.borrow_mut(),
+            unix_now(),
+        );
+        drop(file);
+        if let Some(AudioTrackUiUpdate::External { label }) = update {
+            self.main.set_audio_track_index(0);
+            self.main.set_audio_notice_id("".into());
+            self.show_osd(OsdMessage::ExternalAudioTrack { label });
         }
     }
 
@@ -3546,6 +3571,10 @@ impl Opening {
         serial == self.session_serial
     }
 
+    fn session_serial(&self) -> u32 {
+        self.session_serial
+    }
+
     fn pending_path(&self) -> Option<PathBuf> {
         self.pending.as_ref().map(|(path, _)| path.clone())
     }
@@ -3655,6 +3684,46 @@ fn remember_audio_from_event(
         false
     } else {
         false
+    }
+}
+
+/// Effet d'interface produit par le traitement d'un événement `AudioTrack` ou `ExternalAudioTrack`.
+#[derive(Debug, PartialEq, Eq)]
+enum AudioTrackUiUpdate {
+    Internal { index: u8, total: u8, label: String, language_changed: bool },
+    External { label: String },
+}
+
+/// Traite réellement `Event::AudioTrack` et `Event::ExternalAudioTrack` sur l'état applicatif (`data`,
+/// `external_audio_entry`). `ExternalAudioTrack` ne modifie jamais `data` (`preferences.toml` ni `resume.dat`, CB7).
+fn apply_audio_track_event(
+    event: Event,
+    opening: &Opening,
+    data: &mut Data,
+    current: Option<&Path>,
+    excluded: bool,
+    external_audio_entry: &mut Option<ExternalAudioMenuEntry>,
+    now: u64,
+) -> Option<AudioTrackUiUpdate> {
+    match event {
+        Event::AudioTrack { index, total, label, language, track_id, serial } => {
+            if !opening.accepts_failure(serial) {
+                return None;
+            }
+            if let Some(ext) = external_audio_entry.as_mut() {
+                ext.active = false;
+            }
+            let language_changed = remember_audio_from_event(data, current, excluded, language, track_id, now);
+            Some(AudioTrackUiUpdate::Internal { index, total, label: label.0, language_changed })
+        }
+        Event::ExternalAudioTrack { label, serial } => {
+            if !opening.accepts_failure(serial) {
+                return None;
+            }
+            *external_audio_entry = Some(ExternalAudioMenuEntry { label: label.0.clone(), active: true });
+            Some(AudioTrackUiUpdate::External { label: label.0 })
+        }
+        _ => None,
     }
 }
 
@@ -4392,6 +4461,95 @@ mod tests {
         let resume_after = std::fs::read_to_string(dir.join("resume.dat")).expect("resume.dat");
         assert_eq!(prefs_before, prefs_after);
         assert_eq!(resume_before, resume_after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 4 (essai comportemental CB7) : deroule reellement le traitement de `Event::ExternalAudioTrack`
+    /// via `apply_audio_track_event`, puis compare `preferences.toml` (`audio_language`) et `resume.dat` sur disque
+    /// avant et apres, en mode normal ET en mode prive.
+    #[test]
+    fn given_external_audio_track_event_when_handled_in_normal_and_private_mode_then_disk_prefs_and_resume_stay_intact()
+    {
+        let dir = std::env::temp_dir().join(format!("ZZ-TEST-app-cb7-behavior-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut data = Data::from_dir(Ok(dir.clone()), 1_700_000_000);
+        data.acknowledge_first_use();
+        data.remember_audio_language(utsushi_store::prefs::SubtitleLanguage::ENGLISH, false);
+        let video = PathBuf::from(r"C:\Videos\ZZ-TEST-cb7-behavior.mkv");
+        data.on_leave(&video, 30_000_000, 120_000_000, false, 1_700_000_001);
+        data.remember_audio_track(&video, 3, 1_700_000_002);
+
+        let mut opening = Opening::default();
+        opening.begin(video.clone(), 5);
+        let mut ext_entry: Option<ExternalAudioMenuEntry> = None;
+
+        let prefs_before = std::fs::read_to_string(dir.join("preferences.toml")).expect("preferences.toml");
+        let resume_before = std::fs::read_to_string(dir.join("resume.dat")).expect("resume.dat");
+        assert!(prefs_before.contains("audio_language = \"eng\""));
+        assert!(resume_before.contains(" 3\n") || resume_before.ends_with(" 3"));
+
+        // 1. Serial perime -> ignore, etat et disque inchanges.
+        let ignored = apply_audio_track_event(
+            Event::ExternalAudioTrack { label: utsushi_ui::osd::HiddenText("ZZ-TEST-ancien.flac".into()), serial: 4 },
+            &opening,
+            &mut data,
+            Some(&video),
+            false,
+            &mut ext_entry,
+            1_700_000_010,
+        );
+        assert_eq!(ignored, None);
+        assert!(ext_entry.is_none());
+
+        // 2. Mode normal : traitement reel de Event::ExternalAudioTrack.
+        let ui = apply_audio_track_event(
+            Event::ExternalAudioTrack { label: utsushi_ui::osd::HiddenText("ZZ-TEST-vf.flac".into()), serial: 5 },
+            &opening,
+            &mut data,
+            Some(&video),
+            false,
+            &mut ext_entry,
+            1_700_000_011,
+        );
+        assert_eq!(ui, Some(AudioTrackUiUpdate::External { label: "ZZ-TEST-vf.flac".into() }));
+        assert_eq!(ext_entry.as_ref().map(|e| (e.label.as_str(), e.active)), Some(("ZZ-TEST-vf.flac", true)));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("preferences.toml")).expect("preferences.toml apres mode normal"),
+            prefs_before,
+            "CB7 : preferences.toml ne doit pas changer apres ExternalAudioTrack"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("resume.dat")).expect("resume.dat apres mode normal"),
+            resume_before,
+            "CB7 : resume.dat ne doit pas changer apres ExternalAudioTrack"
+        );
+
+        // 3. Mode prive : activer le mode prive, capturer l'etat disque, puis derouler ExternalAudioTrack.
+        data.apply(crate::data::Change::Private(true));
+        let prefs_private_before = std::fs::read_to_string(dir.join("preferences.toml")).expect("prefs prive");
+        let resume_private_before = std::fs::read_to_string(dir.join("resume.dat")).expect("resume prive");
+        let ui_private = apply_audio_track_event(
+            Event::ExternalAudioTrack { label: utsushi_ui::osd::HiddenText("ZZ-TEST-prive.wav".into()), serial: 5 },
+            &opening,
+            &mut data,
+            Some(&video),
+            false,
+            &mut ext_entry,
+            1_700_000_012,
+        );
+        assert_eq!(ui_private, Some(AudioTrackUiUpdate::External { label: "ZZ-TEST-prive.wav".into() }));
+        assert_eq!(ext_entry.as_ref().map(|e| (e.label.as_str(), e.active)), Some(("ZZ-TEST-prive.wav", true)));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("preferences.toml")).expect("prefs apres mode prive"),
+            prefs_private_before,
+            "CB7 mode prive : preferences.toml inchange"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("resume.dat")).expect("resume apres mode prive"),
+            resume_private_before,
+            "CB7 mode prive : resume.dat inchange"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
