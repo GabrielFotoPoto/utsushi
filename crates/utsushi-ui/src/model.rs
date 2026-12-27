@@ -142,6 +142,12 @@ pub enum Effect {
     OpenContextMenu,
     /// Passer à la piste audio lisible suivante (lot M.1) : le moteur connaît les pistes et répond par un retour à l'écran.
     NextAudioTrack,
+    /// Avancer le son d'un pas (`-pas`, lot Son 0.5).
+    AudioDelayMinus,
+    /// Retarder le son d'un pas (`+pas`, lot Son 0.5).
+    AudioDelayPlus,
+    /// Remettre le décalage audio à `0 ms` (lot Son 0.5).
+    AudioDelayReset,
     /// Passer à la piste de sous-titres suivante, en cycle (lot ST.11) : le programme connaît les pistes et répond par un
     /// retour à l'écran.
     NextSubtitleTrack,
@@ -728,6 +734,9 @@ impl Model {
             ActionId::CloseFile => self.on_video(Effect::CloseFile),
             ActionId::ToggleAlwaysOnTop => vec![Effect::ToggleAlwaysOnTop],
             ActionId::NextAudioTrack => self.on_video(Effect::NextAudioTrack),
+            ActionId::AudioDelayMinus => self.on_video(Effect::AudioDelayMinus),
+            ActionId::AudioDelayPlus => self.on_video(Effect::AudioDelayPlus),
+            ActionId::AudioDelayReset => self.on_video(Effect::AudioDelayReset),
             ActionId::NextSubtitleTrack => self.on_video(Effect::NextSubtitleTrack),
             ActionId::OpenSubtitles => self.on_video(Effect::OpenSubtitleDialog),
             ActionId::ToggleMinimal => {

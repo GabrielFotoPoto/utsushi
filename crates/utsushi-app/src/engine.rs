@@ -30,7 +30,9 @@ use utsushi_ui::{ErrorKind, UserError};
 use crate::audio::{AudioControl, AudioThread};
 #[cfg(test)]
 use crate::audio_sync::REJOIN_LEAD_US;
-use crate::audio_sync::{AUDIBLE_RATES, AudioSyncState, SpeedMute};
+use crate::audio_sync::{
+    AUDIBLE_RATES, AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS, AUDIO_DELAY_SMOOTH_MAX_US, AudioSyncState, SpeedMute,
+};
 use crate::data::{intro_target_us, resume_target_us};
 use crate::map;
 use crate::piste_audio::{
@@ -143,6 +145,12 @@ pub enum Command {
     SetAudioLanguage(Option<SubtitleLanguage>),
     /// Piste audio sans langue retenue pour le prochain fichier ouvert (`None` : aucune).
     SetAudioTrackId(Option<u32>),
+    /// Ajuste le décalage audio/vidéo de `delta_ms` (`+` = retarder le son, `-` = avancer le son).
+    AdjustAudioDelay {
+        delta_ms: i32,
+    },
+    /// Remet le décalage audio/vidéo à `0 ms`.
+    ResetAudioDelay,
     Shutdown,
 }
 
@@ -171,6 +179,10 @@ impl std::fmt::Debug for Command {
             }
             Self::SetAudioLanguage(lang) => f.debug_tuple("SetAudioLanguage").field(&lang.is_some()).finish(),
             Self::SetAudioTrackId(id) => f.debug_tuple("SetAudioTrackId").field(id).finish(),
+            Self::AdjustAudioDelay { delta_ms } => {
+                f.debug_struct("AdjustAudioDelay").field("delta_ms", delta_ms).finish()
+            }
+            Self::ResetAudioDelay => f.write_str("ResetAudioDelay"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -215,6 +227,9 @@ pub enum Event {
     /// Les pistes audio du fichier pour le menu (M.2) : envoyé à l'ouverture puis à chaque changement (piste jouée,
     /// piste refusée à l'exécution).
     AudioTracks { entries: Vec<utsushi_ui::menu::AudioMenuEntry>, serial: u32 },
+    /// Décalage audio/vidéo courant après un réglage (`+` = son retardé, `-` = son avancé, `bounded` si bloqué à la
+    /// borne +/- 5000 ms).
+    AudioDelay { ms: i32, bounded: bool, serial: u32 },
 }
 
 /// Debug sans langue ni titre de piste/chapitre (C29).
@@ -259,6 +274,9 @@ impl std::fmt::Debug for Event {
             }
             Self::AudioTracks { entries, serial } => {
                 f.debug_struct("AudioTracks").field("entries", entries).field("serial", serial).finish()
+            }
+            Self::AudioDelay { ms, bounded, serial } => {
+                f.debug_struct("AudioDelay").field("ms", ms).field("bounded", bounded).field("serial", serial).finish()
             }
         }
     }
@@ -575,6 +593,8 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     audio_sync: AudioSyncState,
     /// Le son est coupé parce que la vitesse appliquée n'est pas 1x.
     speed_mute: SpeedMute,
+    /// Décalage audio/vidéo en temps du film (`+` = son retardé, `-` = son avancé), remis à zéro à chaque fichier.
+    audio_delay_us: i64,
 }
 
 enum Phase {
@@ -703,6 +723,16 @@ impl Worker {
             }
             Command::SetAudioTrackId(track_id) => {
                 self.audio_track_id = track_id;
+            }
+            Command::AdjustAudioDelay { delta_ms } => {
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.adjust_audio_delay(delta_ms, &self.sink, self.serial);
+                }
+            }
+            Command::ResetAudioDelay => {
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.reset_audio_delay(&self.sink, self.serial);
+                }
             }
             Command::Seek { target_us, serial } => {
                 self.serial = serial;
@@ -902,6 +932,7 @@ impl Worker {
             chapters: info.chapters.clone(),
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
+            audio_delay_us: 0,
         }));
         if !initial_tracks.is_empty() {
             (self.sink)(Event::AudioTracks { entries: initial_tracks, serial: self.serial });
@@ -1296,13 +1327,14 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             .and_then(|entry| entry.track_id);
         let percent = self.pacer.rate_percent();
         let start_us = if AUDIBLE_RATES.contains(&percent) {
-            let start_us = self.speed_mute.lead(percent, self.resume_target_us, floor);
+            let start_us = self.speed_mute.lead_with_delay(percent, self.resume_target_us, floor, self.audio_delay_us);
             // L'ancre de l'image date du son perdu : la garder ferait sauter des images.
             self.pacer.reset();
             self.audio_sync.reset();
             start_us
         } else {
-            floor.map_or(self.resume_target_us, |floor| floor.max(self.resume_target_us))
+            let target = SpeedMute::audio_target_us(self.resume_target_us, self.audio_delay_us);
+            floor.map_or(target, |floor| floor.max(target))
         };
         let start = AudioStart { track_id, start_us, paused: true, volume: self.audio_volume };
         let Some(Ok(mut audio)) = self.audio_retry.as_mut().map(|retry| retry.relaunch(start)) else {
@@ -1605,6 +1637,48 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.follow_speed(sink, serial);
     }
 
+    /// Ajuste le décalage audio/vidéo de `delta_ms` (`+` = son retardé, `-` = son avancé), borné à [-5000, +5000] ms.
+    /// Sans effet s'il n'y a aucune piste audio active (CA3).
+    fn adjust_audio_delay(&mut self, delta_ms: i32, sink: &Sink, serial: u32) {
+        if self.audio.is_none() {
+            return;
+        }
+        let cur_ms = (self.audio_delay_us / 1_000) as i32;
+        let next_ms = cur_ms.saturating_add(delta_ms).clamp(AUDIO_DELAY_MIN_MS, AUDIO_DELAY_MAX_MS);
+        let bounded = next_ms == cur_ms && delta_ms != 0;
+        self.apply_audio_delay(next_ms, bounded, sink, serial);
+    }
+
+    /// Remet le décalage audio/vidéo à `0 ms` (CA2). Sans effet s'il n'y a aucune piste audio active (CA3).
+    fn reset_audio_delay(&mut self, sink: &Sink, serial: u32) {
+        if self.audio.is_none() {
+            return;
+        }
+        self.apply_audio_delay(0, false, sink, serial);
+    }
+
+    fn apply_audio_delay(&mut self, next_ms: i32, bounded: bool, sink: &Sink, serial: u32) {
+        let old_us = self.audio_delay_us;
+        let new_us = i64::from(next_ms) * 1_000;
+        self.audio_delay_us = new_us;
+        // Sous 200 ms : ajustement lisse sans saut du fils audio ; au-delà : seul le fils audio saute via SpeedMute.
+        if new_us.abs_diff(old_us) > AUDIO_DELAY_SMOOTH_MAX_US as u64 {
+            let percent = self.pacer.rate_percent();
+            self.pacer.reset();
+            if let Err(kind) = self.speed_mute.resync_delay(
+                percent,
+                self.resume_target_us,
+                self.paused || self.held_after_end,
+                self.audio.as_mut(),
+                &mut self.audio_sync,
+                new_us,
+            ) {
+                self.drop_audio(kind);
+            }
+        }
+        sink(Event::AudioDelay { ms: next_ms, bounded, serial });
+    }
+
     /// Relance le son préparé après un retour à 1x, dès que l'image l'a rejoint ou que la vidéo est finie.
     fn rejoin_sound(&mut self, now_us: u64) {
         let media_us = if self.eos && self.queue.is_empty() {
@@ -1624,7 +1698,9 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
 
     /// Pause ou pas à pas : un son préparé en avance revient sur l'image montrée.
     fn hold_sound(&mut self) {
-        if let Err(kind) = self.speed_mute.hold(self.resume_target_us, self.audio.as_mut()) {
+        if let Err(kind) =
+            self.speed_mute.hold_with_delay(self.resume_target_us, self.audio.as_mut(), self.audio_delay_us)
+        {
             self.drop_audio(kind);
         }
     }
@@ -1632,12 +1708,13 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// Coupe ou rétablit le son d'après la vitesse appliquée, que le décodeur peut avoir ramenée (C72).
     fn follow_speed(&mut self, sink: &Sink, serial: u32) {
         let percent = self.pacer.rate_percent();
-        match self.speed_mute.follow(
+        match self.speed_mute.follow_with_delay(
             percent,
             self.resume_target_us,
             self.paused || self.held_after_end,
             self.audio.as_mut(),
             &mut self.audio_sync,
+            self.audio_delay_us,
         ) {
             Ok(true) => sink(Event::SoundMuted { percent: percent as i32, serial }),
             Ok(false) => {}
@@ -1699,20 +1776,22 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if let Some(pair) = self.packet_channel.as_mut() {
             pair.demux.seek(self.epoch, SeekMode::Precise, target_us)?;
         }
-        if let Some(audio) = self.audio.as_mut()
-            && let Err(kind) = audio.seek(target_us)
+        let was_held = std::mem::take(&mut self.held_after_end);
+        let percent = self.pacer.rate_percent();
+        match self.speed_mute.seek_with_delay(percent, target_us, self.paused, self.audio.as_mut(), self.audio_delay_us)
         {
-            self.drop_audio(kind);
+            Ok(was_rejoining) => {
+                if !was_rejoining
+                    && was_held
+                    && let Some(audio) = self.audio.as_mut()
+                {
+                    audio.set_paused(self.speed_mute.paused(self.paused));
+                }
+            }
+            Err(kind) => self.drop_audio(kind),
         }
         if let Some(pending) = self.relaunches.pending.as_mut() {
             pending.start_us = None;
-        }
-        // Après le saut du son : sa sortie est vidée avant qu'il reprenne.
-        let was_held = std::mem::take(&mut self.held_after_end);
-        if (self.speed_mute.seeked() || was_held)
-            && let Some(audio) = self.audio.as_mut()
-        {
-            audio.set_paused(self.speed_mute.paused(self.paused));
         }
         self.queue.clear();
         self.eos = false;
@@ -1836,13 +1915,18 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         Ok(())
     }
 
-    /// Horloge de référence : l'horloge audio maître à 1x quand elle est disponible, sinon son repli ancré
-    /// sur la dernière position audio connue, sinon `None` (le Pacer garde son horloge murale ancrée).
+    /// Horloge de référence : l'horloge audio maître décalée de `audio_delay_us` quand elle est disponible, sinon
+    /// son repli ancré sur la dernière position audio connue, sinon `None` (le Pacer garde son horloge murale ancrée).
     fn audio_master_clock_us(&mut self, now_wall_us: u64) -> Option<i64> {
         if self.speed_mute.is_silent() {
             return None;
         }
-        self.audio_sync.master_clock_us(self.audio.as_ref(), self.pacer.rate_percent() as i32, now_wall_us)
+        self.audio_sync.video_clock_us(
+            self.audio.as_ref(),
+            self.pacer.rate_percent() as i32,
+            now_wall_us,
+            self.audio_delay_us,
+        )
     }
 
     fn emit_started(&mut self, sink: &Sink, serial: u32) {
@@ -2353,6 +2437,7 @@ mod recyclage_fils_tests {
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
+            audio_delay_us: 0,
         }
     }
 
@@ -2847,6 +2932,7 @@ mod recyclage_fils_tests {
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
+            audio_delay_us: 0,
         }
     }
 
@@ -3605,6 +3691,7 @@ mod son_s3_tests {
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
+            audio_delay_us: 0,
         }
     }
 
@@ -4912,6 +4999,7 @@ mod son_s3_tests {
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
+            audio_delay_us: 0,
         }
     }
 
@@ -5118,6 +5206,7 @@ mod son_s3_tests {
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
+            audio_delay_us: 0,
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -5199,6 +5288,7 @@ mod son_s3_tests {
             chapters: Vec::new(),
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
+            audio_delay_us: 0,
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -5237,5 +5327,93 @@ mod son_s3_tests {
         let emitted = events.lock().expect("ev");
         assert!(!emitted.iter().any(|e| matches!(e, Event::AudioNotice { .. })), "0 AudioNotice attendu : {emitted:?}");
         assert!(!emitted.iter().any(|e| matches!(e, Event::Failed { .. })), "0 Failed attendu : {emitted:?}");
+    }
+
+    // --- PR 4 : decalage audio/video dans Play (CA1 a CA4, reprise, sans audio) ---
+
+    /// CA1, CA2, CA3, CA4 et reprise sans decalage :
+    /// +100 ms puis -150 ms => +100 ms puis -50 ms (horloge video decalee, sans saut audio ni relance decodeur) ;
+    /// remise a zero depuis +300 ms => saut audio seul via SpeedMute ;
+    /// bornes +/- 5000 ms ; sans piste audio => aucun effet ; changement de piste conserve le decalage ;
+    /// resume_target_us garde la position de l'image sans le decalage.
+    #[test]
+    fn given_play_with_audio_when_delay_adjusted_reset_bounded_or_switched_then_ca1_to_ca4_and_resume_hold() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(10_000_000),
+            blocks: 4,
+            ..Default::default()
+        });
+        play.resume_target_us = 10_000_000;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: Sink = {
+            let events = Arc::clone(&events);
+            Box::new(move |ev| events.lock().expect("ev").push(ev))
+        };
+
+        // CA1 : +100 ms puis -150 ms => +100 ms puis -50 ms (pas courts <= 200 ms : aucun saut audio).
+        play.adjust_audio_delay(100, &sink, 7);
+        assert_eq!(play.audio_delay_us, 100_000);
+        assert_eq!(play.audio_master_clock_us(0), Some(10_100_000));
+        assert!(play.audio.as_ref().expect("audio").calls.is_empty(), "pas court : aucun saut audio");
+
+        play.adjust_audio_delay(-150, &sink, 7);
+        assert_eq!(play.audio_delay_us, -50_000);
+        assert_eq!(play.audio_master_clock_us(10_000), Some(9_950_000));
+        assert!(play.audio.as_ref().expect("audio").calls.is_empty(), "pas court : aucun saut audio");
+
+        // CA2 : remise a zero depuis +300 ms (> 200 ms) => 0 ms et saut du fils audio seul via SpeedMute.
+        play.audio_delay_us = 300_000;
+        play.reset_audio_delay(&sink, 7);
+        assert_eq!(play.audio_delay_us, 0);
+        assert!(play.speed_mute.is_silent(), "grand ecart > 200 ms : SpeedMute recale le son");
+        assert!(
+            play.audio.as_ref().expect("audio").calls.iter().any(|c| c.starts_with("saut ")),
+            "seul le fils audio saute"
+        );
+        play.speed_mute.rejoin(i64::MAX, play.audio.as_mut(), &mut play.audio_sync);
+
+        // CA3 : bornes +5000 ms et -5000 ms.
+        play.audio_delay_us = 5_000_000;
+        play.adjust_audio_delay(50, &sink, 7);
+        assert_eq!(play.audio_delay_us, 5_000_000);
+        play.audio_delay_us = -5_000_000;
+        play.adjust_audio_delay(-50, &sink, 7);
+        assert_eq!(play.audio_delay_us, -5_000_000);
+
+        // CA4 : changement de piste dans le meme fichier conserve +150 ms.
+        play.audio_delay_us = 150_000;
+        play.audio_tracks = AudioTracks::from_probe(&[
+            audio_info(Codec::Flac, true, 2, "Piste 1"),
+            audio_info(Codec::Flac, false, 2, "Piste 2"),
+        ]);
+        play.request_next_audio_track(&sink, 7);
+        assert_eq!(play.audio_delay_us, 150_000, "le decalage est conserve au changement de piste");
+
+        // Reprise : resume_target_us reste la position de l'image, sans le decalage.
+        play.queue.push_back(Frame { slot: 0, pts_us: 10_150_000, fence_val: 1 });
+        play.audio.as_mut().expect("audio").position = Some(10_000_000);
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        play.present(&mut renderer, &sink, 7, Instant::now()).expect("present");
+        assert_eq!(play.resume_target_us, 10_150_000, "position de reprise = image, sans le decalage");
+
+        let emitted: Vec<_> = events
+            .lock()
+            .expect("ev")
+            .iter()
+            .filter_map(|e| match e {
+                Event::AudioDelay { ms, bounded, serial } => Some((*ms, *bounded, *serial)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted, [(100, false, 7), (-50, false, 7), (0, false, 7), (5000, true, 7), (-5000, true, 7)]);
+
+        // CA3 : sans piste audio, aucun effet et aucun Event::AudioDelay.
+        play.audio = None;
+        play.audio_delay_us = 0;
+        let before = events.lock().expect("ev").len();
+        play.adjust_audio_delay(50, &sink, 7);
+        play.reset_audio_delay(&sink, 7);
+        assert_eq!(play.audio_delay_us, 0);
+        assert_eq!(events.lock().expect("ev").len(), before, "aucun evenement sans piste audio");
     }
 }

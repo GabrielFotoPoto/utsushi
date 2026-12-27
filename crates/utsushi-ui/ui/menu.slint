@@ -91,6 +91,8 @@ export component MenuWindow inherits Window {
         : kind == "open-folder" ? Texts.menu-open-folder
         : kind == "open-subtitles" ? Texts.menu-open-subtitles
         : kind == "audio-submenu" ? Texts.menu-audio
+        : kind == "audio-delay-submenu" ? Texts.menu-audio-delay
+        : kind == "audio-delay-reset" ? Texts.menu-audio-delay-reset
         : kind == "subtitles-submenu" ? Texts.menu-subtitles
         : kind == "intro-submenu" ? Texts.menu-intro
         : kind == "subtitles-off" ? Texts.menu-subtitles-off
@@ -107,6 +109,8 @@ export component MenuWindow inherits Window {
         : row.kind == "subtitles-track" ? row.label + " (" + Texts.menu-subtitles-external + ")"
         : row.kind == "intro-set" ? Texts.menu-intro-set(row.label)
         : row.kind == "intro-forget" ? Texts.menu-intro-forget(row.label)
+        : row.kind == "audio-delay-minus" ? Texts.menu-audio-delay-minus(row.detail)
+        : row.kind == "audio-delay-plus" ? Texts.menu-audio-delay-plus(row.detail)
         : root.label-of(row.kind)
     }
 
@@ -242,7 +246,7 @@ export component MenuWindow inherits Window {
                             }
 
                             Text {
-                                text: row.kind == "audio-submenu" || row.kind == "subtitles-submenu" || ((row.kind == "intro-submenu" || row.kind == "scale-submenu") && !row.unavailable) ? row.shortcut + "  >" : row.shortcut;
+                                text: row.kind == "audio-submenu" || row.kind == "audio-delay-submenu" || row.kind == "subtitles-submenu" || ((row.kind == "intro-submenu" || row.kind == "scale-submenu") && !row.unavailable) ? row.shortcut + "  >" : row.shortcut;
                                 color: index == root.selected ? Theme.on-accent : Theme.text-muted;
                                 font-size: Theme.font-size;
                                 vertical-alignment: center;

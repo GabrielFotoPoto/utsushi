@@ -402,6 +402,8 @@ fn build(setup: Setup) -> Result<(), StartError> {
         shortcuts_unavailable: Cell::new(false),
         menu_state: RefCell::new(None),
         audio_entries: RefCell::new(Vec::new()),
+        audio_delay_ms: Cell::new(0),
+        audio_delay_reset_osd: Cell::new(false),
         subtitle_track: RefCell::new(None),
         subtitle_enabled: Cell::new(false),
         subtitle_tracks: RefCell::new(SubtitleTracks::default()),
@@ -573,6 +575,10 @@ struct App {
     menu_state: RefCell<Option<ContextMenu>>,
     /// Pistes audio du fichier pour la section Audio du menu (M.2), tenues à jour par le moteur.
     audio_entries: RefCell<Vec<AudioMenuEntry>>,
+    /// Décalage audio/vidéo courant en ms (remis à 0 à chaque nouveau fichier, jamais écrit sur disque).
+    audio_delay_ms: Cell<i32>,
+    /// Confirme « 0 ms » à l'OSD au démarrage du prochain fichier si le précédent avait un décalage actif (CA2).
+    audio_delay_reset_osd: Cell<bool>,
     /// Sous-titres externes (T.2b) : au plus une piste, jamais mémorisée ; `subtitle_enabled` la montre ou la cache.
     subtitle_track: RefCell<Option<SubtitleTrack>>,
     subtitle_enabled: Cell<bool>,
@@ -1012,6 +1018,13 @@ impl App {
                 Effect::Quit => self.quit(),
                 Effect::ToggleBitrate(on) => self.set_bitrate_polling(on),
                 Effect::NextAudioTrack => self.send(EngineCommand::NextAudioTrack),
+                Effect::AudioDelayMinus => {
+                    self.send(EngineCommand::AdjustAudioDelay { delta_ms: -self.audio_delay_step_ms() });
+                }
+                Effect::AudioDelayPlus => {
+                    self.send(EngineCommand::AdjustAudioDelay { delta_ms: self.audio_delay_step_ms() });
+                }
+                Effect::AudioDelayReset => self.send(EngineCommand::ResetAudioDelay),
                 Effect::OpenContextMenu => self.open_context_menu(),
                 Effect::SetShortcutsOpen(open) => self.set_shortcuts_open(open),
                 Effect::OpenProperties => self.open_properties(),
@@ -1028,6 +1041,11 @@ impl App {
         if let Some(engine) = self.engine.borrow().as_ref() {
             engine.send(command);
         }
+    }
+
+    /// Pas du décalage audio (50 ms par défaut en attendant `audio_delay_step_ms` de la PR 2 `feat/son-prefs-v5`).
+    fn audio_delay_step_ms(&self) -> i32 {
+        crate::audio_sync::DEFAULT_AUDIO_DELAY_STEP_MS
     }
 
     fn open_dialog(&self) {
@@ -1140,6 +1158,8 @@ impl App {
         self.main.set_audio_notice_id("".into());
         self.main.set_audio_track_index(0);
         self.audio_entries.borrow_mut().clear();
+        let had_audio_delay = self.audio_delay_ms.replace(0) != 0;
+        self.audio_delay_reset_osd.set(had_audio_delay);
         self.clear_subtitles();
         self.main.set_sandbox_repair_error(0);
         self.main.set_sandbox_repair_file("".into());
@@ -1278,6 +1298,8 @@ impl App {
         self.main.set_audio_notice_id("".into());
         self.main.set_audio_track_index(0);
         self.audio_entries.borrow_mut().clear();
+        self.audio_delay_ms.set(0);
+        self.audio_delay_reset_osd.set(false);
         self.clear_subtitles();
         self.sync_data();
         self.apply(effects);
@@ -1321,6 +1343,9 @@ impl App {
                 // Le moteur a ouvert à la position gardée (D1) : rien à déplacer, seulement le dire.
                 let resume = resumed_at(&started).map(format_time);
                 self.set_notice(matrix_notice(&started), resume);
+                if self.audio_delay_reset_osd.replace(false) {
+                    self.show_osd(OsdMessage::AudioDelay { ms: 0, bounded: false });
+                }
                 // Déjà en plein écran (commande d'un second lancement) : ne pas en sortir.
                 let wants_fullscreen = self.fullscreen_on_start.replace(false);
                 if wants_fullscreen && !self.model.borrow().is_fullscreen() {
@@ -1439,6 +1464,12 @@ impl App {
             Event::AudioTracks { entries, serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     *self.audio_entries.borrow_mut() = entries;
+                }
+            }
+            Event::AudioDelay { ms, bounded, serial } => {
+                if self.opening.borrow().accepts_failure(serial) {
+                    self.audio_delay_ms.set(ms);
+                    self.show_osd(OsdMessage::AudioDelay { ms, bounded });
                 }
             }
             Event::AudioTrackSingle { serial } => {
@@ -2355,6 +2386,7 @@ impl App {
         let menu = {
             let model = self.model.borrow();
             ContextMenu::open_with_audio(model.playlist(), model.table(), self.audio_entries.borrow().clone())
+                .with_audio_delay(self.audio_delay_ms.get(), self.audio_delay_step_ms())
                 .with_subtitles(model.has_video().then(|| self.subtitle_menu()))
                 .with_intro(self.intro_menu(&model))
                 .with_scale(model.video_interactive().then(|| self.scale_choices(model.is_fullscreen())))

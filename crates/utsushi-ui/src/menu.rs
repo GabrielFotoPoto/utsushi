@@ -210,6 +210,8 @@ pub enum MenuTarget {
     AudioSubmenu,
     /// Une piste audio, par son identifiant de conteneur.
     AudioTrack(u32),
+    /// La ligne « Décalage audio » dans le sous-menu Audio : ouvre le sous-menu de réglage.
+    AudioDelaySubmenu,
     /// La ligne « Sous-titres » : ouvre le sous-menu (ST.11).
     SubtitleSubmenu,
     /// La ligne « Début des vidéos du dossier » : ouvre le sous-menu (lot D-b3).
@@ -316,6 +318,7 @@ impl MenuItem {
             MenuTarget::Action(action) => action.name(),
             MenuTarget::AudioSubmenu => "audio-submenu",
             MenuTarget::AudioTrack(_) => "audio-track",
+            MenuTarget::AudioDelaySubmenu => "audio-delay-submenu",
             MenuTarget::SubtitleSubmenu => "subtitles-submenu",
             MenuTarget::IntroSubmenu => "intro-submenu",
             MenuTarget::IntroSet(_) => "intro-set",
@@ -374,6 +377,7 @@ pub enum MenuStep {
 pub enum MenuLevel {
     Main,
     Audio,
+    AudioDelay,
     Subtitles,
     Intro,
     Scale,
@@ -383,15 +387,20 @@ pub enum MenuLevel {
 pub struct ContextMenu {
     main: Vec<MenuItem>,
     audio: Vec<MenuItem>,
+    audio_delay: Vec<MenuItem>,
     subtitles: Vec<MenuItem>,
     intro: Vec<MenuItem>,
     scale: Vec<MenuItem>,
     /// Touches des cinq tailles (aucune sur macOS), lues dans la table à l'ouverture.
     scale_shortcuts: [String; 5],
+    /// Touches du décalage audio (avancer, retarder, remettre à 0 ms), lues dans la table à l'ouverture.
+    audio_delay_shortcuts: [String; 3],
     level: MenuLevel,
     selected: usize,
     /// Ligne sélectionnée du premier niveau, rendue au retour du sous-menu.
     main_selected: usize,
+    /// Ligne sélectionnée du sous-menu Audio, rendue au retour du sous-menu Décalage audio.
+    audio_selected: usize,
     /// Touche de « Sous-titres » (piste suivante), lue dans la table à l'ouverture.
     table_shortcut: String,
 }
@@ -426,6 +435,7 @@ impl ContextMenu {
         ContextMenu {
             main,
             audio,
+            audio_delay: Vec::new(),
             subtitles: Vec::new(),
             intro: Vec::new(),
             scale: Vec::new(),
@@ -434,11 +444,37 @@ impl ContextMenu {
                 let inputs = table.inputs_of(action).into_iter().map(|input| input.to_string());
                 inputs.into_iter().find(|keys| keys.ends_with(|c: char| c.is_ascii_digit())).unwrap_or_default()
             }),
+            audio_delay_shortcuts: [
+                shortcut_of(ActionId::AudioDelayMinus),
+                shortcut_of(ActionId::AudioDelayPlus),
+                shortcut_of(ActionId::AudioDelayReset),
+            ],
             level: MenuLevel::Main,
             selected: 0,
             main_selected: 0,
+            audio_selected: 0,
             table_shortcut: shortcut_of(ActionId::NextSubtitleTrack),
         }
+    }
+
+    /// Ajoute la ligne « Décalage audio » (et son sous-menu Avancer / Retarder / 0 ms) dans le sous-menu Audio
+    /// lorsqu'il existe au moins une piste audio (lot Son 0.5).
+    pub fn with_audio_delay(mut self, delay_ms: i32, step_ms: i32) -> ContextMenu {
+        if self.audio.is_empty() {
+            return self;
+        }
+        let mut delay_row = MenuItem::row(MenuTarget::AudioDelaySubmenu, String::new(), false, false);
+        delay_row.shortcut = if delay_ms > 0 { format!("+{delay_ms} ms") } else { format!("{delay_ms} ms") };
+        self.audio.push(delay_row);
+
+        let mut minus =
+            MenuItem::action(ActionId::AudioDelayMinus, self.audio_delay_shortcuts[0].clone(), false, false);
+        minus.detail = format!("-{step_ms} ms");
+        let mut plus = MenuItem::action(ActionId::AudioDelayPlus, self.audio_delay_shortcuts[1].clone(), false, false);
+        plus.detail = format!("+{step_ms} ms");
+        let reset = MenuItem::action(ActionId::AudioDelayReset, self.audio_delay_shortcuts[2].clone(), false, false);
+        self.audio_delay = vec![minus, plus, reset];
+        self
     }
 
     /// Ajoute la section « Sous-titres » (ST.11) : `None` quand il n'y a pas de vidéo (pas de section, comme « Audio » sans
@@ -537,6 +573,7 @@ impl ContextMenu {
         match self.level {
             MenuLevel::Main => &self.main,
             MenuLevel::Audio => &self.audio,
+            MenuLevel::AudioDelay => &self.audio_delay,
             MenuLevel::Subtitles => &self.subtitles,
             MenuLevel::Intro => &self.intro,
             MenuLevel::Scale => &self.scale,
@@ -566,15 +603,24 @@ impl ContextMenu {
 
     /// Ouvre un sous-menu : la ligne cochée (piste jouée ou affichée) est sélectionnée, sinon la première.
     fn open_level(&mut self, level: MenuLevel) -> MenuStep {
-        self.main_selected = self.selected;
+        if self.level == MenuLevel::Main {
+            self.main_selected = self.selected;
+        } else if self.level == MenuLevel::Audio {
+            self.audio_selected = self.selected;
+        }
         self.level = level;
         self.selected = self.items().iter().position(|item| item.checked).unwrap_or(0);
         MenuStep::Reshape
     }
 
-    fn back_to_main(&mut self) -> MenuStep {
-        self.level = MenuLevel::Main;
-        self.selected = self.main_selected.min(self.main.len() - 1);
+    fn back_one_level(&mut self) -> MenuStep {
+        if self.level == MenuLevel::AudioDelay {
+            self.level = MenuLevel::Audio;
+            self.selected = self.audio_selected.min(self.audio.len().saturating_sub(1));
+        } else {
+            self.level = MenuLevel::Main;
+            self.selected = self.main_selected.min(self.main.len().saturating_sub(1));
+        }
         MenuStep::Reshape
     }
 
@@ -583,6 +629,7 @@ impl ContextMenu {
         let item = &self.items()[self.selected];
         let submenu = match item.target {
             MenuTarget::AudioSubmenu => Some(MenuLevel::Audio),
+            MenuTarget::AudioDelaySubmenu => Some(MenuLevel::AudioDelay),
             MenuTarget::SubtitleSubmenu => Some(MenuLevel::Subtitles),
             MenuTarget::IntroSubmenu if !item.unavailable => Some(MenuLevel::Intro),
             MenuTarget::ScaleSubmenu if !item.unavailable => Some(MenuLevel::Scale),
@@ -607,17 +654,18 @@ impl ContextMenu {
             MenuPress::Last => last,
             MenuPress::Right => {
                 return match submenu {
-                    Some(level) if self.level == MenuLevel::Main => self.open_level(level),
-                    _ => MenuStep::Stay,
+                    Some(level) => self.open_level(level),
+                    None => MenuStep::Stay,
                 };
             }
             MenuPress::Left => {
-                return if self.level == MenuLevel::Main { MenuStep::Stay } else { self.back_to_main() };
+                return if self.level == MenuLevel::Main { MenuStep::Stay } else { self.back_one_level() };
             }
             MenuPress::Activate => {
                 let item = &self.items()[self.selected];
                 return match item.target {
                     MenuTarget::AudioSubmenu => self.open_level(MenuLevel::Audio),
+                    MenuTarget::AudioDelaySubmenu => self.open_level(MenuLevel::AudioDelay),
                     MenuTarget::SubtitleSubmenu => self.open_level(MenuLevel::Subtitles),
                     MenuTarget::Action(_)
                     | MenuTarget::AudioTrack(_)
@@ -644,7 +692,7 @@ impl ContextMenu {
                 };
             }
             MenuPress::Close => {
-                return if self.level == MenuLevel::Main { MenuStep::Close } else { self.back_to_main() };
+                return if self.level == MenuLevel::Main { MenuStep::Close } else { self.back_one_level() };
             }
             MenuPress::Other => return MenuStep::Stay,
         };
