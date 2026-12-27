@@ -1,1 +1,0 @@
-- **Dépendances (sécurité)** : mise à jour de `field-offset` de 0.3.6 vers 0.3.8 dans les verrous Cargo (`Cargo.lock`, `spikes/c37-fenetre-possedee/Cargo.lock`, `spikes/s73-superposition-transparente/Cargo.lock`) pour corriger le défaut de variance sur `FieldOffset::apply_mut` (Diggsey/rust-field-offset#31).
