@@ -1423,3 +1423,39 @@ msgstr "Delay audio ({})"
 
 msgid "Remettre à 0 ms"
 msgstr "Reset to 0 ms"
+
+msgid "Piste externe : {}"
+msgstr "External track: {}"
+
+msgid "Fichier audio sur le réseau refusé"
+msgstr "Network audio file refused"
+
+msgid "Utsushi n'ouvre pas les fichiers audio sur le réseau par sécurité. Copiez le fichier sur un disque local. La piste audio d'origine continue."
+msgstr "Utsushi does not open audio files on the network for security. Copy the file to a local drive. The original audio track continues."
+
+msgid "Fichier audio illisible"
+msgstr "Audio file unreadable"
+
+msgid "Le fichier audio choisi n'a pas pu être ouvert. Vérifiez qu'il existe encore et que vous avez le droit de le lire. La piste audio d'origine continue."
+msgstr "The chosen audio file could not be opened. Check that it still exists and that you have permission to read it. The original audio track continues."
+
+msgid "Fichier audio non pris en charge"
+msgstr "Audio file not supported"
+
+msgid "Cette version d'Utsushi ne peut pas lire ce fichier audio (format non pris en charge ou fichier abîmé). La piste audio d'origine continue."
+msgstr "This version of Utsushi cannot play this audio file (unsupported format or damaged file). The original audio track continues."
+
+msgid "Ouverture de la piste audio interrompue"
+msgstr "External audio track failed to start"
+
+msgid "Le fichier audio externe n'a pas démarré à temps ou s'est arrêté. La piste audio d'origine continue."
+msgstr "The external audio file did not start in time or stopped unexpectedly. The original audio track continues."
+
+msgid "Ouvrir un fichier audio..."
+msgstr "Open an audio file..."
+
+msgid "Ouvrir un fichier audio"
+msgstr "Open an audio file"
+
+msgid "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
+msgstr "Audio files (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"

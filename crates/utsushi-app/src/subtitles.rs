@@ -22,7 +22,7 @@ use utsushi_ui::subtitles::TimedText;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{FILE_NAME_OPENED, GetFinalPathNameByHandleW};
 
-use crate::folder::is_unc_path;
+use crate::folder::{LocalPathError, check_local_path_allowed};
 
 /// Pourquoi des sous-titres n'ont pas été chargés (jamais un chemin ni un texte du fichier).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,18 +158,28 @@ pub struct SubtitleConfig {
     pub timeouts: Timeouts,
 }
 
-/// Ouvre le fichier choisi pour le transmettre au fils. Refuse un chemin réseau, un dossier, un fichier spécial ou absent
-/// et tout fichier de plus de 8 Mio (borne de l'analyseur, vérifiée ici avant de lancer quoi que ce soit).
+/// Ouvre le fichier choisi pour le transmettre au fils. Refuse un chemin réseau, un préfixe spécial hors liste
+/// d'autorisés (`\\?\GLOBALROOT\...`, `\\.\...`), un dossier, un fichier spécial ou absent et tout fichier de plus de
+/// 8 Mio (borne de l'analyseur, vérifiée ici avant de lancer quoi que ce soit).
 pub fn open_subtitle_file(path: &Path) -> Result<File, SubtitleError> {
-    if is_unc_path(path) {
-        return Err(SubtitleError::Network);
+    if let Err(err) = check_local_path_allowed(path) {
+        return Err(match err {
+            LocalPathError::Network => SubtitleError::Network,
+            LocalPathError::DisallowedPrefix => SubtitleError::Unreadable,
+        });
     }
     let file = File::open(path).map_err(|_| SubtitleError::Unreadable)?;
     // Le chemin écrit peut être local alors que le fichier ouvert est sur le réseau (lien symbolique, jonction) : on
     // contrôle aussi le chemin **final** de la poignée ouverte. Un chemin final illisible est refusé.
     match final_path(&file) {
-        Some(final_path) if is_unc_path(&final_path) => return Err(SubtitleError::Network),
-        Some(_) => {}
+        Some(final_path) => {
+            if let Err(err) = check_local_path_allowed(&final_path) {
+                return Err(match err {
+                    LocalPathError::Network => SubtitleError::Network,
+                    LocalPathError::DisallowedPrefix => SubtitleError::Unreadable,
+                });
+            }
+        }
         None => return Err(SubtitleError::Unreadable),
     }
     let meta = file.metadata().map_err(|_| SubtitleError::Unreadable)?;
@@ -476,9 +486,45 @@ mod tests {
         let file = File::open(&path).unwrap();
         let resolved = final_path(&file).expect("chemin final");
         assert!(resolved.to_string_lossy().starts_with(r"\\?\"), "{resolved:?}");
-        assert!(!is_unc_path(&resolved));
+        assert!(!crate::folder::is_unc_path(&resolved));
         // Le chemin final d'un partage réseau est `\\?\UNC\...` : reconnu comme réseau.
-        assert!(is_unc_path(Path::new(r"\\?\UNC\serveur\partage\ZZ-TEST.srt")));
+        assert!(crate::folder::is_unc_path(Path::new(r"\\?\UNC\serveur\partage\ZZ-TEST.srt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_device_namespace_unc_subtitle_when_opened_then_network_error_without_open() {
+        for unc in [
+            r"\\.\UNC\serveur\partage\ZZ-TEST.srt",
+            r"\\.\unc\serveur\partage\ZZ-TEST.srt",
+            "//./UNC/serveur/partage/ZZ-TEST.srt",
+        ] {
+            assert_eq!(open_subtitle_file(Path::new(unc)).unwrap_err(), SubtitleError::Network, "{unc}");
+        }
+    }
+
+    #[test]
+    fn given_globalroot_or_device_prefix_subtitle_when_opened_then_refused_before_open() {
+        for disallowed in [
+            r"\\?\GLOBALROOT\Device\Mup\serveur\partage\ZZ-TEST.srt",
+            r"\\.\GLOBALROOT\Device\Mup\serveur\partage\ZZ-TEST.srt",
+            r"\\.\PhysicalDrive0",
+            r"\\.\NUL",
+        ] {
+            assert_eq!(
+                open_subtitle_file(Path::new(disallowed)).unwrap_err(),
+                SubtitleError::Unreadable,
+                "{disallowed}"
+            );
+        }
+        // Un chemin local verbatim `\\?\C:\...` reste accepte.
+        let dir = std::env::temp_dir().join(format!("ZZ-TEST-sub-verbatim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ZZ-TEST.srt");
+        std::fs::write(&path, b"1\n00:00:01,000 --> 00:00:02,000\nBonjour\n").unwrap();
+        let verbatim = PathBuf::from(format!(r"\\?\{}", path.display()));
+        assert!(open_subtitle_file(&verbatim).is_ok(), "chemin verbatim local accepte : {verbatim:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

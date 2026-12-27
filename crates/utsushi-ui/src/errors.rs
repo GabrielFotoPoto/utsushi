@@ -60,6 +60,14 @@ pub enum ErrorKind {
     AudioStopped,
     /// La piste audio par défaut est illisible : une autre piste du fichier est lue à sa place (R4, avis unique).
     AudioTrackSkipped,
+    /// Le fichier audio externe est sur un partage réseau, refusé par sécurité (lot Son 0.5, C18).
+    ExternalAudioNetwork,
+    /// Le fichier audio externe est introuvable, dossier ou illisible (lot Son 0.5).
+    ExternalAudioUnreadable,
+    /// Le fichier audio externe est dans un format non pris en charge ou abîmé ; la piste d'origine continue (lot Son 0.5).
+    ExternalAudioUnsupported,
+    /// Le fichier audio externe n'a pas démarré à temps ou s'est arrêté ; la piste d'origine continue (lot Son 0.5).
+    ExternalAudioFailed,
     /// Le dossier ouvert ne contient aucun fichier vidéo lisible par cette version (S.7 vidéo).
     FolderEmpty,
     /// Le dossier ouvert est sur un partage réseau UNC, refusé par sécurité (CS23, C18).
@@ -81,7 +89,7 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 35] = [
+    pub const ALL: [ErrorKind; 39] = [
         ErrorKind::Corrupt,
         ErrorKind::GpuUnsuitable,
         ErrorKind::Unsupported,
@@ -108,6 +116,10 @@ impl ErrorKind {
         ErrorKind::UnsupportedChroma,
         ErrorKind::AudioStopped,
         ErrorKind::AudioTrackSkipped,
+        ErrorKind::ExternalAudioNetwork,
+        ErrorKind::ExternalAudioUnreadable,
+        ErrorKind::ExternalAudioUnsupported,
+        ErrorKind::ExternalAudioFailed,
         ErrorKind::FolderEmpty,
         ErrorKind::FolderNetworkRefused,
         ErrorKind::SubtitlesUnreadable,
@@ -149,6 +161,10 @@ impl ErrorKind {
             ErrorKind::UnsupportedChroma => "unsupported-chroma",
             ErrorKind::AudioStopped => "audio-stopped",
             ErrorKind::AudioTrackSkipped => "audio-track-skipped",
+            ErrorKind::ExternalAudioNetwork => "external-audio-network",
+            ErrorKind::ExternalAudioUnreadable => "external-audio-unreadable",
+            ErrorKind::ExternalAudioUnsupported => "external-audio-unsupported",
+            ErrorKind::ExternalAudioFailed => "external-audio-failed",
             ErrorKind::SubtitlesUnreadable => "subtitles-unreadable",
             ErrorKind::SubtitlesNetwork => "subtitles-network",
             ErrorKind::SubtitlesTooLarge => "subtitles-too-large",
@@ -264,6 +280,22 @@ impl ErrorKind {
             ErrorKind::AudioTrackSkipped => (
                 "Une autre piste audio est lue",
                 "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place.",
+            ),
+            ErrorKind::ExternalAudioNetwork => (
+                "Fichier audio sur le réseau refusé",
+                "Utsushi n'ouvre pas les fichiers audio sur le réseau par sécurité. Copiez le fichier sur un disque local. La piste audio d'origine continue.",
+            ),
+            ErrorKind::ExternalAudioUnreadable => (
+                "Fichier audio illisible",
+                "Le fichier audio choisi n'a pas pu être ouvert. Vérifiez qu'il existe encore et que vous avez le droit de le lire. La piste audio d'origine continue.",
+            ),
+            ErrorKind::ExternalAudioUnsupported => (
+                "Fichier audio non pris en charge",
+                "Cette version d'Utsushi ne peut pas lire ce fichier audio (format non pris en charge ou fichier abîmé). La piste audio d'origine continue.",
+            ),
+            ErrorKind::ExternalAudioFailed => (
+                "Ouverture de la piste audio interrompue",
+                "Le fichier audio externe n'a pas démarré à temps ou s'est arrêté. La piste audio d'origine continue.",
             ),
             ErrorKind::FolderEmpty => {
                 ("Dossier sans fichier lisible", "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire.")
