@@ -20,6 +20,7 @@ Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non sign�
 ### Sécurité
 
 - **Chemins réseau pour les sous-titres externes (Windows)** : une forme de chemin réseau (`\\.\UNC\...`) était contactée avant d'être refusée ; elle est désormais bloquée avant tout accès au disque (défaut présent dans la `0.4.0`).
+- **Dépendance (`field-offset`)** : mise à jour de la bibliothèque `field-offset` vers la version 0.3.8 pour corriger un défaut de sécurité mémoire ; selon la lecture du code, la `0.4.0` n'est pas touchée en pratique.
 
 ### Ajouté
 
