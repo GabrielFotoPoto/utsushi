@@ -1150,10 +1150,7 @@ impl App {
         self.close_menu(true);
         self.clear_folder_notice();
         self.main.set_error_ignored_count(0);
-        self.main.set_audio_notice_id("".into());
-        self.main.set_audio_track_index(0);
-        self.audio_entries.borrow_mut().clear();
-        *self.external_audio_entry.borrow_mut() = None;
+        self.clear_audio_state();
         self.clear_subtitles();
         self.main.set_sandbox_repair_error(0);
         self.main.set_sandbox_repair_file("".into());
@@ -1212,23 +1209,34 @@ impl App {
             unix_now(),
         );
         self.file_excluded.set(excluded);
-        self.last_probe.borrow_mut().take();
-        self.refresh_properties();
-        self.playlist_opening_index.set(None);
-        self.playlist_auto_advance.set(false);
-        self.bitrate_timer.stop();
+        self.clear_closed_file_state();
         self.fullscreen_on_start.set(false);
-        self.set_notice(None, None);
-        self.main.set_audio_notice_id("".into());
-        self.main.set_audio_track_index(0);
-        self.audio_entries.borrow_mut().clear();
-        *self.external_audio_entry.borrow_mut() = None;
         self.clear_subtitles();
         if let Some(command) = command {
             self.send(command);
         }
         self.sync_data();
         self.apply(effects);
+    }
+
+    /// Remet à zéro l'état audio lié au fichier affiché (avis, piste cochée, entrées de menu, piste externe).
+    fn clear_audio_state(&self) {
+        self.main.set_audio_notice_id("".into());
+        self.main.set_audio_track_index(0);
+        self.audio_entries.borrow_mut().clear();
+        *self.external_audio_entry.borrow_mut() = None;
+    }
+
+    /// Nettoie l'état d'interface commun à une fermeture de fichier et à un refus avant ouverture (sonde, propriétés,
+    /// ouverture de liste de lecture, minuterie de débit, avis, état audio).
+    fn clear_closed_file_state(&self) {
+        self.last_probe.borrow_mut().take();
+        self.refresh_properties();
+        self.playlist_opening_index.set(None);
+        self.playlist_auto_advance.set(false);
+        self.bitrate_timer.stop();
+        self.set_notice(None, None);
+        self.clear_audio_state();
     }
 
     /// Commande d'un second lancement (2.2, D13) : ouvrir le fichier, éventuellement en plein écran, et passer au
@@ -1313,14 +1321,10 @@ impl App {
         sizing::set_aspect(None);
         self.leave_current();
         self.file.borrow_mut().closed();
-        self.last_probe.borrow_mut().take();
-        self.refresh_properties();
         self.file_excluded.set(false);
         self.playlist_paths.borrow_mut().clear();
-        self.playlist_opening_index.set(None);
-        self.playlist_auto_advance.set(false);
         self.clear_folder_notice();
-        self.bitrate_timer.stop();
+        self.clear_closed_file_state();
         self.send(EngineCommand::Close);
         let (effects, serial) = {
             let mut model = self.model.borrow_mut();
@@ -1328,11 +1332,6 @@ impl App {
             (effects, model.seek_serial())
         };
         self.opening.borrow_mut().close(serial);
-        self.set_notice(None, None);
-        self.main.set_audio_notice_id("".into());
-        self.main.set_audio_track_index(0);
-        self.audio_entries.borrow_mut().clear();
-        *self.external_audio_entry.borrow_mut() = None;
         self.audio_delay_ms.set(0);
         self.audio_delay_reset_osd.set(false);
         self.clear_subtitles();
@@ -1452,7 +1451,7 @@ impl App {
                 self.fullscreen_on_start.set(false);
                 effects = self.model.borrow_mut().failed(error);
                 self.set_notice(None, None);
-                self.main.set_audio_notice_id("".into());
+                self.clear_audio_state();
                 self.clear_subtitles();
             }
             // Avis audio non bloquant (Opus, DTS, panne du module audio) : la vidéo continue sans son (lot son S.3).
@@ -1599,19 +1598,8 @@ impl App {
         let model = self.model.borrow();
         // Le chemin est repris une seule fois : jamais deux sauvegardes, et jamais la position d'un autre fichier
         // si le moteur ne répond pas au nouveau (pendant l'ouverture, le modèle n'a plus de vidéo courante).
-        let Some(path) = self.current.borrow_mut().take() else { return };
-        if !model.has_video() {
-            return;
-        }
-        let (position_us, duration_us, ended) = (model.position_us(), model.duration_us(), model.is_ended());
-        self.data.borrow_mut().on_leave_from(
-            &path,
-            position_us,
-            duration_us,
-            ended,
-            self.intro_floor.get(),
-            unix_now(),
-        );
+        let path = self.current.borrow_mut().take();
+        save_resume_on_leave(path, &model, self.intro_floor.get(), &mut self.data.borrow_mut(), unix_now());
     }
 
     fn wire_data(&self, weak: &Weak<App>) {
@@ -3761,6 +3749,16 @@ fn audio_delay_step_from_prefs(prefs: &utsushi_store::Preferences) -> i32 {
     i32::from(prefs.audio_delay_step_ms)
 }
 
+/// Enregistre ou oublie la position de reprise du fichier quitté si une vidéo est active dans le modèle.
+/// Partagé entre `App::leave_current` et `apply_refuse_open`.
+fn save_resume_on_leave(path: Option<PathBuf>, model: &Model, intro_floor: IntroFloor, data: &mut Data, now: u64) {
+    let Some(path) = path else { return };
+    if !model.has_video() {
+        return;
+    }
+    data.on_leave_from(&path, model.position_us(), model.duration_us(), model.is_ended(), intro_floor, now);
+}
+
 /// Transition d'état commune à tout refus avant ouverture (`checked_path` dans `open_file_path`, erreur de dialogue
 /// d'ouverture, ou erreur de dossier sans vidéo active) : enregistre la reprise et le choix de sous-titres de l'ancien
 /// film (sauf mode privé ou dossier exclu), ferme le fichier courant, passe le modèle en erreur, avance `Opening` au
@@ -3779,11 +3777,7 @@ fn apply_refuse_open(
     now: u64,
 ) -> (Vec<Effect>, Option<EngineCommand>) {
     let _ = file_choice.leave(data, *file_excluded);
-    if let Some(path) = current.take()
-        && model.has_video()
-    {
-        data.on_leave_from(&path, model.position_us(), model.duration_us(), model.is_ended(), intro_floor, now);
-    }
+    save_resume_on_leave(current.take(), model, intro_floor, data, now);
     file.closed();
     *file_excluded = false;
     let effects = model.failed(utsushi_ui::UserError::new(kind));
