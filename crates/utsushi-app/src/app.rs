@@ -402,6 +402,8 @@ fn build(setup: Setup) -> Result<(), StartError> {
         shortcuts_unavailable: Cell::new(false),
         menu_state: RefCell::new(None),
         audio_entries: RefCell::new(Vec::new()),
+        audio_delay_ms: Cell::new(0),
+        audio_delay_reset_osd: Cell::new(false),
         subtitle_track: RefCell::new(None),
         subtitle_enabled: Cell::new(false),
         subtitle_tracks: RefCell::new(SubtitleTracks::default()),
@@ -573,6 +575,10 @@ struct App {
     menu_state: RefCell<Option<ContextMenu>>,
     /// Pistes audio du fichier pour la section Audio du menu (M.2), tenues à jour par le moteur.
     audio_entries: RefCell<Vec<AudioMenuEntry>>,
+    /// Décalage audio/vidéo courant en ms (remis à 0 à chaque nouveau fichier, jamais écrit sur disque).
+    audio_delay_ms: Cell<i32>,
+    /// Confirme « 0 ms » à l'OSD au démarrage du prochain fichier si le précédent avait un décalage actif (CA2).
+    audio_delay_reset_osd: Cell<bool>,
     /// Sous-titres externes (T.2b) : au plus une piste, jamais mémorisée ; `subtitle_enabled` la montre ou la cache.
     subtitle_track: RefCell<Option<SubtitleTrack>>,
     subtitle_enabled: Cell<bool>,
@@ -1012,6 +1018,13 @@ impl App {
                 Effect::Quit => self.quit(),
                 Effect::ToggleBitrate(on) => self.set_bitrate_polling(on),
                 Effect::NextAudioTrack => self.send(EngineCommand::NextAudioTrack),
+                Effect::AudioDelayMinus => {
+                    self.send(EngineCommand::AdjustAudioDelay { delta_ms: -self.audio_delay_step_ms() });
+                }
+                Effect::AudioDelayPlus => {
+                    self.send(EngineCommand::AdjustAudioDelay { delta_ms: self.audio_delay_step_ms() });
+                }
+                Effect::AudioDelayReset => self.send(EngineCommand::ResetAudioDelay),
                 Effect::OpenContextMenu => self.open_context_menu(),
                 Effect::SetShortcutsOpen(open) => self.set_shortcuts_open(open),
                 Effect::OpenProperties => self.open_properties(),
@@ -1028,6 +1041,11 @@ impl App {
         if let Some(engine) = self.engine.borrow().as_ref() {
             engine.send(command);
         }
+    }
+
+    /// Pas du décalage audio (ms), lu depuis `Preferences.audio_delay_step_ms` (validé par `utsushi-store`).
+    fn audio_delay_step_ms(&self) -> i32 {
+        audio_delay_step_from_prefs(&self.data.borrow().preferences())
     }
 
     fn open_dialog(&self) {
@@ -1151,6 +1169,8 @@ impl App {
             self.apply(effects);
             return;
         };
+        let had_audio_delay = self.audio_delay_ms.replace(0) != 0;
+        self.audio_delay_reset_osd.set(had_audio_delay);
         // Le fichier qu'on quitte garde son choix de sous-titres et sa position avant que le modèle ne l'oublie.
         let excluded = self.file_excluded.get();
         if self.file_choice.borrow_mut().next_file(&mut self.data.borrow_mut(), excluded) {
@@ -1278,6 +1298,8 @@ impl App {
         self.main.set_audio_notice_id("".into());
         self.main.set_audio_track_index(0);
         self.audio_entries.borrow_mut().clear();
+        self.audio_delay_ms.set(0);
+        self.audio_delay_reset_osd.set(false);
         self.clear_subtitles();
         self.sync_data();
         self.apply(effects);
@@ -1321,6 +1343,9 @@ impl App {
                 // Le moteur a ouvert à la position gardée (D1) : rien à déplacer, seulement le dire.
                 let resume = resumed_at(&started).map(format_time);
                 self.set_notice(matrix_notice(&started), resume);
+                if self.audio_delay_reset_osd.replace(false) {
+                    self.show_osd(OsdMessage::AudioDelay { ms: 0, bounded: false });
+                }
                 // Déjà en plein écran (commande d'un second lancement) : ne pas en sortir.
                 let wants_fullscreen = self.fullscreen_on_start.replace(false);
                 if wants_fullscreen && !self.model.borrow().is_fullscreen() {
@@ -1439,6 +1464,12 @@ impl App {
             Event::AudioTracks { entries, serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     *self.audio_entries.borrow_mut() = entries;
+                }
+            }
+            Event::AudioDelay { ms, bounded, serial } => {
+                if self.opening.borrow().accepts_failure(serial) {
+                    self.audio_delay_ms.set(ms);
+                    self.show_osd(OsdMessage::AudioDelay { ms, bounded });
                 }
             }
             Event::AudioTrackSingle { serial } => {
@@ -2355,6 +2386,7 @@ impl App {
         let menu = {
             let model = self.model.borrow();
             ContextMenu::open_with_audio(model.playlist(), model.table(), self.audio_entries.borrow().clone())
+                .with_audio_delay(self.audio_delay_ms.get(), self.audio_delay_step_ms())
                 .with_subtitles(model.has_video().then(|| self.subtitle_menu()))
                 .with_intro(self.intro_menu(&model))
                 .with_scale(model.video_interactive().then(|| self.scale_choices(model.is_fullscreen())))
@@ -3569,6 +3601,11 @@ fn remember_audio_from_event(
     }
 }
 
+/// Pas du décalage audio (ms) lu depuis les préférences (déjà validé par `utsushi-store`).
+fn audio_delay_step_from_prefs(prefs: &utsushi_store::Preferences) -> i32 {
+    i32::from(prefs.audio_delay_step_ms)
+}
+
 #[cfg(test)]
 mod tests {
     /// Lot Z3 : un menu ouvert décrit le fichier affiché ; il se ferme quand ce fichier part (suivant, fermeture,
@@ -4162,5 +4199,100 @@ mod tests {
         assert!(read_track < send_track, "saved_audio_track doit alimenter SetAudioTrackId");
         assert!(send_track < send_open, "SetAudioTrackId doit etre envoye avant Open");
         assert!(send_lang < send_open, "SetAudioLanguage doit etre envoye avant Open");
+    }
+
+    /// Point 6 : GIVEN `open_file_path` WHEN `checked_path` echoue avant `Open` THEN `audio_delay_reset_osd`
+    /// n'est pas laisse arme.
+    #[test]
+    fn given_open_file_path_when_checked_path_fails_then_audio_delay_reset_osd_is_not_armed() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let rest = &source[source.find("fn open_file_path").expect("open_file_path")..];
+        let open = &rest[..rest[17..].find("\n    fn ").map_or(rest.len(), |end| end + 17)];
+
+        let check = open.find("let Ok(path) = checked_path(").expect("checked_path");
+        let arm = open.find("self.audio_delay_reset_osd.set(had_audio_delay);").expect("armement osd");
+        let send_open = open.find("self.send(EngineCommand::Open {").expect("EngineCommand::Open");
+
+        assert!(check < arm, "audio_delay_reset_osd ne doit etre arme qu'apres checked_path");
+        assert!(arm < send_open, "audio_delay_reset_osd doit etre arme avant EngineCommand::Open");
+    }
+
+    /// Relecture 3 - Point 2 : GIVEN un decalage actif WHEN `open_file_path` echoue sur `checked_path` THEN
+    /// `audio_delay_ms` conserve sa valeur (et `audio_delay_reset_osd` reste `false`).
+    #[test]
+    fn given_open_file_path_when_checked_path_fails_then_audio_delay_ms_is_preserved_and_osd_stays_false() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let rest = &source[source.find("fn open_file_path").expect("open_file_path")..];
+        let open = &rest[..rest[17..].find("\n    fn ").map_or(rest.len(), |end| end + 17)];
+
+        let check = open.find("let Ok(path) = checked_path(").expect("checked_path");
+        let send_open = open.find("self.send(EngineCommand::Open {").expect("EngineCommand::Open");
+        let before_check = &open[..check];
+        let after_check = &open[check..send_open];
+
+        assert!(
+            !before_check.contains("audio_delay_ms"),
+            "audio_delay_ms ne doit pas etre remis a zero avant checked_path"
+        );
+        assert!(
+            !before_check.contains("audio_delay_reset_osd"),
+            "audio_delay_reset_osd ne doit pas etre modifie avant checked_path"
+        );
+        let reset = after_check
+            .find("let had_audio_delay = self.audio_delay_ms.replace(0) != 0;")
+            .expect("remise a zero audio_delay_ms apres checked_path");
+        let arm = after_check
+            .find("self.audio_delay_reset_osd.set(had_audio_delay);")
+            .expect("armement audio_delay_reset_osd apres checked_path");
+        assert!(reset < arm, "audio_delay_ms doit etre remis a zero juste avant audio_delay_reset_osd");
+    }
+
+    /// Raccord #358 : GIVEN une preference a 25 WHEN on retarde le son THEN le decalage vaut +25 ms
+    /// (et un changement en memoire prend effet immediatement sans redemarrer).
+    #[test]
+    fn given_audio_delay_step_pref_25_when_retarding_audio_then_delta_is_plus_25_ms() {
+        let prefs = utsushi_store::prefs::parse(b"version = 4\naudio_delay_step_ms = 25\n")
+            .expect("lecture preferences.toml avec audio_delay_step_ms = 25");
+        assert_eq!(super::audio_delay_step_from_prefs(&prefs), 25);
+
+        let mut data = super::Data::from_dir(Err(utsushi_store::StoreError::NoDataDir), 0);
+        assert_eq!(super::audio_delay_step_from_prefs(&data.preferences()), 50);
+        let _ = data.apply(super::Change::AudioDelayStep(25));
+        assert_eq!(super::audio_delay_step_from_prefs(&data.preferences()), 25);
+
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        assert!(
+            source.contains("Effect::AudioDelayPlus => {\n                    self.send(EngineCommand::AdjustAudioDelay { delta_ms: self.audio_delay_step_ms() });")
+                || source.contains("Effect::AudioDelayPlus => {\r\n                    self.send(EngineCommand::AdjustAudioDelay { delta_ms: self.audio_delay_step_ms() });"),
+            "AudioDelayPlus doit envoyer +audio_delay_step_ms()"
+        );
+        assert!(
+            source.contains("audio_delay_step_from_prefs(&self.data.borrow().preferences())"),
+            "App::audio_delay_step_ms doit lire self.data.borrow().preferences()"
+        );
+    }
+
+    /// Raccord #358 : GIVEN aucune preference THEN le pas vaut +50 ms.
+    #[test]
+    fn given_no_audio_delay_step_pref_when_retarding_audio_then_delta_is_plus_50_ms() {
+        let prefs = utsushi_store::prefs::parse(b"version = 4\n").expect("lecture preferences.toml sans pas");
+        assert_eq!(super::audio_delay_step_from_prefs(&prefs), 50);
+    }
+
+    /// Raccord #358 : GIVEN une valeur hors liste THEN 50, sans erreur (validation unique dans utsushi-store).
+    #[test]
+    fn given_out_of_list_audio_delay_step_pref_when_read_then_step_is_50_without_error() {
+        for raw in [
+            b"version = 4\naudio_delay_step_ms = 30\n".as_slice(),
+            b"version = 4\naudio_delay_step_ms = 0\n".as_slice(),
+            b"version = 4\naudio_delay_step_ms = -10\n".as_slice(),
+            b"version = 4\naudio_delay_step_ms = \"25\"\n".as_slice(),
+        ] {
+            let prefs = utsushi_store::prefs::parse(raw).expect("valeur hors liste acceptee sans erreur");
+            assert_eq!(super::audio_delay_step_from_prefs(&prefs), 50);
+        }
     }
 }

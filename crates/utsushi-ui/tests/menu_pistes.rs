@@ -250,3 +250,31 @@ fn given_checked_audio_track_when_reselected_then_select_audio_track_is_emitted_
     assert!(sub_menu.items()[1].checked);
     assert_eq!(sub_menu.activate(1), MenuStep::Close, "sous-titres coches : comportement inchange");
 }
+
+/// PR 4 : ligne « Decalage audio » dans le menu Audio, ouvrant le sous-menu Avancer / Retarder / 0 ms.
+#[test]
+fn given_audio_tracks_when_audio_delay_is_attached_then_menu_shows_value_and_opens_delay_submenu() {
+    let m = model();
+    let mut menu = ContextMenu::open_with_audio(m.playlist(), m.table(), three_tracks()).with_audio_delay(100, 50);
+    menu.on_key(MenuPress::Last);
+    assert_eq!(menu.on_key(MenuPress::Right), MenuStep::Reshape);
+    assert_eq!(menu.level(), MenuLevel::Audio);
+    assert_eq!(menu.items().len(), 4);
+    let delay_row = &menu.items()[3];
+    assert_eq!(delay_row.target, MenuTarget::AudioDelaySubmenu);
+    assert_eq!(delay_row.shortcut, "+100 ms");
+
+    menu.select(3);
+    assert_eq!(menu.on_key(MenuPress::Right), MenuStep::Reshape);
+    assert_eq!(menu.level(), MenuLevel::AudioDelay);
+    assert_eq!(menu.items().len(), 3);
+    assert_eq!(menu.items()[0].target, MenuTarget::Action(ActionId::AudioDelayMinus));
+    assert_eq!(menu.items()[0].detail, "-50 ms");
+    assert_eq!(menu.items()[1].target, MenuTarget::Action(ActionId::AudioDelayPlus));
+    assert_eq!(menu.items()[1].detail, "+50 ms");
+    assert_eq!(menu.items()[2].target, MenuTarget::Action(ActionId::AudioDelayReset));
+    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Perform(ActionId::AudioDelayMinus));
+
+    assert_eq!(menu.on_key(MenuPress::Left), MenuStep::Reshape);
+    assert_eq!((menu.level(), menu.selected()), (MenuLevel::Audio, 3));
+}

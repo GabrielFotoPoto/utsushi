@@ -771,6 +771,8 @@ impl App {
                     self.volume_timer.start(TimerMode::SingleShot, VOLUME_SAVE_DELAY, move || save(()));
                 }
                 Effect::NextAudioTrack => self.send(EngineCommand::NextAudioTrack),
+                // Raccord macOS du decalage audio dans la PR 6 (feat/macos-son-0-5).
+                Effect::AudioDelayMinus | Effect::AudioDelayPlus | Effect::AudioDelayReset => {}
                 // Pas de sous-titres dans cette version, et aucune touche ni aucun menu n'y mène.
                 Effect::OpenSubtitleDialog | Effect::SelectSubtitleTrack(_) | Effect::NextSubtitleTrack => {}
                 Effect::ScaleWindow(_) => {}

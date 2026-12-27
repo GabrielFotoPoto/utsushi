@@ -37,6 +37,8 @@ pub enum OsdMessage {
     AudioTrack { index: u8, total: u8, label: String },
     /// Une seule piste audio lisible : rien ne change (lot M.1).
     SingleAudioTrack,
+    /// Décalage audio/vidéo en millisecondes (`+` = son retardé, `-` = son avancé) ; `bounded` si bloqué à la borne.
+    AudioDelay { ms: i32, bounded: bool },
     /// Piste de sous-titres choisie (lot ST.11) ; `label` est l'intitulé brut, déjà assaini et tronqué (texte brut, jamais
     /// interprété ni journalisé).
     SubtitleTrack { label: String },
@@ -102,6 +104,9 @@ impl std::fmt::Debug for OsdMessage {
                 .field("label_bytes", &label.len())
                 .finish(),
             Self::SingleAudioTrack => write!(f, "SingleAudioTrack"),
+            Self::AudioDelay { ms, bounded } => {
+                f.debug_struct("AudioDelay").field("ms", ms).field("bounded", bounded).finish()
+            }
             Self::SubtitleTrack { label } => {
                 f.debug_struct("SubtitleTrack").field("label_bytes", &label.len()).finish()
             }
@@ -145,6 +150,11 @@ impl OsdMessage {
             Self::Chapter { .. } => "chapter",
             Self::AudioTrack { .. } => "audio-track",
             Self::SingleAudioTrack => "audio-single",
+            Self::AudioDelay { ms, bounded: true } if *ms > 0 => "audio-delay-plus-bound",
+            Self::AudioDelay { ms, bounded: true } if *ms < 0 => "audio-delay-minus-bound",
+            Self::AudioDelay { ms, .. } if *ms > 0 => "audio-delay-plus",
+            Self::AudioDelay { ms, .. } if *ms < 0 => "audio-delay-minus",
+            Self::AudioDelay { .. } => "audio-delay-zero",
             Self::SubtitleTrack { .. } => "subtitle-track",
             Self::SubtitlesOff => "subtitle-off",
             Self::NoSubtitleTrack => "subtitle-none",
@@ -197,6 +207,7 @@ impl OsdMessage {
             | Self::SubtitlesLoading => 0,
             Self::Chapter { index, .. } => i32::from(*index),
             Self::AudioTrack { index, .. } => i32::from(*index),
+            Self::AudioDelay { ms, .. } => i32::try_from(ms.unsigned_abs()).unwrap_or(i32::MAX),
         }
     }
 
@@ -456,5 +467,19 @@ mod tests {
         assert!(osd.clear());
         assert_eq!(osd.current(MS(1)), None);
         assert!(!osd.clear());
+    }
+
+    #[test]
+    fn given_an_audio_delay_message_when_described_then_sign_value_and_bound_are_exact() {
+        let plus = OsdMessage::AudioDelay { ms: 100, bounded: false };
+        assert_eq!((plus.kind(), plus.amount()), ("audio-delay-plus", 100));
+        let minus = OsdMessage::AudioDelay { ms: -50, bounded: false };
+        assert_eq!((minus.kind(), minus.amount()), ("audio-delay-minus", 50));
+        let zero = OsdMessage::AudioDelay { ms: 0, bounded: false };
+        assert_eq!((zero.kind(), zero.amount()), ("audio-delay-zero", 0));
+        let plus_bound = OsdMessage::AudioDelay { ms: 5000, bounded: true };
+        assert_eq!((plus_bound.kind(), plus_bound.amount()), ("audio-delay-plus-bound", 5000));
+        let minus_bound = OsdMessage::AudioDelay { ms: -5000, bounded: true };
+        assert_eq!((minus_bound.kind(), minus_bound.amount()), ("audio-delay-minus-bound", 5000));
     }
 }

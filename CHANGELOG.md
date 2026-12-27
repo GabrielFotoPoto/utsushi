@@ -6,7 +6,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ### Corrigé
 
-- **Menu Audio apres une panne du son (Windows)** : rechoisir dans le menu la piste audio deja cochee lorsque le son s'est arrete relance cette piste, ou signale que le son ne peut pas repartir au lieu de la re-annoncer sans son.
+- **Menu Audio après une panne du son (Windows)** : rechoisir dans le menu la piste audio déjà cochée lorsque le son s'est arrêté relance cette piste, ou signale que le son ne peut pas repartir au lieu de la re-annoncer sans son.
 
 ## [0.4.0] - 2026-12-27
 
