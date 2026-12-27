@@ -4,10 +4,6 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
-### Ajouté
-
-- **Voix claires, Mode nuit et réglages son (Windows)** : renfort du canal central (5.1/7.1), Mode nuit (légère / moyenne / forte), limiteur vraie crête `-1,0 dBTP` (court-circuité bit-exact en mono/stéréo hors mode nuit), entrées dans le menu Audio et réglages dans les Préférences (renfort des voix, force du mode nuit, pas du décalage audio).
-
 ### Corrigé
 
 - **Menu Audio après une panne du son (Windows)** : rechoisir dans le menu la piste audio déjà cochée lorsque le son s'est arrêté relance cette piste, ou signale que le son ne peut pas repartir au lieu de la re-annoncer sans son.
