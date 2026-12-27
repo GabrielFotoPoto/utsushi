@@ -4,37 +4,20 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
-## [0.4.0-rc.2] - 2026-12-25
+## [0.4.0] - 2026-12-27
 
-Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non signés. Apports depuis la `0.4.0-rc.1` (Windows seulement ; le paquet macOS suit le même numéro de version).
-
-**À savoir**
-
-- Retour en arrière vers `0.4.0-rc.1` ou `0.3.0` : la `0.4.0-rc.2` reprend les réglages et positions de reprise sans perte. En revanche, revenir à une version plus ancienne peut effacer les positions de reprise (`resume.dat` est rejeté et vidé par `0.3.0` et `0.4.0-rc.1` dès qu'une piste audio sans langue a été retenue pour un fichier) et faire refuser `preferences.toml` (`0.3.0` refuse tout fichier v4 ; `0.4.0-rc.1` refuse le fichier dès qu'une langue audio ou la case décochée y est écrite, en le laissant intact et en démarrant avec les valeurs par défaut). Gardez une copie de `preferences.toml` et `resume.dat` avant essai si vous comptez revenir en arrière.
-- Non essayé : disque lent réel et rendu vidéo pendant le chargement des sous-titres d'un gros MKV (les essais ne prouvent pas que le problème est résolu dans tous les cas), changement de piste très rapide, bref gel d'image, bip éventuel après la dernière image, sortie Bluetooth, Windows 10, macOS 15.
-
-### Ajouté
-
-- **Langue audio retenue d'un film à l'autre (Windows seulement)** : choisir manuellement une piste audio (menu ou raccourci) retient sa langue pour ouvrir une piste dans cette langue au film suivant, avec la case « Retenir la langue audio d'un fichier à l'autre » dans l'encadré « Audio » des Préférences (cochée par défaut ; rien n'est écrit en mode privé, dossier exclu ou case décochée). Si la piste choisie n'indique aucune langue, elle est retenue pour ce fichier seulement (effacée avec l'historique ; rien n'est écrit en mode privé ou reprise désactivée).
-
-### Corrigé
-
-- **Sous-titres des gros MKV (Windows seulement)** : moins de refus à tort sur les gros fichiers MKV et les pistes ASS chargées (moins d'appels système, délai adapté à la taille du fichier jusqu'à 10 minutes, plafonds relevés à 32 millions d'éléments parcourus, 50 000 événements et 1 000 000 de balises ; protocole interne version 11). Le message « Chargement des sous-titres... » s'affiche quand le chargement dépasse une seconde, et fermer le lecteur l'arrête aussitôt.
-
-## [0.4.0-rc.1] - 2026-12-25
-
-Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non signés. Écrite pour une personne venant de la `0.3.0`.
+Version finale pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 (minimum annoncé) jamais essayé. Elle reprend le code de la 0.4.0-rc.2 et regroupe ici, vus depuis la 0.3.0, les apports des pré-versions 0.4.0-rc.1 et 0.4.0-rc.2 ; le détail de chacune reste dans le journal de son tag.
 
 **À savoir**
 
-- Préférences et retour en arrière vers `0.3.0` : `preferences.toml` passe en version 4 (clés facultatives `subtitle_remember`, `subtitle_kind`, `subtitle_shown`) et un fichier `intro.dat` est ajouté dès qu'un début par dossier est réglé. La `0.4.0-rc.1` reprend les réglages de la `0.3.0` sans perte. En revanche, une fois `preferences.toml` réécrit par la `0.4.0-rc.1`, la `0.3.0` le refuse (`version = 4` supérieure à sa version 3) : elle le laisse intact sans l'écraser, démarre avec ses réglages par défaut (mode privé désactivé) et demande de choisir ; si vous remplacez alors le fichier, le mode privé est perdu et l'historique est de nouveau enregistré. Gardez une copie de `preferences.toml` avant essai si vous comptez revenir en `0.3.0`. Le fichier `intro.dat` est ignoré par la `0.3.0`.
+- Préférences, reprise et retour en arrière vers `0.3.0` : `preferences.toml` passe en version 4 (clés facultatives `subtitle_remember`, `subtitle_kind`, `subtitle_shown`, `audio_remember`, `audio_language`), un fichier `intro.dat` est ajouté dès qu'un début par dossier est réglé, et `resume.dat` peut contenir une 4e colonne lorsqu'une piste audio sans langue est retenue pour un fichier. La `0.4.0` reprend les réglages et positions de reprise de la `0.3.0` sans perte. En revanche, revenir en `0.3.0` peut effacer les positions de reprise (`resume.dat` est rejeté et vidé par `0.3.0` dès qu'une piste audio sans langue a été retenue pour un fichier) et fait refuser `preferences.toml` (`version = 4` supérieure à sa version 3 : `0.3.0` le laisse intact sans l'écraser, démarre avec ses réglages par défaut, mode privé désactivé, et demande de choisir ; si vous remplacez alors le fichier, le mode privé est perdu et l'historique est de nouveau enregistré). Gardez une copie de `preferences.toml` et `resume.dat` avant mise à jour si vous comptez revenir en `0.3.0`. Le fichier `intro.dat` est ignoré par la `0.3.0`.
 - Vitesse de lecture : de 0,5x à 2x le son suit la vitesse (Windows et macOS) sans changer de hauteur, avec environ 0,3 s de silence au changement ; en dehors il est coupé et l'écran le dit.
-- Essayé à l'oreille sur un MacBook Pro (Apple Silicon) le 25/12, sur des versions de développement (non sur cette pré-version) : le son suit la vitesse (#331) ; après la fin d'une piste audio, la suivante se fait entendre et l'image continue (#342).
-- Non vérifié : changement de piste très rapide, bref gel d'image, bip éventuel après la dernière image, sortie Bluetooth, Windows 10, macOS 15.
+- Non vérifié : disque lent réel et rendu vidéo pendant le chargement des sous-titres d'un gros MKV (les essais ne prouvent pas que le problème est résolu dans tous les cas), changement de piste très rapide, bref gel d'image, bip éventuel après la dernière image, sortie Bluetooth, Windows 10, macOS 15.
 
 ### Ajouté
 
 - **Son à la vitesse de lecture (Windows et macOS)** : de 0,5x à 2x, le son suit la vitesse et garde sa hauteur ; chaque changement de vitesse donne environ 0,3 s de silence. En dehors de ces vitesses il est coupé et l'écran le dit. Sur macOS, si le décodeur ne tient pas la vitesse demandée, elle est ramenée à ce qu'il tient, aussi quand il y a du son.
+- **Langue audio retenue d'un film à l'autre (Windows seulement)** : choisir manuellement une piste audio (menu ou raccourci) retient sa langue pour ouvrir une piste dans cette langue au film suivant, avec la case « Retenir la langue audio d'un fichier à l'autre » dans l'encadré « Audio » des Préférences (cochée par défaut ; rien n'est écrit en mode privé, dossier exclu ou case décochée). Si la piste choisie n'indique aucune langue, elle est retenue pour ce fichier seulement (effacée avec l'historique ; rien n'est écrit en mode privé ou reprise désactivée).
 - **Passer le début par dossier (Windows)** : au menu contextuel, « Début des vidéos du dossier » retient l'instant où commencent les vidéos du dossier (de 0:05 à 5:00) dans `intro.dat` ; la reprise l'emporte. « Effacer l'historique » et « Réinitialiser les réglages » l'effacent.
 - **Tailles de fenêtre (Windows)** : `Alt+1` à `Alt+5` et le sous-menu « Taille de la fenêtre » au menu contextuel mettent la fenêtre à 25, 50, 100, 150 ou 200 % de la vidéo (un pixel de la vidéo pour un pixel de l'écran à 100 %), avec « adapté à l'écran » ou la raison d'un refus. Depuis le plein écran ou une fenêtre agrandie, elle revient en fenêtre normale. Une taille plus grande que l'écran est réduite pour y tenir ; une taille sous le minimum de la fenêtre est refusée ; dans les deux cas la vidéo et le lecteur d'écran le disent. Le menu contextuel se ferme quand le fichier affiché change, et ses lignes se serrent sur un écran bas (contraste élevé, Windows à 200 %).
 
@@ -45,6 +28,7 @@ Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non sign�
 
 ### Corrigé
 
+- **Sous-titres des gros MKV (Windows seulement)** : moins de refus à tort sur les gros fichiers MKV et les pistes ASS chargées (moins d'appels système, délai adapté à la taille du fichier jusqu'à 10 minutes, plafonds relevés à 32 millions d'éléments parcourus, 50 000 événements et 1 000 000 de balises ; protocole interne version 11). Le message « Chargement des sous-titres... » s'affiche quand le chargement dépasse une seconde, et fermer le lecteur l'arrête aussitôt.
 - **Changement de piste audio** : la nouvelle piste repart de ce qu'on entend, l'image ne saute plus en avant (jusqu'à 1,4 s à la vitesse 2x) ; plus d'erreur « son arrêté » près de la fin du film ou vers une piste plus courte ; Windows et macOS permettent de quitter une piste audio finie avant la fin du film ou jamais entendue (sur macOS, deux demandes coup sur coup mènent à la dernière piste voulue) ; sous Windows, choisir une piste après la fin de l'image ne la joue plus sur la dernière image.
 - **Reprise de lecture** : ouverture directe à la position gardée sans image ni son du début avant le saut ; le son ne se perd plus quand la position dépasse la fin d'une piste ; la position gardée n'est plus effacée si on quitte aussitôt ; une pause au démarrage montre bien l'image.
 - **Son et vitesse** : si le son est perdu en cours de film, l'image ne se fige plus au retour à 1x après un passage hors de 1x ; moins d'images sautées à 1,5x et 2x (position du son estimée entre deux mesures) ; MP4, MOV et M4A ne sont plus muets après un saut au-delà de la fin d'une autre piste plus courte ; sous Windows, un son abîmé qui bloquait le décodeur AAC est relancé sur la même piste après environ 2 s (au plus trois fois de suite, compteur remis à zéro après une minute normale) sans refiger l'image.
