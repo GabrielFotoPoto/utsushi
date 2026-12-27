@@ -1,0 +1,1 @@
+- **Ouverture refusée pendant une lecture (Windows)** : lorsqu'un fichier est refusé avant l'ouverture, la lecture en cours s'arrête (plus d'image ni de son derrière l'écran d'erreur) et sa position de reprise est enregistrée normalement (hors mode privé et dossiers exclus).

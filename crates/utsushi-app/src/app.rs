@@ -1076,11 +1076,7 @@ impl App {
         match dialog::pick_file(Some(self.main_hwnd), &names) {
             Ok(Some(path)) => self.open_path(path),
             Ok(None) => {}
-            Err(_) => {
-                let effects =
-                    self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::Internal));
-                self.apply(effects);
-            }
+            Err(_) => self.refuse_open(utsushi_ui::ErrorKind::Internal),
         }
     }
 
@@ -1089,11 +1085,7 @@ impl App {
         match dialog::pick_folder(Some(self.main_hwnd), &title) {
             Ok(Some(dir)) => self.open_folder(dir),
             Ok(None) => {}
-            Err(_) => {
-                let effects =
-                    self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::Internal));
-                self.apply(effects);
-            }
+            Err(_) => self.refuse_open(utsushi_ui::ErrorKind::Internal),
         }
     }
 
@@ -1131,8 +1123,7 @@ impl App {
             self.main.set_folder_notice_ignored(ignored_i32);
         } else {
             self.main.set_error_ignored_count(ignored_i32);
-            let effects = self.model.borrow_mut().failed(utsushi_ui::UserError::new(kind));
-            self.apply(effects);
+            self.refuse_open(kind);
         }
     }
 
@@ -1173,10 +1164,7 @@ impl App {
         self.close_menu(true);
         self.clear_folder_notice();
         self.main.set_error_ignored_count(0);
-        self.main.set_audio_notice_id("".into());
-        self.main.set_audio_track_index(0);
-        self.audio_entries.borrow_mut().clear();
-        *self.external_audio_entry.borrow_mut() = None;
+        self.clear_audio_state();
         self.clear_subtitles();
         self.main.set_sandbox_repair_error(0);
         self.main.set_sandbox_repair_file("".into());
@@ -1184,8 +1172,7 @@ impl App {
         *self.sandbox_retry_path.borrow_mut() = None;
         // Même contrôle que la ligne de commande (C42) : chemin vide ou trop long refusé, sans l'afficher.
         let Ok(path) = checked_path(path.into_os_string()) else {
-            let effects = self.model.borrow_mut().failed(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::OpenFailed));
-            self.apply(effects);
+            self.refuse_open(utsushi_ui::ErrorKind::OpenFailed);
             return;
         };
         let had_audio_delay = self.audio_delay_ms.replace(0) != 0;
@@ -1214,6 +1201,57 @@ impl App {
         self.send(EngineCommand::SetAudioLanguage(self.preferred_audio_language()));
         self.send(EngineCommand::Open { path, serial, resume_secs, intro_secs });
         self.apply(effects);
+    }
+
+    /// Refuse une ouverture avant d'atteindre le moteur (`checked_path`, erreur de dialogue, ou erreur de dossier sans
+    /// vidéo active) : enregistre la position de l'ancien film (sauf mode privé ou dossier exclu), arrête le moteur
+    /// (image et son), nettoie l'état du fichier et affiche l'écran d'erreur.
+    fn refuse_open(&self, kind: utsushi_ui::ErrorKind) {
+        self.close_menu(true);
+        sizing::set_aspect(None);
+        let mut excluded = self.file_excluded.get();
+        let (effects, command) = apply_refuse_open(
+            kind,
+            &mut self.model.borrow_mut(),
+            &mut self.opening.borrow_mut(),
+            &mut self.current.borrow_mut(),
+            &mut self.file.borrow_mut(),
+            &mut self.file_choice.borrow_mut(),
+            &mut excluded,
+            self.intro_floor.get(),
+            &mut self.data.borrow_mut(),
+            unix_now(),
+        );
+        self.file_excluded.set(excluded);
+        self.clear_closed_file_state();
+        self.fullscreen_on_start.set(false);
+        self.clear_subtitles();
+        if let Some(command) = command {
+            self.send(command);
+        }
+        self.sync_data();
+        self.apply(effects);
+    }
+
+    /// Remet à zéro l'état audio lié au fichier affiché (avis, piste cochée, entrées de menu, multicanal, piste externe).
+    fn clear_audio_state(&self) {
+        self.main.set_audio_notice_id("".into());
+        self.main.set_audio_track_index(0);
+        self.audio_entries.borrow_mut().clear();
+        self.audio_multichannel.set(false);
+        *self.external_audio_entry.borrow_mut() = None;
+    }
+
+    /// Nettoie l'état d'interface commun à une fermeture de fichier et à un refus avant ouverture (sonde, propriétés,
+    /// ouverture de liste de lecture, minuterie de débit, avis, état audio).
+    fn clear_closed_file_state(&self) {
+        self.last_probe.borrow_mut().take();
+        self.refresh_properties();
+        self.playlist_opening_index.set(None);
+        self.playlist_auto_advance.set(false);
+        self.bitrate_timer.stop();
+        self.set_notice(None, None);
+        self.clear_audio_state();
     }
 
     /// Commande d'un second lancement (2.2, D13) : ouvrir le fichier, éventuellement en plein écran, et passer au
@@ -1298,14 +1336,10 @@ impl App {
         sizing::set_aspect(None);
         self.leave_current();
         self.file.borrow_mut().closed();
-        self.last_probe.borrow_mut().take();
-        self.refresh_properties();
         self.file_excluded.set(false);
         self.playlist_paths.borrow_mut().clear();
-        self.playlist_opening_index.set(None);
-        self.playlist_auto_advance.set(false);
         self.clear_folder_notice();
-        self.bitrate_timer.stop();
+        self.clear_closed_file_state();
         self.send(EngineCommand::Close);
         let (effects, serial) = {
             let mut model = self.model.borrow_mut();
@@ -1313,12 +1347,6 @@ impl App {
             (effects, model.seek_serial())
         };
         self.opening.borrow_mut().close(serial);
-        self.set_notice(None, None);
-        self.main.set_audio_notice_id("".into());
-        self.main.set_audio_track_index(0);
-        self.audio_entries.borrow_mut().clear();
-        self.audio_multichannel.set(false);
-        *self.external_audio_entry.borrow_mut() = None;
         self.audio_delay_ms.set(0);
         self.audio_delay_reset_osd.set(false);
         self.clear_subtitles();
@@ -1438,7 +1466,7 @@ impl App {
                 self.fullscreen_on_start.set(false);
                 effects = self.model.borrow_mut().failed(error);
                 self.set_notice(None, None);
-                self.main.set_audio_notice_id("".into());
+                self.clear_audio_state();
                 self.clear_subtitles();
             }
             // Avis audio non bloquant (Opus, DTS, panne du module audio) : la vidéo continue sans son (lot son S.3).
@@ -1586,19 +1614,8 @@ impl App {
         let model = self.model.borrow();
         // Le chemin est repris une seule fois : jamais deux sauvegardes, et jamais la position d'un autre fichier
         // si le moteur ne répond pas au nouveau (pendant l'ouverture, le modèle n'a plus de vidéo courante).
-        let Some(path) = self.current.borrow_mut().take() else { return };
-        if !model.has_video() {
-            return;
-        }
-        let (position_us, duration_us, ended) = (model.position_us(), model.duration_us(), model.is_ended());
-        self.data.borrow_mut().on_leave_from(
-            &path,
-            position_us,
-            duration_us,
-            ended,
-            self.intro_floor.get(),
-            unix_now(),
-        );
+        let path = self.current.borrow_mut().take();
+        save_resume_on_leave(path, &model, self.intro_floor.get(), &mut self.data.borrow_mut(), unix_now());
     }
 
     fn wire_data(&self, weak: &Weak<App>) {
@@ -3782,6 +3799,43 @@ fn audio_delay_step_from_prefs(prefs: &utsushi_store::Preferences) -> i32 {
     i32::from(prefs.audio_delay_step_ms)
 }
 
+/// Enregistre ou oublie la position de reprise du fichier quitté si une vidéo est active dans le modèle.
+/// Partagé entre `App::leave_current` et `apply_refuse_open`.
+fn save_resume_on_leave(path: Option<PathBuf>, model: &Model, intro_floor: IntroFloor, data: &mut Data, now: u64) {
+    let Some(path) = path else { return };
+    if !model.has_video() {
+        return;
+    }
+    data.on_leave_from(&path, model.position_us(), model.duration_us(), model.is_ended(), intro_floor, now);
+}
+
+/// Transition d'état commune à tout refus avant ouverture (`checked_path` dans `open_file_path`, erreur de dialogue
+/// d'ouverture, ou erreur de dossier sans vidéo active) : enregistre la reprise et le choix de sous-titres de l'ancien
+/// film (sauf mode privé ou dossier exclu), ferme le fichier courant, passe le modèle en erreur, avance `Opening` au
+/// nouveau numéro de série et demande l'arrêt du moteur.
+#[allow(clippy::too_many_arguments)]
+fn apply_refuse_open(
+    kind: utsushi_ui::ErrorKind,
+    model: &mut Model,
+    opening: &mut Opening,
+    current: &mut Option<PathBuf>,
+    file: &mut CurrentFile,
+    file_choice: &mut FileChoice,
+    file_excluded: &mut bool,
+    intro_floor: IntroFloor,
+    data: &mut Data,
+    now: u64,
+) -> (Vec<Effect>, Option<EngineCommand>) {
+    let _ = file_choice.leave(data, *file_excluded);
+    save_resume_on_leave(current.take(), model, intro_floor, data, now);
+    file.closed();
+    *file_excluded = false;
+    let effects = model.failed(utsushi_ui::UserError::new(kind));
+    let serial = model.seek_serial();
+    opening.close(serial);
+    (effects, Some(EngineCommand::Close))
+}
+
 #[cfg(test)]
 mod tests {
     /// Lot Z3 : un menu ouvert décrit le fichier affiché ; il se ferme quand ce fichier part (suivant, fermeture,
@@ -4627,5 +4681,345 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Critere 1 : GIVEN un film en lecture WHEN on ouvre un chemin refuse (vide ou trop long)
+    /// THEN l'erreur s'affiche et l'ancien film ne joue plus (EngineCommand::Close + etat nettoye).
+    #[test]
+    fn given_playing_film_when_refused_path_opened_then_error_is_shown_and_engine_closes() {
+        let refused_paths = [PathBuf::new(), PathBuf::from("a".repeat(utsushi_ui::cmdline::MAX_PATH_UNITS + 1))];
+        for bad_path in refused_paths {
+            assert!(checked_path(bad_path.into_os_string()).is_err(), "le chemin doit etre refuse par checked_path");
+            let table = ActionTable::standard().expect("table");
+            let mut model = Model::new(table);
+            let mut opening = Opening::default();
+            let old_video = PathBuf::from(r"C:\Videos\ZZ-TEST-ancien-c1.mkv");
+            let _ = model.opening();
+            let old_serial = model.seek_serial();
+            opening.begin(old_video.clone(), old_serial);
+            assert_eq!(opening.started(old_serial), Some(old_video.clone()));
+            model.started_at(120_000_000, 0);
+            let _ = model.position(45_000_000, old_serial);
+            assert!(model.has_video() && model.is_playing());
+
+            let mut current = Some(old_video.clone());
+            let mut file = CurrentFile::default();
+            file.started(old_video);
+            let mut file_choice = FileChoice::default();
+            let mut file_excluded = false;
+            let mut data = Data::from_dir(Err(utsushi_store::StoreError::NoDataDir), 1_700_000_000);
+
+            let (_effects, cmd) = apply_refuse_open(
+                utsushi_ui::ErrorKind::OpenFailed,
+                &mut model,
+                &mut opening,
+                &mut current,
+                &mut file,
+                &mut file_choice,
+                &mut file_excluded,
+                IntroFloor::opened_at(0, false),
+                &mut data,
+                1_700_000_010,
+            );
+
+            assert_eq!(model.screen(), &Screen::Error(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::OpenFailed)));
+            assert!(!model.has_video(), "l'ancien film ne doit plus etre actif dans le modele");
+            assert!(!model.is_playing(), "l'ancien film ne doit plus jouer");
+            assert!(matches!(cmd, Some(EngineCommand::Close)), "EngineCommand::Close doit arreter image et son");
+            assert!(current.is_none(), "current doit etre vide apres refus");
+            assert!(file.path().is_none(), "file doit etre ferme apres refus");
+            assert!(!opening.accepts_probe(old_serial), "un probe tardif de l'ancien film doit etre ignore");
+            assert!(!opening.accepts_failure(old_serial), "un evenement tardif de l'ancien film doit etre ignore");
+        }
+    }
+
+    /// Critere 2 : GIVEN un film en lecture WHEN on ouvre un chemin refuse
+    /// THEN la position de reprise de l'ancien film est enregistree comme lors d'une fermeture normale,
+    /// et rien n'est ecrit en mode prive ou dossier exclu.
+    #[test]
+    fn given_playing_film_when_refused_path_opened_then_resume_is_saved_except_private_or_excluded() {
+        let base = std::env::temp_dir().join(format!("ZZ-TEST-refuse-open-c2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let excluded_dir = base.join("exclu");
+        std::fs::create_dir_all(&excluded_dir).expect("creation dossier exclu");
+
+        // 1. Mode normal : la position de reprise (45 s) est enregistree.
+        let normal_dir = base.join("normal");
+        let mut data = Data::from_dir(Ok(normal_dir.clone()), 1_700_000_000);
+        data.acknowledge_first_use();
+        let old_video = PathBuf::from(r"C:\Videos\ZZ-TEST-reprise-normal.mkv");
+        let mut model = Model::new(ActionTable::standard().expect("table"));
+        let _ = model.opening();
+        let serial = model.seek_serial();
+        let mut opening = Opening::default();
+        opening.begin(old_video.clone(), serial);
+        let _ = opening.started(serial);
+        model.started_at(120_000_000, 0);
+        let _ = model.position(45_000_000, serial);
+        let mut current = Some(old_video.clone());
+        let mut file = CurrentFile::default();
+        file.started(old_video.clone());
+        let mut file_choice = FileChoice::default();
+        let mut file_excluded = false;
+
+        let _ = apply_refuse_open(
+            utsushi_ui::ErrorKind::OpenFailed,
+            &mut model,
+            &mut opening,
+            &mut current,
+            &mut file,
+            &mut file_choice,
+            &mut file_excluded,
+            IntroFloor::opened_at(0, false),
+            &mut data,
+            1_700_000_010,
+        );
+        assert_eq!(data.saved_position(&old_video), Some(45), "la reprise doit etre enregistree en mode normal");
+        assert!(normal_dir.join("resume.dat").exists(), "resume.dat doit exister en mode normal");
+
+        // 2. Mode prive : rien n'est ecrit sur disque.
+        let private_dir = base.join("prive");
+        let mut data_priv = Data::from_dir(Ok(private_dir.clone()), 1_700_000_000);
+        data_priv.acknowledge_first_use();
+        let _ = data_priv.apply(Change::Private(true));
+        let priv_video = PathBuf::from(r"C:\Videos\ZZ-TEST-reprise-prive.mkv");
+        let mut model_priv = Model::new(ActionTable::standard().expect("table"));
+        let _ = model_priv.opening();
+        let serial_priv = model_priv.seek_serial();
+        let mut opening_priv = Opening::default();
+        opening_priv.begin(priv_video.clone(), serial_priv);
+        let _ = opening_priv.started(serial_priv);
+        model_priv.started_at(120_000_000, 0);
+        let _ = model_priv.position(45_000_000, serial_priv);
+        let mut current_priv = Some(priv_video.clone());
+        let mut file_priv = CurrentFile::default();
+        file_priv.started(priv_video.clone());
+        let mut file_choice_priv = FileChoice::default();
+        let mut file_excluded_priv = false;
+
+        let _ = apply_refuse_open(
+            utsushi_ui::ErrorKind::OpenFailed,
+            &mut model_priv,
+            &mut opening_priv,
+            &mut current_priv,
+            &mut file_priv,
+            &mut file_choice_priv,
+            &mut file_excluded_priv,
+            IntroFloor::opened_at(0, false),
+            &mut data_priv,
+            1_700_000_020,
+        );
+        assert_eq!(data_priv.saved_position(&priv_video), None, "aucune reprise en mode prive");
+        assert!(!private_dir.join("resume.dat").exists(), "resume.dat ne doit pas etre cree en mode prive");
+
+        // 3. Dossier exclu : rien n'est ecrit pour ce fichier.
+        let excl_store_dir = base.join("exclu-store");
+        let mut data_excl = Data::from_dir(Ok(excl_store_dir.clone()), 1_700_000_000);
+        data_excl.acknowledge_first_use();
+        let _ = data_excl.add_exclusion(&excluded_dir);
+        let excl_video = excluded_dir.join("ZZ-TEST-reprise-exclu.mkv");
+        let mut model_excl = Model::new(ActionTable::standard().expect("table"));
+        let _ = model_excl.opening();
+        let serial_excl = model_excl.seek_serial();
+        let mut opening_excl = Opening::default();
+        opening_excl.begin(excl_video.clone(), serial_excl);
+        let _ = opening_excl.started(serial_excl);
+        model_excl.started_at(120_000_000, 0);
+        let _ = model_excl.position(45_000_000, serial_excl);
+        let mut current_excl = Some(excl_video.clone());
+        let mut file_excl = CurrentFile::default();
+        file_excl.started(excl_video.clone());
+        let mut file_choice_excl = FileChoice::default();
+        let mut file_excluded_excl = true;
+
+        let _ = apply_refuse_open(
+            utsushi_ui::ErrorKind::OpenFailed,
+            &mut model_excl,
+            &mut opening_excl,
+            &mut current_excl,
+            &mut file_excl,
+            &mut file_choice_excl,
+            &mut file_excluded_excl,
+            IntroFloor::opened_at(0, false),
+            &mut data_excl,
+            1_700_000_030,
+        );
+        assert_eq!(data_excl.saved_position(&excl_video), None, "aucune reprise pour un dossier exclu");
+        assert!(!excl_store_dir.join("resume.dat").exists(), "resume.dat ne doit pas etre cree pour un dossier exclu");
+        assert!(!file_excluded_excl, "file_excluded doit etre remis a false");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Critere 3 : GIVEN aucun film ouvert WHEN on ouvre un chemin refuse THEN seule l'erreur s'affiche.
+    #[test]
+    fn given_no_open_film_when_refused_path_opened_then_only_error_is_shown() {
+        let dir = std::env::temp_dir().join(format!("ZZ-TEST-refuse-open-c3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut data = Data::from_dir(Ok(dir.clone()), 1_700_000_000);
+        data.acknowledge_first_use();
+        let mut model = Model::new(ActionTable::standard().expect("table"));
+        assert!(!model.has_video());
+        let mut opening = Opening::default();
+        let mut current = None;
+        let mut file = CurrentFile::default();
+        let mut file_choice = FileChoice::default();
+        let mut file_excluded = false;
+
+        let (_effects, cmd) = apply_refuse_open(
+            utsushi_ui::ErrorKind::OpenFailed,
+            &mut model,
+            &mut opening,
+            &mut current,
+            &mut file,
+            &mut file_choice,
+            &mut file_excluded,
+            IntroFloor::default(),
+            &mut data,
+            1_700_000_010,
+        );
+
+        assert_eq!(model.screen(), &Screen::Error(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::OpenFailed)));
+        assert!(!model.has_video());
+        assert!(matches!(cmd, Some(EngineCommand::Close)));
+        assert!(!dir.join("resume.dat").exists(), "rien ne doit etre ecrit sans film ouvert");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Critere 4 : GIVEN l'erreur affichee apres un chemin refuse WHEN on ouvre un fichier valide
+    /// THEN il se lit normalement.
+    #[test]
+    fn given_error_after_refused_path_when_valid_file_opened_then_playback_starts_normally() {
+        let mut model = Model::new(ActionTable::standard().expect("table"));
+        let mut opening = Opening::default();
+        let old_video = PathBuf::from(r"C:\Videos\ZZ-TEST-ancien-c4.mkv");
+        let _ = model.opening();
+        let old_serial = model.seek_serial();
+        opening.begin(old_video.clone(), old_serial);
+        let _ = opening.started(old_serial);
+        model.started_at(120_000_000, 0);
+        let mut current = Some(old_video.clone());
+        let mut file = CurrentFile::default();
+        file.started(old_video);
+        let mut file_choice = FileChoice::default();
+        let mut file_excluded = false;
+        let mut data = Data::from_dir(Err(utsushi_store::StoreError::NoDataDir), 1_700_000_000);
+
+        let (_effects, cmd) = apply_refuse_open(
+            utsushi_ui::ErrorKind::OpenFailed,
+            &mut model,
+            &mut opening,
+            &mut current,
+            &mut file,
+            &mut file_choice,
+            &mut file_excluded,
+            IntroFloor::opened_at(0, false),
+            &mut data,
+            1_700_000_010,
+        );
+        assert!(matches!(cmd, Some(EngineCommand::Close)));
+        assert_eq!(model.screen(), &Screen::Error(utsushi_ui::UserError::new(utsushi_ui::ErrorKind::OpenFailed)));
+
+        // Ouverture d'un fichier valide ensuite : passe par Opening -> Video et lit normalement.
+        let valid =
+            checked_path(PathBuf::from(r"C:\Videos\ZZ-TEST-valide-c4.mkv").into_os_string()).expect("chemin valide");
+        let _ = model.opening();
+        let new_serial = model.seek_serial();
+        opening.begin(valid.clone(), new_serial);
+        assert_eq!(opening.started(new_serial), Some(valid));
+        model.started_at(90_000_000, 0);
+        assert_eq!(model.screen(), &Screen::Video);
+        assert!(model.has_video());
+        assert!(model.is_playing());
+    }
+
+    /// Cablage dans `App` : tous les refus avant ouverture passent par `refuse_open`, qui appelle
+    /// `apply_refuse_open` et envoie la commande d'arret au moteur.
+    #[test]
+    fn given_open_refusal_paths_in_app_then_all_call_refuse_open_with_engine_close() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let body_of = |needle: &str| {
+            let rest = &source[source.find(needle).expect(needle)..];
+            &rest[..rest[needle.len()..].find("\n    fn ").map_or(rest.len(), |end| end + needle.len())]
+        };
+
+        let open_file = body_of("fn open_file_path(&self, path: PathBuf)");
+        let check = open_file.find("let Ok(path) = checked_path(").expect("checked_path");
+        let after_check = &open_file[check..];
+        let else_end = after_check.find("};").expect("fin du else checked_path");
+        assert!(
+            after_check[..else_end].contains("self.refuse_open(utsushi_ui::ErrorKind::OpenFailed)"),
+            "open_file_path doit appeler refuse_open quand checked_path echoue"
+        );
+
+        let open_dialog = body_of("fn open_dialog(&self)");
+        assert!(
+            open_dialog.contains("self.refuse_open(utsushi_ui::ErrorKind::Internal)"),
+            "open_dialog doit appeler refuse_open en cas d'erreur"
+        );
+
+        let open_folder_dialog = body_of("fn open_folder_dialog(&self)");
+        assert!(
+            open_folder_dialog.contains("self.refuse_open(utsushi_ui::ErrorKind::Internal)"),
+            "open_folder_dialog doit appeler refuse_open en cas d'erreur"
+        );
+
+        let report_folder = body_of("fn report_folder_error(");
+        assert!(
+            report_folder.contains("self.refuse_open(kind)"),
+            "report_folder_error sans video doit appeler refuse_open"
+        );
+
+        let refuse_open = body_of("fn refuse_open(&self, kind: utsushi_ui::ErrorKind)");
+        assert!(refuse_open.contains("apply_refuse_open("), "refuse_open doit deleguer a apply_refuse_open");
+        assert!(refuse_open.contains("self.send(command)"), "refuse_open doit envoyer EngineCommand::Close au moteur");
+    }
+
+    /// Cablage dans `App` : `clear_audio_state` remet `audio_multichannel` a faux pour tous les chemins
+    /// (`open_file_path`, `close_file`, `refuse_open`, `Event::Failed`), sans remise a zero dupliquee.
+    #[test]
+    fn given_clear_audio_state_when_called_then_audio_multichannel_is_reset_without_duplication() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let body_of = |needle: &str| {
+            let rest = &source[source.find(needle).expect(needle)..];
+            &rest[..rest[needle.len()..].find("\n    fn ").map_or(rest.len(), |end| end + needle.len())]
+        };
+
+        let clear_audio = body_of("fn clear_audio_state(&self)");
+        assert!(
+            clear_audio.contains("self.audio_multichannel.set(false);"),
+            "clear_audio_state doit remettre audio_multichannel a faux"
+        );
+
+        let clear_closed = body_of("fn clear_closed_file_state(&self)");
+        assert!(
+            clear_closed.contains("self.clear_audio_state();"),
+            "clear_closed_file_state doit appeler clear_audio_state"
+        );
+
+        let open_file = body_of("fn open_file_path(&self, path: PathBuf)");
+        assert!(open_file.contains("self.clear_audio_state();"), "open_file_path doit appeler clear_audio_state");
+        assert!(
+            !open_file.contains("self.audio_multichannel.set(false);"),
+            "open_file_path ne doit pas dupliquer la remise a zero de audio_multichannel"
+        );
+
+        let close_file = body_of("fn close_file(&self)");
+        assert!(
+            close_file.contains("self.clear_closed_file_state();"),
+            "close_file doit appeler clear_closed_file_state"
+        );
+        assert!(
+            !close_file.contains("self.audio_multichannel.set(false);"),
+            "close_file ne doit pas dupliquer la remise a zero de audio_multichannel"
+        );
+
+        let refuse_open = body_of("fn refuse_open(&self, kind: utsushi_ui::ErrorKind)");
+        assert!(
+            refuse_open.contains("self.clear_closed_file_state();"),
+            "refuse_open doit appeler clear_closed_file_state"
+        );
     }
 }
