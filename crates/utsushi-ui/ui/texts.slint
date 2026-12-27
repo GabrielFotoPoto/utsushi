@@ -157,6 +157,12 @@ export global Texts {
         if (kind == "audio-delay-minus") { return @tr("" => "Décalage audio : -{} ms", amount); }
         if (kind == "audio-delay-plus-bound") { return @tr("" => "Décalage audio : +{} ms (limite)", amount); }
         if (kind == "audio-delay-minus-bound") { return @tr("" => "Décalage audio : -{} ms (limite)", amount); }
+        if (kind == "audio-clear-voices-on") { return @tr("" => "Voix claires : activées"); }
+        if (kind == "audio-clear-voices-off") { return @tr("" => "Voix claires : désactivées"); }
+        if (kind == "audio-night-light") { return @tr("" => "Mode nuit : légère"); }
+        if (kind == "audio-night-medium") { return @tr("" => "Mode nuit : moyenne"); }
+        if (kind == "audio-night-strong") { return @tr("" => "Mode nuit : forte"); }
+        if (kind == "audio-night-off") { return @tr("" => "Mode nuit : désactivé"); }
         if (kind == "subtitle-off") { return @tr("" => "Sous-titres : désactivés"); }
         if (kind == "subtitle-loading") { return @tr("" => "Chargement des sous-titres..."); }
         if (kind == "subtitle-none") { return @tr("" => "Aucun sous-titre dans ce fichier"); }
@@ -426,11 +432,33 @@ export global Texts {
         return @tr("" => "La piste active est {}.", name);
     }
     out property <string> sub-language-use-hint: @tr("" => "Choisir une autre piste dans le menu n'enregistre rien : seul ce bouton, ou la liste ci-dessus, écrit la langue.");
-    // Langue audio retenue d'un fichier à l'autre.
+    // Langue audio retenue d'un fichier à l'autre et réglages Son (lot Son 0.5).
     out property <string> pref-audio: @tr("" => "Audio");
     out property <string> audio-remember: @tr("" => "Retenir la langue audio d'un fichier à l'autre");
     out property <string> audio-remember-hint: @tr("" => "La langue choisie dans le menu Audio est retenue : au fichier suivant, une piste dans cette langue s'ouvre directement.");
     out property <string> audio-remember-no-lang-hint: @tr("" => "Si la piste n'indique pas de langue, elle est retenue pour ce fichier seulement.");
+    out property <string> audio-clear-voices: @tr("" => "Voix claires");
+    out property <string> audio-clear-voices-db: @tr("" => "Renfort des voix");
+    out property <string> audio-clear-voices-less: @tr("" => "Diminuer le renfort des voix");
+    out property <string> audio-clear-voices-more: @tr("" => "Augmenter le renfort des voix");
+    out property <string> audio-night-mode: @tr("" => "Mode nuit");
+    out property <string> audio-night-strength: @tr("" => "Force du mode nuit");
+    out property <string> audio-night-light: @tr("" => "Légère");
+    out property <string> audio-night-medium: @tr("" => "Moyenne");
+    out property <string> audio-night-strong: @tr("" => "Forte");
+    out property <string> audio-delay-step: @tr("" => "Pas du décalage audio");
+    out property <string> menu-audio-no-effect: @tr("" => "sans effet sur ce fichier");
+    public pure function audio-db(db: int) -> string {
+        return "+" + db + " dB";
+    }
+    public pure function audio-ms(ms: int) -> string {
+        return ms + " ms";
+    }
+    public pure function audio-night-strength-tag(strength: string) -> string {
+        if (strength == "light") { return @tr("" => "légère"); }
+        if (strength == "strong") { return @tr("" => "forte"); }
+        return @tr("" => "moyenne");
+    }
     // Sous-titres retenus d'un fichier à l'autre (lot S-b).
     out property <string> sub-remember: @tr("" => "Retenir mon choix de sous-titres d'un fichier à l'autre");
     out property <string> sub-remember-hint: @tr("" => "La piste choisie dans le menu est retenue : au fichier suivant, celle de la même langue s'affiche seule.");

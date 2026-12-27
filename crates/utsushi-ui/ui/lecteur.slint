@@ -153,6 +153,11 @@ export component MainWindow inherits Window {
     in property <bool> pref-subtitle-image-track: false;
     in property <bool> pref-subtitle-remember-available: false;
     in property <bool> pref-audio-remember: true;
+    in property <bool> pref-audio-clear-voices: false;
+    in property <int> pref-audio-clear-voices-db: 4;
+    in property <bool> pref-audio-night-mode: false;
+    in property <int> pref-audio-night-strength: 1;
+    in property <int> pref-audio-delay-step: 50;
     in property <int> prefs-note: 0;
     in property <[RecentRow]> recents;
     in property <bool> recents-enabled: true;
@@ -730,6 +735,11 @@ export component MainWindow inherits Window {
             subtitle-active-language: root.subtitle-language-rank;
             remember-available: root.pref-subtitle-remember-available;
             audio-remember: root.pref-audio-remember;
+            audio-clear-voices: root.pref-audio-clear-voices;
+            audio-clear-voices-db: root.pref-audio-clear-voices-db;
+            audio-night-mode: root.pref-audio-night-mode;
+            audio-night-strength: root.pref-audio-night-strength;
+            audio-delay-step: root.pref-audio-delay-step;
             note-code: root.prefs-note;
             excluded: root.excluded;
             excluded-note: root.excluded-note;

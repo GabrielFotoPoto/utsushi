@@ -168,8 +168,8 @@ impl MenuPopup {
                 adapted: item.adapted,
             })
             .collect();
-        // Les intitulés du début sont longs : même largeur que les pistes à pastilles.
-        self.window.set_with_badges(matches!(menu.level(), MenuLevel::Subtitles | MenuLevel::Intro));
+        // Les intitulés du début et la mention « sans effet sur ce fichier » sont longs : même largeur que les pastilles.
+        self.window.set_with_badges(matches!(menu.level(), MenuLevel::Subtitles | MenuLevel::Intro | MenuLevel::Audio));
         set_menu_rows(&self.window, rows);
         self.set_selected(menu.selected());
     }

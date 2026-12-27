@@ -570,3 +570,117 @@ fn cout_cpu_stereo_48khz_sous_2_pourcent() {
     #[cfg(debug_assertions)]
     assert!(cpu_pct < 50.0, "coût CPU debug aberrant : {cpu_pct:.3} %");
 }
+
+#[test]
+fn downmix_rampe_courte_sans_claquement_sous_50ms_et_0_db_bit_exact() {
+    // Point 1 (CC1) : activer, changer de dB, puis couper le renfort central sans claquement,
+    // effet complet < 50 ms, et 0 dB bit-exact après la rampe.
+    let mut dm = Downmixer::new(6).unwrap();
+    let block_frames = 2400; // 50 ms à 48 kHz
+    let mut all_out = Vec::new();
+    let mut scratch = Vec::with_capacity(block_frames * 2);
+
+    let transitions = [0.0f32, 4.0, 9.0, 2.0, 0.0];
+    let mut phase = 0usize;
+    for &boost_db in &transitions {
+        dm.set_center_boost_db_ramped(boost_db, RATE_48K);
+        let mut input = Vec::with_capacity(block_frames * 6);
+        for _ in 0..block_frames {
+            let c = 0.25 * (2.0 * PI * 220.0 * phase as f32 / RATE_48K as f32).sin();
+            input.extend_from_slice(&[0.0, 0.0, c, 0.0, 0.0, 0.0]);
+            phase += 1;
+        }
+        dm.process_interleaved_unclipped_mut(&input, &mut scratch).unwrap();
+        // Après 50 ms (2400 trames), la rampe doit être complètement terminée.
+        assert!(!dm.is_ramping(), "la rampe vers +{boost_db} dB doit être terminée sous 50 ms");
+        all_out.extend_from_slice(&scratch);
+    }
+
+    // Aucun claquement sur toute la séquence (pas max d'un sinus 220 Hz à 48 kHz * +9 dB ~= 0,014).
+    let frames_out = all_out.as_chunks::<2>().0;
+    let max_delta = frames_out
+        .iter()
+        .zip(frames_out.iter().skip(1))
+        .map(|(a, b)| (b[0] - a[0]).abs().max((b[1] - a[1]).abs()))
+        .fold(0.0f32, f32::max);
+    assert!(max_delta < 0.05, "claquement détecté lors de la rampe du renfort central : max_delta = {max_delta:.4}");
+
+    // Après retour à 0 dB (rampe terminée), la sortie est bit-exacte avec Downmixer::new(6).
+    let probe_51 = [0.15, -0.2, 0.35, 0.8, 0.1, -0.1, -0.4, 0.25, -0.3, 0.0, 0.05, 0.05];
+    let dm_ref = Downmixer::new(6).unwrap();
+    let (mut out_ref, mut out_after) = (Vec::new(), Vec::new());
+    dm_ref.process_interleaved_unclipped(&probe_51, &mut out_ref).unwrap();
+    dm.process_interleaved_unclipped_mut(&probe_51, &mut out_after).unwrap();
+    for (a, b) in out_ref.iter().zip(out_after.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits(), "0 dB après rampe doit être bit-exact");
+    }
+
+    // reset_ramp() termine immédiatement la rampe (utilisé sur saut / changement de piste).
+    dm.set_center_boost_db_ramped(6.0, RATE_48K);
+    assert!(dm.is_ramping());
+    dm.reset_ramp();
+    assert!(!dm.is_ramping());
+}
+
+#[test]
+fn limiteur_passage_court_circuit_sans_claquement_ni_trame_perdue() {
+    // Point 2 : passage court-circuit -> limiteur -> court-circuit sur un sinus 0 dBFS
+    // sans claquement, sans trame perdue ni répétée.
+    let mut lim = TruePeakLimiter::new(RATE_48K, 2).unwrap();
+    let block_frames = 1024;
+    let total_blocks = 6;
+    let total_frames = block_frames * total_blocks;
+
+    let mut full_input = Vec::with_capacity(total_frames * 2);
+    for i in 0..total_frames {
+        let s = 0.99 * (2.0 * PI * 220.0 * i as f32 / RATE_48K as f32).sin();
+        full_input.push(s);
+        full_input.push(s);
+    }
+
+    let mut out_all = Vec::with_capacity(total_frames * 2);
+    let mut scratch = Vec::with_capacity(block_frames * 2);
+
+    // Blocs 0..2 : court-circuit bit-exact.
+    out_all.extend_from_slice(&full_input[..block_frames * 2 * 2]);
+
+    // Passage court-circuit -> limiteur sur blocs 2..4.
+    lim.engage_from_bypass();
+    for b in 2..4 {
+        let slice = &full_input[b * block_frames * 2..(b + 1) * block_frames * 2];
+        lim.process_interleaved(slice, &mut scratch).unwrap();
+        out_all.extend_from_slice(&scratch);
+    }
+    assert!(lim.has_buffered_frames());
+
+    // Passage limiteur -> court-circuit : vidange lissée des trames en mémoire tampon.
+    lim.flush_to_bypass(&mut scratch);
+    out_all.extend_from_slice(&scratch);
+    assert!(!lim.has_buffered_frames());
+
+    // Blocs 4..6 : retour en court-circuit bit-exact.
+    out_all.extend_from_slice(&full_input[4 * block_frames * 2..]);
+
+    // Exactement le même nombre de trames : zéro perdue, zéro répétée.
+    assert_eq!(out_all.len(), full_input.len(), "nombre de trames altéré lors du passage court-circuit <-> limiteur");
+
+    // Les blocs en court-circuit (début et fin) sont strictement bit-exacts.
+    for (a, b) in out_all[..block_frames * 4].iter().zip(full_input[..block_frames * 4].iter()) {
+        assert_eq!(a.to_bits(), b.to_bits(), "court-circuit initial non bit-exact");
+    }
+    for (a, b) in out_all[4 * block_frames * 2..].iter().zip(full_input[4 * block_frames * 2..].iter()) {
+        assert_eq!(a.to_bits(), b.to_bits(), "court-circuit final non bit-exact");
+    }
+
+    // Aucun claquement sur toute la séquence (y compris aux frontières court-circuit <-> limiteur).
+    let frames_out = out_all.as_chunks::<2>().0;
+    let max_delta = frames_out
+        .iter()
+        .zip(frames_out.iter().skip(1))
+        .map(|(a, b)| (b[0] - a[0]).abs().max((b[1] - a[1]).abs()))
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_delta < 0.05,
+        "claquement détecté lors du passage court-circuit <-> limiteur : max_delta = {max_delta:.4}"
+    );
+}

@@ -10,6 +10,8 @@
 
 use std::time::Duration;
 
+use crate::menu::MenuNightStrength;
+
 /// Combien de temps un retour reste affiché (maquette de l'OSD, valeur validée).
 pub const OSD_DURATION: Duration = Duration::from_millis(1500);
 
@@ -39,6 +41,10 @@ pub enum OsdMessage {
     SingleAudioTrack,
     /// Décalage audio/vidéo en millisecondes (`+` = son retardé, `-` = son avancé) ; `bounded` si bloqué à la borne.
     AudioDelay { ms: i32, bounded: bool },
+    /// Bascule « Voix claires » depuis le menu Audio (lot Son 0.5).
+    ClearVoices { enabled: bool },
+    /// Bascule « Mode nuit » depuis le menu Audio (lot Son 0.5).
+    NightMode { enabled: bool, strength: MenuNightStrength },
     /// Piste de sous-titres choisie (lot ST.11) ; `label` est l'intitulé brut, déjà assaini et tronqué (texte brut, jamais
     /// interprété ni journalisé).
     SubtitleTrack { label: String },
@@ -107,6 +113,10 @@ impl std::fmt::Debug for OsdMessage {
             Self::AudioDelay { ms, bounded } => {
                 f.debug_struct("AudioDelay").field("ms", ms).field("bounded", bounded).finish()
             }
+            Self::ClearVoices { enabled } => f.debug_struct("ClearVoices").field("enabled", enabled).finish(),
+            Self::NightMode { enabled, strength } => {
+                f.debug_struct("NightMode").field("enabled", enabled).field("strength", strength).finish()
+            }
             Self::SubtitleTrack { label } => {
                 f.debug_struct("SubtitleTrack").field("label_bytes", &label.len()).finish()
             }
@@ -155,6 +165,12 @@ impl OsdMessage {
             Self::AudioDelay { ms, .. } if *ms > 0 => "audio-delay-plus",
             Self::AudioDelay { ms, .. } if *ms < 0 => "audio-delay-minus",
             Self::AudioDelay { .. } => "audio-delay-zero",
+            Self::ClearVoices { enabled: true } => "audio-clear-voices-on",
+            Self::ClearVoices { enabled: false } => "audio-clear-voices-off",
+            Self::NightMode { enabled: false, .. } => "audio-night-off",
+            Self::NightMode { enabled: true, strength: MenuNightStrength::Light } => "audio-night-light",
+            Self::NightMode { enabled: true, strength: MenuNightStrength::Medium } => "audio-night-medium",
+            Self::NightMode { enabled: true, strength: MenuNightStrength::Strong } => "audio-night-strong",
             Self::SubtitleTrack { .. } => "subtitle-track",
             Self::SubtitlesOff => "subtitle-off",
             Self::NoSubtitleTrack => "subtitle-none",
@@ -200,6 +216,8 @@ impl OsdMessage {
             }
             Self::Muted
             | Self::SingleAudioTrack
+            | Self::ClearVoices { .. }
+            | Self::NightMode { .. }
             | Self::SubtitleTrack { .. }
             | Self::SubtitlesOff
             | Self::NoSubtitleTrack

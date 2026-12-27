@@ -11,8 +11,9 @@ use utsushi_ui::menu::IntroMenu;
 
 use utsushi_store::intro;
 use utsushi_store::prefs::{
-    MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE, MIN_SUBTITLE_SIZE, NightStrength, SubtitleBackColor, SubtitleChoice,
-    SubtitleFill, SubtitleKind, SubtitleLanguage, SubtitlePosition, SubtitleStyle, SubtitleTextColor,
+    AUDIO_DELAY_STEPS_MS, MAX_AUDIO_CLEAR_VOICES_DB, MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE, MIN_AUDIO_CLEAR_VOICES_DB,
+    MIN_SUBTITLE_SIZE, NightStrength, SubtitleBackColor, SubtitleChoice, SubtitleFill, SubtitleKind, SubtitleLanguage,
+    SubtitlePosition, SubtitleStyle, SubtitleTextColor,
 };
 use utsushi_store::{
     ColorChoice, Event, ExclusionError, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError,
@@ -201,6 +202,21 @@ impl Change {
             },
             "sub-remember" => flag().map(Change::SubtitleRemember),
             "audio-remember" => flag().map(Change::AudioRemember),
+            "audio-clear-voices" => flag().map(Change::AudioClearVoices),
+            "audio-clear-voices-db" => u8::try_from(value)
+                .ok()
+                .filter(|v| (MIN_AUDIO_CLEAR_VOICES_DB..=MAX_AUDIO_CLEAR_VOICES_DB).contains(v))
+                .map(Change::AudioClearVoicesDb),
+            "audio-night-mode" => flag().map(Change::AudioNightMode),
+            "audio-night-strength" => match value {
+                0 => Some(Change::AudioNightStrength(NightStrength::Light)),
+                1 => Some(Change::AudioNightStrength(NightStrength::Medium)),
+                2 => Some(Change::AudioNightStrength(NightStrength::Strong)),
+                _ => None,
+            },
+            "audio-delay-step" => {
+                u16::try_from(value).ok().filter(|v| AUDIO_DELAY_STEPS_MS.contains(v)).map(Change::AudioDelayStep)
+            }
             "sub-reset" => Some(Change::SubtitleReset),
             _ => None,
         }
@@ -2288,6 +2304,51 @@ pub(crate) mod tests {
             ),
             (true, 9, true, NightStrength::Strong, 100)
         );
+    }
+
+    #[test]
+    fn from_panel_audio_valide_les_bornes_et_rejette_hors_liste() {
+        // Valeurs acceptées.
+        assert_eq!(Change::from_panel("audio-clear-voices", 0), Some(Change::AudioClearVoices(false)));
+        assert_eq!(Change::from_panel("audio-clear-voices", 1), Some(Change::AudioClearVoices(true)));
+        for db in 1..=9 {
+            assert_eq!(
+                Change::from_panel("audio-clear-voices-db", i32::from(db)),
+                Some(Change::AudioClearVoicesDb(db))
+            );
+        }
+        assert_eq!(Change::from_panel("audio-night-mode", 0), Some(Change::AudioNightMode(false)));
+        assert_eq!(Change::from_panel("audio-night-mode", 1), Some(Change::AudioNightMode(true)));
+        assert_eq!(
+            Change::from_panel("audio-night-strength", 0),
+            Some(Change::AudioNightStrength(NightStrength::Light))
+        );
+        assert_eq!(
+            Change::from_panel("audio-night-strength", 1),
+            Some(Change::AudioNightStrength(NightStrength::Medium))
+        );
+        assert_eq!(
+            Change::from_panel("audio-night-strength", 2),
+            Some(Change::AudioNightStrength(NightStrength::Strong))
+        );
+        for step in [10u16, 25, 50, 100] {
+            assert_eq!(Change::from_panel("audio-delay-step", i32::from(step)), Some(Change::AudioDelayStep(step)));
+        }
+
+        // Valeurs hors liste / hors bornes rejetées à l'entrée (n'atteignent ni le moteur ni le fichier).
+        for bad in [-1, 2, 99, i32::MIN, i32::MAX] {
+            assert_eq!(Change::from_panel("audio-clear-voices", bad), None);
+            assert_eq!(Change::from_panel("audio-night-mode", bad), None);
+        }
+        for bad in [-5, 0, 10, 40, 256, i32::MAX] {
+            assert_eq!(Change::from_panel("audio-clear-voices-db", bad), None);
+        }
+        for bad in [-1, 3, 4, 99] {
+            assert_eq!(Change::from_panel("audio-night-strength", bad), None);
+        }
+        for bad in [-50, 0, 1, 15, 30, 75, 150, 200, 5000] {
+            assert_eq!(Change::from_panel("audio-delay-step", bad), None);
+        }
     }
 
     #[test]

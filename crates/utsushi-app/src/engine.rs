@@ -27,7 +27,7 @@ use utsushi_render::{
 use utsushi_ui::seek::SeekGate;
 use utsushi_ui::{ErrorKind, UserError};
 
-use crate::audio::{AudioControl, AudioThread};
+use crate::audio::{AudioControl, AudioProcessing, AudioThread};
 #[cfg(test)]
 use crate::audio_sync::REJOIN_LEAD_US;
 use crate::audio_sync::{
@@ -57,7 +57,7 @@ fn announce_track(tracks: &mut AudioTracks, index: usize, sink: &Sink, serial: u
             serial,
         });
     }
-    sink(Event::AudioTracks { entries: tracks.menu_entries(), serial });
+    sink(Event::AudioTracks { entries: tracks.menu_entries(), multichannel: tracks.active_is_multichannel(), serial });
 }
 
 /// Attente d'un événement d'un fils quand rien n'est à présenter : borne la latence des commandes.
@@ -151,6 +151,8 @@ pub enum Command {
     },
     /// Remet le décalage audio/vidéo à `0 ms`.
     ResetAudioDelay,
+    /// Met à jour les réglages de traitement audio temps réel (Voix claires, Mode nuit).
+    SetAudioProcessing(AudioProcessing),
     Shutdown,
 }
 
@@ -183,6 +185,7 @@ impl std::fmt::Debug for Command {
                 f.debug_struct("AdjustAudioDelay").field("delta_ms", delta_ms).finish()
             }
             Self::ResetAudioDelay => f.write_str("ResetAudioDelay"),
+            Self::SetAudioProcessing(p) => f.debug_tuple("SetAudioProcessing").field(p).finish(),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -225,8 +228,8 @@ pub enum Event {
     /// Le son vient d'être coupé parce que la vitesse appliquée, `percent`, n'est pas 1x.
     SoundMuted { percent: i32, serial: u32 },
     /// Les pistes audio du fichier pour le menu (M.2) : envoyé à l'ouverture puis à chaque changement (piste jouée,
-    /// piste refusée à l'exécution).
-    AudioTracks { entries: Vec<utsushi_ui::menu::AudioMenuEntry>, serial: u32 },
+    /// piste refusée à l'exécution). `multichannel` indique si la piste active a plus de 2 canaux (Voix claires).
+    AudioTracks { entries: Vec<utsushi_ui::menu::AudioMenuEntry>, multichannel: bool, serial: u32 },
     /// Décalage audio/vidéo courant après un réglage (`+` = son retardé, `-` = son avancé, `bounded` si bloqué à la
     /// borne +/- 5000 ms).
     AudioDelay { ms: i32, bounded: bool, serial: u32 },
@@ -272,9 +275,12 @@ impl std::fmt::Debug for Event {
             Self::SoundMuted { percent, serial } => {
                 f.debug_struct("SoundMuted").field("percent", percent).field("serial", serial).finish()
             }
-            Self::AudioTracks { entries, serial } => {
-                f.debug_struct("AudioTracks").field("entries", entries).field("serial", serial).finish()
-            }
+            Self::AudioTracks { entries, multichannel, serial } => f
+                .debug_struct("AudioTracks")
+                .field("entries", entries)
+                .field("multichannel", multichannel)
+                .field("serial", serial)
+                .finish(),
             Self::AudioDelay { ms, bounded, serial } => {
                 f.debug_struct("AudioDelay").field("ms", ms).field("bounded", bounded).field("serial", serial).finish()
             }
@@ -545,6 +551,8 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     held_after_end: bool,
     /// Dernier volume demandé, pour relancer le son sur une autre piste.
     audio_volume: i32,
+    /// Derniers réglages de traitement audio demandés (Voix claires, Mode nuit), conservés lors des relances.
+    audio_processing: AudioProcessing,
     pending_audio_notice: Option<ErrorKind>,
     /// Le démultiplexeur est sorti avec le code 0 : fin normale, pas une panne (il ne masque plus le décodeur).
     demux_finished: bool,
@@ -652,6 +660,8 @@ struct Worker {
     origin: Instant,
     /// Volume de la session, en pour cent ; transmis au pipeline audio de chaque fichier (2.13).
     volume: i32,
+    /// Réglages de traitement audio de la session (Voix claires, Mode nuit) ; transmis à chaque ouverture.
+    audio_processing: AudioProcessing,
     /// Langue audio retenue pour l'ouverture des fichiers.
     audio_language: Option<SubtitleLanguage>,
     /// Piste audio sans langue retenue pour le fichier en cours d'ouverture (consommée une fois).
@@ -671,6 +681,7 @@ impl Worker {
             serial: 0,
             origin: Instant::now(),
             volume: 100,
+            audio_processing: AudioProcessing::default(),
             audio_language: None,
             audio_track_id: None,
         }
@@ -768,6 +779,12 @@ impl Worker {
             Command::ResetAudioDelay => {
                 if let Phase::Playing(play) = &mut self.phase {
                     play.reset_audio_delay(&self.sink, self.serial);
+                }
+            }
+            Command::SetAudioProcessing(processing) => {
+                self.audio_processing = processing;
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.set_audio_processing(processing);
                 }
             }
             Command::Seek { target_us, serial } => {
@@ -924,8 +941,10 @@ impl Worker {
         }
         if let Some(driver) = audio.as_mut() {
             driver.set_volume(self.volume);
+            driver.set_processing(self.audio_processing);
         }
         let initial_tracks = audio_tracks.menu_entries();
+        let initial_multichannel = audio_tracks.active_is_multichannel();
         self.phase = Phase::Playing(Box::new(Play {
             child,
             video_codec: info.video.as_ref().map(|v| v.codec),
@@ -937,6 +956,7 @@ impl Worker {
             relaunches: Relaunches::default(),
             held_after_end: false,
             audio_volume: self.volume,
+            audio_processing: self.audio_processing,
             pending_audio_notice: None,
             demux_finished: false,
             _file: analysis.file,
@@ -972,7 +992,11 @@ impl Worker {
             audio_tail: AudioTail::default(),
         }));
         if !initial_tracks.is_empty() {
-            (self.sink)(Event::AudioTracks { entries: initial_tracks, serial: self.serial });
+            (self.sink)(Event::AudioTracks {
+                entries: initial_tracks,
+                multichannel: initial_multichannel,
+                serial: self.serial,
+            });
         }
         Ok(())
     }
@@ -1278,7 +1302,11 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                                 self.audio_tracks.mark_unreadable(index);
                             }
                             sink(Event::AudioNotice { error: UserError::new(kind), serial });
-                            sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
+                            sink(Event::AudioTracks {
+                                entries: self.audio_tracks.menu_entries(),
+                                multichannel: self.audio_tracks.active_is_multichannel(),
+                                serial,
+                            });
                         }
                     }
                 }
@@ -1310,7 +1338,11 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     self.relaunches.pending = Some(Pending { announce: None, ..pending });
                     self.audio_tracks.mark_unreadable(index);
                     sink(Event::AudioNotice { error: UserError::new(kind), serial });
-                    sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
+                    sink(Event::AudioTracks {
+                        entries: self.audio_tracks.menu_entries(),
+                        multichannel: self.audio_tracks.active_is_multichannel(),
+                        serial,
+                    });
                     if !self.start_same_audio(None, pending.start_us) {
                         self.relaunches.pending = None;
                         sink(Event::AudioNotice { error: UserError::new(ErrorKind::AudioStopped), serial });
@@ -1326,16 +1358,21 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 // Refus à l'ouverture (rien n'a joué) : piste suivante à la position courante, sans boucle.
                 if !played
                     && let Some(retry) = self.audio_retry.as_mut()
-                    && let Some(next) = retry.next(
+                    && let Some(mut next) = retry.next(
                         SpeedMute::audio_target_us(self.resume_target_us, self.audio_delay_us),
                         self.speed_mute.paused(self.paused || self.held_after_end),
                         self.audio_volume,
                     )
                 {
+                    next.set_processing(self.audio_processing);
                     self.audio = Some(next);
                     if let Some(rank) = retry.last_rank() {
                         self.audio_tracks.set_active_rank(rank);
-                        sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
+                        sink(Event::AudioTracks {
+                            entries: self.audio_tracks.menu_entries(),
+                            multichannel: self.audio_tracks.active_is_multichannel(),
+                            serial,
+                        });
                     }
                     return;
                 }
@@ -1380,6 +1417,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if percent != 100 {
             audio.set_rate(percent as i32);
         }
+        audio.set_processing(self.audio_processing);
         self.audio = Some(audio);
         self.relaunches.pending = Some(Pending { announce, start_us: Some(start_us) });
         true
@@ -1675,6 +1713,14 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.audio_volume = percent;
         if let Some(audio) = self.audio.as_mut() {
             audio.set_volume(percent);
+        }
+    }
+
+    /// Applique les réglages de traitement audio (Voix claires, Mode nuit) au pipeline audio s'il existe.
+    fn set_audio_processing(&mut self, processing: AudioProcessing) {
+        self.audio_processing = processing;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_processing(processing);
         }
     }
 
@@ -2535,6 +2581,7 @@ mod recyclage_fils_tests {
             relaunches: Relaunches::default(),
             held_after_end: false,
             audio_volume: 100,
+            audio_processing: AudioProcessing::default(),
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -3031,6 +3078,7 @@ mod recyclage_fils_tests {
             relaunches: Relaunches::default(),
             held_after_end: false,
             audio_volume: 100,
+            audio_processing: AudioProcessing::default(),
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -3791,6 +3839,7 @@ mod son_s3_tests {
             relaunches: Relaunches::default(),
             held_after_end: false,
             audio_volume: 100,
+            audio_processing: AudioProcessing::default(),
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -5148,6 +5197,7 @@ mod son_s3_tests {
             relaunches: Relaunches::default(),
             held_after_end: false,
             audio_volume: 100,
+            audio_processing: AudioProcessing::default(),
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -5356,6 +5406,7 @@ mod son_s3_tests {
             relaunches: Relaunches::default(),
             held_after_end: false,
             audio_volume: 100,
+            audio_processing: AudioProcessing::default(),
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -5439,6 +5490,7 @@ mod son_s3_tests {
             relaunches: Relaunches::default(),
             held_after_end: false,
             audio_volume: 100,
+            audio_processing: AudioProcessing::default(),
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -6434,5 +6486,37 @@ mod son_s3_tests {
     #[test]
     fn given_ended_positive_delay_when_recycled_and_eos_returns_without_present_then_seek_in_progress_clears() {
         assert_recycle_after_ended_clears_seek_in_progress_without_resending_ended(500_000);
+    }
+
+    #[test]
+    fn son_pr3_ended_part_exactement_une_fois_avec_decalage_positif_et_queue_limiteur() {
+        // Point 3 : avec un décalage positif (+200 ms) et une queue du limiteur (~3 ms) vidangée en fin
+        // de fichier, `Ended` attend `clock_finished` et part exactement une seule fois.
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(9_997_000),
+            blocks: 10,
+            ended: true,
+            finished: false,
+            ..Default::default()
+        });
+        play.last_shown_pts = Some(10_000_000);
+        play.resume_target_us = 10_000_000;
+        play.audio_delay_us = 200_000;
+        play.eos = true;
+
+        // Tant que le limiteur vidange ses dernières trames (clock_finished == false), Ended ne part pas.
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).expect("present 1");
+        play.present_at(&mut renderer, &sink, 1, 10_003_146).expect("present 2");
+        assert_eq!(events.lock().unwrap().iter().filter(|e| matches!(e, Event::Ended)).count(), 0);
+
+        // Une fois la queue du limiteur jouée (clock_finished == true), Ended part exactement une fois.
+        if let Some(audio) = play.audio.as_mut() {
+            audio.finished = true;
+        }
+        play.present_at(&mut renderer, &sink, 1, 10_004_000).expect("present 3");
+        play.present_at(&mut renderer, &sink, 1, 10_300_000).expect("present 4");
+        assert_eq!(events.lock().unwrap().iter().filter(|e| matches!(e, Event::Ended)).count(), 1);
     }
 }
