@@ -284,9 +284,6 @@ impl std::fmt::Debug for Event {
             Self::AudioDelay { ms, bounded, serial } => {
                 f.debug_struct("AudioDelay").field("ms", ms).field("bounded", bounded).field("serial", serial).finish()
             }
-            Self::AudioDelay { ms, bounded, serial } => {
-                f.debug_struct("AudioDelay").field("ms", ms).field("bounded", bounded).field("serial", serial).finish()
-            }
         }
     }
 }

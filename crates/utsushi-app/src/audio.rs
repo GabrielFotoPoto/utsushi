@@ -954,6 +954,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         night.set_enabled(self.processing.night_mode);
         night.set_strength(self.processing.night_strength);
         let limiter = TruePeakLimiter::new(sample_rate, channels).map_err(|_| ErrorKind::AudioStopped)?;
+        let flush_samples = limiter.latency_frames().saturating_mul(usize::from(channels));
+        if self.limiter_flush_scratch.capacity() < flush_samples {
+            self.limiter_flush_scratch.reserve(flush_samples.saturating_sub(self.limiter_flush_scratch.len()));
+        }
         self.night = Some(night);
         self.limiter = Some(limiter);
         self.limiter_engaged = false;
@@ -5598,5 +5602,106 @@ mod tests {
         let max_abs = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
         // -1,0 dBTP = 10^(-1/20) ~= 0,8913 ; soft_clip aurait laissé monter au-delà de 0,98.
         assert!(max_abs <= 0.892, "le limiteur -1 dBTP doit borner les pics 5.1, mesuré {max_abs:.4}");
+    }
+
+    #[test]
+    fn son_pr3_51_reglages_coupes_limiteur_remplace_soft_clip_et_zero_alloc_flush() {
+        // Points 5 et 6 : réglages coupés par défaut (`AudioProcessing::default()`), en 5.1 le limiteur
+        // vraie crête (-1,0 dBTP) remplace `soft_clip`, et `limiter_flush_scratch` est pré-alloué dès
+        // `AudioRingInit` sans aucune réallocation lors de la vidange EOS.
+        struct Loud51Ring {
+            format: Option<PcmFormat>,
+            phase: usize,
+        }
+        impl AudioRing for Loud51Ring {
+            fn accept_init(&mut self, ring: &AudioRingInit, _expected_handle: u64) -> Result<PcmFormat, RingError> {
+                let fmt = PcmFormat::new(ring.sample_rate, ring.channels).map_err(|_| RingError::InvalidParam("ch"))?;
+                self.format = Some(fmt);
+                Ok(fmt)
+            }
+            fn read_block<'a>(
+                &mut self,
+                _offset_bytes: u32,
+                frames: u32,
+                _pts_us: i64,
+                out: &'a mut Vec<f32>,
+            ) -> Result<ValidatedPcmBlock<'a>, RingError> {
+                let fmt = self.format.expect("init");
+                out.clear();
+                out.reserve(frames as usize * 6);
+                for _ in 0..frames {
+                    let s = 0.9 * (2.0 * std::f32::consts::PI * 440.0 * self.phase as f32 / 48_000.0).sin();
+                    out.extend_from_slice(&[s, s, s, 0.0, 0.5 * s, 0.5 * s]);
+                    self.phase += 1;
+                }
+                ValidatedPcmBlock::validate(fmt, out).map_err(|_| RingError::NonFiniteSample)
+            }
+            fn reset_pts(&mut self) {}
+        }
+
+        let init_51 = ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+            epoch: 1,
+            handle: 42,
+            capacity_bytes: AUDIO_RING_CAPACITY_BYTES,
+            sample_rate: 48_000,
+            channels: 6,
+            decoder: "mock".to_string(),
+        }));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        let peer = MockAudioPeer::new([init_51]);
+        let mut p = AudioPipeline::from_parts_with_stop(
+            peer,
+            Loud51Ring { format: None, phase: 0 },
+            42,
+            Box::new(move || Ok(RecordingOutput { samples: Arc::clone(&sink) })),
+            0,
+            false,
+            Arc::new(StopGate::new()),
+            100,
+        );
+        // Aucun réglage activé : AudioProcessing::default().
+        p.poll(&dummy_file()).unwrap();
+        let cap_after_init = p.limiter_flush_scratch.capacity();
+        assert!(
+            cap_after_init >= 151 * 2,
+            "limiter_flush_scratch doit être pré-alloué dès AudioRingInit (capacité {cap_after_init})"
+        );
+
+        // Envoi des blocs + EOS sur un pipeline complet.
+        let captured2 = Arc::new(Mutex::new(Vec::new()));
+        let sink2 = Arc::clone(&captured2);
+        let peer2 = MockAudioPeer::new([
+            ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+                epoch: 1,
+                handle: 42,
+                capacity_bytes: AUDIO_RING_CAPACITY_BYTES,
+                sample_rate: 48_000,
+                channels: 6,
+                decoder: "mock".to_string(),
+            })),
+            block_ready(1, 0, 2048, 0),
+            ChildEvent::Message(Message::Eos { epoch: 1 }),
+        ]);
+        let mut p2 = AudioPipeline::from_parts_with_stop(
+            peer2,
+            Loud51Ring { format: None, phase: 0 },
+            42,
+            Box::new(move || Ok(RecordingOutput { samples: Arc::clone(&sink2) })),
+            0,
+            false,
+            Arc::new(StopGate::new()),
+            100,
+        );
+        p2.poll(&dummy_file()).unwrap();
+        assert_eq!(
+            p2.limiter_flush_scratch.capacity(),
+            cap_after_init,
+            "aucune réallocation attendue sur limiter_flush_scratch lors de EOS"
+        );
+        let samples = captured2.lock().unwrap();
+        assert_eq!(samples.len(), 2048 * 2);
+        let max_abs = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(max_abs <= 0.892, "en 5.1 réglages coupés, le limiteur -1 dBTP doit borner les pics ({max_abs:.4})");
     }
 }
