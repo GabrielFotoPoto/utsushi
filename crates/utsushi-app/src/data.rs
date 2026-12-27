@@ -11,8 +11,8 @@ use utsushi_ui::menu::IntroMenu;
 
 use utsushi_store::intro;
 use utsushi_store::prefs::{
-    MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE, MIN_SUBTITLE_SIZE, SubtitleBackColor, SubtitleChoice, SubtitleFill,
-    SubtitleKind, SubtitleLanguage, SubtitlePosition, SubtitleStyle, SubtitleTextColor,
+    MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE, MIN_SUBTITLE_SIZE, NightStrength, SubtitleBackColor, SubtitleChoice,
+    SubtitleFill, SubtitleKind, SubtitleLanguage, SubtitlePosition, SubtitleStyle, SubtitleTextColor,
 };
 use utsushi_store::{
     ColorChoice, Event, ExclusionError, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError,
@@ -119,6 +119,16 @@ pub enum Change {
     SubtitleRemember(bool),
     /// La case « Retenir la langue audio ».
     AudioRemember(bool),
+    /// Voix claires (lot Son) : renfort du canal central.
+    AudioClearVoices(bool),
+    /// Renfort des voix claires en dB (1 à 9).
+    AudioClearVoicesDb(u8),
+    /// Mode nuit actif (lot Son).
+    AudioNightMode(bool),
+    /// Force du mode nuit.
+    AudioNightStrength(NightStrength),
+    /// Pas du décalage audio en ms (10, 25, 50 ou 100) ; le décalage lui-même n'est jamais retenu.
+    AudioDelayStep(u16),
     /// « Réinitialiser le style » : le style revient au défaut (la langue préférée n'est pas touchée).
     SubtitleReset,
 }
@@ -233,6 +243,11 @@ impl Change {
                     prefs.audio_language = None;
                 }
             }
+            Change::AudioClearVoices(on) => prefs.audio_clear_voices = on,
+            Change::AudioClearVoicesDb(db) => prefs.audio_clear_voices_db = db,
+            Change::AudioNightMode(on) => prefs.audio_night_mode = on,
+            Change::AudioNightStrength(strength) => prefs.audio_night_strength = strength,
+            Change::AudioDelayStep(step) => prefs.audio_delay_step_ms = step,
             Change::SubtitleReset => prefs.subtitle = SubtitleStyle::default(),
         }
     }
@@ -2208,6 +2223,71 @@ pub(crate) mod tests {
         assert_eq!(data.exclusions().len(), 1);
         assert!(dir.names().is_empty(), "le mode privé n'écrit rien : {:?}", dir.names());
         assert_eq!(data.on_started(&file, DURATION, NOW), None);
+    }
+
+    #[test]
+    fn given_private_mode_when_a_sound_setting_changes_then_it_applies_to_session_and_nothing_is_written() {
+        let dir = TempDir::new();
+        let original = b"version = 4\nprivate_mode = true\ntheme = \"light\"\n";
+        dir.put("preferences.toml", original);
+        let mut data = dir.data(NOW);
+
+        assert_eq!(data.apply(Change::AudioClearVoices(true)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert!(data.preferences().audio_clear_voices);
+        assert_eq!(dir.read("preferences.toml"), original);
+
+        assert_eq!(data.apply(Change::AudioClearVoicesDb(9)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert_eq!(data.preferences().audio_clear_voices_db, 9);
+        assert_eq!(dir.read("preferences.toml"), original);
+
+        assert_eq!(data.apply(Change::AudioNightMode(true)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert!(data.preferences().audio_night_mode);
+        assert_eq!(dir.read("preferences.toml"), original);
+
+        assert_eq!(
+            data.apply(Change::AudioNightStrength(NightStrength::Strong)),
+            Saved::NotSaved(NotSaved::PrivateMode)
+        );
+        assert_eq!(data.preferences().audio_night_strength, NightStrength::Strong);
+        assert_eq!(dir.read("preferences.toml"), original);
+
+        assert_eq!(data.apply(Change::AudioDelayStep(100)), Saved::NotSaved(NotSaved::PrivateMode));
+        assert_eq!(data.preferences().audio_delay_step_ms, 100);
+        assert_eq!(dir.read("preferences.toml"), original);
+    }
+
+    #[test]
+    fn given_sound_settings_changed_when_reopened_then_values_are_identical() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        assert_eq!(data.apply(Change::AudioClearVoices(true)), Saved::Written);
+        assert_eq!(data.apply(Change::AudioClearVoicesDb(9)), Saved::Written);
+        assert_eq!(data.apply(Change::AudioNightMode(true)), Saved::Written);
+        assert_eq!(data.apply(Change::AudioNightStrength(NightStrength::Strong)), Saved::Written);
+        assert_eq!(data.apply(Change::AudioDelayStep(100)), Saved::Written);
+        let text = String::from_utf8(dir.read("preferences.toml")).expect("texte");
+        assert!(text.contains("\nversion = 4\n"), "{text}");
+        assert!(text.contains("audio_clear_voices = true\n"), "{text}");
+        assert!(text.contains("audio_clear_voices_db = 9\n"), "{text}");
+        assert!(text.contains("audio_night_mode = true\n"), "{text}");
+        assert!(text.contains("audio_night_strength = \"strong\"\n"), "{text}");
+        assert!(text.contains("audio_delay_step_ms = 100\n"), "{text}");
+        assert!(!text.contains("audio_delay_ms"), "le décalage lui-même n'est jamais écrit");
+        drop(data);
+
+        let reopened = dir.data(NOW + DAY);
+        let p = reopened.preferences();
+        assert_eq!(
+            (
+                p.audio_clear_voices,
+                p.audio_clear_voices_db,
+                p.audio_night_mode,
+                p.audio_night_strength,
+                p.audio_delay_step_ms,
+            ),
+            (true, 9, true, NightStrength::Strong, 100)
+        );
     }
 
     #[test]

@@ -152,6 +152,11 @@ export global Texts {
         if (kind == "muted") { return @tr("" => "Muet"); }
         if (kind == "sound-off") { return @tr("" => "{}x - Son coupé à cette vitesse", speed-number(amount)); }
         if (kind == "audio-single") { return @tr("" => "Une seule piste audio lisible"); }
+        if (kind == "audio-delay-zero") { return @tr("" => "Décalage audio : 0 ms"); }
+        if (kind == "audio-delay-plus") { return @tr("" => "Décalage audio : +{} ms", amount); }
+        if (kind == "audio-delay-minus") { return @tr("" => "Décalage audio : -{} ms", amount); }
+        if (kind == "audio-delay-plus-bound") { return @tr("" => "Décalage audio : +{} ms (limite)", amount); }
+        if (kind == "audio-delay-minus-bound") { return @tr("" => "Décalage audio : -{} ms (limite)", amount); }
         if (kind == "subtitle-off") { return @tr("" => "Sous-titres : désactivés"); }
         if (kind == "subtitle-loading") { return @tr("" => "Chargement des sous-titres..."); }
         if (kind == "subtitle-none") { return @tr("" => "Aucun sous-titre dans ce fichier"); }
@@ -582,6 +587,9 @@ export global Texts {
         if (kind == "volume-down") { return @tr("" => "Diminuer le volume"); }
         if (kind == "toggle-mute") { return @tr("" => "Couper / rétablir le son"); }
         if (kind == "next-audio-track") { return @tr("" => "Piste audio suivante"); }
+        if (kind == "audio-delay-minus") { return @tr("" => "Avancer le son"); }
+        if (kind == "audio-delay-plus") { return @tr("" => "Retarder le son"); }
+        if (kind == "audio-delay-reset") { return @tr("" => "Remettre le décalage audio à 0 ms"); }
         if (kind == "next-subtitle-track") { return @tr("" => "Piste de sous-titres suivante"); }
         if (kind == "toggle-fullscreen") { return @tr("" => "Plein écran"); }
         if (kind == "exit-fullscreen") { return @tr("" => "Quitter le plein écran"); }
@@ -620,6 +628,14 @@ export global Texts {
 
     // Section Audio du menu (lot M.2) : l'entree du premier niveau et la raison d'une piste non activable.
     out property <string> menu-audio: @tr("" => "Audio");
+    out property <string> menu-audio-delay: @tr("" => "Décalage audio");
+    out property <string> menu-audio-delay-reset: @tr("" => "Remettre à 0 ms");
+    public pure function menu-audio-delay-minus(step: string) -> string {
+        return @tr("" => "Avancer le son ({})", step);
+    }
+    public pure function menu-audio-delay-plus(step: string) -> string {
+        return @tr("" => "Retarder le son ({})", step);
+    }
     public pure function menu-track-note(reason: string, detail: string) -> string {
         if (reason == "codec") { return detail == "" ? @tr("" => "format non pris en charge") : @tr("" => "format non pris en charge ({})", detail); }
         if (reason == "layout") { return @tr("" => "disposition des canaux non prise en charge"); }
@@ -672,6 +688,9 @@ export global Texts {
         if (kind == "volume-down") { return @tr("" => "Baisser le volume"); }
         if (kind == "toggle-mute") { return @tr("" => "Muet"); }
         if (kind == "next-audio-track") { return @tr("" => "Piste audio suivante"); }
+        if (kind == "audio-delay-minus") { return @tr("" => "Avancer le son"); }
+        if (kind == "audio-delay-plus") { return @tr("" => "Retarder le son"); }
+        if (kind == "audio-delay-reset") { return @tr("" => "Remettre le décalage audio à 0 ms"); }
         if (kind == "view") { return @tr("" => "Présentation"); }
         if (kind == "toggle-fullscreen") { return @tr("" => "Plein écran"); }
         if (kind == "toggle-minimal") { return @tr("" => "Vue minimale"); }
