@@ -35,11 +35,19 @@ pub fn soft_clip(x: f32) -> f32 {
     }
 }
 
+/// Renfort minimal actif du canal central (dB) ; 0 = desactive (BS.775 neutre).
+pub const CENTER_BOOST_MIN_DB: u8 = 1;
+/// Renfort maximal du canal central (dB).
+pub const CENTER_BOOST_MAX_DB: u8 = 9;
+/// Renfort par defaut du canal central (dB).
+pub const CENTER_BOOST_DEFAULT_DB: u8 = 4;
+
 /// Downmixer BS.775 pur (5.1 et 7.1 -> stereo), repris de `spikes/s1-audio/src/downmix.rs`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Downmixer {
     channels: usize,
     center: f32,
+    center_boost_db: f32,
 }
 
 impl Downmixer {
@@ -47,17 +55,42 @@ impl Downmixer {
         if channels != 6 && channels != 8 {
             return Err(PcmError::InvalidChannels(channels));
         }
-        Ok(Self { channels: usize::from(channels), center: M3DB })
+        Ok(Self { channels: usize::from(channels), center: M3DB, center_boost_db: 0.0 })
+    }
+
+    pub fn with_center_boost_db(channels: u8, boost_db: f32) -> Result<Self, PcmError> {
+        let mut dm = Self::new(channels)?;
+        dm.set_center_boost_db(boost_db);
+        Ok(dm)
+    }
+
+    pub fn set_center_boost_db(&mut self, boost_db: f32) {
+        let clamped = if boost_db.is_finite() { boost_db.clamp(0.0, f32::from(CENTER_BOOST_MAX_DB)) } else { 0.0 };
+        self.center_boost_db = clamped;
+        self.center = if clamped == 0.0 { M3DB } else { M3DB * 10.0f32.powf(clamped / 20.0) };
+    }
+
+    pub fn center_boost_db(&self) -> f32 {
+        self.center_boost_db
     }
 
     pub fn channels(&self) -> usize {
         self.channels
     }
 
-    /// 5.1 : `Lo = L + 0,707 C + 0,707 Ls`, `Ro = R + 0,707 C + 0,707 Rs`, LFE ecarte.
-    /// 7.1 : `Lo = L + 0,707 C + 0,5 BL + 0,5 SL`, `Ro = R + 0,707 C + 0,5 BR + 0,5 SR`, LFE ecarte.
+    /// Comme `process_interleaved`, mais sans `soft_clip` premature (pour chainage avec `TruePeakLimiter`).
+    pub fn process_interleaved_unclipped(&self, input: &[f32], out: &mut Vec<f32>) -> Result<(), PcmError> {
+        self.mix_interleaved(input, out, false)
+    }
+
+    /// 5.1 : `Lo = L + center * C + 0,707 Ls`, `Ro = R + center * C + 0,707 Rs`, LFE ecarte.
+    /// 7.1 : `Lo = L + center * C + 0,5 BL + 0,5 SL`, `Ro = R + center * C + 0,5 BR + 0,5 SR`, LFE ecarte.
     /// Applique `soft_clip` sur la sortie stereo pour eviter l'ecretage dur lors de pics simultanes.
     pub fn process_interleaved(&self, input: &[f32], out: &mut Vec<f32>) -> Result<(), PcmError> {
+        self.mix_interleaved(input, out, true)
+    }
+
+    fn mix_interleaved(&self, input: &[f32], out: &mut Vec<f32>, apply_soft_clip: bool) -> Result<(), PcmError> {
         out.clear();
         if !input.len().is_multiple_of(self.channels) {
             return Err(PcmError::UnalignedBlock);
@@ -75,8 +108,13 @@ impl Downmixer {
                 l += surround_gain * f[6];
                 r += surround_gain * f[7];
             }
-            out.push(soft_clip(l));
-            out.push(soft_clip(r));
+            if apply_soft_clip {
+                out.push(soft_clip(l));
+                out.push(soft_clip(r));
+            } else {
+                out.push(l);
+                out.push(r);
+            }
         }
         Ok(())
     }
