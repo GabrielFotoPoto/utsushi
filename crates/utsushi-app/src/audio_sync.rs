@@ -15,10 +15,6 @@ pub const AUDIO_DELAY_MIN_MS: i32 = -5_000;
 #[cfg(not(target_os = "macos"))]
 pub const AUDIO_DELAY_MAX_MS: i32 = 5_000;
 
-/// Pas par défaut du décalage audio/vidéo (ms), en attendant `audio_delay_step_ms` (PR 2).
-#[cfg(not(target_os = "macos"))]
-pub const DEFAULT_AUDIO_DELAY_STEP_MS: i32 = 50;
-
 /// Seuil (200 ms) sous lequel un changement de décalage se fait sans saut du fils audio : la vidéo attend ou
 /// rattrape en quelques images. Au-delà, seul le fils audio saute via [`SpeedMute`].
 #[cfg(not(target_os = "macos"))]

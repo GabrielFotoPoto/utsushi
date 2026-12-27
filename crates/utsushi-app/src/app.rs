@@ -1043,9 +1043,9 @@ impl App {
         }
     }
 
-    /// Pas du décalage audio (50 ms par défaut en attendant `audio_delay_step_ms` de la PR 2 `feat/son-prefs-v5`).
+    /// Pas du décalage audio (ms), lu depuis `Preferences.audio_delay_step_ms` (validé par `utsushi-store`).
     fn audio_delay_step_ms(&self) -> i32 {
-        crate::audio_sync::DEFAULT_AUDIO_DELAY_STEP_MS
+        audio_delay_step_from_prefs(&self.data.borrow().preferences())
     }
 
     fn open_dialog(&self) {
@@ -3601,6 +3601,11 @@ fn remember_audio_from_event(
     }
 }
 
+/// Pas du décalage audio (ms) lu depuis les préférences (déjà validé par `utsushi-store`).
+fn audio_delay_step_from_prefs(prefs: &utsushi_store::Preferences) -> i32 {
+    i32::from(prefs.audio_delay_step_ms)
+}
+
 #[cfg(test)]
 mod tests {
     /// Lot Z3 : un menu ouvert décrit le fichier affiché ; il se ferme quand ce fichier part (suivant, fermeture,
@@ -4242,5 +4247,52 @@ mod tests {
             .find("self.audio_delay_reset_osd.set(had_audio_delay);")
             .expect("armement audio_delay_reset_osd apres checked_path");
         assert!(reset < arm, "audio_delay_ms doit etre remis a zero juste avant audio_delay_reset_osd");
+    }
+
+    /// Raccord #358 : GIVEN une preference a 25 WHEN on retarde le son THEN le decalage vaut +25 ms
+    /// (et un changement en memoire prend effet immediatement sans redemarrer).
+    #[test]
+    fn given_audio_delay_step_pref_25_when_retarding_audio_then_delta_is_plus_25_ms() {
+        let prefs = utsushi_store::prefs::parse(b"version = 4\naudio_delay_step_ms = 25\n")
+            .expect("lecture preferences.toml avec audio_delay_step_ms = 25");
+        assert_eq!(super::audio_delay_step_from_prefs(&prefs), 25);
+
+        let mut data = super::Data::from_dir(Err(utsushi_store::StoreError::NoDataDir), 0);
+        assert_eq!(super::audio_delay_step_from_prefs(&data.preferences()), 50);
+        let _ = data.apply(super::Change::AudioDelayStep(25));
+        assert_eq!(super::audio_delay_step_from_prefs(&data.preferences()), 25);
+
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        assert!(
+            source.contains("Effect::AudioDelayPlus => {\n                    self.send(EngineCommand::AdjustAudioDelay { delta_ms: self.audio_delay_step_ms() });")
+                || source.contains("Effect::AudioDelayPlus => {\r\n                    self.send(EngineCommand::AdjustAudioDelay { delta_ms: self.audio_delay_step_ms() });"),
+            "AudioDelayPlus doit envoyer +audio_delay_step_ms()"
+        );
+        assert!(
+            source.contains("audio_delay_step_from_prefs(&self.data.borrow().preferences())"),
+            "App::audio_delay_step_ms doit lire self.data.borrow().preferences()"
+        );
+    }
+
+    /// Raccord #358 : GIVEN aucune preference THEN le pas vaut +50 ms.
+    #[test]
+    fn given_no_audio_delay_step_pref_when_retarding_audio_then_delta_is_plus_50_ms() {
+        let prefs = utsushi_store::prefs::parse(b"version = 4\n").expect("lecture preferences.toml sans pas");
+        assert_eq!(super::audio_delay_step_from_prefs(&prefs), 50);
+    }
+
+    /// Raccord #358 : GIVEN une valeur hors liste THEN 50, sans erreur (validation unique dans utsushi-store).
+    #[test]
+    fn given_out_of_list_audio_delay_step_pref_when_read_then_step_is_50_without_error() {
+        for raw in [
+            b"version = 4\naudio_delay_step_ms = 30\n".as_slice(),
+            b"version = 4\naudio_delay_step_ms = 0\n".as_slice(),
+            b"version = 4\naudio_delay_step_ms = -10\n".as_slice(),
+            b"version = 4\naudio_delay_step_ms = \"25\"\n".as_slice(),
+        ] {
+            let prefs = utsushi_store::prefs::parse(raw).expect("valeur hors liste acceptee sans erreur");
+            assert_eq!(super::audio_delay_step_from_prefs(&prefs), 50);
+        }
     }
 }
