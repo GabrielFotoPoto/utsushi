@@ -11,7 +11,9 @@
 
 use std::fmt;
 
-/// Version du fichier de préférences écrite par ce programme.
+/// Version du fichier de préférences écrite par ce programme. Les cinq clés audio facultatives du lot Son restent
+/// en version 4 : la 0.4.0 les refuse comme clés inconnues seulement si elles sont écrites ; monter en 5 ferait
+/// refuser tout fichier écrit par la 0.5.0, même sans ces réglages.
 pub const CURRENT_VERSION: u32 = 4;
 /// Plus ancienne version que ce programme sait migrer (la version 1 du lot 1).
 pub const OLDEST_VERSION: u32 = 1;
@@ -52,6 +54,29 @@ pub enum ColorChoice {
     Bt709,
 }
 
+/// Force du mode nuit (lot Son), liste fermée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NightStrength {
+    Light,
+    #[default]
+    Medium,
+    Strong,
+}
+
+impl NightStrength {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Medium => "medium",
+            Self::Strong => "strong",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::Light, Self::Medium, Self::Strong].into_iter().find(|s| s.name() == name)
+    }
+}
+
 /// Position et taille de la fenêtre à sa fermeture, en pixels physiques (sous-lot 2.6, C86, C106) : le coin haut
 /// gauche de la fenêtre (négatif à gauche ou au-dessus de l'écran principal) et la taille de sa zone intérieure.
 /// Aucun identifiant d'écran : on contrôle la géométrie des écrans présents à l'ouverture.
@@ -82,6 +107,13 @@ pub const MAX_SUBTITLE_SIZE: u8 = 100;
 /// Marge du sous-titre au bord de l'image, en pour cent de la hauteur (0 % à 30 %).
 pub const DEFAULT_SUBTITLE_MARGIN: u8 = 6;
 pub const MAX_SUBTITLE_MARGIN: u8 = 30;
+/// Renfort du canal central pour les voix claires (lot Son), en dB.
+pub const MIN_AUDIO_CLEAR_VOICES_DB: u8 = 1;
+pub const DEFAULT_AUDIO_CLEAR_VOICES_DB: u8 = 4;
+pub const MAX_AUDIO_CLEAR_VOICES_DB: u8 = 9;
+/// Pas du décalage audio (lot Son), en millisecondes : liste fermée.
+pub const AUDIO_DELAY_STEPS_MS: [u16; 4] = [10, 25, 50, 100];
+pub const DEFAULT_AUDIO_DELAY_STEP_MS: u16 = 50;
 
 /// Couleur du texte des sous-titres : quatre choix, jamais une valeur libre (moins de valeurs à valider dans un fichier
 /// que l'utilisateur peut éditer).
@@ -385,6 +417,16 @@ pub struct Preferences {
     pub audio_language: Option<SubtitleLanguage>,
     /// « Retenir la langue audio d'un fichier à l'autre » (v4, coché d'office).
     pub remember_audio: bool,
+    /// Voix claires (lot Son) : renfort du canal central, désactivé par défaut.
+    pub audio_clear_voices: bool,
+    /// Renfort des voix claires en dB, de 1 à 9 (défaut 4).
+    pub audio_clear_voices_db: u8,
+    /// Mode nuit actif (lot Son), désactivé par défaut.
+    pub audio_night_mode: bool,
+    /// Force du mode nuit, `medium` par défaut.
+    pub audio_night_strength: NightStrength,
+    /// Pas du décalage audio en ms : 10, 25, 50 ou 100 (défaut 50). Le décalage lui-même n'est jamais retenu.
+    pub audio_delay_step_ms: u16,
 }
 
 impl Default for Preferences {
@@ -407,6 +449,11 @@ impl Default for Preferences {
             subtitle_choice: None,
             audio_language: None,
             remember_audio: true,
+            audio_clear_voices: false,
+            audio_clear_voices_db: DEFAULT_AUDIO_CLEAR_VOICES_DB,
+            audio_night_mode: false,
+            audio_night_strength: NightStrength::Medium,
+            audio_delay_step_ms: DEFAULT_AUDIO_DELAY_STEP_MS,
         }
     }
 }
@@ -742,8 +789,17 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
                 | "subtitle_shown",
                 value,
             ) => apply_subtitle_key(&mut prefs, key, value),
-            // Langue audio retenue : toute valeur invalide prend la valeur par défaut de sa clé (jamais de refus).
-            ("audio_language" | "audio_remember", value) => apply_audio_key(&mut prefs, key, value),
+            // Réglages audio : toute valeur invalide prend la valeur par défaut de sa clé (jamais de refus).
+            (
+                "audio_language"
+                | "audio_remember"
+                | "audio_clear_voices"
+                | "audio_clear_voices_db"
+                | "audio_night_mode"
+                | "audio_night_strength"
+                | "audio_delay_step_ms",
+                value,
+            ) => apply_audio_key(&mut prefs, key, value),
             // Position et taille : lues ensemble après la boucle (les quatre ou aucune).
             ("window_x" | "window_y" | "window_w" | "window_h", _) => {}
             (
@@ -827,6 +883,32 @@ fn apply_audio_key(prefs: &mut Preferences, key: &str, value: &Value) {
             prefs.audio_language = text.and_then(SubtitleLanguage::from_code);
         }
         "audio_remember" => prefs.remember_audio = !matches!(value, Value::Flag(false)),
+        "audio_clear_voices" => prefs.audio_clear_voices = matches!(value, Value::Flag(true)),
+        "audio_clear_voices_db" => {
+            prefs.audio_clear_voices_db = match value {
+                Value::Integer(n) => u8::try_from(*n)
+                    .ok()
+                    .filter(|n| (MIN_AUDIO_CLEAR_VOICES_DB..=MAX_AUDIO_CLEAR_VOICES_DB).contains(n))
+                    .unwrap_or(DEFAULT_AUDIO_CLEAR_VOICES_DB),
+                _ => DEFAULT_AUDIO_CLEAR_VOICES_DB,
+            };
+        }
+        "audio_night_mode" => prefs.audio_night_mode = matches!(value, Value::Flag(true)),
+        "audio_night_strength" => {
+            prefs.audio_night_strength = match value {
+                Value::Text(t) => NightStrength::from_name(t).unwrap_or_default(),
+                _ => NightStrength::default(),
+            };
+        }
+        "audio_delay_step_ms" => {
+            prefs.audio_delay_step_ms = match value {
+                Value::Integer(n) => u16::try_from(*n)
+                    .ok()
+                    .filter(|n| AUDIO_DELAY_STEPS_MS.contains(n))
+                    .unwrap_or(DEFAULT_AUDIO_DELAY_STEP_MS),
+                _ => DEFAULT_AUDIO_DELAY_STEP_MS,
+            };
+        }
         _ => {}
     }
 }
@@ -839,6 +921,22 @@ fn audio_lines(prefs: &Preferences) -> String {
     }
     if !prefs.remember_audio {
         out.push_str("audio_remember = false\n");
+    }
+    let defaults = Preferences::default();
+    if prefs.audio_clear_voices {
+        out.push_str("audio_clear_voices = true\n");
+    }
+    if prefs.audio_clear_voices_db != defaults.audio_clear_voices_db {
+        out.push_str(&format!("audio_clear_voices_db = {}\n", prefs.audio_clear_voices_db));
+    }
+    if prefs.audio_night_mode {
+        out.push_str("audio_night_mode = true\n");
+    }
+    if prefs.audio_night_strength != defaults.audio_night_strength {
+        out.push_str(&format!("audio_night_strength = \"{}\"\n", prefs.audio_night_strength.name()));
+    }
+    if prefs.audio_delay_step_ms != defaults.audio_delay_step_ms {
+        out.push_str(&format!("audio_delay_step_ms = {}\n", prefs.audio_delay_step_ms));
     }
     out
 }

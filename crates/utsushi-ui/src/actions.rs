@@ -109,6 +109,10 @@ pub enum ActionId {
     OpenContextMenu,
     /// Piste audio lisible suivante, en cycle (lot M.1) : le moteur choisit, l'interface montre.
     NextAudioTrack,
+    /// Décalage audio/vidéo : avancer le son (-pas), retarder (+pas), remettre à 0 ms (lot Son 0.5).
+    AudioDelayMinus,
+    AudioDelayPlus,
+    AudioDelayReset,
     /// Piste de sous-titres suivante, en cycle : Désactivés, puis chaque piste lisible, puis la piste externe (lot ST.11).
     /// Touche : Ctrl+Maj+N.
     NextSubtitleTrack,
@@ -131,7 +135,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 68] = [
+    pub const ALL: [ActionId; 71] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -189,6 +193,9 @@ impl ActionId {
         ActionId::PlaylistPlay,
         ActionId::OpenContextMenu,
         ActionId::NextAudioTrack,
+        ActionId::AudioDelayMinus,
+        ActionId::AudioDelayPlus,
+        ActionId::AudioDelayReset,
         ActionId::NextSubtitleTrack,
         ActionId::OpenSubtitles,
         ActionId::Shortcuts,
@@ -262,6 +269,9 @@ impl ActionId {
             ActionId::PlaylistPlay => "playlist-play",
             ActionId::OpenContextMenu => "context-menu",
             ActionId::NextAudioTrack => "next-audio-track",
+            ActionId::AudioDelayMinus => "audio-delay-minus",
+            ActionId::AudioDelayPlus => "audio-delay-plus",
+            ActionId::AudioDelayReset => "audio-delay-reset",
             ActionId::NextSubtitleTrack => "next-subtitle-track",
             ActionId::OpenSubtitles => "open-subtitles",
             ActionId::Shortcuts => "shortcuts",
@@ -575,7 +585,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 88] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 91] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+P", Context::Always, "properties"),
@@ -650,6 +660,9 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 88] = [
     ("Escape", Context::EndChoiceShown, "close-end-choice"),
     ("Ctrl+Shift+D", Context::Always, "toggle-bitrate"),
     ("Ctrl+Shift+U", Context::Always, "next-audio-track"),
+    ("Ctrl+Shift+G", Context::Always, "audio-delay-minus"),
+    ("Ctrl+Shift+K", Context::Always, "audio-delay-plus"),
+    ("Ctrl+Shift+R", Context::Always, "audio-delay-reset"),
     ("Ctrl+Shift+N", Context::Always, "next-subtitle-track"),
     ("F1", Context::Always, "shortcuts"),
     ("Shift+?", Context::Always, "shortcuts"),
@@ -670,7 +683,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 88] = [
 
 /// Liaisons de macOS (maquette M.7). « Ctrl » y est la touche ⌘ : Slint la livre ainsi. Le plein
 /// écran, ⌃⌘F, n'est que dans la barre des menus ([`MacShortcut::of`]).
-pub const MACOS_BINDINGS: [Entry<'static>; 66] = [
+pub const MACOS_BINDINGS: [Entry<'static>; 69] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+Alt+Right", Context::Always, "next-file"),
@@ -706,6 +719,9 @@ pub const MACOS_BINDINGS: [Entry<'static>; 66] = [
     ("WheelBackward", Context::Always, "volume-down"),
     ("M", Context::Always, "toggle-mute"),
     ("Ctrl+Shift+U", Context::Always, "next-audio-track"),
+    ("Ctrl+Shift+G", Context::Always, "audio-delay-minus"),
+    ("Ctrl+Shift+K", Context::Always, "audio-delay-plus"),
+    ("Ctrl+Shift+R", Context::Always, "audio-delay-reset"),
     ("Ctrl+L", Context::Always, "toggle-file-loop"),
     ("Ctrl+Shift+L", Context::Always, "cycle-end-action"),
     ("Ctrl+Shift+F", Context::Always, "open-end-choice"),
@@ -1767,5 +1783,28 @@ mod tests {
         assert_eq!(table.resolve(Input::Key(KeyCode::Right, Modifiers::CTRL), none), Some(ActionId::StepFrame));
         assert_eq!(ActionId::StepFrame.name(), "step-frame");
         assert_eq!(ActionId::from_name("step-frame"), Some(ActionId::StepFrame));
+    }
+
+    #[test]
+    fn given_audio_delay_actions_when_the_table_is_read_then_ctrl_shift_g_k_r_are_bound_and_unique() {
+        let table = table();
+        let none = state(false, false);
+        let ctrl_shift = Modifiers { ctrl: true, alt: false, shift: true };
+        assert_eq!(table.resolve(Input::Key(KeyCode::Char('g'), ctrl_shift), none), Some(ActionId::AudioDelayMinus));
+        assert_eq!(table.resolve(Input::Key(KeyCode::Char('k'), ctrl_shift), none), Some(ActionId::AudioDelayPlus));
+        assert_eq!(table.resolve(Input::Key(KeyCode::Char('r'), ctrl_shift), none), Some(ActionId::AudioDelayReset));
+        for c in ['g', 'k', 'r'] {
+            assert_eq!(
+                table.resolve(Input::Key(KeyCode::Char(c), Modifiers { ctrl: false, alt: false, shift: false }), none),
+                None,
+                "D15 : aucune lettre isolee pour {c}"
+            );
+        }
+        assert_eq!(ActionId::AudioDelayMinus.name(), "audio-delay-minus");
+        assert_eq!(ActionId::AudioDelayPlus.name(), "audio-delay-plus");
+        assert_eq!(ActionId::AudioDelayReset.name(), "audio-delay-reset");
+        assert_eq!(table.inputs_of(ActionId::AudioDelayMinus).len(), 1);
+        assert_eq!(table.inputs_of(ActionId::AudioDelayPlus).len(), 1);
+        assert_eq!(table.inputs_of(ActionId::AudioDelayReset).len(), 1);
     }
 }

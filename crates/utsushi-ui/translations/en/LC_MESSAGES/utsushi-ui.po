@@ -1387,3 +1387,39 @@ msgstr "150%"
 
 msgid "200 %"
 msgstr "200%"
+
+msgid "Décalage audio : 0 ms"
+msgstr "Audio delay: 0 ms"
+
+msgid "Décalage audio : +{} ms"
+msgstr "Audio delay: +{} ms"
+
+msgid "Décalage audio : -{} ms"
+msgstr "Audio delay: -{} ms"
+
+msgid "Décalage audio : +{} ms (limite)"
+msgstr "Audio delay: +{} ms (limit)"
+
+msgid "Décalage audio : -{} ms (limite)"
+msgstr "Audio delay: -{} ms (limit)"
+
+msgid "Avancer le son"
+msgstr "Advance audio"
+
+msgid "Retarder le son"
+msgstr "Delay audio"
+
+msgid "Remettre le décalage audio à 0 ms"
+msgstr "Reset audio delay to 0 ms"
+
+msgid "Décalage audio"
+msgstr "Audio delay"
+
+msgid "Avancer le son ({})"
+msgstr "Advance audio ({})"
+
+msgid "Retarder le son ({})"
+msgstr "Delay audio ({})"
+
+msgid "Remettre à 0 ms"
+msgstr "Reset to 0 ms"
