@@ -1,1 +1,0 @@
-- Décalage audio/vidéo réglable à la volée (`Ctrl+Maj+G` avancer le son, `Ctrl+Maj+K` retarder le son, `Ctrl+Maj+R` remettre à `0 ms`), borné à +/- 5000 ms, remis à zéro à chaque nouveau fichier et conservé lors d'un changement de piste, avec retour à l'écran (OSD) et entrée « Décalage audio » dans le menu Audio.

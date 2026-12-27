@@ -1,2 +1,0 @@
-- **Préférences audio (lot Son)** : les réglages de voix claires, de mode nuit et de pas du décalage sont retenus d'une session à l'autre, sauf en mode privé où rien n'est écrit sur disque ; le décalage lui-même n'est jamais enregistré.
-- En cas de retour à la 0.4.0 après avoir changé l'un de ces réglages, elle ne relit pas ses réglages, mode privé compris : elle démarre avec les valeurs par défaut et laisse le fichier intact tant que vous ne le remplacez pas.

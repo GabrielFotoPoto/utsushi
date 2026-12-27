@@ -1,1 +1,0 @@
-- Piste audio dans un fichier séparé (Windows) : ouverture depuis le menu Audio (« Ouvrir un fichier audio... ») en lecture seule dans le module audio confiné, sans jamais couper le son en cours en cas de refus, avec conservation du décalage audio et sans modification de la langue retenue ni de la reprise.
