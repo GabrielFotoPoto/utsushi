@@ -1159,7 +1159,7 @@ impl App {
         self.main.set_audio_track_index(0);
         self.audio_entries.borrow_mut().clear();
         let had_audio_delay = self.audio_delay_ms.replace(0) != 0;
-        self.audio_delay_reset_osd.set(had_audio_delay);
+        self.audio_delay_reset_osd.set(false);
         self.clear_subtitles();
         self.main.set_sandbox_repair_error(0);
         self.main.set_sandbox_repair_file("".into());
@@ -1171,6 +1171,7 @@ impl App {
             self.apply(effects);
             return;
         };
+        self.audio_delay_reset_osd.set(had_audio_delay);
         // Le fichier qu'on quitte garde son choix de sous-titres et sa position avant que le modèle ne l'oublie.
         let excluded = self.file_excluded.get();
         if self.file_choice.borrow_mut().next_file(&mut self.data.borrow_mut(), excluded) {
@@ -4194,5 +4195,22 @@ mod tests {
         assert!(read_track < send_track, "saved_audio_track doit alimenter SetAudioTrackId");
         assert!(send_track < send_open, "SetAudioTrackId doit etre envoye avant Open");
         assert!(send_lang < send_open, "SetAudioLanguage doit etre envoye avant Open");
+    }
+
+    /// Point 6 : GIVEN `open_file_path` WHEN `checked_path` echoue avant `Open` THEN `audio_delay_reset_osd`
+    /// n'est pas laisse arme.
+    #[test]
+    fn given_open_file_path_when_checked_path_fails_then_audio_delay_reset_osd_is_not_armed() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let rest = &source[source.find("fn open_file_path").expect("open_file_path")..];
+        let open = &rest[..rest[17..].find("\n    fn ").map_or(rest.len(), |end| end + 17)];
+
+        let check = open.find("let Ok(path) = checked_path(").expect("checked_path");
+        let arm = open.find("self.audio_delay_reset_osd.set(had_audio_delay);").expect("armement osd");
+        let send_open = open.find("self.send(EngineCommand::Open {").expect("EngineCommand::Open");
+
+        assert!(check < arm, "audio_delay_reset_osd ne doit etre arme qu'apres checked_path");
+        assert!(arm < send_open, "audio_delay_reset_osd doit etre arme avant EngineCommand::Open");
     }
 }

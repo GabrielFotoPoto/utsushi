@@ -1290,7 +1290,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 if !played
                     && let Some(retry) = self.audio_retry.as_mut()
                     && let Some(next) = retry.next(
-                        self.resume_target_us,
+                        SpeedMute::audio_target_us(self.resume_target_us, self.audio_delay_us),
                         self.speed_mute.paused(self.paused || self.held_after_end),
                         self.audio_volume,
                     )
@@ -1600,7 +1600,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         let track_id = self.audio_tracks.entries()[index].track_id;
         // Avant le premier bloc, le tampon n'est pas prêt : la demande serait refusée et bannirait une bonne piste.
         // Une piste finie sans avoir rien donné (reprise au-delà de sa fin) se quitte aussi.
-        let shown_us = self.resume_target_us;
+        let shown_us = SpeedMute::audio_target_us(self.resume_target_us, self.audio_delay_us);
         if let (Some(audio), Some(track_id)) = (self.audio.as_mut(), track_id)
             && (audio.blocks_received() > 0 || audio.has_ended())
         {
@@ -1644,8 +1644,9 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             return;
         }
         let cur_ms = (self.audio_delay_us / 1_000) as i32;
+        let requested_ms = i64::from(cur_ms) + i64::from(delta_ms);
         let next_ms = cur_ms.saturating_add(delta_ms).clamp(AUDIO_DELAY_MIN_MS, AUDIO_DELAY_MAX_MS);
-        let bounded = next_ms == cur_ms && delta_ms != 0;
+        let bounded = requested_ms != i64::from(next_ms);
         self.apply_audio_delay(next_ms, bounded, sink, serial);
     }
 
@@ -1693,9 +1694,10 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     }
 
     /// Relance le son préparé après un retour à 1x, dès que l'image l'a rejoint ou que la vidéo est finie.
+    /// Avec un décalage positif, un son encore en attente à l'EOS (vidéo plus courte que le décalage) ne repart pas.
     fn rejoin_sound(&mut self, now_us: u64) {
         let media_us = if self.eos && self.queue.is_empty() {
-            Some(i64::MAX)
+            if self.audio_delay_us > 0 { None } else { Some(i64::MAX) }
         } else if self.paused {
             None
         } else {
@@ -1707,6 +1709,17 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         {
             self.speed_mute.rejoin(media_us, self.audio.as_mut(), &mut self.audio_sync);
         }
+    }
+
+    /// Vrai quand un décalage positif laisse encore du son à jouer après la dernière image.
+    fn audio_tail_pending(&self) -> bool {
+        self.audio_delay_us > 0
+            && !self.held_after_end
+            && !self.speed_mute.is_silent()
+            && self
+                .audio
+                .as_ref()
+                .is_some_and(|audio| !audio.clock_finished() && !(audio.has_ended() && audio.blocks_received() == 0))
     }
 
     /// Pause ou pas à pas : un son préparé en avance revient sur l'image montrée.
@@ -1766,15 +1779,16 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// `last_shown_pts + 1` microseconde rouvre la lecture libre juste après l'image affichée.
     fn request_resume(&mut self, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
         self.paused = false;
-        if let Some(audio) = self.audio.as_mut() {
-            audio.set_paused(self.speed_mute.paused(self.held_after_end));
-        }
         self.pending_steps = 0;
         self.show_one = false;
         self.pacer.reset();
         if self.child_stepping && self.seek.is_pool_ready() && !self.eos {
             let resume_at = self.last_shown_pts.map_or(0, |pts| pts.saturating_add(1).max(0));
             return self.request_seek(resume_at, renderer);
+        }
+        self.hold_sound();
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_paused(self.speed_mute.paused(self.held_after_end));
         }
         Ok(())
     }
@@ -1917,7 +1931,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         // Le cadencement peut avoir ramené la vitesse (C72).
         self.follow_speed(sink, serial);
         self.rejoin_sound(now_us);
-        if self.eos && self.queue.is_empty() && !self.seeking {
+        if self.eos && self.queue.is_empty() && !self.seeking && !self.audio_tail_pending() {
             self.seek_pending_present = false;
             if !self.ended_sent {
                 self.pending_steps = 0;
@@ -5612,5 +5626,237 @@ mod son_s3_tests {
         assert!(play_relaunch.speed_mute.is_silent());
         play_relaunch.speed_mute.rejoin(due_relaunch, play_relaunch.audio.as_mut(), &mut play_relaunch.audio_sync);
         assert!(!play_relaunch.speed_mute.is_silent());
+    }
+
+    /// Point 1 : saut a 0 avec +2000 ms, puis 10x +100 ms -> repart selon +3000 ms ; meme essai avec 10x -100 ms -> +1000 ms.
+    #[test]
+    fn given_rejoining_audio_when_10_steps_of_100ms_each_way_then_due_updates_to_3000ms_and_1000ms() {
+        let sink: Sink = Box::new(|_| {});
+
+        // +2000 ms puis 10 fois +100 ms => +3000 ms.
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play.resume_target_us = 0;
+        play.audio_delay_us = 2_000_000;
+        play.speed_mute.seek_with_delay(100, 0, false, play.audio.as_mut(), 2_000_000).expect("seek");
+        for _ in 0..10 {
+            play.adjust_audio_delay(100, &sink, 7);
+        }
+        assert_eq!(play.audio_delay_us, 3_000_000);
+        let due_3000 = 3_000_000 - crate::audio_sync::OUTPUT_START_US;
+        play.speed_mute.rejoin(due_3000 - 1, play.audio.as_mut(), &mut play.audio_sync);
+        assert!(play.speed_mute.is_silent(), "ne doit pas repartir avant +3000 ms");
+        play.speed_mute.rejoin(due_3000, play.audio.as_mut(), &mut play.audio_sync);
+        assert!(!play.speed_mute.is_silent(), "doit repartir exactement selon +3000 ms");
+
+        // +2000 ms puis 10 fois -100 ms => +1000 ms.
+        let mut play2 = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play2.resume_target_us = 0;
+        play2.audio_delay_us = 2_000_000;
+        play2.speed_mute.seek_with_delay(100, 0, false, play2.audio.as_mut(), 2_000_000).expect("seek");
+        for _ in 0..10 {
+            play2.adjust_audio_delay(-100, &sink, 7);
+        }
+        assert_eq!(play2.audio_delay_us, 1_000_000);
+        let due_1000 = 1_000_000 - crate::audio_sync::OUTPUT_START_US;
+        play2.speed_mute.rejoin(due_1000 - 1, play2.audio.as_mut(), &mut play2.audio_sync);
+        assert!(play2.speed_mute.is_silent(), "ne doit pas repartir avant +1000 ms");
+        play2.speed_mute.rejoin(due_1000, play2.audio.as_mut(), &mut play2.audio_sync);
+        assert!(!play2.speed_mute.is_silent(), "doit repartir exactement selon +1000 ms");
+    }
+
+    /// Point 2 : `begin_switch` et le repli d'ouverture `retry.next` doivent soustraire `audio_delay_us`
+    /// a `resume_target_us` pour conserver le decalage.
+    #[test]
+    fn given_positive_delay_when_switching_track_or_retrying_open_then_audio_target_subtracts_delay() {
+        let (sink, _events) = test_sink();
+
+        // 1) begin_switch : select_track_at recoit resume_target_us - audio_delay_us.
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { position: None, blocks: 4, ..Default::default() });
+        play.resume_target_us = 10_000_000;
+        play.audio_delay_us = 2_000_000;
+        play.audio_tracks = AudioTracks::from_probe(&[
+            audio_info(Codec::Flac, true, 2, "Piste 1"),
+            audio_info(Codec::Flac, false, 2, "Piste 2"),
+        ]);
+        play.request_next_audio_track(&sink, 7);
+        assert_eq!(
+            play.audio.as_ref().expect("audio").shown,
+            vec![8_000_000],
+            "begin_switch doit passer resume_target_us - audio_delay_us"
+        );
+
+        // 2) Repli d'ouverture (retry.next) : la piste suivante demarre a resume_target_us - audio_delay_us.
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play_retry = play_with_retry(&[7], false, Arc::clone(&starts));
+        play_retry.resume_target_us = 10_000_000;
+        play_retry.audio_delay_us = 2_000_000;
+        play_retry.poll_audio(&sink, 1);
+        let started = starts.lock().expect("starts").clone();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].start_us, 8_000_000, "retry.next doit demarrer a resume_target_us - audio_delay_us");
+    }
+
+    /// Point 3 : avec +2 s, la fin du son est jouee avant `Event::Ended` ; sur une video plus courte que le decalage,
+    /// aucun son ne repart apres la fin.
+    #[test]
+    fn given_positive_delay_at_video_end_when_audio_playing_then_ended_waits_and_short_video_stays_silent() {
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+
+        // 1) Video terminee (eos + queue vide) avec +2 s et son encore en cours : Ended attend clock_finished().
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(8_000_000),
+            blocks: 4,
+            finished: false,
+            ..Default::default()
+        });
+        play.audio_delay_us = 2_000_000;
+        play.eos = true;
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present 1");
+        assert!(
+            !events.lock().expect("ev").contains(&Event::Ended),
+            "Event::Ended ne doit pas couper le son restant avec decalage positif"
+        );
+        play.audio.as_mut().expect("audio").finished = true;
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present 2");
+        assert!(
+            events.lock().expect("ev").contains(&Event::Ended),
+            "Event::Ended doit etre emis des que le son a fini"
+        );
+
+        // 2) Video plus courte que le decalage (+2 s) : le son en Rejoining ne repart pas apres la fin.
+        let (sink2, events2) = test_sink();
+        let mut play_short = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play_short.resume_target_us = 1_000_000;
+        play_short.audio_delay_us = 2_000_000;
+        play_short.speed_mute.seek_with_delay(100, 0, false, play_short.audio.as_mut(), 2_000_000).expect("seek");
+        play_short.audio.as_mut().expect("audio").calls.clear();
+        play_short.eos = true;
+        play_short.present(&mut renderer, &sink2, 1, Instant::now()).expect("present short");
+        assert!(
+            play_short.speed_mute.is_silent(),
+            "sur video plus courte que le decalage, le son ne doit pas repartir apres la fin"
+        );
+        assert!(
+            !play_short.audio.as_ref().expect("audio").calls.contains(&"pause false".to_owned()),
+            "aucun pause false apres la fin"
+        );
+        assert!(events2.lock().expect("ev").contains(&Event::Ended), "Event::Ended est emis sans blocage");
+    }
+
+    /// Point 5 : 4975 + 50 -> 5000 (et -4975 - 50 -> -5000) doit signaler `bounded: true` tout de suite.
+    #[test]
+    fn given_delay_4975ms_when_adjusted_by_plus_50ms_then_bounded_is_true_immediately() {
+        let (sink, events) = test_sink();
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+
+        play.audio_delay_us = 4_975_000;
+        play.adjust_audio_delay(50, &sink, 7);
+        assert_eq!(play.audio_delay_us, 5_000_000);
+
+        play.audio_delay_us = -4_975_000;
+        play.adjust_audio_delay(-50, &sink, 7);
+        assert_eq!(play.audio_delay_us, -5_000_000);
+
+        let emitted: Vec<_> = events
+            .lock()
+            .expect("ev")
+            .iter()
+            .filter_map(|e| match e {
+                Event::AudioDelay { ms, bounded, .. } => Some((*ms, *bounded)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted, [(5000, true), (-5000, true)]);
+    }
+
+    /// Point 7 : pas a pas en pause qui franchit le decalage positif puis reprise -> le son repart a `pos - delay`,
+    /// pas a 0.
+    #[test]
+    fn given_step_in_pause_crossing_positive_delay_when_resumed_then_audio_starts_at_pos_minus_delay() {
+        let (sink, _events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play.resume_target_us = 0;
+        play.audio_delay_us = 2_000_000;
+        play.speed_mute.seek_with_delay(100, 0, false, play.audio.as_mut(), 2_000_000).expect("seek");
+        play.request_pause();
+
+        // Pas a pas en pause qui franchit le decalage de +2000 ms (image a 2,5 s).
+        play.queue.push_back(Frame { slot: 0, pts_us: 2_500_000, fence_val: 1 });
+        play.pending_steps = 1;
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("step 1");
+        assert_eq!(play.resume_target_us, 2_500_000);
+
+        // Reprise (cas sans seek decodeur, ex. child_stepping == false) : le son doit sauter a 2,5 s - 2,0 s = 0,5 s.
+        play.audio.as_mut().expect("audio").calls.clear();
+        play.request_resume(&mut renderer).expect("resume");
+        assert!(!play.speed_mute.is_silent(), "apres franchissement du decalage, plus en Rejoining");
+        assert_eq!(
+            play.audio.as_ref().expect("audio").seek_target,
+            Some(500_000),
+            "le son doit repartir a pos - delay (500_000), pas a 0"
+        );
+        assert_eq!(play.audio.as_ref().expect("audio").calls.last().map(String::as_str), Some("pause false"));
+    }
+
+    /// Boucle A-B et boucle de fichier avec decalage audio/video :
+    /// - Boucle A-B (retour a A >= delay) : le son saute a A - delay et conserve le decalage.
+    /// - Boucle A-B (retour a A < delay) : le son saute a 0 et attend en Rejoining jusqu'a delay.
+    /// - Boucle de fichier avec +2 s : attend la fin du son avant Ended, puis le retour a 0 remet en Rejoining.
+    #[test]
+    fn given_ab_loop_and_file_loop_with_positive_delay_then_delay_and_tail_are_preserved() {
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+
+        // 1) Boucle A-B : retour a A = 2 s avec +500 ms -> son a 1,5 s et horloge video a 2 s.
+        let mut play_ab = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play_ab.audio_delay_us = 500_000;
+        play_ab
+            .speed_mute
+            .seek_with_delay(100, 2_000_000, false, play_ab.audio.as_mut(), play_ab.audio_delay_us)
+            .expect("seek A");
+        assert_eq!(play_ab.audio_delay_us, 500_000);
+        assert_eq!(play_ab.audio.as_ref().expect("audio").seek_target, Some(1_500_000));
+        assert!(!play_ab.speed_mute.is_silent());
+        play_ab.audio.as_mut().expect("audio").position = Some(1_500_000);
+        assert_eq!(play_ab.audio_master_clock_us(0), Some(2_000_000));
+
+        // Boucle A-B avec A = 200 ms < delay (+500 ms) : le son saute a 0 et attend 500 ms.
+        play_ab
+            .speed_mute
+            .seek_with_delay(100, 200_000, false, play_ab.audio.as_mut(), play_ab.audio_delay_us)
+            .expect("seek A court");
+        assert_eq!(play_ab.audio.as_ref().expect("audio").seek_target, Some(0));
+        assert!(play_ab.speed_mute.is_rejoining());
+
+        // 2) Boucle de fichier avec +2 s : la fin du son joue avant Ended, puis le retour a 0 remet en Rejoining.
+        let mut play_loop = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(8_000_000),
+            blocks: 4,
+            finished: false,
+            ..Default::default()
+        });
+        play_loop.audio_delay_us = 2_000_000;
+        play_loop.eos = true;
+        play_loop.present(&mut renderer, &sink, 1, Instant::now()).expect("present avant fin son");
+        assert!(!events.lock().expect("ev").contains(&Event::Ended), "fin de son jouee avant la boucle");
+        play_loop.audio.as_mut().expect("audio").finished = true;
+        play_loop.present(&mut renderer, &sink, 1, Instant::now()).expect("present apres fin son");
+        assert!(events.lock().expect("ev").contains(&Event::Ended), "Ended declenche la boucle de fichier");
+
+        // Retour a 0 (comme begin_seek de la boucle) : conserve +2 s et attend en Rejoining a 0.
+        play_loop
+            .speed_mute
+            .seek_with_delay(100, 0, false, play_loop.audio.as_mut(), play_loop.audio_delay_us)
+            .expect("seek boucle 0");
+        assert_eq!(play_loop.audio_delay_us, 2_000_000);
+        assert_eq!(play_loop.audio.as_ref().expect("audio").seek_target, Some(0));
+        assert!(play_loop.speed_mute.is_rejoining());
+        let due_2s = 2_000_000 - crate::audio_sync::OUTPUT_START_US;
+        play_loop.speed_mute.rejoin(due_2s - 1, play_loop.audio.as_mut(), &mut play_loop.audio_sync);
+        assert!(play_loop.speed_mute.is_silent());
+        play_loop.speed_mute.rejoin(due_2s, play_loop.audio.as_mut(), &mut play_loop.audio_sync);
+        assert!(!play_loop.speed_mute.is_silent());
     }
 }
