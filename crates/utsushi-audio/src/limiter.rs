@@ -52,6 +52,9 @@ pub struct TruePeakLimiter {
     m_primed: bool,
     /// Nombre total de trames poussées depuis la création ou le dernier `reset`.
     pushed: u64,
+    /// Rampe d'engagement depuis le court-circuit (`0..engage_len`) pour éviter tout claquement.
+    engage_pos: usize,
+    engage_len: usize,
 }
 
 impl TruePeakLimiter {
@@ -104,6 +107,8 @@ impl TruePeakLimiter {
             m_sum: 0.0,
             m_primed: false,
             pushed: 0,
+            engage_pos: 0,
+            engage_len: 0,
         })
     }
 
@@ -172,6 +177,20 @@ impl TruePeakLimiter {
         self.m_sum = 0.0;
         self.m_primed = false;
         self.pushed = 0;
+        self.engage_pos = 0;
+        self.engage_len = 0;
+    }
+
+    /// Vrai lorsque des trames sont en attente dans la ligne à retard du limiteur.
+    pub fn has_buffered_frames(&self) -> bool {
+        self.pushed > 0
+    }
+
+    /// Prépare l'entrée en service du limiteur depuis un court-circuit : efface l'état et lisse
+    /// le gain de `1,0` vers le gain limité sur `latency_frames()` (~3 ms) pour éviter tout claquement.
+    pub fn engage_from_bypass(&mut self) {
+        self.reset();
+        self.engage_len = self.latency_frames().max(1);
     }
 
     /// Traite un bloc PCM entrelacé (1 ou 2 ch) et écrit dans `out` les trames prêtes (en retard de
@@ -228,6 +247,37 @@ impl TruePeakLimiter {
         self.reset();
     }
 
+    /// Vide la ligne à retard pour repasser en court-circuit sans perte de trame ni claquement :
+    /// le gain appliqué remonte linéairement vers `1,0` sur les trames vidangées, puis remet à zéro.
+    pub fn flush_to_bypass(&mut self, out: &mut Vec<f32>) {
+        out.clear();
+        if self.pushed == 0 {
+            self.reset();
+            return;
+        }
+        let ch = usize::from(self.format.channels());
+        let to_push = self.latency_frames();
+        let total_emitted = (self.pushed.min(to_push as u64) as usize).max(1);
+        out.reserve(total_emitted.saturating_mul(ch));
+        let mut emitted = 0usize;
+        for _ in 0..to_push {
+            let will_emit = self.pushed >= self.latency_frames() as u64;
+            let bypass_alpha = if will_emit {
+                emitted += 1;
+                emitted as f32 / total_emitted as f32
+            } else {
+                0.0
+            };
+            if let Some(y) = self.push_frame_with_blend([0.0, 0.0], ch, bypass_alpha) {
+                out.push(y[0]);
+                if ch == 2 {
+                    out.push(y[1]);
+                }
+            }
+        }
+        self.reset();
+    }
+
     #[inline]
     fn required_gain(&self, write_pos: usize, ch_count: usize) -> f32 {
         let x_cap = self.x_ring.len();
@@ -255,6 +305,11 @@ impl TruePeakLimiter {
 
     #[inline]
     fn push_frame(&mut self, frame: [f32; 2], ch_count: usize) -> Option<[f32; 2]> {
+        self.push_frame_with_blend(frame, ch_count, 0.0)
+    }
+
+    #[inline]
+    fn push_frame_with_blend(&mut self, frame: [f32; 2], ch_count: usize, bypass_alpha: f32) -> Option<[f32; 2]> {
         let t = self.pushed;
         let x_cap = self.x_ring.len();
         let write_pos = (t % x_cap as u64) as usize;
@@ -306,7 +361,15 @@ impl TruePeakLimiter {
             self.m_pos = if self.m_pos + 1 == self.look { 0 } else { self.m_pos + 1 };
             self.m_sum += f64::from(m_e) - f64::from(old);
         }
-        let g = ((self.m_sum / self.look as f64) as f32).clamp(0.0, 1.0);
+        let mut g = ((self.m_sum / self.look as f64) as f32).clamp(0.0, 1.0);
+        if self.engage_pos < self.engage_len {
+            self.engage_pos += 1;
+            let alpha = self.engage_pos as f32 / self.engage_len as f32;
+            g = 1.0 + alpha * (g - 1.0);
+        }
+        if bypass_alpha > 0.0 {
+            g += bypass_alpha * (1.0 - g);
+        }
         let e_pos = (e % x_cap as u64) as usize;
         let s = self.x_ring[e_pos];
         Some([s[0] * g, s[1] * g])

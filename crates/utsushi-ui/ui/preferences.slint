@@ -314,6 +314,11 @@ export component PreferencesPanel inherits Rectangle {
     // La case « Retenir mon choix » n'existe que sur les systemes qui activent la piste retenue (Windows).
     in property <bool> remember-available: false;
     in property <bool> audio-remember: true;
+    in property <bool> audio-clear-voices: false;
+    in property <int> audio-clear-voices-db: 4;
+    in property <bool> audio-night-mode: false;
+    in property <int> audio-night-strength: 1;
+    in property <int> audio-delay-step: 50;
     private property <bool> remembering: remember-available && subtitle.remember;
     // Nom d'une langue de la liste fermee des sous-titres (rang de 1 a 6).
     pure function language-name(index: int) -> string {
@@ -607,6 +612,86 @@ export component PreferencesPanel inherits Rectangle {
                         }
                         if root.audio-remember : Hint { text: Texts.audio-remember-hint; }
                         if root.audio-remember : Hint { text: Texts.audio-remember-no-lang-hint; }
+                        Toggle {
+                            text: Texts.audio-clear-voices;
+                            checked: root.audio-clear-voices;
+                            toggled => { root.set("audio-clear-voices", root.audio-clear-voices ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Stepper {
+                            label: Texts.audio-clear-voices-db;
+                            value-text: Texts.audio-db(root.audio-clear-voices-db);
+                            less-label: Texts.audio-clear-voices-less;
+                            more-label: Texts.audio-clear-voices-more;
+                            step(delta) => { root.set("audio-clear-voices-db", clamp(root.audio-clear-voices-db + delta, 1, 9)); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Toggle {
+                            text: Texts.audio-night-mode;
+                            checked: root.audio-night-mode;
+                            toggled => { root.set("audio-night-mode", root.audio-night-mode ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Text {
+                            text: Texts.audio-night-strength;
+                            color: Theme.text;
+                            font-size: Theme.font-size;
+                            accessible-role: none;
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Choice {
+                                text: Texts.audio-night-light;
+                                selected: root.audio-night-strength == 0;
+                                chosen => { root.set("audio-night-strength", 0); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.audio-night-medium;
+                                selected: root.audio-night-strength == 1;
+                                chosen => { root.set("audio-night-strength", 1); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.audio-night-strong;
+                                selected: root.audio-night-strength == 2;
+                                chosen => { root.set("audio-night-strength", 2); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
+                        Text {
+                            text: Texts.audio-delay-step;
+                            color: Theme.text;
+                            font-size: Theme.font-size;
+                            accessible-role: none;
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Choice {
+                                text: Texts.audio-ms(10);
+                                selected: root.audio-delay-step == 10;
+                                chosen => { root.set("audio-delay-step", 10); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.audio-ms(25);
+                                selected: root.audio-delay-step == 25;
+                                chosen => { root.set("audio-delay-step", 25); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.audio-ms(50);
+                                selected: root.audio-delay-step == 50;
+                                chosen => { root.set("audio-delay-step", 50); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                            Choice {
+                                text: Texts.audio-ms(100);
+                                selected: root.audio-delay-step == 100;
+                                chosen => { root.set("audio-delay-step", 100); }
+                                focused(y, h) => { scroller.reveal(y, h); }
+                            }
+                        }
                     }
                     if !root.asking-reset : HorizontalLayout {
                         alignment: start;

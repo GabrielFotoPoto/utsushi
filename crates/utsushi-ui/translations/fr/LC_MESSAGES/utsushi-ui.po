@@ -1424,6 +1424,66 @@ msgstr "Retarder le son ({})"
 msgid "Remettre à 0 ms"
 msgstr "Remettre à 0 ms"
 
+msgid "Voix claires"
+msgstr "Voix claires"
+
+msgid "Renfort des voix"
+msgstr "Renfort des voix"
+
+msgid "Diminuer le renfort des voix"
+msgstr "Diminuer le renfort des voix"
+
+msgid "Augmenter le renfort des voix"
+msgstr "Augmenter le renfort des voix"
+
+msgid "Mode nuit"
+msgstr "Mode nuit"
+
+msgid "Force du mode nuit"
+msgstr "Force du mode nuit"
+
+msgid "Légère"
+msgstr "Légère"
+
+msgid "Moyenne"
+msgstr "Moyenne"
+
+msgid "Forte"
+msgstr "Forte"
+
+msgid "Pas du décalage audio"
+msgstr "Pas du décalage audio"
+
+msgid "sans effet sur ce fichier"
+msgstr "sans effet sur ce fichier"
+
+msgid "légère"
+msgstr "légère"
+
+msgid "moyenne"
+msgstr "moyenne"
+
+msgid "forte"
+msgstr "forte"
+
+msgid "Voix claires : activées"
+msgstr "Voix claires : activées"
+
+msgid "Voix claires : désactivées"
+msgstr "Voix claires : désactivées"
+
+msgid "Mode nuit : légère"
+msgstr "Mode nuit : légère"
+
+msgid "Mode nuit : moyenne"
+msgstr "Mode nuit : moyenne"
+
+msgid "Mode nuit : forte"
+msgstr "Mode nuit : forte"
+
+msgid "Mode nuit : désactivé"
+msgstr "Mode nuit : désactivé"
+
 msgid "Piste externe : {}"
 msgstr "Piste externe : {}"
 

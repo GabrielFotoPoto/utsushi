@@ -58,14 +58,20 @@ export component MenuWindow inherits Window {
     in property <bool> with-badges: false;
 
     // Taille voulue de la fenetre (pixels logiques) : le programme la pose et la cale dans l'ecran.
-    // Une ligne « adapte a l'ecran » porte la mention en plus de sa touche : la fenetre s'elargit d'autant.
+    // Une ligne « adapte a l'ecran » ou « sans effet sur ce fichier » porte une mention : la fenetre s'elargit d'autant.
     in property <bool> with-mention: false;
     out property <length> content-width: max(18 * Theme.font-size, root.shortcut-width + root.label-width + 5 * Theme.spacing + root.check-size)
-        + (root.with-mention ? mention.preferred-width + Theme.spacing + 2 * root.border-size : 0px);
+        + (root.with-mention ? max(mention.preferred-width, no-effect-mention.preferred-width) + Theme.spacing + 2 * root.border-size : 0px);
     mention := Text {
         visible: false;
         text: Texts.menu-scale-adapted;
         font-size: Theme.font-size * 0.875;
+        accessible-role: none;
+    }
+    no-effect-mention := Text {
+        visible: false;
+        text: Texts.menu-audio-no-effect;
+        font-size: Theme.font-size;
         accessible-role: none;
     }
     out property <length> content-height: max(min(layout.preferred-height + 2 * root.border-size, root.available-height),
@@ -94,6 +100,8 @@ export component MenuWindow inherits Window {
         : kind == "audio-submenu" ? Texts.menu-audio
         : kind == "audio-delay-submenu" ? Texts.menu-audio-delay
         : kind == "audio-delay-reset" ? Texts.menu-audio-delay-reset
+        : kind == "audio-clear-voices" ? Texts.audio-clear-voices
+        : kind == "audio-night-mode" ? Texts.audio-night-mode
         : kind == "subtitles-submenu" ? Texts.menu-subtitles
         : kind == "intro-submenu" ? Texts.menu-intro
         : kind == "subtitles-off" ? Texts.menu-subtitles-off
@@ -124,6 +132,8 @@ export component MenuWindow inherits Window {
         + (row.badge-forced ? ", " + Texts.menu-subtitles-forced : "")
         + (row.badge-sdh ? ", " + Texts.menu-subtitles-sdh : "")
         + (row.adapted ? ", " + Texts.menu-scale-adapted : "")
+        + (row.kind == "audio-clear-voices" && row.detail == "no-effect" ? ", " + Texts.menu-audio-no-effect : "")
+        + (row.kind == "audio-night-mode" && row.detail != "" ? ", " + Texts.audio-night-strength-tag(row.detail) : "")
     }
 
     // Ligne de raison sous une ligne non activable.
@@ -140,7 +150,7 @@ export component MenuWindow inherits Window {
 
     // Les lignes a case (cochee quand la piste ou le reglage est actif).
     pure function checkable(kind: string) -> bool {
-        kind == "toggle-playlist" || kind == "audio-track" || kind == "audio-external-track" || kind == "subtitles-track" || kind == "subtitles-off" || kind == "subtitles-embedded"
+        kind == "toggle-playlist" || kind == "audio-track" || kind == "audio-external-track" || kind == "audio-clear-voices" || kind == "audio-night-mode" || kind == "subtitles-track" || kind == "subtitles-off" || kind == "subtitles-embedded"
     }
 
     public function take-focus() { scope.focus(); }
@@ -206,7 +216,8 @@ export component MenuWindow inherits Window {
 
                             Rectangle {
                                 horizontal-stretch: 1;
-                                min-width: root.label-width;
+                                preferred-width: root.label-width;
+                                min-width: 8 * Theme.font-size;
                                 label := Text {
                                     width: parent.width;
                                     horizontal-alignment: left;
@@ -248,7 +259,10 @@ export component MenuWindow inherits Window {
                             }
 
                             Text {
-                                text: row.kind == "audio-submenu" || row.kind == "audio-delay-submenu" || row.kind == "subtitles-submenu" || ((row.kind == "intro-submenu" || row.kind == "scale-submenu") && !row.unavailable) ? row.shortcut + "  >" : row.shortcut;
+                                text: row.kind == "audio-submenu" || row.kind == "audio-delay-submenu" || row.kind == "subtitles-submenu" || ((row.kind == "intro-submenu" || row.kind == "scale-submenu") && !row.unavailable) ? row.shortcut + "  >"
+                                    : row.kind == "audio-clear-voices" && row.detail == "no-effect" ? Texts.menu-audio-no-effect
+                                    : row.kind == "audio-night-mode" && row.detail != "" ? Texts.audio-night-strength-tag(row.detail)
+                                    : row.shortcut;
                                 color: index == root.selected ? Theme.on-accent : Theme.text-muted;
                                 font-size: Theme.font-size;
                                 vertical-alignment: center;

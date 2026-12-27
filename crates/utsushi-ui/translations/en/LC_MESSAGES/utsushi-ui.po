@@ -1424,6 +1424,66 @@ msgstr "Delay audio ({})"
 msgid "Remettre à 0 ms"
 msgstr "Reset to 0 ms"
 
+msgid "Voix claires"
+msgstr "Clear voices"
+
+msgid "Renfort des voix"
+msgstr "Voice boost"
+
+msgid "Diminuer le renfort des voix"
+msgstr "Decrease voice boost"
+
+msgid "Augmenter le renfort des voix"
+msgstr "Increase voice boost"
+
+msgid "Mode nuit"
+msgstr "Night mode"
+
+msgid "Force du mode nuit"
+msgstr "Night mode strength"
+
+msgid "Légère"
+msgstr "Light"
+
+msgid "Moyenne"
+msgstr "Medium"
+
+msgid "Forte"
+msgstr "Strong"
+
+msgid "Pas du décalage audio"
+msgstr "Audio delay step"
+
+msgid "sans effet sur ce fichier"
+msgstr "no effect on this file"
+
+msgid "légère"
+msgstr "light"
+
+msgid "moyenne"
+msgstr "medium"
+
+msgid "forte"
+msgstr "strong"
+
+msgid "Voix claires : activées"
+msgstr "Clear voices: on"
+
+msgid "Voix claires : désactivées"
+msgstr "Clear voices: off"
+
+msgid "Mode nuit : légère"
+msgstr "Night mode: light"
+
+msgid "Mode nuit : moyenne"
+msgstr "Night mode: medium"
+
+msgid "Mode nuit : forte"
+msgstr "Night mode: strong"
+
+msgid "Mode nuit : désactivé"
+msgstr "Night mode: off"
+
 msgid "Piste externe : {}"
 msgstr "External track: {}"
 

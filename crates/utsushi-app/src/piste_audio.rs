@@ -224,6 +224,8 @@ pub struct AudioTrackEntry {
     pub readable: bool,
     /// Pourquoi elle n'est pas lisible (menu M.2).
     pub reason: Option<AudioReason>,
+    /// Nombre de canaux annoncé par la sonde (ex. 1, 2, 6, 8 ; 0 si inconnu).
+    pub channels: u8,
     /// Nom du codec, pour la raison affichée.
     pub codec: &'static str,
 }
@@ -284,6 +286,7 @@ impl AudioTracks {
                     Readability::Unreadable(Unreadable::SampleRate) => Some(AudioReason::Rate),
                     _ => None,
                 },
+                channels: t.channels,
                 codec: codec_name(t.codec),
             })
             .collect();
@@ -304,6 +307,11 @@ impl AudioTracks {
 
     pub fn active(&self) -> Option<usize> {
         self.active
+    }
+
+    /// Vrai si la piste active est multicanal (> 2 canaux, ex. 5.1 ou 7.1) : Voix claires y a un effet.
+    pub fn active_is_multichannel(&self) -> bool {
+        self.active.and_then(|i| self.entries.get(i)).is_some_and(|e| e.channels > 2)
     }
 
     /// La piste de rang de sonde `rank` joue.
