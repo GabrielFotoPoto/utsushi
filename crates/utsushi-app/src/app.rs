@@ -1488,6 +1488,12 @@ impl App {
                     self.show_osd(OsdMessage::AudioDelay { ms, bounded });
                 }
             }
+            Event::AudioDelay { ms, bounded, serial } => {
+                if self.opening.borrow().accepts_failure(serial) {
+                    self.audio_delay_ms.set(ms);
+                    self.show_osd(OsdMessage::AudioDelay { ms, bounded });
+                }
+            }
             Event::AudioTrackSingle { serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     self.show_osd(OsdMessage::SingleAudioTrack);
