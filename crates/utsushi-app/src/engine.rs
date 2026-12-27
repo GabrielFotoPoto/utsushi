@@ -151,6 +151,13 @@ pub enum Command {
     },
     /// Remet le décalage audio/vidéo à `0 ms`.
     ResetAudioDelay,
+    /// Ouvre un fichier audio externe en lecture seule (poignée déjà vérifiée, nom assaini sans chemin, lot Son 0.5).
+    OpenExternalAudio {
+        file: File,
+        label: utsushi_ui::osd::HiddenText,
+    },
+    /// Réactive la piste audio externe déjà chargée pour la vidéo en cours (lot Son 0.5).
+    SelectExternalAudio,
     Shutdown,
 }
 
@@ -183,6 +190,10 @@ impl std::fmt::Debug for Command {
                 f.debug_struct("AdjustAudioDelay").field("delta_ms", delta_ms).finish()
             }
             Self::ResetAudioDelay => f.write_str("ResetAudioDelay"),
+            Self::OpenExternalAudio { label, .. } => {
+                f.debug_struct("OpenExternalAudio").field("label", label).finish_non_exhaustive()
+            }
+            Self::SelectExternalAudio => f.write_str("SelectExternalAudio"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -230,6 +241,9 @@ pub enum Event {
     /// Décalage audio/vidéo courant après un réglage (`+` = son retardé, `-` = son avancé, `bounded` si bloqué à la
     /// borne +/- 5000 ms).
     AudioDelay { ms: i32, bounded: bool, serial: u32 },
+    /// Piste audio externe activée par l'utilisateur (lot Son 0.5) : distinct de [`Event::AudioTrack`] afin de ne
+    /// jamais modifier `audio_language` ni `resume.dat` (CB7). `label` est le nom assaini sans chemin.
+    ExternalAudioTrack { label: utsushi_ui::osd::HiddenText, serial: u32 },
 }
 
 /// Debug sans langue ni titre de piste/chapitre (C29).
@@ -277,6 +291,9 @@ impl std::fmt::Debug for Event {
             }
             Self::AudioDelay { ms, bounded, serial } => {
                 f.debug_struct("AudioDelay").field("ms", ms).field("bounded", bounded).field("serial", serial).finish()
+            }
+            Self::ExternalAudioTrack { label, serial } => {
+                f.debug_struct("ExternalAudioTrack").field("label", label).field("serial", serial).finish()
             }
         }
     }
@@ -528,6 +545,44 @@ struct PacketPair<D = DemuxChild> {
     hevc_store_dir: Option<PathBuf>,
 }
 
+/// Délai maximal d'ouverture d'un fils audio externe (ou retour interne) avant abandon sans couper l'ancien son.
+const EXTERNAL_AUDIO_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+type ExternalAudioSpawner<S> = Box<dyn FnMut(&File, AudioStart) -> Result<S, ErrorKind>>;
+
+struct ExternalAudioSource {
+    file: File,
+    label: String,
+}
+
+enum SwapTarget {
+    /// Bascule vers un fichier audio externe (poignée RO + nom assaini).
+    External(ExternalAudioSource),
+    /// Retour d'une piste externe vers une piste interne du fichier vidéo (`index` dans `audio_tracks`).
+    Internal { index: usize },
+}
+
+struct PendingAudioSwap<S> {
+    audio: S,
+    target: SwapTarget,
+    started_at: Instant,
+    /// Position audio demandée au lancement du candidat, pour détecter un écart au moment de la validation.
+    open_target_us: i64,
+}
+
+/// Traduit une erreur de démarrage/décodage d'un fichier audio externe en avis clair sans chemin (la piste d'origine
+/// continue).
+fn external_audio_error_kind(kind: ErrorKind) -> ErrorKind {
+    match kind {
+        ErrorKind::UnsupportedAudio | ErrorKind::UnsupportedAudioAc3 => ErrorKind::ExternalAudioUnsupported,
+        ErrorKind::ExternalAudioNetwork
+        | ErrorKind::ExternalAudioUnreadable
+        | ErrorKind::ExternalAudioUnsupported
+        | ErrorKind::ExternalAudioFailed => kind,
+        _ => ErrorKind::ExternalAudioFailed,
+    }
+}
+
 struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     child: C,
     video_codec: Option<Codec>,
@@ -535,6 +590,16 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     audio: Option<S>,
     /// Bascule automatique vers la piste audio suivante tant que rien n'a joué (R4).
     audio_retry: Option<AudioRetry<S>>,
+    /// Lanceur d'un fils audio confiné sur une poignée RO quelconque (fichier vidéo ou fichier audio externe).
+    audio_spawner: Option<ExternalAudioSpawner<S>>,
+    /// Piste audio externe chargée pour la vidéo en cours (oubliée au changement de vidéo).
+    external_audio: Option<ExternalAudioSource>,
+    /// Vrai lorsque `self.audio` lit `self.external_audio` plutôt qu'une piste interne de `self._file`.
+    external_audio_active: bool,
+    /// Candidat en cours d'ouverture (piste externe ou retour à l'interne) : au plus deux fils audio vivants.
+    pending_audio_swap: Option<PendingAudioSwap<S>>,
+    /// Délai maximal d'ouverture d'un candidat avant abandon.
+    audio_swap_timeout: Duration,
     /// Pistes audio du fichier et celle qui joue (M.1).
     audio_tracks: AudioTracks,
     /// Piste (index dans `audio_tracks`) dont la bascule est demandée et pas encore répondue.
@@ -770,6 +835,16 @@ impl Worker {
                     play.reset_audio_delay(&self.sink, self.serial);
                 }
             }
+            Command::OpenExternalAudio { file, label } => {
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.request_open_external_audio(file, label.0, &self.sink, self.serial);
+                }
+            }
+            Command::SelectExternalAudio => {
+                if let Phase::Playing(play) = &mut self.phase {
+                    play.request_select_external_audio(&self.sink, self.serial);
+                }
+            }
             Command::Seek { target_us, serial } => {
                 self.serial = serial;
                 if let Err(kind) = self.request_seek(target_us) {
@@ -925,6 +1000,22 @@ impl Worker {
         if let Some(driver) = audio.as_mut() {
             driver.set_volume(self.volume);
         }
+        let audio_spawner: ExternalAudioSpawner<AudioThread> = {
+            let supervisor = std::sync::Arc::clone(&self.supervisor);
+            let (audio_exe, timeouts) = (self.config.audio_exe.clone(), self.config.timeouts);
+            Box::new(move |file: &File, start: AudioStart| {
+                AudioThread::spawn_with_track(
+                    std::sync::Arc::clone(&supervisor),
+                    audio_exe.clone(),
+                    timeouts,
+                    file,
+                    start.start_us,
+                    start.paused,
+                    start.volume,
+                    start.track_id,
+                )
+            })
+        };
         let initial_tracks = audio_tracks.menu_entries();
         self.phase = Phase::Playing(Box::new(Play {
             child,
@@ -932,6 +1023,11 @@ impl Worker {
             packet_channel,
             audio,
             audio_retry,
+            audio_spawner: Some(audio_spawner),
+            external_audio: None,
+            external_audio_active: false,
+            pending_audio_swap: None,
+            audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
             audio_tracks,
             pending_switch: None,
             relaunches: Relaunches::default(),
@@ -1254,8 +1350,14 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if let Some(kind) = self.pending_audio_notice.take() {
             sink(Event::AudioNotice { error: UserError::new(kind), serial });
         }
+        self.poll_pending_audio_swap(sink, serial);
         let Some(audio) = self.audio.as_mut() else { return };
-        match audio.poll(&self._file) {
+        let active_file = if self.external_audio_active {
+            self.external_audio.as_ref().map_or(&self._file, |src| &src.file)
+        } else {
+            &self._file
+        };
+        match audio.poll(active_file) {
             Ok(()) => {
                 let sounding = audio.blocks_received() > 0;
                 self.relaunches.heard |= sounding;
@@ -1323,6 +1425,11 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 }
                 self.pending_switch = None;
                 self.relaunches.pending = None;
+                // Piste externe active : jamais de bascule silencieuse sur une piste interne.
+                if self.external_audio_active {
+                    sink(Event::AudioNotice { error: UserError::new(kind), serial });
+                    return;
+                }
                 // Refus à l'ouverture (rien n'a joué) : piste suivante à la position courante, sans boucle.
                 if !played
                     && let Some(retry) = self.audio_retry.as_mut()
@@ -1344,6 +1451,178 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
     }
 
+    /// Fait avancer un candidat en cours d'ouverture (piste externe ou retour à une piste interne).
+    /// L'ancien fils (`self.audio`) reste actif tant que le candidat n'a pas livré un premier bloc valide ou atteint
+    /// `has_ended()`. Sur refus ou délai dépassé, le candidat est immédiatement détruit et l'ancien fils continue.
+    fn poll_pending_audio_swap(&mut self, sink: &Sink, serial: u32) {
+        let Some(pending) = self.pending_audio_swap.as_mut() else { return };
+        let is_external = matches!(pending.target, SwapTarget::External(_));
+        if pending.started_at.elapsed() >= self.audio_swap_timeout {
+            self.pending_audio_swap = None;
+            let notice = if is_external { ErrorKind::ExternalAudioFailed } else { ErrorKind::AudioStopped };
+            sink(Event::AudioNotice { error: UserError::new(notice), serial });
+            return;
+        }
+        let poll_file = match &pending.target {
+            SwapTarget::External(src) => &src.file,
+            SwapTarget::Internal { .. } => &self._file,
+        };
+        match pending.audio.poll(poll_file) {
+            Err(kind) => {
+                let target_internal = match pending.target {
+                    SwapTarget::Internal { index } => Some(index),
+                    SwapTarget::External(_) => None,
+                };
+                self.pending_audio_swap = None;
+                if let Some(index) = target_internal
+                    && kind == ErrorKind::UnsupportedAudio
+                {
+                    self.audio_tracks.mark_unreadable(index);
+                    sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
+                }
+                let notice = if is_external { external_audio_error_kind(kind) } else { kind };
+                sink(Event::AudioNotice { error: UserError::new(notice), serial });
+            }
+            Ok(()) => {
+                if pending.audio.blocks_received() > 0 || pending.audio.has_ended() {
+                    let pending = self.pending_audio_swap.take().expect("pending_audio_swap present");
+                    self.commit_audio_swap(pending, sink, serial);
+                }
+            }
+        }
+    }
+
+    /// Valide le candidat prêt : arrête l'ancien fils, synchronise le nouveau (position, vitesse, décalage `#357`,
+    /// pause) et annonce le changement sans modifier `audio_language` ni `resume.dat` pour une piste externe (CB7).
+    fn commit_audio_swap(&mut self, pending: PendingAudioSwap<S>, sink: &Sink, serial: u32) {
+        let mut audio = pending.audio;
+        let open_target_us = pending.open_target_us;
+        // L'ancien fils ne s'arrête qu'après le premier bloc valide (ou fin de flux) du nouveau.
+        self.audio = None;
+        self.pending_switch = None;
+        self.relaunches = Relaunches::default();
+        self.relaunches.heard = audio.blocks_received() > 0;
+        self.audio_sync.reset();
+        self.pacer.reset();
+        self.audio_tail.reset();
+
+        let percent = self.pacer.rate_percent();
+        audio.set_volume(self.audio_volume);
+        if audio.rate_percent() != percent as i32 {
+            audio.set_rate(percent as i32);
+        }
+        self.held_after_end |= self.ended_sent;
+        let paused = self.speed_mute.paused(self.paused || self.held_after_end);
+        let now_target_us = SpeedMute::audio_target_us(self.resume_target_us, self.audio_delay_us);
+        if !paused && AUDIBLE_RATES.contains(&percent) && now_target_us.abs_diff(open_target_us) > 50_000 {
+            let _ = audio.seek(now_target_us);
+        }
+        audio.set_paused(paused);
+        self.audio = Some(audio);
+
+        match pending.target {
+            SwapTarget::External(src) => {
+                let label = src.label.clone();
+                self.external_audio = Some(src);
+                self.external_audio_active = true;
+                self.audio_tracks.clear_active();
+                sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
+                sink(Event::ExternalAudioTrack { label: utsushi_ui::osd::HiddenText(label), serial });
+            }
+            SwapTarget::Internal { index } => {
+                self.external_audio_active = false;
+                announce_track(&mut self.audio_tracks, index, sink, serial);
+            }
+        }
+    }
+
+    /// Ouvre un fichier audio externe en secours de la piste courante : tout candidat précédent est arrêté avant d'en
+    /// lancer un nouveau (au plus deux fils audio en vie simultanément).
+    fn request_open_external_audio(&mut self, file: File, label: String, sink: &Sink, serial: u32) {
+        self.pending_audio_swap = None;
+        self.pending_switch = None;
+        let target_us = SpeedMute::audio_target_us(self.resume_target_us, self.audio_delay_us);
+        let start = AudioStart { track_id: None, start_us: target_us, paused: true, volume: self.audio_volume };
+        let Some(spawner) = self.audio_spawner.as_mut() else {
+            sink(Event::AudioNotice { error: UserError::new(ErrorKind::ExternalAudioFailed), serial });
+            return;
+        };
+        let mut audio = match spawner(&file, start) {
+            Ok(audio) => audio,
+            Err(kind) => {
+                sink(Event::AudioNotice { error: UserError::new(external_audio_error_kind(kind)), serial });
+                return;
+            }
+        };
+        let percent = self.pacer.rate_percent();
+        if percent != 100 {
+            audio.set_rate(percent as i32);
+        }
+        self.pending_audio_swap = Some(PendingAudioSwap {
+            audio,
+            target: SwapTarget::External(ExternalAudioSource { file, label }),
+            started_at: Instant::now(),
+            open_target_us: target_us,
+        });
+    }
+
+    /// Réactive la piste audio externe déjà chargée pour la vidéo en cours (ou la relance après une panne du son).
+    fn request_select_external_audio(&mut self, sink: &Sink, serial: u32) {
+        if self.external_audio_active {
+            if self.audio.is_some() {
+                if let Some(src) = self.external_audio.as_ref() {
+                    sink(Event::ExternalAudioTrack { label: utsushi_ui::osd::HiddenText(src.label.clone()), serial });
+                }
+                return;
+            }
+            self.held_after_end |= self.ended_sent;
+            if !self.start_same_audio(None, None) {
+                sink(Event::AudioNotice { error: UserError::new(ErrorKind::AudioStopped), serial });
+            }
+            return;
+        }
+        let Some(src) = self.external_audio.as_ref() else { return };
+        let Ok(cloned) = src.file.try_clone() else {
+            sink(Event::AudioNotice { error: UserError::new(ErrorKind::ExternalAudioUnreadable), serial });
+            return;
+        };
+        let label = src.label.clone();
+        self.request_open_external_audio(cloned, label, sink, serial);
+    }
+
+    /// Lance un fils audio de retour vers une piste interne du fichier vidéo pendant qu'une piste externe joue.
+    fn begin_return_to_internal(&mut self, index: usize, sink: &Sink, serial: u32) {
+        self.pending_audio_swap = None;
+        self.pending_switch = None;
+        let track_id = self.audio_tracks.entries()[index].track_id;
+        let target_us = SpeedMute::audio_target_us(self.resume_target_us, self.audio_delay_us);
+        let start = AudioStart { track_id, start_us: target_us, paused: true, volume: self.audio_volume };
+        let spawned = if let Some(spawner) = self.audio_spawner.as_mut() {
+            spawner(&self._file, start)
+        } else if let Some(retry) = self.audio_retry.as_mut() {
+            retry.relaunch(start)
+        } else {
+            Err(ErrorKind::AudioStopped)
+        };
+        let mut audio = match spawned {
+            Ok(audio) => audio,
+            Err(kind) => {
+                sink(Event::AudioNotice { error: UserError::new(kind), serial });
+                return;
+            }
+        };
+        let percent = self.pacer.rate_percent();
+        if percent != 100 {
+            audio.set_rate(percent as i32);
+        }
+        self.pending_audio_swap = Some(PendingAudioSwap {
+            audio,
+            target: SwapTarget::Internal { index },
+            started_at: Instant::now(),
+            open_target_us: target_us,
+        });
+    }
+
     /// Relance, dans la limite permise, un son perdu par un décodeur coincé ; sinon le dit.
     fn relaunch_stuck_audio(&mut self, received_end: Option<i64>, sink: &Sink, serial: u32) {
         let pending = self.relaunches.pending;
@@ -1358,10 +1637,15 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// Lance un fils sur la piste en cours (ou `announce`, demandée entre-temps), en avance sur l'image et au plus tôt à
     /// `floor`, en pause : il repart quand l'image l'a rejoint. Faux s'il n'a pas pu être lancé.
     fn start_same_audio(&mut self, announce: Option<usize>, floor: Option<i64>) -> bool {
-        let track_id = announce
-            .or(self.audio_tracks.active())
-            .and_then(|index| self.audio_tracks.entries().get(index))
-            .and_then(|entry| entry.track_id);
+        let relaunch_external = self.external_audio_active && announce.is_none();
+        let track_id = if relaunch_external {
+            None
+        } else {
+            announce
+                .or(self.audio_tracks.active())
+                .and_then(|index| self.audio_tracks.entries().get(index))
+                .and_then(|entry| entry.track_id)
+        };
         let percent = self.pacer.rate_percent();
         let start_us = if AUDIBLE_RATES.contains(&percent) {
             let start_us = self.speed_mute.lead_with_delay(percent, self.resume_target_us, floor, self.audio_delay_us);
@@ -1374,7 +1658,16 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             floor.map_or(target, |floor| floor.max(target))
         };
         let start = AudioStart { track_id, start_us, paused: true, volume: self.audio_volume };
-        let Some(Ok(mut audio)) = self.audio_retry.as_mut().map(|retry| retry.relaunch(start)) else {
+        let spawned = if relaunch_external {
+            let Some(src) = self.external_audio.as_ref() else { return false };
+            self.audio_spawner.as_mut().map(|spawner| spawner(&src.file, start))
+        } else {
+            self.audio_retry
+                .as_mut()
+                .map(|retry| retry.relaunch(start))
+                .or_else(|| self.audio_spawner.as_mut().map(|spawner| spawner(&self._file, start)))
+        };
+        let Some(Ok(mut audio)) = spawned else {
             return false;
         };
         if percent != 100 {
@@ -1595,7 +1888,17 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
 
     /// « Piste audio suivante » (M.1) : la piste lisible suivante en cycle ; une seule lisible : rien ne change.
     fn request_next_audio_track(&mut self, sink: &Sink, serial: u32) {
-        if self.audio_tracks.is_empty() || self.pending_switch.is_some() {
+        if self.pending_switch.is_some() || self.pending_audio_swap.is_some() {
+            return;
+        }
+        if self.external_audio_active {
+            match self.audio_tracks.first_selectable() {
+                Some(index) => self.begin_return_to_internal(index, sink, serial),
+                None => sink(Event::AudioTrackSingle { serial }),
+            }
+            return;
+        }
+        if self.audio_tracks.is_empty() {
             return;
         }
         match self.audio_tracks.next() {
@@ -1617,6 +1920,11 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if !self.audio_tracks.entries()[index].selectable() {
             return;
         }
+        if self.external_audio_active {
+            self.begin_return_to_internal(index, sink, serial);
+            return;
+        }
+        self.pending_audio_swap = None;
         if self.audio_tracks.active() == Some(index) {
             if self.audio.is_some() {
                 announce_track(&mut self.audio_tracks, index, sink, serial);
@@ -2036,6 +2344,12 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             if !self.ended_sent && !self.audio_tail_pending(now_us) {
                 self.pending_steps = 0;
                 self.ended_sent = true;
+                if self.external_audio_active {
+                    self.held_after_end = true;
+                    if let Some(audio) = self.audio.as_mut() {
+                        audio.set_paused(true);
+                    }
+                }
                 sink(Event::Ended);
             }
         } else {
@@ -2568,6 +2882,11 @@ mod recyclage_fils_tests {
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
             audio_tail: AudioTail::default(),
+            audio_spawner: None,
+            external_audio: None,
+            external_audio_active: false,
+            pending_audio_swap: None,
+            audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         }
     }
 
@@ -3064,6 +3383,11 @@ mod recyclage_fils_tests {
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
             audio_tail: AudioTail::default(),
+            audio_spawner: None,
+            external_audio: None,
+            external_audio_active: false,
+            pending_audio_swap: None,
+            audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         }
     }
 
@@ -3824,6 +4148,11 @@ mod son_s3_tests {
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
             audio_tail: AudioTail::default(),
+            audio_spawner: None,
+            external_audio: None,
+            external_audio_active: false,
+            pending_audio_swap: None,
+            audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         }
     }
 
@@ -5181,6 +5510,11 @@ mod son_s3_tests {
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
             audio_tail: AudioTail::default(),
+            audio_spawner: None,
+            external_audio: None,
+            external_audio_active: false,
+            pending_audio_swap: None,
+            audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         }
     }
 
@@ -5389,6 +5723,11 @@ mod son_s3_tests {
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
             audio_tail: AudioTail::default(),
+            audio_spawner: None,
+            external_audio: None,
+            external_audio_active: false,
+            pending_audio_swap: None,
+            audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -5472,6 +5811,11 @@ mod son_s3_tests {
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
             audio_tail: AudioTail::default(),
+            audio_spawner: None,
+            external_audio: None,
+            external_audio_active: false,
+            pending_audio_swap: None,
+            audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -6434,5 +6778,467 @@ mod son_s3_tests {
     #[test]
     fn given_ended_positive_delay_when_recycled_and_eos_returns_without_present_then_seek_in_progress_clears() {
         assert_recycle_after_ended_clears_seek_in_progress_without_resending_ended(500_000);
+    }
+
+    // --- Tests PR 5 : piste audio externe (CB1-CB7 + 5 cas du brief) ---
+
+    struct TrackedAudioState {
+        paused: bool,
+        rate: i32,
+        blocks: u64,
+        ended: bool,
+        finished: bool,
+        stuck: bool,
+        clock_us: Option<i64>,
+        poll_err: Option<ErrorKind>,
+        seeks: Vec<i64>,
+        dropped: bool,
+    }
+
+    struct TrackedAudio {
+        state: Arc<Mutex<TrackedAudioState>>,
+        live: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl TrackedAudio {
+        fn new(
+            start: AudioStart,
+            live: Arc<std::sync::atomic::AtomicUsize>,
+            peak: &Arc<std::sync::atomic::AtomicUsize>,
+        ) -> (Self, Arc<Mutex<TrackedAudioState>>) {
+            let now = live.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            peak.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
+            let state = Arc::new(Mutex::new(TrackedAudioState {
+                paused: start.paused,
+                rate: 100,
+                blocks: 0,
+                ended: false,
+                finished: false,
+                stuck: false,
+                clock_us: Some(start.start_us),
+                poll_err: None,
+                seeks: Vec::new(),
+                dropped: false,
+            }));
+            (Self { state: Arc::clone(&state), live }, state)
+        }
+    }
+
+    impl Drop for TrackedAudio {
+        fn drop(&mut self) {
+            self.state.lock().expect("state").dropped = true;
+            self.live.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    impl AudioControl for TrackedAudio {
+        fn set_paused(&mut self, paused: bool) {
+            self.state.lock().expect("state").paused = paused;
+        }
+        fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind> {
+            let mut st = self.state.lock().expect("state");
+            st.seeks.push(target_us);
+            st.clock_us = Some(target_us);
+            Ok(())
+        }
+        fn set_volume(&mut self, _percent: i32) {}
+        fn set_rate(&mut self, percent: i32) {
+            self.state.lock().expect("state").rate = percent;
+        }
+        fn rate_percent(&self) -> i32 {
+            self.state.lock().expect("state").rate
+        }
+        fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
+            if let Some(err) = self.state.lock().expect("state").poll_err.take() {
+                return Err(err);
+            }
+            Ok(())
+        }
+        fn clock_position_us(&self) -> Option<i64> {
+            self.state.lock().expect("state").clock_us
+        }
+        fn clock_finished(&self) -> bool {
+            self.state.lock().expect("state").finished
+        }
+        fn blocks_received(&self) -> u64 {
+            self.state.lock().expect("state").blocks
+        }
+        fn has_ended(&self) -> bool {
+            self.state.lock().expect("state").ended
+        }
+        fn decoder_stuck(&self) -> bool {
+            self.state.lock().expect("state").stuck
+        }
+    }
+
+    fn dummy_ro_file(tag: &str) -> File {
+        let dir = std::env::temp_dir().join(format!("ZZ-TEST-engine-ext-audio-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("ZZ-TEST-{tag}.bin"));
+        let _ = std::fs::write(&path, b"ZZ-TEST");
+        File::open(&path).expect("fichier temporaire RO")
+    }
+
+    fn make_play_tracked(
+        initial_audio: Option<TrackedAudio>,
+        tracks: AudioTracks,
+        spawner: ExternalAudioSpawner<TrackedAudio>,
+    ) -> Play<ScriptedChild, DemuxChild, TrackedAudio> {
+        Play {
+            child: ScriptedChild::default(),
+            video_codec: None,
+            packet_channel: None,
+            audio: initial_audio,
+            audio_retry: None,
+            audio_spawner: Some(spawner),
+            external_audio: None,
+            external_audio_active: false,
+            pending_audio_swap: None,
+            audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
+            audio_tracks: tracks,
+            pending_switch: None,
+            relaunches: Relaunches::default(),
+            held_after_end: false,
+            audio_volume: 80,
+            pending_audio_notice: None,
+            demux_finished: false,
+            _file: dummy_ro_file("video"),
+            open_start_us: 0,
+            from_intro: false,
+            epoch: 1,
+            duration_us: 30_000_000,
+            queue: VecDeque::new(),
+            pacer: Pacer::default(),
+            requested_rate: 100,
+            paused: false,
+            eos: false,
+            ended_sent: false,
+            started: true,
+            seek: SeekState::new(),
+            seeking: false,
+            seek_pending_present: false,
+            show_one: false,
+            pending_steps: 0,
+            child_stepping: false,
+            last_shown_pts: Some(5_000_000),
+            last_position_sent: None,
+            resume_target_us: 5_000_000,
+            announce_position: false,
+            confirmed_fence: 0,
+            matrix: Some((640, 360, Matrix::Bt709, false)),
+            sar: None,
+            aspect: (16, 9),
+            chapters: Vec::new(),
+            audio_sync: AudioSyncState::default(),
+            speed_mute: SpeedMute::default(),
+            audio_delay_us: 0,
+            audio_tail: AudioTail::default(),
+        }
+    }
+
+    fn internal_tracks_2() -> AudioTracks {
+        let mut tracks = AudioTracks::from_probe(&[
+            utsushi_ipc::TrackInfo {
+                kind: utsushi_ipc::TrackKind::Audio,
+                language: Some(*b"eng"),
+                title: utsushi_ipc::Title::default(),
+                codec: Codec::Aac,
+                channels: 2,
+                sample_rate: 48_000,
+                default: true,
+                track_id: 1,
+                forced: false,
+                hearing_impaired: false,
+            },
+            utsushi_ipc::TrackInfo {
+                kind: utsushi_ipc::TrackKind::Audio,
+                language: Some(*b"fra"),
+                title: utsushi_ipc::Title::default(),
+                codec: Codec::Flac,
+                channels: 2,
+                sample_rate: 48_000,
+                default: false,
+                track_id: 2,
+                forced: false,
+                hearing_impaired: false,
+            },
+        ]);
+        tracks.set_active(0);
+        tracks
+    }
+
+    type SpawnedLog = Arc<Mutex<Vec<(AudioStart, Arc<Mutex<TrackedAudioState>>)>>>;
+
+    /// CB1 + Cas 1 + Cas 2 + Cas 3 (decalage conserve) + CB7 (jamais Event::AudioTrack pour externe) :
+    /// L'ancien fils reste actif jusqu'au premier bloc valide du nouveau ; au plus 2 fils vivants ;
+    /// le decalage AV est conserve en passant a la piste externe puis au retour vers une piste interne.
+    #[test]
+    fn given_external_audio_when_validated_then_old_stops_after_first_block_delay_is_kept_and_internal_return_works() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let spawned: SpawnedLog = Arc::default();
+
+        let (initial, initial_st) = TrackedAudio::new(
+            AudioStart { track_id: Some(1), start_us: 5_000_000, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        initial_st.lock().unwrap().blocks = 10;
+
+        let spawner: ExternalAudioSpawner<TrackedAudio> = {
+            let live = Arc::clone(&live);
+            let peak = Arc::clone(&peak);
+            let spawned = Arc::clone(&spawned);
+            Box::new(move |_file, start| {
+                let (audio, st) = TrackedAudio::new(start, Arc::clone(&live), &peak);
+                spawned.lock().unwrap().push((start, st));
+                Ok(audio)
+            })
+        };
+
+        let (sink, events) = test_sink();
+        let mut play = make_play_tracked(Some(initial), internal_tracks_2(), spawner);
+        play.audio_delay_us = 250_000; // +250 ms (#357)
+
+        // Ouvre la piste externe : 2 fils vivants, l'ancien joue encore, le nouveau est en pause a 5s - 250ms.
+        play.request_open_external_audio(dummy_ro_file("vf"), "ZZ-TEST-vf.flac".into(), &sink, 1);
+        assert_eq!(live.load(Ordering::Acquire), 2);
+        assert!(!initial_st.lock().unwrap().dropped);
+        let (ext_start, ext_st) = spawned.lock().unwrap()[0].clone();
+        assert_eq!(ext_start.track_id, None);
+        assert_eq!(ext_start.start_us, 4_750_000, "decalage +250 ms applique a l'ouverture externe");
+        assert!(ext_start.paused, "le candidat demarre en pause pour ne pas couvrir l'ancien fils");
+
+        // Avant le premier bloc valide : l'ancien fils reste vivant.
+        play.poll_audio(&sink, 1);
+        assert_eq!(live.load(Ordering::Acquire), 2);
+        assert!(!initial_st.lock().unwrap().dropped);
+
+        // Premier bloc valide du nouveau fils -> l'ancien est arrete, le nouveau joue, ExternalAudioTrack emis (jamais AudioTrack).
+        ext_st.lock().unwrap().blocks = 1;
+        play.poll_audio(&sink, 1);
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        assert!(initial_st.lock().unwrap().dropped);
+        assert!(!ext_st.lock().unwrap().paused);
+        assert_eq!(play.audio_delay_us, 250_000, "decalage conserve");
+        assert!(play.external_audio_active);
+        assert_eq!(play.audio_tracks.active(), None, "aucune piste interne cochee");
+        {
+            let evs = events.lock().unwrap();
+            assert!(
+                evs.iter()
+                    .any(|e| matches!(e, Event::ExternalAudioTrack { label, .. } if label.0 == "ZZ-TEST-vf.flac")),
+                "ExternalAudioTrack attendu : {evs:?}"
+            );
+            assert!(
+                !evs.iter().any(|e| matches!(e, Event::AudioTrack { .. })),
+                "CB7 : une piste externe ne doit jamais emettre Event::AudioTrack"
+            );
+        }
+        events.lock().unwrap().clear();
+
+        // Cas 2 : choisir une piste interne (track_id = 2) revient au fichier video en gardant le decalage +250 ms.
+        play.request_audio_track(2, &sink, 1);
+        assert_eq!(live.load(Ordering::Acquire), 2);
+        assert!(!ext_st.lock().unwrap().dropped, "la piste externe continue tant que l'interne n'a pas donne un bloc");
+        let (ret_start, ret_st) = spawned.lock().unwrap()[1].clone();
+        assert_eq!(ret_start.track_id, Some(2));
+        assert_eq!(ret_start.start_us, 4_750_000, "decalage conserve au retour vers l'interne");
+        ret_st.lock().unwrap().blocks = 1;
+        play.poll_audio(&sink, 1);
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        assert!(ext_st.lock().unwrap().dropped);
+        assert!(!play.external_audio_active);
+        assert_eq!(play.audio_tracks.active(), Some(1));
+        assert_eq!(play.audio_delay_us, 250_000);
+        assert!(events.lock().unwrap().iter().any(|e| matches!(e, Event::AudioTrack { track_id: Some(2), .. })));
+        assert!(peak.load(Ordering::Acquire) <= 2, "jamais plus de 2 fils audio vivants");
+
+        drop(play);
+        assert_eq!(live.load(Ordering::Acquire), 0, "aucun fils ne survit a la fermeture");
+    }
+
+    /// CB2 + Cas 1 + Cas 5 : refus du fichier externe, delai depasse, choix tres rapide et fermeture :
+    /// au plus 2 fils vivants, aucun orphelin, piste d'origine intacte et avis clair sans chemin.
+    #[test]
+    fn given_refusal_timeout_rapid_choices_and_close_then_at_most_two_children_and_original_stays_intact() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let spawned: Arc<Mutex<Vec<Arc<Mutex<TrackedAudioState>>>>> = Arc::default();
+
+        let (initial, initial_st) = TrackedAudio::new(
+            AudioStart { track_id: Some(1), start_us: 1_000_000, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        initial_st.lock().unwrap().blocks = 5;
+
+        let spawner: ExternalAudioSpawner<TrackedAudio> = {
+            let live = Arc::clone(&live);
+            let peak = Arc::clone(&peak);
+            let spawned = Arc::clone(&spawned);
+            Box::new(move |_file, start| {
+                let (audio, st) = TrackedAudio::new(start, Arc::clone(&live), &peak);
+                spawned.lock().unwrap().push(st);
+                Ok(audio)
+            })
+        };
+
+        let (sink, events) = test_sink();
+        let mut play = make_play_tracked(Some(initial), internal_tracks_2(), spawner);
+
+        // 1. Refus (format non pris en charge, ex. DTS) : candidat tue, original intact, avis ExternalAudioUnsupported.
+        play.request_open_external_audio(dummy_ro_file("dts"), "ZZ-TEST-corrompu.dts".into(), &sink, 1);
+        spawned.lock().unwrap()[0].lock().unwrap().poll_err = Some(ErrorKind::UnsupportedAudio);
+        play.poll_audio(&sink, 1);
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        assert!(!initial_st.lock().unwrap().dropped);
+        assert!(spawned.lock().unwrap()[0].lock().unwrap().dropped);
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            Event::AudioNotice { error, .. } if error.kind == ErrorKind::ExternalAudioUnsupported
+        )));
+        events.lock().unwrap().clear();
+
+        // 2. Choix tres rapide (2e avant validation du 1er) : 1er tue aussitot, jamais plus de 2 fils vivants.
+        play.request_open_external_audio(dummy_ro_file("fast1"), "ZZ-TEST-1.flac".into(), &sink, 1);
+        assert_eq!(live.load(Ordering::Acquire), 2);
+        play.request_open_external_audio(dummy_ro_file("fast2"), "ZZ-TEST-2.flac".into(), &sink, 1);
+        assert_eq!(live.load(Ordering::Acquire), 2);
+        assert!(spawned.lock().unwrap()[1].lock().unwrap().dropped, "le 1er choix rapide est tue avant le 2e");
+        assert!(!spawned.lock().unwrap()[2].lock().unwrap().dropped);
+
+        // 3. Delai depasse : candidat tue, original intact, avis ExternalAudioFailed.
+        play.audio_swap_timeout = Duration::ZERO;
+        play.poll_audio(&sink, 1);
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        assert!(spawned.lock().unwrap()[2].lock().unwrap().dropped);
+        assert!(!initial_st.lock().unwrap().dropped);
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            Event::AudioNotice { error, .. } if error.kind == ErrorKind::ExternalAudioFailed
+        )));
+
+        // 4. Fermeture pendant un swap en attente : 0 fils vivant.
+        play.audio_swap_timeout = EXTERNAL_AUDIO_OPEN_TIMEOUT;
+        play.request_open_external_audio(dummy_ro_file("close"), "ZZ-TEST-3.flac".into(), &sink, 1);
+        assert_eq!(live.load(Ordering::Acquire), 2);
+        assert_eq!(peak.load(Ordering::Acquire), 2, "au plus deux fils audio vivants");
+        drop(play);
+        assert_eq!(live.load(Ordering::Acquire), 0);
+    }
+
+    /// CB4 + CB5 + Cas 3 (externe plus court ou plus long que la video) :
+    /// Video sans piste interne -> piste externe joue ; Ended part une seule fois dans les deux cas.
+    #[test]
+    fn given_silent_video_and_shorter_or_longer_external_audio_then_plays_and_ended_fires_once() {
+        use std::sync::atomic::AtomicUsize;
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let spawned: Arc<Mutex<Vec<Arc<Mutex<TrackedAudioState>>>>> = Arc::default();
+
+        let spawner: ExternalAudioSpawner<TrackedAudio> = {
+            let live = Arc::clone(&live);
+            let peak = Arc::clone(&peak);
+            let spawned = Arc::clone(&spawned);
+            Box::new(move |_file, start| {
+                let (audio, st) = TrackedAudio::new(start, Arc::clone(&live), &peak);
+                spawned.lock().unwrap().push(st);
+                Ok(audio)
+            })
+        };
+
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        // CB4 : video sans piste audio interne (`audio: None`, `AudioTracks::default()`).
+        let mut play = make_play_tracked(None, AudioTracks::default(), spawner);
+        play.request_open_external_audio(dummy_ro_file("short"), "ZZ-TEST-court.flac".into(), &sink, 1);
+        let ext_st = spawned.lock().unwrap()[0].clone();
+        ext_st.lock().unwrap().blocks = 2;
+        play.poll_audio(&sink, 1);
+        assert!(play.external_audio_active && play.audio.is_some());
+
+        // CB5 : piste externe plus courte (terminee avant la fin video) -> horloge ne bloque pas, Ended une seule fois.
+        ext_st.lock().unwrap().ended = true;
+        ext_st.lock().unwrap().finished = true;
+        play.eos = true;
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).unwrap();
+        play.present_at(&mut renderer, &sink, 1, 11_000_000).unwrap();
+        let ended_count = events.lock().unwrap().iter().filter(|e| matches!(e, Event::Ended)).count();
+        assert_eq!(ended_count, 1, "CB5 : Ended doit partir une seule fois quand l'externe est plus court");
+
+        // Cas 3 : piste externe plus longue que la video -> Ended part une seule fois ET le son externe est mis en pause.
+        events.lock().unwrap().clear();
+        play.ended_sent = false;
+        play.held_after_end = false;
+        ext_st.lock().unwrap().ended = false;
+        ext_st.lock().unwrap().finished = false;
+        ext_st.lock().unwrap().paused = false;
+        play.present_at(&mut renderer, &sink, 1, 12_000_000).unwrap();
+        play.present_at(&mut renderer, &sink, 1, 13_000_000).unwrap();
+        let ended_count = events.lock().unwrap().iter().filter(|e| matches!(e, Event::Ended)).count();
+        assert_eq!(ended_count, 1, "Ended doit partir une seule fois quand l'externe est plus long");
+        assert!(ext_st.lock().unwrap().paused, "le son externe plus long doit etre mis en pause a la fin video");
+    }
+
+    /// Cas 4 : saut, pause, vitesse, boucle A-B, recyclage du decodeur et panne du son avec piste externe active :
+    /// le son reste et reprend toujours sur la piste externe, jamais sur une piste interne.
+    #[test]
+    fn given_active_external_audio_when_seek_pause_rate_recycle_or_stuck_fault_then_external_audio_resumes_never_internal()
+     {
+        use std::sync::atomic::AtomicUsize;
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let spawned: SpawnedLog = Arc::default();
+
+        let spawner: ExternalAudioSpawner<TrackedAudio> = {
+            let live = Arc::clone(&live);
+            let peak = Arc::clone(&peak);
+            let spawned = Arc::clone(&spawned);
+            Box::new(move |_file, start| {
+                let (audio, st) = TrackedAudio::new(start, Arc::clone(&live), &peak);
+                spawned.lock().unwrap().push((start, st));
+                Ok(audio)
+            })
+        };
+
+        let (sink, events) = test_sink();
+        let mut play = make_play_tracked(None, internal_tracks_2(), spawner);
+        play.request_open_external_audio(dummy_ro_file("ext"), "ZZ-TEST-ext.flac".into(), &sink, 1);
+        let ext_st = spawned.lock().unwrap()[0].1.clone();
+        ext_st.lock().unwrap().blocks = 3;
+        play.poll_audio(&sink, 1);
+        assert!(play.external_audio_active);
+
+        // Pause
+        play.request_pause();
+        assert!(ext_st.lock().unwrap().paused);
+
+        // Vitesse 150 % puis 250 % (muet) puis 100 %
+        play.set_rate(150, &sink, 1);
+        assert_eq!(ext_st.lock().unwrap().rate, 150);
+        play.set_rate(250, &sink, 1);
+        assert!(ext_st.lock().unwrap().paused);
+        play.set_rate(100, &sink, 1);
+        assert_eq!(ext_st.lock().unwrap().rate, 100);
+
+        // Recyclage du decodeur video : la piste externe reste attachee et active.
+        play.recycle_with(ScriptedChild::default());
+        assert!(play.external_audio_active && play.audio.is_some());
+
+        // Panne decodeur audio coince (`decoder_stuck`) : relance sur la piste externe (`track_id: None`), jamais interne !
+        ext_st.lock().unwrap().stuck = true;
+        ext_st.lock().unwrap().poll_err = Some(ErrorKind::AudioStopped);
+        play.poll_audio(&sink, 1);
+        assert!(play.external_audio_active);
+        assert_eq!(spawned.lock().unwrap().len(), 2, "un fils de relance doit etre lance");
+        assert_eq!(
+            spawned.lock().unwrap()[1].0.track_id,
+            None,
+            "relance sur la piste externe, jamais une piste interne"
+        );
+        assert!(!events.lock().unwrap().iter().any(|e| matches!(e, Event::AudioTrack { .. })));
     }
 }

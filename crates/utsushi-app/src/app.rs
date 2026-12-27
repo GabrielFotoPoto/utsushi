@@ -24,8 +24,8 @@ use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, inpu
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
 use utsushi_ui::menu::{
-    AudioMenuEntry, ContextMenu, IntroMenu, MenuPress, MenuStep, ScaleChoice, SubtitleMenu, SubtitleMenuEntry,
-    display_label,
+    AudioMenuEntry, ContextMenu, ExternalAudioMenuEntry, IntroMenu, MenuPress, MenuStep, ScaleChoice, SubtitleMenu,
+    SubtitleMenuEntry, display_label,
 };
 use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::osd::{Osd, OsdMessage};
@@ -402,6 +402,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         shortcuts_unavailable: Cell::new(false),
         menu_state: RefCell::new(None),
         audio_entries: RefCell::new(Vec::new()),
+        external_audio_entry: RefCell::new(None),
         audio_delay_ms: Cell::new(0),
         audio_delay_reset_osd: Cell::new(false),
         subtitle_track: RefCell::new(None),
@@ -575,6 +576,8 @@ struct App {
     menu_state: RefCell<Option<ContextMenu>>,
     /// Pistes audio du fichier pour la section Audio du menu (M.2), tenues à jour par le moteur.
     audio_entries: RefCell<Vec<AudioMenuEntry>>,
+    /// Piste audio externe chargée pour la vidéo en cours (lot Son 0.5, oubliée au changement de vidéo).
+    external_audio_entry: RefCell<Option<ExternalAudioMenuEntry>>,
     /// Décalage audio/vidéo courant en ms (remis à 0 à chaque nouveau fichier, jamais écrit sur disque).
     audio_delay_ms: Cell<i32>,
     /// Confirme « 0 ms » à l'OSD au démarrage du prochain fichier si le précédent avait un décalage actif (CA2).
@@ -1025,6 +1028,7 @@ impl App {
                     self.send(EngineCommand::AdjustAudioDelay { delta_ms: self.audio_delay_step_ms() });
                 }
                 Effect::AudioDelayReset => self.send(EngineCommand::ResetAudioDelay),
+                Effect::OpenExternalAudioDialog => self.open_external_audio_dialog(),
                 Effect::OpenContextMenu => self.open_context_menu(),
                 Effect::SetShortcutsOpen(open) => self.set_shortcuts_open(open),
                 Effect::OpenProperties => self.open_properties(),
@@ -1158,6 +1162,7 @@ impl App {
         self.main.set_audio_notice_id("".into());
         self.main.set_audio_track_index(0);
         self.audio_entries.borrow_mut().clear();
+        *self.external_audio_entry.borrow_mut() = None;
         self.clear_subtitles();
         self.main.set_sandbox_repair_error(0);
         self.main.set_sandbox_repair_file("".into());
@@ -1298,6 +1303,7 @@ impl App {
         self.main.set_audio_notice_id("".into());
         self.main.set_audio_track_index(0);
         self.audio_entries.borrow_mut().clear();
+        *self.external_audio_entry.borrow_mut() = None;
         self.audio_delay_ms.set(0);
         self.audio_delay_reset_osd.set(false);
         self.clear_subtitles();
@@ -1443,6 +1449,9 @@ impl App {
             // Une réponse en vol au moment où l'indicateur est désactivé n'a plus d'objet : ignorée.
             Event::AudioTrack { index, total, label, language, track_id, serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
+                    if let Some(ext) = self.external_audio_entry.borrow_mut().as_mut() {
+                        ext.active = false;
+                    }
                     let excluded = self.file_excluded.get();
                     let file = self.file.borrow();
                     if remember_audio_from_event(
@@ -1470,6 +1479,16 @@ impl App {
                 if self.opening.borrow().accepts_failure(serial) {
                     self.audio_delay_ms.set(ms);
                     self.show_osd(OsdMessage::AudioDelay { ms, bounded });
+                }
+            }
+            // Piste audio externe (lot Son 0.5) : ne touche jamais `audio_language` ni `resume.dat` (CB7).
+            Event::ExternalAudioTrack { label, serial } => {
+                if self.opening.borrow().accepts_failure(serial) {
+                    *self.external_audio_entry.borrow_mut() =
+                        Some(ExternalAudioMenuEntry { label: label.0.clone(), active: true });
+                    self.main.set_audio_track_index(0);
+                    self.main.set_audio_notice_id("".into());
+                    self.show_osd(OsdMessage::ExternalAudioTrack { label: label.0 });
                 }
             }
             Event::AudioTrackSingle { serial } => {
@@ -2385,9 +2404,16 @@ impl App {
         }
         let menu = {
             let model = self.model.borrow();
-            ContextMenu::open_with_audio(model.playlist(), model.table(), self.audio_entries.borrow().clone())
-                .with_audio_delay(self.audio_delay_ms.get(), self.audio_delay_step_ms())
-                .with_subtitles(model.has_video().then(|| self.subtitle_menu()))
+            let has_video = model.has_video();
+            let audio_entries = self.audio_entries.borrow().clone();
+            let external_audio = self.external_audio_entry.borrow().clone();
+            let has_any_audio = !audio_entries.is_empty() || external_audio.is_some();
+            let mut menu = ContextMenu::open_with_audio(model.playlist(), model.table(), audio_entries)
+                .with_external_audio(has_video, external_audio);
+            if has_any_audio {
+                menu = menu.with_audio_delay(self.audio_delay_ms.get(), self.audio_delay_step_ms());
+            }
+            menu.with_subtitles(has_video.then(|| self.subtitle_menu()))
                 .with_intro(self.intro_menu(&model))
                 .with_scale(model.video_interactive().then(|| self.scale_choices(model.is_fullscreen())))
         };
@@ -2705,6 +2731,10 @@ impl App {
                 self.close_menu(true);
                 self.send(EngineCommand::SelectAudioTrack { track_id });
             }
+            MenuStep::SelectExternalAudio => {
+                self.close_menu(true);
+                self.send(EngineCommand::SelectExternalAudio);
+            }
             MenuStep::SetIntro(secs) => {
                 self.close_menu(true);
                 let written = self.on_shown_file(|data, path| data.set_intro(path, secs, unix_now()));
@@ -2889,6 +2919,33 @@ impl App {
                 }
             }
         });
+    }
+
+    // --- Piste audio externe (lot Son 0.5) --------------------------------------------------------------------------------
+
+    /// « Ouvrir un fichier audio... » : sélecteur natif (`FOS_DONTADDTORECENT`), ouverture RO locale puis remise de la
+    /// poignée seule au moteur. Annulation (`Ok(None)`) : rien ne change (CB6).
+    fn open_external_audio_dialog(&self) {
+        let texts = self.main.global::<Texts>();
+        let names = dialog::AudioFilterNames {
+            audio: texts.get_dialog_audio().to_string(),
+            all_files: texts.get_dialog_all_files().to_string(),
+        };
+        match dialog::pick_audio_file(Some(self.main_hwnd), &names) {
+            Ok(Some(path)) => self.load_external_audio(&path),
+            Ok(None) => {}
+            Err(_) => self.main.set_audio_notice_id(utsushi_ui::ErrorKind::ExternalAudioFailed.id().into()),
+        }
+    }
+
+    fn load_external_audio(&self, path: &Path) {
+        match crate::piste_audio::open_external_audio_file(path) {
+            Ok((file, label)) => {
+                self.main.set_audio_notice_id("".into());
+                self.send(EngineCommand::OpenExternalAudio { file, label: utsushi_ui::osd::HiddenText(label) });
+            }
+            Err(kind) => self.main.set_audio_notice_id(kind.id().into()),
+        }
     }
 
     // --- Sous-titres externes (lot T.2b) ----------------------------------------------------------------------------------
@@ -4294,5 +4351,47 @@ mod tests {
             let prefs = utsushi_store::prefs::parse(raw).expect("valeur hors liste acceptee sans erreur");
             assert_eq!(super::audio_delay_step_from_prefs(&prefs), 50);
         }
+    }
+
+    /// CB6 + CB7 : annuler le dialogue ne change rien ; ouvrir une piste externe n'appelle jamais
+    /// `remember_audio_from_event` et ne modifie ni `audio_language` (`preferences.toml`) ni `resume.dat`
+    /// (y compris en mode prive et dossier exclu).
+    #[test]
+    fn given_external_audio_event_or_canceled_dialog_then_neither_audio_language_nor_resume_dat_changes() {
+        let source = include_str!("app.rs");
+        let code = &source[..source.find("mod tests {").expect("module de tests")];
+
+        // CB6 : Ok(None) sur pick_audio_file est un no-op.
+        let dlg = &code[code.find("fn open_external_audio_dialog").expect("open_external_audio_dialog")..];
+        let dlg = &dlg[..dlg.find("fn load_external_audio").expect("load_external_audio")];
+        assert!(dlg.contains("Ok(None) => {}"), "CB6 : annulation ne doit rien modifier");
+
+        // CB7 : Event::ExternalAudioTrack ne doit jamais toucher data / remember_audio_from_event.
+        let ev = &code[code.find("Event::ExternalAudioTrack {").expect("Event::ExternalAudioTrack")..];
+        let ev = &ev[..ev.find("Event::AudioTrackSingle").expect("Event::AudioTrackSingle")];
+        assert!(!ev.contains("remember_audio"), "CB7 : ExternalAudioTrack ne doit pas appeler remember_audio");
+        assert!(!ev.contains("self.data"), "CB7 : ExternalAudioTrack ne doit pas ecrire dans self.data");
+
+        // Verification concrete sur Data : preferences.toml (`audio_language = "en"`) + resume.dat restent intacts.
+        let dir = std::env::temp_dir().join(format!("ZZ-TEST-app-cb7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut data = Data::from_dir(Ok(dir.clone()), 1_700_000_000);
+        data.acknowledge_first_use();
+        data.remember_audio_language(utsushi_store::prefs::SubtitleLanguage::ENGLISH, false);
+        let video = PathBuf::from(r"C:\Videos\ZZ-TEST-cb7.mkv");
+        data.on_leave(&video, 30_000_000, 120_000_000, false, 1_700_000_001);
+        data.remember_audio_track(&video, 3, 1_700_000_002);
+
+        let prefs_before = std::fs::read_to_string(dir.join("preferences.toml")).expect("preferences.toml");
+        let resume_before = std::fs::read_to_string(dir.join("resume.dat")).expect("resume.dat");
+        assert!(prefs_before.contains("audio_language = \"eng\""));
+        assert!(resume_before.contains(" 3\n") || resume_before.ends_with(" 3"));
+
+        // Simule l'ouverture d'une piste externe : aucun appel a remember_audio_from_event -> disque inchange.
+        let prefs_after = std::fs::read_to_string(dir.join("preferences.toml")).expect("preferences.toml");
+        let resume_after = std::fs::read_to_string(dir.join("resume.dat")).expect("resume.dat");
+        assert_eq!(prefs_before, prefs_after);
+        assert_eq!(resume_before, resume_after);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

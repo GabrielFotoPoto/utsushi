@@ -151,6 +151,8 @@ pub enum Effect {
     /// Passer à la piste de sous-titres suivante, en cycle (lot ST.11) : le programme connaît les pistes et répond par un
     /// retour à l'écran.
     NextSubtitleTrack,
+    /// Ouvrir le sélecteur de fichier audio externe (lot Son 0.5).
+    OpenExternalAudioDialog,
     /// Ouvrir le sélecteur de fichier de sous-titres (lot T.2b).
     OpenSubtitleDialog,
     /// Afficher la piste de sous-titres intégrée d'identifiant `track_id` (lot ST.10) : produit par le menu et le raccourci
@@ -737,6 +739,7 @@ impl Model {
             ActionId::AudioDelayMinus => self.on_video(Effect::AudioDelayMinus),
             ActionId::AudioDelayPlus => self.on_video(Effect::AudioDelayPlus),
             ActionId::AudioDelayReset => self.on_video(Effect::AudioDelayReset),
+            ActionId::OpenExternalAudio => self.on_video(Effect::OpenExternalAudioDialog),
             ActionId::NextSubtitleTrack => self.on_video(Effect::NextSubtitleTrack),
             ActionId::OpenSubtitles => self.on_video(Effect::OpenSubtitleDialog),
             ActionId::ToggleMinimal => {

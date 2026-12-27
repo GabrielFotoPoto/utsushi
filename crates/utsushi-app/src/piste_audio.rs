@@ -316,6 +316,18 @@ impl AudioTracks {
         self.active = (index < self.entries.len()).then_some(index);
     }
 
+    /// Aucune piste interne ne joue (ex. piste audio externe active).
+    #[cfg(not(target_os = "macos"))]
+    pub fn clear_active(&mut self) {
+        self.active = None;
+    }
+
+    /// Première piste interne sélectionnable, si elle existe.
+    #[cfg(not(target_os = "macos"))]
+    pub fn first_selectable(&self) -> Option<usize> {
+        self.entries.iter().position(AudioTrackEntry::selectable)
+    }
+
     /// Le fils a refusé cette piste à l'exécution : elle ne sera plus proposée pour la suite du fichier (4.4).
     pub fn mark_unreadable(&mut self, index: usize) {
         if let Some(entry) = self.entries.get_mut(index) {
@@ -382,6 +394,36 @@ fn audio_label(track: &TrackInfo) -> String {
 
 /// Genre d'avis à donner quand le son démarre sur une autre piste que celle par défaut.
 pub const SKIPPED_NOTICE: ErrorKind = ErrorKind::AudioTrackSkipped;
+
+/// Ouvre un fichier audio externe en lecture seule après contrôle de sécurité (lot Son 0.5, CB2, CB3).
+///
+/// Réutilise les contrôles existants de `main` : `checked_path`, `is_unc_path` (chemins UNC `\\serveur\...`,
+/// `\\?\UNC\...`, `//serveur/...`) et `final_path` (`GetFinalPathNameByHandleW`, qui résout liens symboliques,
+/// jonctions et lecteurs réseau montés Windows en `\\?\UNC\...`). Ne renvoie jamais le chemin, uniquement la
+/// poignée RO et le nom de fichier assaini (`display_label`).
+#[cfg(windows)]
+pub fn open_external_audio_file(path: &std::path::Path) -> Result<(std::fs::File, String), ErrorKind> {
+    if utsushi_ui::cmdline::checked_path(path.as_os_str().to_os_string()).is_err() {
+        return Err(ErrorKind::ExternalAudioUnreadable);
+    }
+    if crate::folder::is_unc_path(path) {
+        return Err(ErrorKind::ExternalAudioNetwork);
+    }
+    let file = std::fs::File::open(path).map_err(|_| ErrorKind::ExternalAudioUnreadable)?;
+    match crate::subtitles::final_path(&file) {
+        Some(final_path) if crate::folder::is_unc_path(&final_path) => return Err(ErrorKind::ExternalAudioNetwork),
+        Some(_) => {}
+        None => return Err(ErrorKind::ExternalAudioUnreadable),
+    }
+    let meta = file.metadata().map_err(|_| ErrorKind::ExternalAudioUnreadable)?;
+    if !meta.is_file() {
+        return Err(ErrorKind::ExternalAudioUnreadable);
+    }
+    let raw_name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let clean = display_label(&raw_name);
+    let label = if clean.is_empty() { String::from("-") } else { clean };
+    Ok((file, label))
+}
 
 #[cfg(test)]
 mod tests {
@@ -781,5 +823,46 @@ mod tests {
         assert_eq!(ranks(&plan_first), [0, 2, 1]);
         assert_eq!(plan_first.candidates[0].track_id, Some(2));
         assert!(!plan_first.default_skipped);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn given_network_or_invalid_external_audio_paths_when_opened_then_refused_without_path_leak() {
+        use std::path::Path;
+        for unc in [
+            r"\\serveur\partage\ZZ-TEST-son.flac",
+            r"\\?\UNC\serveur\partage\ZZ-TEST-son.flac",
+            "//serveur/partage/ZZ-TEST-son.flac",
+        ] {
+            let err = open_external_audio_file(Path::new(unc)).unwrap_err();
+            assert_eq!(err, ErrorKind::ExternalAudioNetwork, "{unc}");
+            let (title, detail) = err.texts();
+            assert!(!title.contains("serveur") && !detail.contains("serveur"));
+        }
+        assert_eq!(open_external_audio_file(Path::new("")).unwrap_err(), ErrorKind::ExternalAudioUnreadable);
+        assert_eq!(
+            open_external_audio_file(&std::env::temp_dir()).unwrap_err(),
+            ErrorKind::ExternalAudioUnreadable,
+            "un dossier est refuse"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn given_a_local_external_audio_file_when_opened_then_handle_is_read_only_and_label_is_sanitized() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ZZ-TEST-ext-audio-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("ZZ-TEST-\u{202E}secret-vf.flac");
+        std::fs::write(&file_path, b"fLaC").unwrap();
+
+        let (mut file, label) = open_external_audio_file(&file_path).expect("fichier local valide");
+        assert!(file.write_all(b"x").is_err(), "la poignee doit etre en lecture seule");
+        assert!(!label.contains('\u{202E}'), "caractere BiDi retire : {label:?}");
+        assert!(!label.contains('\\') && !label.contains('/'), "aucun chemin dans le libelle : {label}");
+        assert!(label.starts_with("ZZ-TEST-") && label.ends_with(".flac"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

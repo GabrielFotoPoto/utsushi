@@ -119,6 +119,7 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
 
         ActionId::Open
         | ActionId::OpenFolder
+        | ActionId::OpenExternalAudio
         | ActionId::OpenSubtitles
         | ActionId::NextFile
         | ActionId::PreviousFile
