@@ -595,6 +595,42 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     speed_mute: SpeedMute,
     /// Décalage audio/vidéo en temps du film (`+` = son retardé, `-` = son avancé), remis à zéro à chaque fichier.
     audio_delay_us: i64,
+    /// Suivi de la file d'attente audio après la dernière image (borné à `+audio_delay_us`, hors pause).
+    audio_tail: AudioTail,
+}
+
+/// Suivi de l'attente de fin audio après la dernière image vidéo (décalage positif `+D`).
+/// Accumule le temps média écoulé en lecture active (hors pause) à la vitesse courante.
+#[derive(Default)]
+struct AudioTail {
+    elapsed_media_us: i64,
+    last_wall_us: Option<u64>,
+}
+
+impl AudioTail {
+    fn reset(&mut self) {
+        self.elapsed_media_us = 0;
+        self.last_wall_us = None;
+    }
+
+    fn pause(&mut self) {
+        self.last_wall_us = None;
+    }
+
+    fn advance(&mut self, now_us: u64, paused: bool, rate_percent: u32) -> i64 {
+        if paused {
+            self.last_wall_us = None;
+            return self.elapsed_media_us;
+        }
+        if let Some(prev) = self.last_wall_us {
+            let wall_delta = now_us.saturating_sub(prev);
+            let media_delta =
+                i64::try_from(u128::from(wall_delta) * u128::from(rate_percent) / 100).unwrap_or(i64::MAX);
+            self.elapsed_media_us = self.elapsed_media_us.saturating_add(media_delta);
+        }
+        self.last_wall_us = Some(now_us);
+        self.elapsed_media_us
+    }
 }
 
 enum Phase {
@@ -933,6 +969,7 @@ impl Worker {
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
+            audio_tail: AudioTail::default(),
         }));
         if !initial_tracks.is_empty() {
             (self.sink)(Event::AudioTracks { entries: initial_tracks, serial: self.serial });
@@ -1434,6 +1471,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.epoch = 1;
         self.queue.clear();
         self.pacer.reset();
+        self.audio_tail.reset();
         self.paused = true;
         self.seek.on_recycle();
         self.eos = false;
@@ -1625,6 +1663,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// Met la lecture en pause et suspend immédiatement la sortie audio.
     fn request_pause(&mut self) {
         self.paused = true;
+        self.audio_tail.pause();
         self.hold_sound();
         if let Some(audio) = self.audio.as_mut() {
             audio.set_paused(true);
@@ -1702,10 +1741,20 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     }
 
     /// Relance le son préparé après un retour à 1x, dès que l'image l'a rejoint ou que la vidéo est finie.
-    /// Avec un décalage positif, un son encore en attente à l'EOS (vidéo plus courte que le décalage) ne repart pas.
+    /// Avec un décalage positif, seule une vidéo plus courte que le décalage (ou une échéance au-delà de la fin
+    /// vidéo) reste muette : un son préparé dont l'échéance précède ou atteint la fin vidéo repart normalement.
     fn rejoin_sound(&mut self, now_us: u64) {
         let media_us = if self.eos && self.queue.is_empty() {
-            if self.audio_delay_us > 0 { None } else { Some(i64::MAX) }
+            if self.audio_delay_us > 0 {
+                if self.paused {
+                    None
+                } else {
+                    let video_end_us = self.last_shown_pts.unwrap_or(self.resume_target_us).max(0);
+                    (video_end_us >= self.audio_delay_us).then_some(video_end_us)
+                }
+            } else {
+                Some(i64::MAX)
+            }
         } else if self.paused {
             None
         } else {
@@ -1719,15 +1768,40 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
     }
 
+    /// Position de fin vidéo connue sur l'époque courante (dernière image montrée, sinon position de reprise > 0).
+    fn video_end_us(&self) -> Option<i64> {
+        self.last_shown_pts
+            .map(|pts| pts.max(0))
+            .or_else(|| (self.resume_target_us > 0).then_some(self.resume_target_us))
+    }
+
     /// Vrai quand un décalage positif laisse encore du son à jouer après la dernière image.
-    fn audio_tail_pending(&self) -> bool {
-        self.audio_delay_us > 0
-            && !self.held_after_end
-            && !self.speed_mute.is_silent()
-            && self
-                .audio
-                .as_ref()
-                .is_some_and(|audio| !audio.clock_finished() && !(audio.has_ended() && audio.blocks_received() == 0))
+    /// Borné au décalage `+D` en temps du film (hors pause) ou dès que l'horloge audio rattrape la fin vidéo.
+    fn audio_tail_pending(&mut self, now_us: u64) -> bool {
+        if self.audio_delay_us <= 0 || self.held_after_end || self.speed_mute.is_silent() {
+            self.audio_tail.reset();
+            return false;
+        }
+        let Some(audio) = self.audio.as_ref() else {
+            self.audio_tail.reset();
+            return false;
+        };
+        if audio.clock_finished() || (audio.has_ended() && audio.blocks_received() == 0) {
+            self.audio_tail.reset();
+            return false;
+        }
+        if let Some(video_end_us) = self.video_end_us()
+            && audio.clock_position_us().is_some_and(|pos| pos >= video_end_us)
+        {
+            self.audio_tail.reset();
+            return false;
+        }
+        let elapsed_us = self.audio_tail.advance(now_us, self.paused, self.pacer.rate_percent());
+        if elapsed_us >= self.audio_delay_us {
+            self.audio_tail.reset();
+            return false;
+        }
+        true
     }
 
     /// Pause ou pas à pas : un son préparé en avance revient sur l'image montrée.
@@ -1762,6 +1836,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// `Step` avant l'annonce du pool ni pendant un seek (C69) ; à la fin du flux, sans effet ni erreur (C67).
     fn request_step(&mut self) -> Result<(), Stop> {
         self.paused = true;
+        self.audio_tail.pause();
         self.hold_sound();
         if let Some(audio) = self.audio.as_mut() {
             audio.set_paused(true);
@@ -1833,6 +1908,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.ended_sent = false;
         self.pacer.reset();
         self.audio_sync.reset();
+        self.audio_tail.reset();
         self.seeking = true;
         self.seek_pending_present = true;
         self.show_one = false;
@@ -1881,6 +1957,16 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         origin: Instant,
     ) -> Result<(), Stop> {
         let now_us = u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.present_at(renderer, sink, serial, now_us)
+    }
+
+    fn present_at(
+        &mut self,
+        renderer: &mut impl VideoRenderer,
+        sink: &Sink,
+        serial: u32,
+        now_us: u64,
+    ) -> Result<(), Stop> {
         if self.paused {
             self.audio_sync.observe_paused(now_us);
         } else {
@@ -1939,13 +2025,15 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         // Le cadencement peut avoir ramené la vitesse (C72).
         self.follow_speed(sink, serial);
         self.rejoin_sound(now_us);
-        if self.eos && self.queue.is_empty() && !self.seeking && !self.audio_tail_pending() {
-            self.seek_pending_present = false;
-            if !self.ended_sent {
+        if self.eos && self.queue.is_empty() && !self.seeking {
+            if !self.ended_sent && !self.audio_tail_pending(now_us) {
+                self.seek_pending_present = false;
                 self.pending_steps = 0;
                 self.ended_sent = true;
                 sink(Event::Ended);
             }
+        } else {
+            self.audio_tail.reset();
         }
         Ok(())
     }
@@ -2473,6 +2561,7 @@ mod recyclage_fils_tests {
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
+            audio_tail: AudioTail::default(),
         }
     }
 
@@ -2968,6 +3057,7 @@ mod recyclage_fils_tests {
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
+            audio_tail: AudioTail::default(),
         }
     }
 
@@ -3727,6 +3817,7 @@ mod son_s3_tests {
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
+            audio_tail: AudioTail::default(),
         }
     }
 
@@ -5083,6 +5174,7 @@ mod son_s3_tests {
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
+            audio_tail: AudioTail::default(),
         }
     }
 
@@ -5290,6 +5382,7 @@ mod son_s3_tests {
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
+            audio_tail: AudioTail::default(),
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -5372,6 +5465,7 @@ mod son_s3_tests {
             audio_sync: AudioSyncState::default(),
             speed_mute: SpeedMute::default(),
             audio_delay_us: 0,
+            audio_tail: AudioTail::default(),
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -5914,5 +6008,280 @@ mod son_s3_tests {
         assert!(play_loop.speed_mute.is_silent());
         play_loop.speed_mute.rejoin(due_2s, play_loop.audio.as_mut(), &mut play_loop.audio_sync);
         assert!(!play_loop.speed_mute.is_silent());
+    }
+
+    /// Cas 1 : piste audio plus longue que la video (+50 ms) -> Ended part des que le son rattrape la fin video
+    /// (ou que D s'est ecoule), sans attendre le reste de la piste audio.
+    #[test]
+    fn given_audio_longer_than_video_and_positive_delay_when_audio_catches_video_end_then_ended_is_emitted() {
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(9_950_000),
+            blocks: 4,
+            finished: false,
+            ..Default::default()
+        });
+        play.last_shown_pts = Some(10_000_000);
+        play.resume_target_us = 10_000_000;
+        play.audio_delay_us = 50_000;
+        play.eos = true;
+
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).expect("present 1");
+        assert!(!events.lock().expect("ev").contains(&Event::Ended), "attend le rattrapage des 50 ms");
+
+        // Le son atteint la fin de la video alors que la piste audio continue bien au-dela (`finished == false`).
+        play.audio.as_mut().expect("audio").position = Some(10_000_000);
+        play.present_at(&mut renderer, &sink, 1, 10_030_000).expect("present 2");
+        assert!(
+            events.lock().expect("ev").contains(&Event::Ended),
+            "Event::Ended doit partir sans attendre le reste de la piste audio plus longue"
+        );
+    }
+
+    /// Cas 2 : peripherique audio perdu pendant la fin (horloge indisponible) -> Ended part quand D s'est ecoule.
+    #[test]
+    fn given_audio_device_lost_during_tail_when_delay_elapses_then_ended_is_emitted() {
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: None,
+            blocks: 4,
+            finished: false,
+            ..Default::default()
+        });
+        play.last_shown_pts = Some(10_000_000);
+        play.resume_target_us = 10_000_000;
+        play.audio_delay_us = 500_000;
+        play.eos = true;
+
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).expect("present 1");
+        play.present_at(&mut renderer, &sink, 1, 10_499_999).expect("present 2");
+        assert!(!events.lock().expect("ev").contains(&Event::Ended), "pas encore ecoule");
+
+        play.present_at(&mut renderer, &sink, 1, 10_500_000).expect("present 3");
+        assert!(
+            events.lock().expect("ev").contains(&Event::Ended),
+            "Event::Ended doit partir quand D (500 ms) s'est ecoule malgre la perte de l'horloge audio"
+        );
+    }
+
+    /// Cas 3 : fils audio bloque (horloge figee) -> Ended part quand D s'est ecoule.
+    #[test]
+    fn given_audio_clock_stuck_during_tail_when_delay_elapses_then_ended_is_emitted() {
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(9_500_000),
+            blocks: 4,
+            finished: false,
+            ..Default::default()
+        });
+        play.last_shown_pts = Some(10_000_000);
+        play.resume_target_us = 10_000_000;
+        play.audio_delay_us = 500_000;
+        play.eos = true;
+
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).expect("present 1");
+        play.present_at(&mut renderer, &sink, 1, 10_499_999).expect("present 2");
+        assert!(!events.lock().expect("ev").contains(&Event::Ended), "pas encore ecoule");
+
+        play.present_at(&mut renderer, &sink, 1, 10_500_000).expect("present 3");
+        assert!(
+            events.lock().expect("ev").contains(&Event::Ended),
+            "Event::Ended doit partir quand D s'est ecoule malgre un fils audio bloque"
+        );
+    }
+
+    /// Cas 4 : vitesse 2x -> D en temps du film s'ecoule 2x plus vite en temps mural.
+    #[test]
+    fn given_double_speed_during_tail_when_half_wall_delay_elapses_then_ended_is_emitted() {
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(8_000_000),
+            blocks: 4,
+            finished: false,
+            rate: Some(200),
+            ..Default::default()
+        });
+        play.requested_rate = 200;
+        play.pacer.set_rate_percent(200);
+        play.last_shown_pts = Some(10_000_000);
+        play.resume_target_us = 10_000_000;
+        play.audio_delay_us = 2_000_000;
+        play.eos = true;
+
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).expect("present 1");
+        play.present_at(&mut renderer, &sink, 1, 10_999_000).expect("present 2");
+        assert!(!events.lock().expect("ev").contains(&Event::Ended), "1998 ms film < 2000 ms");
+
+        play.present_at(&mut renderer, &sink, 1, 11_000_000).expect("present 3");
+        assert!(
+            events.lock().expect("ev").contains(&Event::Ended),
+            "a 2x, 1000 ms mural = 2000 ms film : Event::Ended doit partir"
+        );
+    }
+
+    /// Cas 5 : pause pendant la fin -> le temps passe en pause ne compte pas, puis le reliquat s'ecoule a la reprise.
+    #[test]
+    fn given_pause_during_tail_then_paused_time_does_not_count_toward_delay() {
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(9_000_000),
+            blocks: 4,
+            finished: false,
+            ..Default::default()
+        });
+        play.last_shown_pts = Some(10_000_000);
+        play.resume_target_us = 10_000_000;
+        play.audio_delay_us = 1_000_000;
+        play.eos = true;
+
+        // 400 ms de lecture ecoules.
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).expect("present 1");
+        play.present_at(&mut renderer, &sink, 1, 10_400_000).expect("present 2");
+        assert!(!events.lock().expect("ev").contains(&Event::Ended));
+
+        // Pause de plusieurs secondes : ne compte pas.
+        play.request_pause();
+        play.present_at(&mut renderer, &sink, 1, 15_000_000).expect("present en pause");
+        assert!(!events.lock().expect("ev").contains(&Event::Ended), "aucun Ended pendant la pause");
+
+        // Reprise a t = 20 s : il reste 600 ms a ecouler.
+        play.request_resume(&mut renderer).expect("reprise");
+        play.present_at(&mut renderer, &sink, 1, 20_000_000).expect("present reprise");
+        play.present_at(&mut renderer, &sink, 1, 20_599_000).expect("present reliquat -1 ms");
+        assert!(!events.lock().expect("ev").contains(&Event::Ended), "il reste 1 ms apres la reprise");
+
+        play.present_at(&mut renderer, &sink, 1, 20_600_000).expect("present reliquat atteint");
+        assert!(
+            events.lock().expect("ev").contains(&Event::Ended),
+            "Event::Ended doit partir une fois le reliquat ecoule apres la reprise"
+        );
+    }
+
+    /// Cas 6 : boucle de fichier avec decalage positif et piste audio plus longue que la video.
+    #[test]
+    fn given_file_loop_with_positive_delay_and_longer_audio_then_each_pass_ends_and_resets_tail() {
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(9_500_000),
+            blocks: 4,
+            finished: false,
+            ..Default::default()
+        });
+        play.last_shown_pts = Some(10_000_000);
+        play.resume_target_us = 10_000_000;
+        play.audio_delay_us = 500_000;
+        play.eos = true;
+
+        // Tour 1 : la piste audio est plus longue (`finished == false`), mais l'horloge atteint 10 s -> Ended #1.
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).expect("tour 1 avant");
+        assert_eq!(events.lock().expect("ev").iter().filter(|e| **e == Event::Ended).count(), 0);
+        play.audio.as_mut().expect("audio").position = Some(10_000_000);
+        play.present_at(&mut renderer, &sink, 1, 10_500_000).expect("tour 1 fin");
+        assert_eq!(events.lock().expect("ev").iter().filter(|e| **e == Event::Ended).count(), 1);
+
+        // Boucle au debut (seek 0) : audio_tail est reinitialise, audio_delay_us est conserve.
+        play.begin_seek(0, &mut renderer).expect("seek boucle 0");
+        assert_eq!(play.audio_delay_us, 500_000);
+        assert!(play.speed_mute.is_rejoining());
+
+        // Reprise du son au franchissement de +500 ms, puis nouvelle fin video a 10 s avec piste audio toujours longue.
+        play.seeking = false;
+        play.speed_mute.rejoin(500_000, play.audio.as_mut(), &mut play.audio_sync);
+        assert!(!play.speed_mute.is_silent());
+        play.audio.as_mut().expect("audio").position = Some(9_500_000);
+        play.last_shown_pts = Some(10_000_000);
+        play.resume_target_us = 10_000_000;
+        play.eos = true;
+
+        // Le budget de fin a bien ete remis a zero pour le tour 2.
+        play.present_at(&mut renderer, &sink, 1, 20_000_000).expect("tour 2 debut fin");
+        play.present_at(&mut renderer, &sink, 1, 20_499_000).expect("tour 2 avant fin");
+        assert_eq!(events.lock().expect("ev").iter().filter(|e| **e == Event::Ended).count(), 1);
+
+        play.present_at(&mut renderer, &sink, 1, 20_500_000).expect("tour 2 fin");
+        assert_eq!(events.lock().expect("ev").iter().filter(|e| **e == Event::Ended).count(), 2);
+    }
+
+    /// Point 2 : avec un petit decalage positif, un son prepare dont l'echeance est atteinte avant/a la fin video
+    /// repart normalement a l'EOS ; seule une video plus courte que le decalage (ou une echeance au-dela de la fin)
+    /// reste muette.
+    #[test]
+    fn given_small_positive_delay_near_end_when_rejoin_due_before_video_end_then_sound_resumes_else_stays_silent() {
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+
+        // 1) Petit decalage +100 ms + changement de vitesse dans la derniere seconde (a 9,5 s sur une video de 10 s) :
+        //    echeance de reprise = 9,5 s + 400 ms - 80 ms = 9,82 s <= 10 s -> le son prepare repart a l'EOS.
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(9_400_000),
+            blocks: 4,
+            rate: Some(150),
+            ..Default::default()
+        });
+        play.audio_delay_us = 100_000;
+        play.last_shown_pts = Some(9_500_000);
+        play.resume_target_us = 9_500_000;
+        play.set_rate(100, &sink, 1);
+        assert!(play.speed_mute.is_rejoining(), "le changement de vitesse prepare le son en Rejoining");
+        play.audio.as_mut().expect("audio").calls.clear();
+
+        // La derniere image (10 s) passe et EOS arrive.
+        play.last_shown_pts = Some(10_000_000);
+        play.resume_target_us = 10_000_000;
+        play.eos = true;
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).expect("present eos");
+        assert!(
+            !play.speed_mute.is_silent(),
+            "le son prepare dont l'echeance (9,82 s) precede la fin video (10 s) doit repartir"
+        );
+        assert!(
+            play.audio.as_ref().expect("audio").calls.contains(&"pause false".to_owned()),
+            "le fils audio doit etre relance (pause false)"
+        );
+
+        // 2) Video plus courte que le decalage (50 ms < +100 ms, alors meme que due_us = 20 ms) : reste muette.
+        let (sink_short, events_short) = test_sink();
+        let mut play_short = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play_short.audio_delay_us = 100_000;
+        play_short.speed_mute.seek_with_delay(100, 0, false, play_short.audio.as_mut(), 100_000).expect("seek");
+        play_short.audio.as_mut().expect("audio").calls.clear();
+        play_short.last_shown_pts = Some(50_000);
+        play_short.resume_target_us = 50_000;
+        play_short.eos = true;
+        play_short.present_at(&mut renderer, &sink_short, 1, 50_000).expect("present short");
+        assert!(play_short.speed_mute.is_silent(), "une video plus courte que le decalage reste muette");
+        assert!(
+            !play_short.audio.as_ref().expect("audio").calls.contains(&"pause false".to_owned()),
+            "aucun pause false sur video plus courte que le decalage"
+        );
+        assert!(events_short.lock().expect("ev").contains(&Event::Ended));
+
+        // 3) Echeance de reprise au-dela de la fin video (changement de vitesse a 9,8 s -> due_us = 10,12 s > 10 s) :
+        //    reste muet et emet Ended.
+        let (sink_late, events_late) = test_sink();
+        let mut play_late = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(9_700_000),
+            blocks: 4,
+            rate: Some(150),
+            ..Default::default()
+        });
+        play_late.audio_delay_us = 100_000;
+        play_late.last_shown_pts = Some(9_800_000);
+        play_late.resume_target_us = 9_800_000;
+        play_late.set_rate(100, &sink_late, 1);
+        play_late.audio.as_mut().expect("audio").calls.clear();
+        play_late.last_shown_pts = Some(10_000_000);
+        play_late.resume_target_us = 10_000_000;
+        play_late.eos = true;
+        play_late.present_at(&mut renderer, &sink_late, 1, 10_000_000).expect("present late");
+        assert!(play_late.speed_mute.is_silent(), "echeance au-dela de la fin video -> reste muet");
+        assert!(events_late.lock().expect("ev").contains(&Event::Ended));
+        let _ = events;
     }
 }
