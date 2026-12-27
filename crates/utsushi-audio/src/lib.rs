@@ -23,9 +23,11 @@ pub mod avi;
 pub mod child_main;
 pub mod decode;
 pub mod downmix;
+pub mod limiter;
 #[cfg(windows)]
 pub mod mft_aac;
 mod mp4_mask;
+pub mod night;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod output;
 pub mod pcm;
@@ -41,7 +43,12 @@ pub use decode::{AudioDecoderSession, STREAM_BLOCK_FRAMES};
 
 /// Code de sortie du fils audio dont le décodeur du système ne rend pas la main (voir `watchdog.rs`).
 pub const EXIT_DECODER_STUCK: u32 = 5;
-pub use downmix::{Downmixer, downmix_to_stereo, is_supported_channel_count, soft_clip};
+pub use downmix::{
+    CENTER_BOOST_DEFAULT_DB, CENTER_BOOST_MAX_DB, CENTER_BOOST_MIN_DB, Downmixer, downmix_to_stereo,
+    is_supported_channel_count, soft_clip,
+};
+pub use limiter::{DEFAULT_CEILING_DBTP, DEFAULT_LOOKAHEAD_MS, TruePeakLimiter};
+pub use night::{MAX_MAKEUP_DB, NightCompressor, NightStrength};
 #[cfg(any(windows, target_os = "macos"))]
 pub use output::{AudioOutputError, MAX_OUTPUT_LATENCY_US, StopGate, WasapiOutput};
 pub use pcm::{PcmError, PcmFormat, ValidatedPcmBlock};
