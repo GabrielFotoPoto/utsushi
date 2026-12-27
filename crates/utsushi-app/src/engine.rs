@@ -2032,8 +2032,8 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.follow_speed(sink, serial);
         self.rejoin_sound(now_us);
         if self.eos && self.queue.is_empty() && !self.seeking {
+            self.seek_pending_present = false;
             if !self.ended_sent && !self.audio_tail_pending(now_us) {
-                self.seek_pending_present = false;
                 self.pending_steps = 0;
                 self.ended_sent = true;
                 sink(Event::Ended);
@@ -6362,5 +6362,77 @@ mod son_s3_tests {
             events.lock().expect("ev").contains(&Event::Ended),
             "Event::Ended doit partir a D meme si has_ended=true avec blocks_received>0 et clock_finished=false"
         );
+    }
+
+    /// Relecture 3 - Point 1 : apres `Ended` et recyclage du decodeur, si la fin revient sans image presentee
+    /// (image en retard abandonnee avant `Eos` avec `seeking == false`), `seek_in_progress()` redevient faux
+    /// et `Ended` n'est pas renvoye (a decalage 0 comme avec un decalage positif).
+    fn assert_recycle_after_ended_clears_seek_in_progress_without_resending_ended(audio_delay_us: i64) {
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: Some(10_000_000),
+            blocks: 4,
+            ..Default::default()
+        });
+        play.audio_delay_us = audio_delay_us;
+        play.last_shown_pts = Some(10_000_000);
+        play.resume_target_us = 10_000_000;
+        play.eos = true;
+
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).expect("present initial end");
+        assert_eq!(*events.lock().expect("ev"), vec![Event::Ended]);
+        events.lock().expect("ev").clear();
+
+        play.paused = true;
+        assert!(!play.seek_in_progress(), "avant recyclage");
+        play.recycle_with(ScriptedChild::default());
+        assert!(play.seek_in_progress(), "juste apres recyclage");
+
+        // PoolInit puis une image (qui efface `seeking`) puis Eos (qui saute le bloc `if self.seeking`),
+        // puis l'image en retard est abandonnee sans etre presentee (`Decision::Drop`).
+        let pool = PoolInit {
+            epoch: 1,
+            luid: 1,
+            width: 640,
+            height: 360,
+            matrix: utsushi_ipc::ColorMatrix::Bt709,
+            full_range: false,
+            pixel_format: utsushi_ipc::PixelFormat::Nv12,
+            sar: None,
+            rotation: utsushi_ipc::Rotation::Deg0,
+            handles: vec![2, 3],
+            fence: 1,
+            decoder: "fake".into(),
+        };
+        play.on_message(Message::PoolInit(pool), &mut renderer, &sink, 1).expect("PoolInit");
+        play.on_message(
+            Message::FrameReady { epoch: 1, slot: 0, fence_val: 1, pts_us: 9_000_000 },
+            &mut renderer,
+            &sink,
+            1,
+        )
+        .expect("FrameReady");
+        play.on_message(Message::Eos { epoch: 1 }, &mut renderer, &sink, 1).expect("Eos");
+        play.paused = false;
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).expect("present after recycle");
+
+        assert!(renderer.shown.is_empty(), "aucune image ne doit avoir ete presentee");
+        assert!(play.queue.is_empty(), "la file doit etre vide apres abandon de l'image");
+        assert!(
+            !play.seek_in_progress(),
+            "seek_in_progress() doit redevenir faux apres la fin sans image presentee (delay={audio_delay_us})"
+        );
+        assert!(events.lock().expect("ev").is_empty(), "Event::Ended ne doit pas etre renvoye");
+    }
+
+    #[test]
+    fn given_ended_zero_delay_when_recycled_and_eos_returns_without_present_then_seek_in_progress_clears() {
+        assert_recycle_after_ended_clears_seek_in_progress_without_resending_ended(0);
+    }
+
+    #[test]
+    fn given_ended_positive_delay_when_recycled_and_eos_returns_without_present_then_seek_in_progress_clears() {
+        assert_recycle_after_ended_clears_seek_in_progress_without_resending_ended(500_000);
     }
 }

@@ -1158,8 +1158,6 @@ impl App {
         self.main.set_audio_notice_id("".into());
         self.main.set_audio_track_index(0);
         self.audio_entries.borrow_mut().clear();
-        let had_audio_delay = self.audio_delay_ms.replace(0) != 0;
-        self.audio_delay_reset_osd.set(false);
         self.clear_subtitles();
         self.main.set_sandbox_repair_error(0);
         self.main.set_sandbox_repair_file("".into());
@@ -1171,6 +1169,7 @@ impl App {
             self.apply(effects);
             return;
         };
+        let had_audio_delay = self.audio_delay_ms.replace(0) != 0;
         self.audio_delay_reset_osd.set(had_audio_delay);
         // Le fichier qu'on quitte garde son choix de sous-titres et sa position avant que le modèle ne l'oublie.
         let excluded = self.file_excluded.get();
@@ -4212,5 +4211,36 @@ mod tests {
 
         assert!(check < arm, "audio_delay_reset_osd ne doit etre arme qu'apres checked_path");
         assert!(arm < send_open, "audio_delay_reset_osd doit etre arme avant EngineCommand::Open");
+    }
+
+    /// Relecture 3 - Point 2 : GIVEN un decalage actif WHEN `open_file_path` echoue sur `checked_path` THEN
+    /// `audio_delay_ms` conserve sa valeur (et `audio_delay_reset_osd` reste `false`).
+    #[test]
+    fn given_open_file_path_when_checked_path_fails_then_audio_delay_ms_is_preserved_and_osd_stays_false() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let rest = &source[source.find("fn open_file_path").expect("open_file_path")..];
+        let open = &rest[..rest[17..].find("\n    fn ").map_or(rest.len(), |end| end + 17)];
+
+        let check = open.find("let Ok(path) = checked_path(").expect("checked_path");
+        let send_open = open.find("self.send(EngineCommand::Open {").expect("EngineCommand::Open");
+        let before_check = &open[..check];
+        let after_check = &open[check..send_open];
+
+        assert!(
+            !before_check.contains("audio_delay_ms"),
+            "audio_delay_ms ne doit pas etre remis a zero avant checked_path"
+        );
+        assert!(
+            !before_check.contains("audio_delay_reset_osd"),
+            "audio_delay_reset_osd ne doit pas etre modifie avant checked_path"
+        );
+        let reset = after_check
+            .find("let had_audio_delay = self.audio_delay_ms.replace(0) != 0;")
+            .expect("remise a zero audio_delay_ms apres checked_path");
+        let arm = after_check
+            .find("self.audio_delay_reset_osd.set(had_audio_delay);")
+            .expect("armement audio_delay_reset_osd apres checked_path");
+        assert!(reset < arm, "audio_delay_ms doit etre remis a zero juste avant audio_delay_reset_osd");
     }
 }
