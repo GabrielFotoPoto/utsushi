@@ -1,0 +1,1 @@
+- Ouverture d'un chemin refusé (vide ou trop long) ou refus avant ouverture pendant une lecture Windows : le moteur est arrêté (plus d'image ni de son de l'ancien film derrière l'écran d'erreur) et la position de reprise de l'ancien film est enregistrée comme lors d'une fermeture normale (hors mode privé et dossiers exclus).
