@@ -1,36 +1,36 @@
-//! Limiteur vraie crete a anticipation (sur-echantillonnage x4), promu depuis `spikes/s1-audio/src/limiter.rs`.
+//! Limiteur vraie crête à anticipation (sur-échantillonnage x4), promu depuis `spikes/s1-audio/src/limiter.rs`.
 //!
-//! Gain requis `r[i] = plafond / crete_estimee` ; `m[i] = min(r[i .. i + look])` (file monotone O(1)) ;
-//! gain applique `g[i] = moyenne glissante de m sur look echantillons` (O(1)).
-//! Comme chaque `m[k]` de la fenetre vaut `<= r[i]`, `g[i] <= r[i]` : le plafond tient par construction.
-//! Latence fixe = `AHEAD + look - 1` trames (151 trames ~= 3,15 ms a 48 kHz).
+//! Gain requis `r[i] = plafond / crête_estimée` ; `m[i] = min(r[i .. i + look])` (file monotone O(1)) ;
+//! gain appliqué `g[i] = moyenne glissante de m sur look échantillons` (O(1)).
+//! Comme chaque `m[k]` de la fenêtre vaut `<= r[i]`, `g[i] <= r[i]` : le plafond tient par construction.
+//! Latence fixe = `AHEAD + look - 1` trames (151 trames ~= 3,15 ms à 48 kHz).
 //!
-//! Commun Windows et macOS, sans `unsafe`, zero allocation par bloc apres creation.
+//! Commun Windows et macOS, sans `unsafe`, zéro allocation par bloc après création.
 #![forbid(unsafe_code)]
 
 use std::f32::consts::PI;
 
 use crate::pcm::{PcmError, PcmFormat};
 
-/// Plafond vraie crete par defaut (-1,0 dBTP).
+/// Plafond vraie crête par défaut (-1,0 dBTP).
 pub const DEFAULT_CEILING_DBTP: f32 = -1.0;
 
-/// Anticipation par defaut (3,0 ms, soit ~3,15 ms de latence totale a 48 kHz).
+/// Anticipation par défaut (3,0 ms, soit ~3,15 ms de latence totale à 48 kHz).
 pub const DEFAULT_LOOKAHEAD_MS: f32 = 3.0;
 
 const MIN_CEILING_DBTP: f32 = -24.0;
 const MAX_CEILING_DBTP: f32 = 0.0;
 const MIN_LOOKAHEAD_MS: f32 = 1.0;
 const MAX_LOOKAHEAD_MS: f32 = 10.0;
-/// Marge interne de securite pour compenser la legere attenuation en haute frequence du FIR 16 taps
-/// par rapport a un filtre BS.1770-4 48 taps.
+/// Marge interne de sécurité pour compenser la légère atténuation en haute fréquence du FIR 16 taps
+/// par rapport à un filtre BS.1770-4 48 taps.
 const DETECTOR_GUARD_DB: f32 = 0.05;
 
 const BEHIND: usize = 7;
 const AHEAD: usize = 8;
 const TAPS: usize = BEHIND + AHEAD + 1;
 
-/// Limiteur vraie crete a anticipation x4 pour flux mono (1 ch) ou stereo (2 ch) entrelace.
+/// Limiteur vraie crête à anticipation x4 pour flux mono (1 ch) ou stéréo (2 ch) entrelacé.
 pub struct TruePeakLimiter {
     format: PcmFormat,
     ceiling_dbtp: f32,
@@ -38,7 +38,7 @@ pub struct TruePeakLimiter {
     ceiling: f32,
     look: usize,
     phases: [[f32; TAPS]; 3],
-    /// Ligne a retard circulaire des entrees (taille fixe >= max(latency + 1, TAPS)).
+    /// Ligne à retard circulaire des entrées (taille fixe >= max(latency + 1, TAPS)).
     x_ring: Vec<[f32; 2]>,
     /// File monotone circulaire des `(indice_r, gain_r)` pour `m[i] = min(r[i..i+look])` en O(1).
     deque: Vec<(u64, f32)>,
@@ -50,17 +50,17 @@ pub struct TruePeakLimiter {
     m_pos: usize,
     m_sum: f64,
     m_primed: bool,
-    /// Nombre total de trames poussees depuis la creation ou le dernier `reset`.
+    /// Nombre total de trames poussées depuis la création ou le dernier `reset`.
     pushed: u64,
 }
 
 impl TruePeakLimiter {
-    /// Cree un limiteur au plafond par defaut (`-1,0 dBTP`, anticipation `3,0 ms`).
+    /// Crée un limiteur au plafond par défaut (`-1,0 dBTP`, anticipation `3,0 ms`).
     pub fn new(sample_rate: u32, channels: u8) -> Result<Self, PcmError> {
         Self::with_params(sample_rate, channels, DEFAULT_CEILING_DBTP, DEFAULT_LOOKAHEAD_MS)
     }
 
-    /// Cree un limiteur avec plafond (`[-24,0 ; 0,0]` dBTP) et anticipation (`[1,0 ; 10,0]` ms) bornes.
+    /// Crée un limiteur avec plafond (`[-24,0 ; 0,0]` dBTP) et anticipation (`[1,0 ; 10,0]` ms) bornés.
     pub fn with_params(sample_rate: u32, channels: u8, ceiling_dbtp: f32, lookahead_ms: f32) -> Result<Self, PcmError> {
         if channels != 1 && channels != 2 {
             return Err(PcmError::InvalidChannels(channels));
@@ -123,7 +123,7 @@ impl TruePeakLimiter {
         self.ceiling_dbtp
     }
 
-    /// Reconfigure la frequence d'echantillonnage et/ou le nombre de canaux (1 ou 2) et remet a zero.
+    /// Reconfigure la fréquence d'échantillonnage et/ou le nombre de canaux (1 ou 2) et remet à zéro.
     pub fn set_format(&mut self, sample_rate: u32, channels: u8) -> Result<(), PcmError> {
         if channels != 1 && channels != 2 {
             return Err(PcmError::InvalidChannels(channels));
@@ -142,26 +142,26 @@ impl TruePeakLimiter {
         Ok(())
     }
 
-    /// Latence fixe du limiteur en trames (echantillons par canal).
+    /// Latence fixe du limiteur en trames (échantillons par canal).
     pub fn latency_frames(&self) -> usize {
         AHEAD + self.look - 1
     }
 
-    /// Latence fixe du limiteur en microsecondes (arrondie a la microseconde la plus proche),
-    /// destinee a etre retranchee de l'horloge audio.
+    /// Latence fixe du limiteur en microsecondes (arrondie à la microseconde la plus proche),
+    /// destinée à être retranchée de l'horloge audio.
     pub fn latency_us(&self) -> u64 {
         let sr = u64::from(self.format.sample_rate());
         (self.latency_frames() as u64 * 1_000_000 + sr / 2) / sr
     }
 
-    /// Memoire interne reservee par les tampons circulaires (fixe apres creation ou `set_format`).
+    /// Mémoire interne réservée par les tampons circulaires (fixe après création ou `set_format`).
     pub fn buffer_bytes(&self) -> usize {
         self.x_ring.capacity() * size_of::<[f32; 2]>()
             + self.deque.capacity() * size_of::<(u64, f32)>()
             + self.m_hist.capacity() * size_of::<f32>()
     }
 
-    /// Efface la ligne a retard et l'historique de gain (saut, changement de piste), sans allocation.
+    /// Efface la ligne à retard et l'historique de gain (saut, changement de piste), sans allocation.
     pub fn reset(&mut self) {
         self.x_ring.fill([0.0; 2]);
         self.dq_head = 0;
@@ -174,8 +174,8 @@ impl TruePeakLimiter {
         self.pushed = 0;
     }
 
-    /// Traite un bloc PCM entrelace (1 ou 2 ch) et ecrit dans `out` les trames pretes (en retard de
-    /// `latency_frames()`). Un bloc invalide (`NaN`, `Inf`, non aligne) ne modifie pas l'etat interne.
+    /// Traite un bloc PCM entrelacé (1 ou 2 ch) et écrit dans `out` les trames prêtes (en retard de
+    /// `latency_frames()`). Un bloc invalide (`NaN`, `Inf`, non aligné) ne modifie pas l'état interne.
     pub fn process_interleaved(&mut self, input: &[f32], out: &mut Vec<f32>) -> Result<(), PcmError> {
         out.clear();
         let ch = usize::from(self.format.channels());
@@ -207,7 +207,7 @@ impl TruePeakLimiter {
         Ok(())
     }
 
-    /// Vide la fin de la ligne a retard en fin de flux (EOS) puis remet le limiteur a zero.
+    /// Vide la fin de la ligne à retard en fin de flux (EOS) puis remet le limiteur à zéro.
     pub fn flush_interleaved(&mut self, out: &mut Vec<f32>) {
         out.clear();
         if self.pushed == 0 {
@@ -231,7 +231,7 @@ impl TruePeakLimiter {
     #[inline]
     fn required_gain(&self, write_pos: usize, ch_count: usize) -> f32 {
         let x_cap = self.x_ring.len();
-        // `write_pos` contient `x[t]`. Le filtre centre sur `i = t - AHEAD` lit `t - (TAPS - 1) ..= t`.
+        // `write_pos` contient `x[t]`. Le filtre centré sur `i = t - AHEAD` lit `t - (TAPS - 1) ..= t`.
         let base = (write_pos + x_cap - (TAPS - 1)) % x_cap;
         let center_pos = (base + BEHIND) % x_cap;
         let mut peak = 0.0f32;
@@ -267,7 +267,7 @@ impl TruePeakLimiter {
         let i = t - AHEAD as u64;
         let r_i = self.required_gain(write_pos, ch_count);
 
-        // Mise a jour O(1) amorti de la file monotone des minima.
+        // Mise à jour O(1) amorti de la file monotone des minima.
         let dq_cap = self.deque.len();
         while self.dq_len > 0 {
             let back = if self.dq_tail == 0 { dq_cap - 1 } else { self.dq_tail - 1 };
@@ -294,7 +294,7 @@ impl TruePeakLimiter {
         }
         let m_e = self.deque[self.dq_head].1;
 
-        // Moyenne glissante O(1) de `m` sur `look` trames ; avant le debut du flux `m[k<0] = m[0]`.
+        // Moyenne glissante O(1) de `m` sur `look` trames ; avant le début du flux `m[k<0] = m[0]`.
         if !self.m_primed {
             self.m_hist.fill(m_e);
             self.m_sum = f64::from(m_e) * self.look as f64;

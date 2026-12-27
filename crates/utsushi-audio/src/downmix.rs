@@ -1,11 +1,11 @@
-//! Downmix 5.1 / 7.1 vers stereo (BS.775), issu de `spikes/s1-audio/src/downmix.rs`.
+//! Downmix 5.1 / 7.1 vers stéréo (BS.775), issu de `spikes/s1-audio/src/downmix.rs`.
 //!
-//! Ordre d'entree : `FL FR FC LFE BL BR [SL SR]` (ordre WAVE / FLAC).
-//! Execute cote processus principal avant `rubato`, fonction pure sans `unsafe`.
+//! Ordre d'entrée : `FL FR FC LFE BL BR [SL SR]` (ordre WAVE / FLAC).
+//! Exécuté côté processus principal avant `rubato`, fonction pure sans `unsafe`.
 //!
-//! Niveau : BS.775 pur sans normalisation, avec ecretage doux simple au-dela du coude
-//! (`SOFT_CLIP_KNEE = 0.9`) en attendant le limiteur vraie crete de S.4.
-//! Les flux mono (1 ch) et stereo (2 ch) ne passent jamais par ce module (inchanges au bit pres, B6).
+//! Niveau : BS.775 pur sans normalisation, avec écrêtage doux simple au-delà du coude
+//! (`SOFT_CLIP_KNEE = 0.9`) en attendant le limiteur vraie crête de S.4.
+//! Les flux mono (1 ch) et stéréo (2 ch) ne passent jamais par ce module (inchangés au bit près, B6).
 #![forbid(unsafe_code)]
 
 use crate::pcm::PcmError;
@@ -13,16 +13,16 @@ use crate::pcm::PcmError;
 /// Coefficient -3 dB (`1 / sqrt(2) ~= 0,7071`) de la matrice ITU-R BS.775.
 pub const M3DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// Coude de l'ecretage doux : identite lineaire exacte jusqu'a `0.9` (-0,9 dBFS),
-/// puis compression douce `tanh` vers `1.0` sans jamais depasser `[-1.0, 1.0]`.
+/// Coude de l'écrêtage doux : identité linéaire exacte jusqu'à `0.9` (-0,9 dBFS),
+/// puis compression douce `tanh` vers `1.0` sans jamais dépasser `[-1.0, 1.0]`.
 pub const SOFT_CLIP_KNEE: f32 = 0.9;
 
 pub use utsushi_ipc::is_supported_channel_count;
 
-/// Ecretage doux simple pour les sommes multicanal BS.775 (en attendant le limiteur vraie crete S.4).
+/// Écrêtage doux simple pour les sommes multicanal BS.775 (en attendant le limiteur vraie crête S.4).
 ///
-/// Identite exacte pour `|x| <= SOFT_CLIP_KNEE` (preserve les coefficients 1,0 / 0,707 / 0,5
-/// en regime nominal) et saturation continue C1 vers `[-1.0, 1.0]` au-dela.
+/// Identité exacte pour `|x| <= SOFT_CLIP_KNEE` (préserve les coefficients 1,0 / 0,707 / 0,5
+/// en régime nominal) et saturation continue C1 vers `[-1.0, 1.0]` au-delà.
 #[inline]
 pub fn soft_clip(x: f32) -> f32 {
     let ax = x.abs();
@@ -35,14 +35,14 @@ pub fn soft_clip(x: f32) -> f32 {
     }
 }
 
-/// Renfort minimal actif du canal central (dB) ; 0 = desactive (BS.775 neutre).
+/// Renfort minimal actif du canal central (dB) ; 0 = désactivé (BS.775 neutre).
 pub const CENTER_BOOST_MIN_DB: u8 = 1;
 /// Renfort maximal du canal central (dB).
 pub const CENTER_BOOST_MAX_DB: u8 = 9;
-/// Renfort par defaut du canal central (dB).
+/// Renfort par défaut du canal central (dB).
 pub const CENTER_BOOST_DEFAULT_DB: u8 = 4;
 
-/// Downmixer BS.775 pur (5.1 et 7.1 -> stereo), repris de `spikes/s1-audio/src/downmix.rs`.
+/// Downmixer BS.775 pur (5.1 et 7.1 -> stéréo), repris de `spikes/s1-audio/src/downmix.rs`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Downmixer {
     channels: usize,
@@ -78,14 +78,14 @@ impl Downmixer {
         self.channels
     }
 
-    /// Comme `process_interleaved`, mais sans `soft_clip` premature (pour chainage avec `TruePeakLimiter`).
+    /// Comme `process_interleaved`, mais sans `soft_clip` prématuré (pour chaînage avec `TruePeakLimiter`).
     pub fn process_interleaved_unclipped(&self, input: &[f32], out: &mut Vec<f32>) -> Result<(), PcmError> {
         self.mix_interleaved(input, out, false)
     }
 
-    /// 5.1 : `Lo = L + center * C + 0,707 Ls`, `Ro = R + center * C + 0,707 Rs`, LFE ecarte.
-    /// 7.1 : `Lo = L + center * C + 0,5 BL + 0,5 SL`, `Ro = R + center * C + 0,5 BR + 0,5 SR`, LFE ecarte.
-    /// Applique `soft_clip` sur la sortie stereo pour eviter l'ecretage dur lors de pics simultanes.
+    /// 5.1 : `Lo = L + center * C + 0,707 Ls`, `Ro = R + center * C + 0,707 Rs`, LFE écarté.
+    /// 7.1 : `Lo = L + center * C + 0,5 BL + 0,5 SL`, `Ro = R + center * C + 0,5 BR + 0,5 SR`, LFE écarté.
+    /// Applique `soft_clip` sur la sortie stéréo pour éviter l'écrêtage dur lors de pics simultanés.
     pub fn process_interleaved(&self, input: &[f32], out: &mut Vec<f32>) -> Result<(), PcmError> {
         self.mix_interleaved(input, out, true)
     }
@@ -120,7 +120,7 @@ impl Downmixer {
     }
 }
 
-/// Fonction pure de downmix BS.775 5.1 (6 ch) ou 7.1 (8 ch) vers stereo entrelace (2 ch).
+/// Fonction pure de downmix BS.775 5.1 (6 ch) ou 7.1 (8 ch) vers stéréo entrelacé (2 ch).
 pub fn downmix_to_stereo(input: &[f32], in_ch: u8, out: &mut Vec<f32>) -> Result<(), PcmError> {
     let dm = Downmixer::new(in_ch)?;
     dm.process_interleaved(input, out)
@@ -177,9 +177,9 @@ mod tests {
         assert_eq!(soft_clip(0.5).to_bits(), 0.5f32.to_bits());
         assert_eq!(soft_clip(-0.9).to_bits(), (-0.9f32).to_bits());
         let peak = soft_clip(1.0 + M3DB + M3DB);
-        assert!((SOFT_CLIP_KNEE..=1.0).contains(&peak) && peak > SOFT_CLIP_KNEE, "pic borne attendu, recu {peak}");
+        assert!((SOFT_CLIP_KNEE..=1.0).contains(&peak) && peak > SOFT_CLIP_KNEE, "pic borné attendu, reçu {peak}");
         let neg = soft_clip(-(1.0 + M3DB + M3DB));
-        assert!((-1.0..-SOFT_CLIP_KNEE).contains(&neg), "pic negatif borne attendu, recu {neg}");
+        assert!((-1.0..-SOFT_CLIP_KNEE).contains(&neg), "pic négatif borné attendu, reçu {neg}");
     }
 
     #[test]

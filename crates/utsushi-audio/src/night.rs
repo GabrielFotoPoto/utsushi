@@ -1,33 +1,33 @@
 //! Compresseur dynamique « Mode nuit » (besoin D, `cadrage-son-0-5.md`).
 //!
-//! Detecteur d'enveloppe stereo lie (attaque 5 ms, relachement 250 ms), gain de rattrapage borne
-//! (`<= 6,0 dB`) avec porte douce sous le bruit de fond (`-60` a `-50 dBFS` pour ne pas remonter
-//! le souffle sur le silence), et lissage du gain applique (`10 ms`) pour garantir des bascules
-//! marche/arret et changements de force sans clic.
+//! Détecteur d'enveloppe stéréo lié (attaque 5 ms, relâchement 250 ms), gain de rattrapage borné
+//! (`<= 6,0 dB`) avec porte douce sous le bruit de fond (`-60` à `-50 dBFS` pour ne pas remonter
+//! le souffle sur le silence), et lissage du gain appliqué (`10 ms`) pour garantir des bascules
+//! marche/arrêt et changements de force sans clic.
 //!
-//! Quand le mode est inactif et la rampe revenue a 1,0, les echantillons ne sont pas touches
-//! (transparence bit-a-bit). Commun Windows et macOS, sans `unsafe`, zero allocation par bloc.
+//! Quand le mode est inactif et la rampe revenue à 1,0, les échantillons ne sont pas touchés
+//! (transparence bit-à-bit). Commun Windows et macOS, sans `unsafe`, zéro allocation par bloc.
 #![forbid(unsafe_code)]
 
 use crate::pcm::{PcmError, PcmFormat};
 
-/// Gain de rattrapage maximal autorise (+6,0 dB).
+/// Gain de rattrapage maximal autorisé (+6,0 dB).
 pub const MAX_MAKEUP_DB: f32 = 6.0;
 
 const ATTACK_MS: f32 = 5.0;
 const RELEASE_MS: f32 = 250.0;
 const GAIN_SMOOTH_MS: f32 = 10.0;
-/// Porte douce du rattrapage sur le silence / bruit de fond : 0 dB sous -60 dBFS, plein au-dela de -50 dBFS.
+/// Porte douce du rattrapage sur le silence / bruit de fond : 0 dB sous -60 dBFS, plein au-delà de -50 dBFS.
 const NOISE_FLOOR_LOW_DBFS: f32 = -60.0;
 const NOISE_FLOOR_HIGH_DBFS: f32 = -50.0;
 const BYPASS_SNAP_EPS: f32 = 1e-5;
 
-/// Force du mode nuit : trois reglages fixes du cadrage (`cadrage-son-0-5.md`).
+/// Force du mode nuit : trois réglages fixes du cadrage (`cadrage-son-0-5.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NightStrength {
-    /// Legere : seuil -18 dBFS, ratio 2,0:1.
+    /// Légère : seuil -18 dBFS, ratio 2,0:1.
     Light,
-    /// Moyenne (defaut) : seuil -20 dBFS, ratio 3,0:1.
+    /// Moyenne (défaut) : seuil -20 dBFS, ratio 3,0:1.
     #[default]
     Medium,
     /// Forte : seuil -24 dBFS, ratio 4,5:1.
@@ -60,7 +60,7 @@ impl NightStrength {
     }
 }
 
-/// Compresseur stereo lie (ou mono) avec lissage de gain sans clic.
+/// Compresseur stéréo lié (ou mono) avec lissage de gain sans clic.
 pub struct NightCompressor {
     format: PcmFormat,
     enabled: bool,
@@ -105,7 +105,7 @@ impl NightCompressor {
         self.format.channels()
     }
 
-    /// Reconfigure la frequence d'echantillonnage et/ou le nombre de canaux (1 ou 2) et remet a zero.
+    /// Reconfigure la fréquence d'échantillonnage et/ou le nombre de canaux (1 ou 2) et remet à zéro.
     pub fn set_format(&mut self, sample_rate: u32, channels: u8) -> Result<(), PcmError> {
         if channels != 1 && channels != 2 {
             return Err(PcmError::InvalidChannels(channels));
@@ -127,7 +127,7 @@ impl NightCompressor {
         self.enabled
     }
 
-    /// Vrai quand le compresseur est inactif et que la rampe est revenue a l'identite (court-circuit bit-exact).
+    /// Vrai quand le compresseur est inactif et que la rampe est revenue à l'identité (court-circuit bit-exact).
     pub fn is_bypassed(&self) -> bool {
         !self.enabled && self.current_gain == 1.0
     }
@@ -140,14 +140,14 @@ impl NightCompressor {
         self.strength
     }
 
-    /// Remet a zero l'enveloppe et le gain courant (saut, changement de piste) ; conserve `enabled` et `strength`.
+    /// Remet à zéro l'enveloppe et le gain courant (saut, changement de piste) ; conserve `enabled` et `strength`.
     pub fn reset(&mut self) {
         self.env = 0.0;
         self.current_gain = 1.0;
     }
 
-    /// Traite un bloc PCM entrelace (1 ou 2 ch) en place, sans allocation.
-    /// Un bloc invalide (`NaN`, `Inf`, non aligne) est rejete sans modifier ni le tampon ni l'etat interne.
+    /// Traite un bloc PCM entrelacé (1 ou 2 ch) en place, sans allocation.
+    /// Un bloc invalide (`NaN`, `Inf`, non aligné) est rejeté sans modifier ni le tampon ni l'état interne.
     pub fn process_in_place(&mut self, interleaved: &mut [f32]) -> Result<(), PcmError> {
         let ch = usize::from(self.format.channels());
         if !interleaved.len().is_multiple_of(ch) {
