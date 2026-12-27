@@ -301,7 +301,10 @@ impl SpeedMute {
             self.is_announced = false;
         } else {
             let at_us = self.lead_with_delay(percent, position_us, None, audio_delay_us);
-            audio.seek(at_us)?;
+            if let Err(kind) = audio.seek(at_us) {
+                self.seeked();
+                return Err(kind);
+            }
         }
         Ok(false)
     }
@@ -352,7 +355,10 @@ impl SpeedMute {
         audio.set_paused(true);
         if user_paused {
             let target = Self::audio_target_us(video_pos_us, audio_delay_us);
-            audio.seek(target)?;
+            if let Err(kind) = audio.seek(target) {
+                self.seeked();
+                return Err(kind);
+            }
             audio.set_paused(true);
             if video_pos_us < audio_delay_us {
                 let scaled = |wall_us: i64| wall_us * i64::from(percent) / 100;
@@ -366,7 +372,10 @@ impl SpeedMute {
             }
         } else {
             let at_us = self.lead_with_delay(percent, video_pos_us, None, audio_delay_us);
-            audio.seek(at_us)?;
+            if let Err(kind) = audio.seek(at_us) {
+                self.seeked();
+                return Err(kind);
+            }
         }
         Ok(())
     }
@@ -394,8 +403,11 @@ impl SpeedMute {
         if user_paused {
             if !past_damage {
                 let target = Self::audio_target_us(video_pos_us, audio_delay_us);
-                if target != at_us {
-                    audio.seek(target)?;
+                if target != at_us
+                    && let Err(kind) = audio.seek(target)
+                {
+                    self.seeked();
+                    return Err(kind);
                 }
                 audio.set_paused(true);
                 if video_pos_us < audio_delay_us {
@@ -409,8 +421,21 @@ impl SpeedMute {
                     self.is_announced = false;
                 }
             } else {
-                let due_us = at_us.saturating_add(audio_delay_us).saturating_sub(scaled(OUTPUT_START_US));
-                self.state = MuteState::Rejoining { at_us, due_us, past_damage: true };
+                let rejoin_video_us = at_us.saturating_add(audio_delay_us);
+                if rejoin_video_us >= video_pos_us {
+                    let due_us = rejoin_video_us.saturating_sub(scaled(OUTPUT_START_US));
+                    self.state = MuteState::Rejoining { at_us, due_us, past_damage: true };
+                } else {
+                    // `video_pos_us - audio_delay_us > at_us` : strictement au-dela du passage abime.
+                    let target = Self::audio_target_us(video_pos_us, audio_delay_us);
+                    if let Err(kind) = audio.seek(target) {
+                        self.seeked();
+                        return Err(kind);
+                    }
+                    audio.set_paused(true);
+                    self.state = MuteState::Audible;
+                    self.is_announced = false;
+                }
             }
             return Ok(());
         }
@@ -423,7 +448,10 @@ impl SpeedMute {
             audio.set_paused(true);
             let floor = past_damage.then_some(at_us);
             let next_at_us = self.lead_with_delay(percent, video_pos_us, floor, audio_delay_us);
-            audio.seek(next_at_us)?;
+            if let Err(kind) = audio.seek(next_at_us) {
+                self.seeked();
+                return Err(kind);
+            }
         }
         Ok(())
     }
@@ -499,15 +527,13 @@ impl SpeedMute {
         audio: Option<&mut impl AudioControl>,
         audio_delay_us: i64,
     ) -> Result<(), ErrorKind> {
-        if let MuteState::Rejoining { at_us, past_damage: false, .. } = self.state {
+        if matches!(self.state, MuteState::Rejoining { past_damage: false, .. }) {
             let target = Self::audio_target_us(position_us, audio_delay_us);
             if position_us >= audio_delay_us {
                 self.state = MuteState::Audible;
                 self.is_announced = false;
             }
-            if target != at_us
-                && let Some(audio) = audio
-            {
+            if let Some(audio) = audio {
                 audio.seek(target)?;
             }
         }
@@ -1012,5 +1038,94 @@ mod tests {
         mute2.seek_with_delay(100, -500_000, false, Some(&mut audio2), 0).expect("seek neg");
         assert_eq!(audio2.0, ["saut 0"]);
         assert!(!mute2.is_silent(), "a 0 ms avec target_us < 0, pas de Rejoining");
+    }
+
+    /// Relecture 2 - Point 2 : `hold_with_delay` doit resauter meme quand `target == at_us` (comportement de `main`
+    /// a 0 ms et protection contre un `at_us` perime apres changement de piste ou derive).
+    #[test]
+    fn given_rejoining_with_target_equal_to_at_us_when_hold_with_delay_then_audio_still_seeks() {
+        // A 0 ms : `lead_with_delay(100, 600_000, None, 0)` place `at_us = 1_000_000`.
+        let (mut mute, mut audio) = (SpeedMute::default(), Log::default());
+        let at = mute.lead_with_delay(100, 600_000, None, 0);
+        assert_eq!(at, 1_000_000);
+        mute.hold_with_delay(1_000_000, Some(&mut audio), 0).expect("hold 0 ms");
+        assert!(!mute.is_silent());
+        assert_eq!(audio.0, ["saut 1000000"], "a 0 ms, hold doit toujours resauter meme si target == at_us");
+
+        // Avec decalage positif (+500 ms) : `target = 1_500_000 - 500_000 = 1_000_000 == at_us`.
+        let (mut mute2, mut audio2) = (SpeedMute::default(), Log::default());
+        let at2 = mute2.lead_with_delay(100, 1_100_000, None, 500_000);
+        assert_eq!(at2, 1_000_000);
+        mute2.hold_with_delay(1_500_000, Some(&mut audio2), 500_000).expect("hold +500 ms");
+        assert!(!mute2.is_silent());
+        assert_eq!(audio2.0, ["saut 1000000"], "avec decalage positif, hold doit aussi resauter si target == at_us");
+    }
+
+    /// Relecture 2 - Point 3 : si `audio.seek` echoue apres `lead_with_delay` dans `resync_delay` ou
+    /// `update_rejoining_delay` (ou `follow_with_delay`), l'etat ne doit pas rester en `Rejoining` avec un `at_us` faux.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn given_seek_failure_in_resync_or_update_rejoining_delay_then_state_is_not_left_rejoining() {
+        struct FailSeek;
+        impl AudioControl for FailSeek {
+            fn set_paused(&mut self, _paused: bool) {}
+            fn seek(&mut self, _target_us: i64) -> Result<(), ErrorKind> {
+                Err(ErrorKind::AudioStopped)
+            }
+            fn set_volume(&mut self, _percent: i32) {}
+            fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
+                Ok(())
+            }
+        }
+
+        // 1) `resync_delay` (lecture active -> lead_with_delay puis audio.seek echoue).
+        let (mut mute, mut clock) = (SpeedMute::default(), AudioSyncState::default());
+        assert_eq!(
+            mute.resync_delay(100, 5_000_000, false, Some(&mut FailSeek), &mut clock, 1_000_000),
+            Err(ErrorKind::AudioStopped)
+        );
+        assert!(!mute.is_rejoining(), "resync_delay ne doit pas laisser Rejoining apres un echec de seek");
+
+        // 2) `update_rejoining_delay` (rejoin_video_us < video_pos_us -> lead_with_delay puis audio.seek echoue).
+        let (mut mute2, mut audio2, mut clock2) = (SpeedMute::default(), Log::default(), AudioSyncState::default());
+        mute2.seek_with_delay(100, 1_000_000, false, Some(&mut audio2), 1_050_000).expect("setup");
+        assert!(mute2.is_rejoining());
+        assert_eq!(
+            mute2.update_rejoining_delay(100, 1_000_000, false, Some(&mut FailSeek), &mut clock2, 950_000),
+            Err(ErrorKind::AudioStopped)
+        );
+        assert!(!mute2.is_rejoining(), "update_rejoining_delay ne doit pas laisser Rejoining apres un echec de seek");
+
+        // 3) `follow_with_delay` (changement de vitesse -> lead_with_delay puis audio.seek echoue).
+        let (mut mute3, mut clock3) = (SpeedMute::default(), AudioSyncState::default());
+        assert_eq!(
+            mute3.follow_with_delay(150, 5_000_000, false, Some(&mut FailSeek), &mut clock3, 0),
+            Err(ErrorKind::AudioStopped)
+        );
+        assert!(!mute3.is_rejoining(), "follow_with_delay ne doit pas laisser Rejoining apres un echec de seek");
+    }
+
+    /// Relecture 2 - Point 5 : en pause avec `past_damage`, une baisse du decalage qui ramene `at_us + delay`
+    /// avant l'image courante doit avancer le son sur `video_pos - delay` (> `at_us`, donc au-dela du passage abime)
+    /// pour eviter tout gel d'image a la reprise.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn given_paused_past_damage_when_delay_decreases_below_video_pos_then_audio_advances_past_damage_without_freezing()
+    {
+        let (mut mute, mut audio, mut clock) = (SpeedMute::default(), Log::default(), AudioSyncState::default());
+        // Video a 10 s, decalage +2 s, relance au-dela d'un passage abime a 8,7 s -> past_damage = true.
+        let at = mute.lead_with_delay(100, 10_000_000, Some(8_700_000), 2_000_000);
+        assert_eq!(at, 8_700_000);
+        assert!(mute.is_rejoining());
+
+        // En pause, baisse du decalage a 0 ms : `at_us + 0 = 8,7 s < 10 s` (video_pos).
+        // Le son doit avancer a 10 s (> 8,7 s, jamais dans le passage abime) et quitter Rejoining pour repartir cale.
+        mute.update_rejoining_delay(100, 10_000_000, true, Some(&mut audio), &mut clock, 0).expect("update paused");
+        assert!(!mute.is_silent(), "le son cale a 10 s ne doit pas rester en Rejoining avec un due_us passe (8,62 s)");
+        assert_eq!(
+            audio.0,
+            ["saut 10000000", "pause true"],
+            "le son doit sauter en avant a 10 s (> 8,7 s) et rester en pause"
+        );
     }
 }

@@ -1869,7 +1869,13 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             let resume_at = self.last_shown_pts.map_or(0, |pts| pts.saturating_add(1).max(0));
             return self.request_seek(resume_at, renderer);
         }
-        self.hold_sound();
+        if self.audio_delay_us > 0
+            && !self.held_after_end
+            && self.speed_mute.is_rejoining()
+            && self.resume_target_us >= self.audio_delay_us
+        {
+            self.hold_sound();
+        }
         if let Some(audio) = self.audio.as_mut() {
             audio.set_paused(self.speed_mute.paused(self.held_after_end));
         }
@@ -6283,5 +6289,78 @@ mod son_s3_tests {
         assert!(play_late.speed_mute.is_silent(), "echeance au-dela de la fin video -> reste muet");
         assert!(events_late.lock().expect("ev").contains(&Event::Ended));
         let _ = events;
+    }
+
+    /// Relecture 2 - Point 1 : `request_resume` ne doit pas appeler `hold_sound()` (et donc pas de saut audio)
+    /// a 0 ms ni quand `held_after_end` est actif.
+    #[test]
+    fn given_resume_at_zero_delay_or_held_after_end_when_rejoining_then_hold_sound_is_not_called() {
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+
+        // 1) A 0 ms : comme `main`, `request_resume` ne rappelle pas `hold_sound()` ni `seek`.
+        let mut play_zero = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play_zero.audio_delay_us = 0;
+        play_zero.resume_target_us = 2_000_000;
+        play_zero.speed_mute.lead_with_delay(100, 2_000_000, None, 0);
+        play_zero.paused = true;
+        play_zero.audio.as_mut().expect("audio").calls.clear();
+        play_zero.request_resume(&mut renderer).expect("resume 0 ms");
+        assert!(
+            play_zero.speed_mute.is_rejoining(),
+            "a 0 ms, request_resume ne doit pas quitter Rejoining via hold_sound"
+        );
+        assert!(
+            !play_zero.audio.as_ref().expect("audio").calls.iter().any(|c| c.starts_with("saut ")),
+            "a 0 ms, request_resume ne doit pas lancer de saut audio : {:?}",
+            play_zero.audio.as_ref().expect("audio").calls
+        );
+
+        // 2) Avec `held_after_end = true` et decalage positif : aucun saut sur image figee.
+        let mut play_held = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play_held.audio_delay_us = 2_000_000;
+        play_held.resume_target_us = 5_000_000;
+        play_held.held_after_end = true;
+        play_held.speed_mute.seek_with_delay(100, 0, false, play_held.audio.as_mut(), 2_000_000).expect("seek");
+        play_held.paused = true;
+        play_held.audio.as_mut().expect("audio").calls.clear();
+        play_held.request_resume(&mut renderer).expect("resume held_after_end");
+        assert!(
+            !play_held.audio.as_ref().expect("audio").calls.iter().any(|c| c.starts_with("saut ")),
+            "avec held_after_end, request_resume ne doit pas sauter le son : {:?}",
+            play_held.audio.as_ref().expect("audio").calls
+        );
+        assert!(
+            !play_held.audio.as_ref().expect("audio").calls.contains(&"pause false".to_owned()),
+            "avec held_after_end, le son reste en pause"
+        );
+    }
+
+    /// Relecture 2 - Point 4 : apres un saut au-dela de la fin de la piste audio (`has_ended == true`,
+    /// `clock_finished == false`, `blocks_received > 0`), `Event::Ended` part quand `D` s'est ecoule sans blocage.
+    #[test]
+    fn given_seek_past_audio_end_with_nonzero_blocks_and_positive_delay_when_delay_elapses_then_ended_is_emitted() {
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let mut play = make_play_with_scripted_audio(ScriptedAudio {
+            position: None,
+            blocks: 4,
+            ended: true,
+            finished: false,
+            ..Default::default()
+        });
+        play.last_shown_pts = Some(10_000_000);
+        play.resume_target_us = 10_000_000;
+        play.audio_delay_us = 500_000;
+        play.eos = true;
+
+        play.present_at(&mut renderer, &sink, 1, 10_000_000).expect("present 1");
+        play.present_at(&mut renderer, &sink, 1, 10_499_999).expect("present 2");
+        assert!(!events.lock().expect("ev").contains(&Event::Ended), "avant D");
+
+        play.present_at(&mut renderer, &sink, 1, 10_500_000).expect("present 3");
+        assert!(
+            events.lock().expect("ev").contains(&Event::Ended),
+            "Event::Ended doit partir a D meme si has_ended=true avec blocks_received>0 et clock_finished=false"
+        );
     }
 }
