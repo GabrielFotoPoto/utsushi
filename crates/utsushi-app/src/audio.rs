@@ -182,6 +182,10 @@ pub trait AudioControl {
     fn blocks_received(&self) -> u64 {
         0
     }
+    /// Nombre de canaux d'entrée de la piste audio jouée (0 si le format n'est pas encore connu).
+    fn input_channels(&self) -> u8 {
+        0
+    }
     /// Demande la bascule vers la piste audio `track_id` du conteneur (M.1) ; l'issue vient par `take_track_result`.
     fn select_track(&mut self, _track_id: u32) {}
     /// Issue d'une bascule demandée : la piste jouée, ou la raison du refus (la piste précédente continue).
@@ -818,6 +822,11 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
 
     pub fn blocks_received(&self) -> u64 {
         self.blocks_received
+    }
+
+    /// Nombre de canaux d'entrée du flux décodé (0 tant que le format n'est pas connu).
+    pub fn input_channels(&self) -> u8 {
+        self.input_format.map_or(0, PcmFormat::channels)
     }
 
     pub fn has_output(&self) -> bool {
@@ -1652,6 +1661,14 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioControl for AudioPipeline<
         AudioPipeline::clock_finished(self)
     }
 
+    fn blocks_received(&self) -> u64 {
+        AudioPipeline::blocks_received(self)
+    }
+
+    fn input_channels(&self) -> u8 {
+        AudioPipeline::input_channels(self)
+    }
+
     fn select_track_at(&mut self, track_id: u32, shown_us: i64) {
         AudioPipeline::select_track_at(self, track_id, shown_us);
     }
@@ -1701,6 +1718,7 @@ impl Drop for FinishedGuard {
 
 struct AudioThreadTelemetry {
     blocks_received: Arc<AtomicU64>,
+    input_channels: Arc<AtomicU8>,
     output_state: Arc<AtomicU8>,
     output_frames_played: Arc<AtomicU64>,
     clock_generation: Arc<AtomicU64>,
@@ -1718,6 +1736,7 @@ impl AudioThreadTelemetry {
     fn new() -> Self {
         Self {
             blocks_received: Arc::new(AtomicU64::new(0)),
+            input_channels: Arc::new(AtomicU8::new(0)),
             output_state: Arc::new(AtomicU8::new(AudioOutputState::Pending as u8)),
             output_frames_played: Arc::new(AtomicU64::new(0)),
             clock_generation: Arc::new(AtomicU64::new(0)),
@@ -1733,6 +1752,7 @@ impl AudioThreadTelemetry {
     fn clone_handles(&self) -> Self {
         Self {
             blocks_received: Arc::clone(&self.blocks_received),
+            input_channels: Arc::clone(&self.input_channels),
             output_state: Arc::clone(&self.output_state),
             output_frames_played: Arc::clone(&self.output_frames_played),
             clock_generation: Arc::clone(&self.clock_generation),
@@ -1771,8 +1791,9 @@ impl AudioThreadTelemetry {
         if state == AudioOutputState::Active {
             self.output_frames_played.store(pipeline.output_frames_played(), Ordering::Release);
         }
-        // Publier `output_state` avant `blocks_received` garantit que tout observateur qui voit
-        // un bloc reçu dispose aussi de l'état résolu de la sortie WASAPI.
+        // Publier `input_channels` et `output_state` avant `blocks_received` garantit que tout observateur qui voit
+        // un bloc reçu dispose aussi du nombre de canaux d'entrée et de l'état résolu de la sortie WASAPI.
+        self.input_channels.store(pipeline.input_channels(), Ordering::Release);
         self.output_state.store(state as u8, Ordering::Release);
         self.blocks_received.store(pipeline.blocks_received(), Ordering::Release);
     }
@@ -2330,6 +2351,10 @@ impl AudioControl for AudioThread {
 
     fn blocks_received(&self) -> u64 {
         self.telemetry.blocks_received.load(Ordering::Acquire)
+    }
+
+    fn input_channels(&self) -> u8 {
+        self.telemetry.input_channels.load(Ordering::Acquire)
     }
 
     fn exit_flag(&self) -> Option<Arc<AtomicBool>> {

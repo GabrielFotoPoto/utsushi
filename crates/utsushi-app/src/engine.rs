@@ -1576,13 +1576,12 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 if !played
                     && self.live_audio_count() < 2
                     && let Some(retry) = self.audio_retry.as_mut()
-                    && let Some(mut next) = retry.next(
+                    && let Some(next) = retry.next(
                         SpeedMute::audio_target_us(self.resume_target_us, self.audio_delay_us),
                         self.speed_mute.paused(self.paused || self.held_after_end),
                         self.audio_volume,
                     )
                 {
-                    next.set_processing(self.audio_processing);
                     let rank = retry.last_rank();
                     self.set_active_audio(next);
                     if let Some(rank) = rank {
@@ -1624,14 +1623,25 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.queued_audio_swap = None;
     }
 
-    fn set_active_audio(&mut self, audio: S) {
+    fn set_active_audio(&mut self, mut audio: S) {
         self.clear_active_audio();
+        audio.set_processing(self.audio_processing);
         self.audio = Some(audio);
     }
 
-    fn set_pending_audio_swap(&mut self, pending: PendingAudioSwap<S>) {
+    fn set_pending_audio_swap(&mut self, mut pending: PendingAudioSwap<S>) {
         self.clear_pending_audio_swap();
+        pending.audio.set_processing(self.audio_processing);
         self.pending_audio_swap = Some(pending);
+    }
+
+    /// Vrai si la piste audio réellement jouée (interne ou externe) est multicanal (> 2 canaux).
+    fn active_audio_multichannel(&self) -> bool {
+        if self.external_audio_active {
+            self.audio.as_ref().is_some_and(|audio| audio.input_channels() > 2)
+        } else {
+            self.audio_tracks.active_is_multichannel()
+        }
     }
 
     /// Purge les anciens pilotes audio dont le processus enfant est réellement terminé.
@@ -1694,7 +1704,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     self.audio_tracks.mark_unreadable(index);
                     sink(Event::AudioTracks {
                         entries: self.audio_tracks.menu_entries(),
-                        multichannel: self.audio_tracks.active_is_multichannel(),
+                        multichannel: self.active_audio_multichannel(),
                         serial,
                     });
                 }
@@ -1748,7 +1758,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 self.audio_tracks.clear_active();
                 sink(Event::AudioTracks {
                     entries: self.audio_tracks.menu_entries(),
-                    multichannel: self.audio_tracks.active_is_multichannel(),
+                    multichannel: self.active_audio_multichannel(),
                     serial,
                 });
                 sink(Event::ExternalAudioTrack { label: utsushi_ui::osd::HiddenText(label), serial });
@@ -1762,7 +1772,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 self.audio_tracks.set_active_rank(rank);
                 sink(Event::AudioTracks {
                     entries: self.audio_tracks.menu_entries(),
-                    multichannel: self.audio_tracks.active_is_multichannel(),
+                    multichannel: self.active_audio_multichannel(),
                     serial,
                 });
                 if let Some(retry) = self.audio_retry.as_mut()
@@ -1978,7 +1988,6 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if percent != 100 {
             audio.set_rate(percent as i32);
         }
-        audio.set_processing(self.audio_processing);
         self.set_active_audio(audio);
         self.relaunches.pending = Some(Pending { announce, start_us: Some(start_us) });
         true
@@ -2306,11 +2315,14 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
     }
 
-    /// Applique les réglages de traitement audio (Voix claires, Mode nuit) au pipeline audio s'il existe.
+    /// Applique les réglages de traitement audio (Voix claires, Mode nuit) au pipeline actif et au candidat en cours.
     fn set_audio_processing(&mut self, processing: AudioProcessing) {
         self.audio_processing = processing;
         if let Some(audio) = self.audio.as_mut() {
             audio.set_processing(processing);
+        }
+        if let Some(pending) = self.pending_audio_swap.as_mut() {
+            pending.audio.set_processing(processing);
         }
     }
 
@@ -7171,6 +7183,9 @@ mod son_s3_tests {
         poll_err: Option<ErrorKind>,
         seeks: Vec<i64>,
         dropped: bool,
+        processing: AudioProcessing,
+        processing_at_first_poll: Option<AudioProcessing>,
+        input_channels: u8,
     }
 
     struct TrackedAudio {
@@ -7198,6 +7213,9 @@ mod son_s3_tests {
                 poll_err: None,
                 seeks: Vec::new(),
                 dropped: false,
+                processing: AudioProcessing::default(),
+                processing_at_first_poll: None,
+                input_channels: 2,
             }));
             (Self { state: Arc::clone(&state), live, exit_flag: None }, state)
         }
@@ -7236,6 +7254,9 @@ mod son_s3_tests {
             Ok(())
         }
         fn set_volume(&mut self, _percent: i32) {}
+        fn set_processing(&mut self, processing: AudioProcessing) {
+            self.state.lock().expect("state").processing = processing;
+        }
         fn set_rate(&mut self, percent: i32) {
             self.state.lock().expect("state").rate = percent;
         }
@@ -7243,7 +7264,11 @@ mod son_s3_tests {
             self.state.lock().expect("state").rate
         }
         fn poll(&mut self, _file: &File) -> Result<(), ErrorKind> {
-            if let Some(err) = self.state.lock().expect("state").poll_err.take() {
+            let mut st = self.state.lock().expect("state");
+            if st.processing_at_first_poll.is_none() {
+                st.processing_at_first_poll = Some(st.processing);
+            }
+            if let Some(err) = st.poll_err.take() {
                 return Err(err);
             }
             Ok(())
@@ -7256,6 +7281,9 @@ mod son_s3_tests {
         }
         fn blocks_received(&self) -> u64 {
             self.state.lock().expect("state").blocks
+        }
+        fn input_channels(&self) -> u8 {
+            self.state.lock().expect("state").input_channels
         }
         fn has_ended(&self) -> bool {
             self.state.lock().expect("state").ended
@@ -8318,5 +8346,341 @@ mod son_s3_tests {
         spawned.lock().unwrap()[0].2.store(true, Ordering::Release);
         live.fetch_sub(1, Ordering::AcqRel);
         drop(play);
+    }
+
+    // --- Tests PR 3 x PR 5 : sémantique traitement audio sur piste externe / différée / retour interne ---
+
+    fn audio_multichannel_events(events: &Arc<Mutex<Vec<Event>>>) -> Vec<bool> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                Event::AudioTracks { multichannel, .. } => Some(*multichannel),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn make_tracked_spawner(
+        live: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (ExternalAudioSpawner<TrackedAudio>, SpawnedLog) {
+        let spawned: SpawnedLog = Arc::default();
+        let spawned_c = Arc::clone(&spawned);
+        let spawner: ExternalAudioSpawner<TrackedAudio> = Box::new(move |_file, start| {
+            let (audio, st) = TrackedAudio::new(start, Arc::clone(&live), &peak);
+            spawned_c.lock().unwrap().push((start, st));
+            Ok(audio)
+        });
+        (spawner, spawned)
+    }
+
+    /// (a) GIVEN mode nuit actif WHEN on ouvre une piste externe THEN elle est traitée dès son premier bloc.
+    #[test]
+    fn son_pr3_externe_mode_nuit_des_le_premier_bloc() {
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (old_audio, _old_st) = TrackedAudio::new(
+            AudioStart { track_id: Some(1), start_us: 5_000_000, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        let (spawner, spawned) = make_tracked_spawner(Arc::clone(&live), Arc::clone(&peak));
+        let mut play = make_play_tracked(Some(old_audio), internal_tracks_2(), spawner);
+        let (sink, _events) = test_sink();
+
+        let active_processing = AudioProcessing {
+            clear_voices: true,
+            clear_voices_db: 5,
+            night_mode: true,
+            night_strength: utsushi_audio::NightStrength::Strong,
+        };
+        play.set_audio_processing(active_processing);
+
+        play.request_open_external_audio(dummy_ro_file("ext-night"), "ZZ-TEST-nuit.flac".into(), &sink, 1);
+        let ext_st = Arc::clone(&spawned.lock().unwrap()[0].1);
+
+        // Premier poll avant même l'arrivée du premier bloc : les réglages doivent déjà être appliqués.
+        play.poll_audio(&sink, 1);
+        assert_eq!(
+            ext_st.lock().unwrap().processing_at_first_poll,
+            Some(active_processing),
+            "la piste externe doit avoir le mode nuit et voix claires avant son premier bloc"
+        );
+
+        // Premier bloc reçu -> commit de la piste externe : les réglages restent actifs.
+        ext_st.lock().unwrap().blocks = 1;
+        play.poll_audio(&sink, 1);
+        assert!(play.external_audio_active);
+        assert_eq!(ext_st.lock().unwrap().processing, active_processing);
+    }
+
+    /// (b) GIVEN le réglage change pendant l'ouverture d'une piste externe THEN la nouvelle piste a la dernière valeur.
+    #[test]
+    fn son_pr3_externe_reglage_change_pendant_ouverture() {
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (old_audio, _old_st) = TrackedAudio::new(
+            AudioStart { track_id: Some(1), start_us: 5_000_000, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        let (spawner, spawned) = make_tracked_spawner(Arc::clone(&live), Arc::clone(&peak));
+        let mut play = make_play_tracked(Some(old_audio), internal_tracks_2(), spawner);
+        let (sink, _events) = test_sink();
+
+        let initial_proc = AudioProcessing {
+            clear_voices: false,
+            clear_voices_db: 4,
+            night_mode: true,
+            night_strength: utsushi_audio::NightStrength::Light,
+        };
+        play.set_audio_processing(initial_proc);
+        play.request_open_external_audio(dummy_ro_file("ext-change"), "ZZ-TEST-change.flac".into(), &sink, 1);
+        let ext_st = Arc::clone(&spawned.lock().unwrap()[0].1);
+
+        // Changement de réglage pendant l'ouverture (avant le premier bloc).
+        let updated_proc = AudioProcessing {
+            clear_voices: true,
+            clear_voices_db: 6,
+            night_mode: true,
+            night_strength: utsushi_audio::NightStrength::Strong,
+        };
+        play.set_audio_processing(updated_proc);
+        assert_eq!(
+            ext_st.lock().unwrap().processing,
+            updated_proc,
+            "le candidat en cours d'ouverture doit recevoir immédiatement le nouveau réglage"
+        );
+
+        ext_st.lock().unwrap().blocks = 1;
+        play.poll_audio(&sink, 1);
+        assert!(play.external_audio_active);
+        assert_eq!(ext_st.lock().unwrap().processing, updated_proc);
+    }
+
+    /// (c) GIVEN l'audio initial différé (`SwapTarget::Initial` / `InitialRetry`) THEN les réglages s'appliquent.
+    #[test]
+    fn son_pr3_initial_differe_et_retry_recoivent_reglages() {
+        use std::sync::atomic::Ordering;
+
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (old1, _st1, old1_flag) = TrackedAudio::new_async(
+            AudioStart { track_id: Some(10), start_us: 0, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        let (old2, _st2, old2_flag) = TrackedAudio::new_async(
+            AudioStart { track_id: Some(11), start_us: 0, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+
+        type AsyncTrackedLog = Arc<Mutex<Vec<(Option<u32>, Arc<Mutex<TrackedAudioState>>, Arc<AtomicBool>)>>>;
+        let spawned: AsyncTrackedLog = Arc::new(Mutex::new(Vec::new()));
+        let live_c = Arc::clone(&live);
+        let peak_c = Arc::clone(&peak);
+        let spawned_c = Arc::clone(&spawned);
+        let retry_spawn = Box::new(move |start: AudioStart| -> Result<TrackedAudio, ErrorKind> {
+            let (audio, st, flag) = TrackedAudio::new_async(start, Arc::clone(&live_c), &peak_c);
+            spawned_c.lock().unwrap().push((start.track_id, st, flag));
+            Ok(audio)
+        });
+        let plan = AudioRetry::new(VecDeque::from([AudioCandidate { rank: 1, track_id: Some(2) }]), false, retry_spawn);
+        let (spawner, _unused) = make_tracked_spawner(Arc::clone(&live), Arc::clone(&peak));
+        let mut play = make_play_tracked(None, internal_tracks_2(), spawner);
+        play.audio_spawner = None;
+        play.audio_retry = Some(plan);
+        play.stopping_audio.retire(old1);
+        play.stopping_audio.retire(old2);
+
+        let desired = AudioProcessing {
+            clear_voices: true,
+            clear_voices_db: 3,
+            night_mode: true,
+            night_strength: utsushi_audio::NightStrength::Medium,
+        };
+        play.set_audio_processing(desired);
+
+        // 1. Audio initial différé (`SwapTarget::Initial`) en file d'attente.
+        play.queued_audio_swap = Some(QueuedAudioSwap {
+            target: SwapTarget::Initial { rank: 0, track_id: Some(1) },
+            queued_at: Instant::now(),
+        });
+
+        let (sink, _events) = test_sink();
+        // Une place se libère -> `SwapTarget::Initial` démarre.
+        old1_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        play.poll_audio(&sink, 1);
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        let first_st = Arc::clone(&spawned.lock().unwrap()[0].1);
+        let first_flag = Arc::clone(&spawned.lock().unwrap()[0].2);
+        assert_eq!(
+            first_st.lock().unwrap().processing,
+            desired,
+            "SwapTarget::Initial doit recevoir audio_processing dès sa création"
+        );
+
+        // 2. La 1re piste échoue au poll -> `InitialRetry` mis en file (car old2 + first sont en arrêt).
+        first_st.lock().unwrap().poll_err = Some(ErrorKind::UnsupportedAudio);
+        play.poll_audio(&sink, 1);
+        assert!(matches!(play.queued_audio_swap.as_ref().map(|q| &q.target), Some(SwapTarget::InitialRetry { .. })));
+
+        // 3. Changement de réglage pendant que `InitialRetry` attend, puis libération d'une place.
+        let updated = AudioProcessing {
+            clear_voices: true,
+            clear_voices_db: 6,
+            night_mode: true,
+            night_strength: utsushi_audio::NightStrength::Strong,
+        };
+        play.set_audio_processing(updated);
+        first_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        play.poll_audio(&sink, 1);
+        assert_eq!(spawned.lock().unwrap().len(), 2);
+        let retry_st = Arc::clone(&spawned.lock().unwrap()[1].1);
+        let retry_flag = Arc::clone(&spawned.lock().unwrap()[1].2);
+        assert_eq!(
+            retry_st.lock().unwrap().processing,
+            updated,
+            "InitialRetry doit recevoir la dernière valeur de audio_processing"
+        );
+
+        retry_st.lock().unwrap().blocks = 1;
+        play.poll_audio(&sink, 1);
+        assert!(play.audio.is_some());
+        assert_eq!(retry_st.lock().unwrap().processing, updated);
+
+        old2_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        retry_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        drop(play);
+    }
+
+    /// (d) Retour à la piste interne + `audio_multichannel` suit la piste réellement jouée (interne ou externe).
+    #[test]
+    fn son_pr3_retour_interne_et_multichannel_suit_piste_jouee() {
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (old_audio, _old_st) = TrackedAudio::new(
+            AudioStart { track_id: Some(1), start_us: 5_000_000, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        let (spawner, spawned) = make_tracked_spawner(Arc::clone(&live), Arc::clone(&peak));
+        // Piste interne 0 = stéréo (2 ch), piste interne 1 = 5.1 (6 ch).
+        let mut tracks = AudioTracks::from_probe(&[
+            utsushi_ipc::TrackInfo {
+                kind: utsushi_ipc::TrackKind::Audio,
+                language: Some(*b"fra"),
+                title: utsushi_ipc::Title::default(),
+                codec: Codec::Aac,
+                channels: 2,
+                sample_rate: 48_000,
+                default: true,
+                track_id: 1,
+                forced: false,
+                hearing_impaired: false,
+            },
+            utsushi_ipc::TrackInfo {
+                kind: utsushi_ipc::TrackKind::Audio,
+                language: Some(*b"eng"),
+                title: utsushi_ipc::Title::default(),
+                codec: Codec::Flac,
+                channels: 6,
+                sample_rate: 48_000,
+                default: false,
+                track_id: 2,
+                forced: false,
+                hearing_impaired: false,
+            },
+        ]);
+        tracks.set_active(0);
+        let mut play = make_play_tracked(Some(old_audio), tracks, spawner);
+        let (sink, events) = test_sink();
+
+        let proc = AudioProcessing {
+            clear_voices: true,
+            clear_voices_db: 4,
+            night_mode: true,
+            night_strength: utsushi_audio::NightStrength::Medium,
+        };
+        play.set_audio_processing(proc);
+
+        // 1. Ouverture d'une piste externe 5.1 (6 canaux) -> multichannel passe à true.
+        play.request_open_external_audio(dummy_ro_file("ext-51"), "ZZ-TEST-51.flac".into(), &sink, 1);
+        {
+            let ext_st = Arc::clone(&spawned.lock().unwrap()[0].1);
+            let mut st = ext_st.lock().unwrap();
+            st.input_channels = 6;
+            st.blocks = 1;
+        }
+        play.poll_audio(&sink, 1);
+        assert!(play.external_audio_active);
+        assert_eq!(
+            audio_multichannel_events(&events).last().copied(),
+            Some(true),
+            "piste externe 5.1 -> audio_multichannel doit être true"
+        );
+
+        // 2. Ouverture d'une piste externe stéréo (2 canaux) -> multichannel passe à false.
+        play.request_open_external_audio(dummy_ro_file("ext-20"), "ZZ-TEST-20.flac".into(), &sink, 1);
+        {
+            let ext_st = Arc::clone(&spawned.lock().unwrap()[1].1);
+            let mut st = ext_st.lock().unwrap();
+            st.input_channels = 2;
+            st.blocks = 1;
+        }
+        play.poll_audio(&sink, 1);
+        assert_eq!(
+            audio_multichannel_events(&events).last().copied(),
+            Some(false),
+            "piste externe stéréo -> audio_multichannel doit être false"
+        );
+
+        // 3. Retour vers piste interne 5.1 (track_id 2) -> réglages appliqués dès le 1er bloc + multichannel = true.
+        play.request_audio_track(2, &sink, 1);
+        let ret51_st = Arc::clone(&spawned.lock().unwrap()[2].1);
+        play.poll_audio(&sink, 1);
+        assert_eq!(
+            ret51_st.lock().unwrap().processing_at_first_poll,
+            Some(proc),
+            "le retour vers une piste interne doit appliquer les réglages dès le premier bloc"
+        );
+        ret51_st.lock().unwrap().blocks = 1;
+        play.poll_audio(&sink, 1);
+        assert!(!play.external_audio_active);
+        assert_eq!(
+            audio_multichannel_events(&events).last().copied(),
+            Some(true),
+            "retour vers piste interne 5.1 -> audio_multichannel doit être true"
+        );
+
+        // 4. Retour vers piste externe 5.1 puis retour piste interne stéréo (track_id 1) -> multichannel = false.
+        play.request_open_external_audio(dummy_ro_file("ext-51b"), "ZZ-TEST-51b.flac".into(), &sink, 1);
+        {
+            let ext_st = Arc::clone(&spawned.lock().unwrap()[3].1);
+            let mut st = ext_st.lock().unwrap();
+            st.input_channels = 6;
+            st.blocks = 1;
+        }
+        play.poll_audio(&sink, 1);
+        assert_eq!(audio_multichannel_events(&events).last().copied(), Some(true));
+
+        play.request_audio_track(1, &sink, 1);
+        let ret20_st = Arc::clone(&spawned.lock().unwrap()[4].1);
+        ret20_st.lock().unwrap().blocks = 1;
+        play.poll_audio(&sink, 1);
+        assert!(!play.external_audio_active);
+        assert_eq!(ret20_st.lock().unwrap().processing, proc);
+        assert_eq!(
+            audio_multichannel_events(&events).last().copied(),
+            Some(false),
+            "retour vers piste interne stéréo -> audio_multichannel doit être false"
+        );
     }
 }
