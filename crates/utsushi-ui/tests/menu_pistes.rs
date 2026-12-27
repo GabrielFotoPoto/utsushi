@@ -161,7 +161,7 @@ fn given_a_hostile_label_when_listed_then_it_is_sanitized_and_truncated() {
 /// Un menu à une seule piste : « Audio » existe, le sous-menu a une ligne (la piste jouée, cochée), Bas et Haut
 /// restent sur elle, Entrée émet `SelectAudioTrack` (l'application ferme le menu sur cette étape).
 #[test]
-fn given_a_single_audio_track_when_the_submenu_is_used_then_one_checked_row_and_enter_closes() {
+fn given_a_single_audio_track_when_the_submenu_is_used_then_one_checked_row_and_enter_selects_audio_track() {
     let mut menu = menu_with(vec![entry(7, "fra - Seule", true)]);
     menu.on_key(MenuPress::Last);
     assert_eq!(menu.on_key(MenuPress::Right), MenuStep::Reshape);
