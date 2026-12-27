@@ -1233,11 +1233,12 @@ impl App {
         self.apply(effects);
     }
 
-    /// Remet à zéro l'état audio lié au fichier affiché (avis, piste cochée, entrées de menu, piste externe).
+    /// Remet à zéro l'état audio lié au fichier affiché (avis, piste cochée, entrées de menu, multicanal, piste externe).
     fn clear_audio_state(&self) {
         self.main.set_audio_notice_id("".into());
         self.main.set_audio_track_index(0);
         self.audio_entries.borrow_mut().clear();
+        self.audio_multichannel.set(false);
         *self.external_audio_entry.borrow_mut() = None;
     }
 
@@ -4973,5 +4974,52 @@ mod tests {
         let refuse_open = body_of("fn refuse_open(&self, kind: utsushi_ui::ErrorKind)");
         assert!(refuse_open.contains("apply_refuse_open("), "refuse_open doit deleguer a apply_refuse_open");
         assert!(refuse_open.contains("self.send(command)"), "refuse_open doit envoyer EngineCommand::Close au moteur");
+    }
+
+    /// Cablage dans `App` : `clear_audio_state` remet `audio_multichannel` a faux pour tous les chemins
+    /// (`open_file_path`, `close_file`, `refuse_open`, `Event::Failed`), sans remise a zero dupliquee.
+    #[test]
+    fn given_clear_audio_state_when_called_then_audio_multichannel_is_reset_without_duplication() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let body_of = |needle: &str| {
+            let rest = &source[source.find(needle).expect(needle)..];
+            &rest[..rest[needle.len()..].find("\n    fn ").map_or(rest.len(), |end| end + needle.len())]
+        };
+
+        let clear_audio = body_of("fn clear_audio_state(&self)");
+        assert!(
+            clear_audio.contains("self.audio_multichannel.set(false);"),
+            "clear_audio_state doit remettre audio_multichannel a faux"
+        );
+
+        let clear_closed = body_of("fn clear_closed_file_state(&self)");
+        assert!(
+            clear_closed.contains("self.clear_audio_state();"),
+            "clear_closed_file_state doit appeler clear_audio_state"
+        );
+
+        let open_file = body_of("fn open_file_path(&self, path: PathBuf)");
+        assert!(open_file.contains("self.clear_audio_state();"), "open_file_path doit appeler clear_audio_state");
+        assert!(
+            !open_file.contains("self.audio_multichannel.set(false);"),
+            "open_file_path ne doit pas dupliquer la remise a zero de audio_multichannel"
+        );
+
+        let close_file = body_of("fn close_file(&self)");
+        assert!(
+            close_file.contains("self.clear_closed_file_state();"),
+            "close_file doit appeler clear_closed_file_state"
+        );
+        assert!(
+            !close_file.contains("self.audio_multichannel.set(false);"),
+            "close_file ne doit pas dupliquer la remise a zero de audio_multichannel"
+        );
+
+        let refuse_open = body_of("fn refuse_open(&self, kind: utsushi_ui::ErrorKind)");
+        assert!(
+            refuse_open.contains("self.clear_closed_file_state();"),
+            "refuse_open doit appeler clear_closed_file_state"
+        );
     }
 }
