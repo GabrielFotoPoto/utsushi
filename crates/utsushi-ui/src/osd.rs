@@ -37,6 +37,8 @@ pub enum OsdMessage {
     /// Piste audio choisie, `index` sur `total` (rangs à partir de 1, lot M.1) ; `label` est l'intitulé brut de la piste,
     /// déjà assaini et tronqué (texte brut, jamais interprété ni journalisé).
     AudioTrack { index: u8, total: u8, label: String },
+    /// Piste audio externe choisie (lot Son 0.5) ; `label` est le nom de fichier assaini, jamais un chemin (C29).
+    ExternalAudioTrack { label: String },
     /// Une seule piste audio lisible : rien ne change (lot M.1).
     SingleAudioTrack,
     /// Décalage audio/vidéo en millisecondes (`+` = son retardé, `-` = son avancé) ; `bounded` si bloqué à la borne.
@@ -109,6 +111,9 @@ impl std::fmt::Debug for OsdMessage {
                 .field("total", total)
                 .field("label_bytes", &label.len())
                 .finish(),
+            Self::ExternalAudioTrack { label } => {
+                f.debug_struct("ExternalAudioTrack").field("label_bytes", &label.len()).finish()
+            }
             Self::SingleAudioTrack => write!(f, "SingleAudioTrack"),
             Self::AudioDelay { ms, bounded } => {
                 f.debug_struct("AudioDelay").field("ms", ms).field("bounded", bounded).finish()
@@ -159,6 +164,7 @@ impl OsdMessage {
             Self::SoundOff { .. } => "sound-off",
             Self::Chapter { .. } => "chapter",
             Self::AudioTrack { .. } => "audio-track",
+            Self::ExternalAudioTrack { .. } => "external-audio-track",
             Self::SingleAudioTrack => "audio-single",
             Self::AudioDelay { ms, bounded: true } if *ms > 0 => "audio-delay-plus-bound",
             Self::AudioDelay { ms, bounded: true } if *ms < 0 => "audio-delay-minus-bound",
@@ -218,6 +224,7 @@ impl OsdMessage {
             | Self::SingleAudioTrack
             | Self::ClearVoices { .. }
             | Self::NightMode { .. }
+            | Self::ExternalAudioTrack { .. }
             | Self::SubtitleTrack { .. }
             | Self::SubtitlesOff
             | Self::NoSubtitleTrack
@@ -244,7 +251,9 @@ impl OsdMessage {
     pub fn detail(&self) -> &str {
         match self {
             Self::Chapter { title, .. } => title.as_str(),
-            Self::AudioTrack { label, .. } | Self::SubtitleTrack { label } => label.as_str(),
+            Self::AudioTrack { label, .. } | Self::ExternalAudioTrack { label } | Self::SubtitleTrack { label } => {
+                label.as_str()
+            }
             _ => "",
         }
     }

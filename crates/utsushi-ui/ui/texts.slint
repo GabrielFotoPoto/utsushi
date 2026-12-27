@@ -174,6 +174,11 @@ export global Texts {
     public pure function audio-track(label: string, index: int, total: int) -> string {
         return @tr("" => "Audio : {} ({}/{})", label, index, total);
     }
+
+    // Piste audio externe choisie (lot Son 0.5) : `label` est le nom de fichier assaini, jamais un chemin.
+    public pure function external-audio-track(label: string) -> string {
+        return @tr("" => "Piste externe : {}", label);
+    }
     // Piste de sous-titres choisie (lot ST.11) : `label` est un texte brut de la piste, deja assaini.
     public pure function subtitle-track(label: string) -> string {
         return @tr("" => "Sous-titres : {}", label);
@@ -223,6 +228,10 @@ export global Texts {
         if (kind == "unsupported-chroma") { return @tr("" => "Chrominance vidéo non prise en charge"); }
         if (kind == "audio-stopped") { return @tr("" => "Le son s'est arrêté"); }
         if (kind == "audio-track-skipped") { return @tr("" => "Une autre piste audio est lue"); }
+        if (kind == "external-audio-network") { return @tr("" => "Fichier audio sur le réseau refusé"); }
+        if (kind == "external-audio-unreadable") { return @tr("" => "Fichier audio illisible"); }
+        if (kind == "external-audio-unsupported") { return @tr("" => "Fichier audio non pris en charge"); }
+        if (kind == "external-audio-failed") { return @tr("" => "Ouverture de la piste audio interrompue"); }
         if (kind == "folder-empty") { return @tr("" => "Dossier sans fichier lisible"); }
         if (kind == "folder-network-refused") { return @tr("" => "Dossier réseau refusé"); }
         if (kind == "subtitles-unreadable") { return @tr("" => "Sous-titres illisibles"); }
@@ -265,6 +274,10 @@ export global Texts {
         if (kind == "unsupported-chroma") { return @tr("" => "Cette version d'Utsushi ne décode que les vidéos H.264 en 4:2:0 (8 bits). Ce fichier est en 4:2:2 ou 4:4:4 : il ne peut pas être lu. Convertissez-le en 4:2:0 ou choisissez-en un autre."); }
         if (kind == "audio-stopped") { return @tr("" => "Le module qui décode le son s'est arrêté de façon inattendue. La vidéo continue sans son."); }
         if (kind == "audio-track-skipped") { return @tr("" => "La piste audio par défaut de ce fichier ne peut pas être lue par cette version d'Utsushi : une autre piste audio du fichier est lue à sa place."); }
+        if (kind == "external-audio-network") { return @tr("" => "Utsushi n'ouvre pas les fichiers audio sur le réseau par sécurité. Copiez le fichier sur un disque local. La piste audio d'origine continue."); }
+        if (kind == "external-audio-unreadable") { return @tr("" => "Le fichier audio choisi n'a pas pu être ouvert. Vérifiez qu'il existe encore et que vous avez le droit de le lire. La piste audio d'origine continue."); }
+        if (kind == "external-audio-unsupported") { return @tr("" => "Cette version d'Utsushi ne peut pas lire ce fichier audio (format non pris en charge ou fichier abîmé). La piste audio d'origine continue."); }
+        if (kind == "external-audio-failed") { return @tr("" => "Le fichier audio externe n'a pas démarré à temps ou s'est arrêté. La piste audio d'origine continue."); }
         if (kind == "folder-empty") { return @tr("" => "Ce dossier ne contient aucun fichier vidéo que le lecteur sait lire."); }
         if (kind == "folder-network-refused") { return @tr("" => "Utsushi n'ouvre pas les dossiers sur le réseau par sécurité. Copiez les fichiers sur un disque local."); }
         if (kind == "subtitles-unreadable") { return @tr("" => "Le fichier de sous-titres n'a pas pu être lu. Vérifiez qu'il existe encore et que vous avez le droit de le lire."); }
@@ -513,6 +526,8 @@ export global Texts {
     }
 
     // --- Menu contextuel (lot M.0) ---
+    out property <string> menu-open-external-audio: @tr("" => "Ouvrir un fichier audio...");
+    out property <string> dialog-audio: @tr("" => "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)");
     out property <string> menu-open-subtitles: @tr("" => "Ouvrir un fichier de sous-titres...");
     out property <string> menu-subtitles-need-video: @tr("" => "ouvrez d'abord une vidéo");
     out property <string> menu-subtitles-external: @tr("" => "externe");
@@ -582,6 +597,7 @@ export global Texts {
     public pure function action-label(kind: string) -> string {
         if (kind == "open") { return @tr("" => "Ouvrir un fichier"); }
         if (kind == "open-folder") { return @tr("" => "Ouvrir un dossier"); }
+        if (kind == "open-external-audio") { return @tr("" => "Ouvrir un fichier audio"); }
         if (kind == "open-subtitles") { return @tr("" => "Ouvrir un fichier de sous-titres"); }
         if (kind == "play-pause") { return @tr("" => "Lecture / Pause"); }
         if (kind == "back") { return @tr("" => "Reculer de 5 s"); }

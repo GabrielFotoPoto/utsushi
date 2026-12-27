@@ -72,6 +72,43 @@ pub fn pick_file(owner: Option<HWND>, names: &FilterNames) -> Result<Option<Path
     }
 }
 
+/// Les noms des filtres du dialogue de piste audio externe, dans la langue de l'interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFilterNames {
+    pub audio: String,
+    pub all_files: String,
+}
+
+/// Spécification du filtre audio du dialogue : uniquement les extensions que le fils `utsushi-audio` sait
+/// réellement ouvrir (`crates/utsushi-audio/Cargo.toml:25-35`, `decode.rs:101-116,660-725`, `formats.rs:45-51`),
+/// sans `.ac3`/`.eac3` bruts (explicitement refusés par `detect_unsupported_raw_header`).
+pub fn audio_dialog_spec() -> String {
+    crate::formats::dialog_spec_for(crate::formats::MediaKind::Audio)
+}
+
+/// Affiche le dialogue de choix d'un fichier audio externe (lot Son 0.5) : extensions audio lues par le fils
+/// d'abord, puis tous les fichiers. Mêmes options que `pick_file` (`FOS_DONTADDTORECENT`, fichier local existant).
+pub fn pick_audio_file(owner: Option<HWND>, names: &AudioFilterNames) -> Result<Option<PathBuf>, DialogError> {
+    // SAFETY : mêmes garanties que `pick_file` (COM initialisé sur ce fil d'interface, objets COM locaux,
+    // chaîne du système copiée puis libérée une seule fois dans `show_and_read`).
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(DialogError)?;
+        let current = dialog.GetOptions().map_err(DialogError)?;
+        dialog.SetOptions(FILEOPENDIALOGOPTIONS(current.0 | REQUIRED_OPTIONS.0)).map_err(DialogError)?;
+        let (audio, all_files) = (HSTRING::from(names.audio.as_str()), HSTRING::from(names.all_files.as_str()));
+        let audio_spec = HSTRING::from(audio_dialog_spec());
+        let filters = [
+            COMDLG_FILTERSPEC { pszName: PCWSTR(audio.as_ptr()), pszSpec: PCWSTR(audio_spec.as_ptr()) },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(all_files.as_ptr()), pszSpec: w!("*.*") },
+        ];
+        dialog.SetFileTypes(&filters).map_err(DialogError)?;
+        dialog.SetFileTypeIndex(1).map_err(DialogError)?;
+        show_and_read(&dialog, owner)
+    }
+}
+
 /// Les noms des filtres du dialogue de sous-titres, dans la langue de l'interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubtitleFilterNames {
@@ -158,5 +195,13 @@ mod tests {
         for option in [FOS_FORCEFILESYSTEM, FOS_FILEMUSTEXIST, FOS_PATHMUSTEXIST] {
             assert_ne!(REQUIRED_OPTIONS.0 & option.0, 0);
         }
+    }
+
+    #[test]
+    fn given_the_external_audio_filter_when_built_then_only_extensions_decoded_by_the_child_are_listed() {
+        let spec = audio_dialog_spec();
+        assert_eq!(spec, "*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3");
+        assert!(!spec.contains("ac3"), "AC-3/E-AC-3 brut est refuse par detect_unsupported_raw_header");
+        assert!(!spec.contains("dts"), "DTS n'est pas decode par le fils");
     }
 }

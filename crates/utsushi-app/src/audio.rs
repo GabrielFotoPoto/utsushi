@@ -204,6 +204,11 @@ pub trait AudioControl {
     fn received_end_us(&self) -> Option<i64> {
         None
     }
+    /// Drapeau passant à `true` une fois le pilote et son processus enfant réellement arrêtés.
+    /// `None` indique un arrêt synchrone immédiat au `Drop` (implémentations de test).
+    fn exit_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 }
 
 /// Genre d'avis pour une bascule de piste refusée par le fils (la piste précédente continue).
@@ -2325,6 +2330,10 @@ impl AudioControl for AudioThread {
 
     fn blocks_received(&self) -> u64 {
         self.telemetry.blocks_received.load(Ordering::Acquire)
+    }
+
+    fn exit_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.finished_flag))
     }
 }
 

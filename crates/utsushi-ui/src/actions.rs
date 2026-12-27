@@ -113,6 +113,8 @@ pub enum ActionId {
     AudioDelayMinus,
     AudioDelayPlus,
     AudioDelayReset,
+    /// Ouvre le sélecteur de fichier audio externe (lot Son 0.5) ; sans vidéo, ne fait rien. Aucune touche par défaut.
+    OpenExternalAudio,
     /// Piste de sous-titres suivante, en cycle : Désactivés, puis chaque piste lisible, puis la piste externe (lot ST.11).
     /// Touche : Ctrl+Maj+N.
     NextSubtitleTrack,
@@ -135,7 +137,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 71] = [
+    pub const ALL: [ActionId; 72] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -196,6 +198,7 @@ impl ActionId {
         ActionId::AudioDelayMinus,
         ActionId::AudioDelayPlus,
         ActionId::AudioDelayReset,
+        ActionId::OpenExternalAudio,
         ActionId::NextSubtitleTrack,
         ActionId::OpenSubtitles,
         ActionId::Shortcuts,
@@ -272,6 +275,7 @@ impl ActionId {
             ActionId::AudioDelayMinus => "audio-delay-minus",
             ActionId::AudioDelayPlus => "audio-delay-plus",
             ActionId::AudioDelayReset => "audio-delay-reset",
+            ActionId::OpenExternalAudio => "open-external-audio",
             ActionId::NextSubtitleTrack => "next-subtitle-track",
             ActionId::OpenSubtitles => "open-subtitles",
             ActionId::Shortcuts => "shortcuts",
@@ -1039,7 +1043,7 @@ mod tests {
 
     /// Actions sans touche propre, atteignables au clavier par le menu contextuel (Menu ou Maj+F10, flèches, Entrée) :
     /// « Ouvrir un fichier de sous-titres... » (lot T.2b). Le choix de leur touche appartient à l'utilisateur.
-    const MENU_ONLY: [ActionId; 1] = [ActionId::OpenSubtitles];
+    const MENU_ONLY: [ActionId; 2] = [ActionId::OpenSubtitles, ActionId::OpenExternalAudio];
 
     #[test]
     fn la_table_de_macos_suit_la_maquette() {

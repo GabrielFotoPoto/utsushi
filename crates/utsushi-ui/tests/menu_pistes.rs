@@ -345,3 +345,53 @@ fn given_audio_tracks_when_audio_processing_is_attached_then_clear_voices_and_ni
         assert!(!name.contains("clear-voices") && !name.contains("night-mode"), "raccourci interdit : {name}");
     }
 }
+
+/// PR 5 (CB1, CB4) : le menu Audio propose « Ouvrir un fichier audio... » meme sur une video sans piste audio interne,
+/// et montre la piste externe cochee (nom assaini, Debug masque) avec les pistes internes conservees.
+#[test]
+fn given_video_with_or_without_internal_audio_when_external_audio_is_attached_then_menu_exposes_open_and_external_track()
+ {
+    use utsushi_ui::menu::ExternalAudioMenuEntry;
+
+    let m = model();
+    // Sans video : aucune entree Audio.
+    let no_video = ContextMenu::open_with_audio(m.playlist(), m.table(), Vec::new()).with_external_audio(false, None);
+    assert!(!no_video.items().iter().any(|item| item.target == MenuTarget::AudioSubmenu));
+
+    // CB4 : video sans piste audio interne -> Audio apparait avec « Ouvrir un fichier audio... ».
+    let mut silent_video =
+        ContextMenu::open_with_audio(m.playlist(), m.table(), Vec::new()).with_external_audio(true, None);
+    let audio_pos = silent_video
+        .items()
+        .iter()
+        .position(|item| item.target == MenuTarget::AudioSubmenu)
+        .expect("sous-menu Audio present sur video muette");
+    assert_eq!(silent_video.activate(audio_pos), MenuStep::Reshape);
+    assert_eq!(silent_video.level(), MenuLevel::Audio);
+    assert_eq!(silent_video.items().len(), 1);
+    assert_eq!(silent_video.items()[0].target, MenuTarget::Action(ActionId::OpenExternalAudio));
+    assert!(silent_video.items()[0].shortcut.is_empty(), "aucun raccourci");
+    assert_eq!(silent_video.activate(0), MenuStep::Perform(ActionId::OpenExternalAudio));
+
+    // CB1 : video avec pistes internes + piste externe active (nom hostile assaini, Debug masque).
+    let ext = ExternalAudioMenuEntry { label: "ZZ-TEST-\u{202E}vf.flac".into(), active: true };
+    let dbg = format!("{ext:?}");
+    assert!(!dbg.contains("ZZ-TEST"), "Debug masque le nom : {dbg}");
+    let mut tracks = three_tracks();
+    tracks[0].active = false;
+    let mut with_ext = ContextMenu::open_with_audio(m.playlist(), m.table(), tracks)
+        .with_external_audio(true, Some(ext))
+        .with_audio_delay(150, 50);
+    let audio_pos = with_ext.items().iter().position(|item| item.target == MenuTarget::AudioSubmenu).unwrap();
+    assert_eq!(with_ext.activate(audio_pos), MenuStep::Reshape);
+    // 3 internes + 1 externe + Ouvrir + Decalage = 6 lignes.
+    assert_eq!(with_ext.items().len(), 6);
+    assert_eq!(with_ext.items()[3].target, MenuTarget::ExternalAudioTrack);
+    assert!(with_ext.items()[3].checked);
+    assert!(!with_ext.items()[3].label.contains('\u{202E}'));
+    assert_eq!(with_ext.items()[4].target, MenuTarget::Action(ActionId::OpenExternalAudio));
+    assert_eq!(with_ext.items()[5].target, MenuTarget::AudioDelaySubmenu);
+    // Choisir la piste externe declenche SelectExternalAudio, choisir une interne declenche SelectAudioTrack.
+    assert_eq!(with_ext.activate(3), MenuStep::SelectExternalAudio);
+    assert_eq!(with_ext.activate(0), MenuStep::SelectAudioTrack(1));
+}

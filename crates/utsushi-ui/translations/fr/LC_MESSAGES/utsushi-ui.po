@@ -1483,3 +1483,39 @@ msgstr "Mode nuit : forte"
 
 msgid "Mode nuit : désactivé"
 msgstr "Mode nuit : désactivé"
+
+msgid "Piste externe : {}"
+msgstr "Piste externe : {}"
+
+msgid "Fichier audio sur le réseau refusé"
+msgstr "Fichier audio sur le réseau refusé"
+
+msgid "Utsushi n'ouvre pas les fichiers audio sur le réseau par sécurité. Copiez le fichier sur un disque local. La piste audio d'origine continue."
+msgstr "Utsushi n'ouvre pas les fichiers audio sur le réseau par sécurité. Copiez le fichier sur un disque local. La piste audio d'origine continue."
+
+msgid "Fichier audio illisible"
+msgstr "Fichier audio illisible"
+
+msgid "Le fichier audio choisi n'a pas pu être ouvert. Vérifiez qu'il existe encore et que vous avez le droit de le lire. La piste audio d'origine continue."
+msgstr "Le fichier audio choisi n'a pas pu être ouvert. Vérifiez qu'il existe encore et que vous avez le droit de le lire. La piste audio d'origine continue."
+
+msgid "Fichier audio non pris en charge"
+msgstr "Fichier audio non pris en charge"
+
+msgid "Cette version d'Utsushi ne peut pas lire ce fichier audio (format non pris en charge ou fichier abîmé). La piste audio d'origine continue."
+msgstr "Cette version d'Utsushi ne peut pas lire ce fichier audio (format non pris en charge ou fichier abîmé). La piste audio d'origine continue."
+
+msgid "Ouverture de la piste audio interrompue"
+msgstr "Ouverture de la piste audio interrompue"
+
+msgid "Le fichier audio externe n'a pas démarré à temps ou s'est arrêté. La piste audio d'origine continue."
+msgstr "Le fichier audio externe n'a pas démarré à temps ou s'est arrêté. La piste audio d'origine continue."
+
+msgid "Ouvrir un fichier audio..."
+msgstr "Ouvrir un fichier audio..."
+
+msgid "Ouvrir un fichier audio"
+msgstr "Ouvrir un fichier audio"
+
+msgid "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
+msgstr "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"

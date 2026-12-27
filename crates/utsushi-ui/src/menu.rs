@@ -241,6 +241,8 @@ pub enum MenuTarget {
     AudioSubmenu,
     /// Une piste audio, par son identifiant de conteneur.
     AudioTrack(u32),
+    /// La piste audio externe chargée (lot Son 0.5) : la choisir la réactive si elle était décochée.
+    ExternalAudioTrack,
     /// La ligne « Décalage audio » dans le sous-menu Audio : ouvre le sous-menu de réglage.
     AudioDelaySubmenu,
     /// La ligne « Voix claires » dans le sous-menu Audio (cochable même en mono/stéréo).
@@ -263,6 +265,23 @@ pub enum MenuTarget {
     SubtitleEmbedded(u32),
     /// La piste de sous-titres externe chargée (lot T.2b) : la choisir la montre ou la cache.
     SubtitleTrack,
+}
+
+/// La piste audio externe telle que le menu la reçoit : son nom assaini (sans chemin) et si elle joue.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExternalAudioMenuEntry {
+    pub label: String,
+    pub active: bool,
+}
+
+impl std::fmt::Debug for ExternalAudioMenuEntry {
+    /// Sans le nom, venu d'un fichier (C29).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalAudioMenuEntry")
+            .field("label_bytes", &self.label.len())
+            .field("active", &self.active)
+            .finish()
+    }
 }
 
 /// La piste de sous-titres externe telle que le menu la reçoit : son nom d'affichage (sans chemin) et si elle est affichée.
@@ -353,6 +372,7 @@ impl MenuItem {
             MenuTarget::Action(action) => action.name(),
             MenuTarget::AudioSubmenu => "audio-submenu",
             MenuTarget::AudioTrack(_) => "audio-track",
+            MenuTarget::ExternalAudioTrack => "audio-external-track",
             MenuTarget::AudioDelaySubmenu => "audio-delay-submenu",
             MenuTarget::ToggleClearVoices => "audio-clear-voices",
             MenuTarget::ToggleNightMode => "audio-night-mode",
@@ -399,6 +419,8 @@ pub enum MenuStep {
     ToggleClearVoices,
     /// Fermer le menu et basculer « Mode nuit ».
     ToggleNightMode,
+    /// Fermer le menu et réactiver la piste audio externe chargée (lot Son 0.5).
+    SelectExternalAudio,
     /// Fermer le menu et montrer ou cacher la piste de sous-titres externe.
     ToggleSubtitles,
     /// Fermer le menu et afficher cette piste de sous-titres intégrée (identifiant de conteneur).
@@ -442,6 +464,8 @@ pub struct ContextMenu {
     main_selected: usize,
     /// Ligne sélectionnée du sous-menu Audio, rendue au retour du sous-menu Décalage audio.
     audio_selected: usize,
+    /// Touche de « Piste audio suivante », lue dans la table à l'ouverture.
+    audio_shortcut: String,
     /// Touche de « Sous-titres » (piste suivante), lue dans la table à l'ouverture.
     table_shortcut: String,
 }
@@ -494,8 +518,33 @@ impl ContextMenu {
             selected: 0,
             main_selected: 0,
             audio_selected: 0,
+            audio_shortcut: shortcut_of(ActionId::NextAudioTrack),
             table_shortcut: shortcut_of(ActionId::NextSubtitleTrack),
         }
+    }
+
+    /// Ajoute la piste audio externe éventuelle et l'entrée « Ouvrir un fichier audio... » dans le sous-menu Audio
+    /// lorsqu'une vidéo est ouverte (lot Son 0.5, y compris sur une vidéo sans piste audio interne, CB4).
+    pub fn with_external_audio(mut self, has_video: bool, external: Option<ExternalAudioMenuEntry>) -> ContextMenu {
+        if !has_video {
+            return self;
+        }
+        if !self.main.iter().any(|item| item.target == MenuTarget::AudioSubmenu) {
+            let mut row = MenuItem::row(MenuTarget::AudioSubmenu, String::new(), false, false);
+            row.shortcut = self.audio_shortcut.clone();
+            let pos =
+                self.main.iter().position(|item| item.target == MenuTarget::SubtitleSubmenu).unwrap_or(self.main.len());
+            self.main.insert(pos, row);
+        }
+        let insert_at =
+            self.audio.iter().position(|item| item.target == MenuTarget::AudioDelaySubmenu).unwrap_or(self.audio.len());
+        let mut added = Vec::new();
+        if let Some(entry) = external {
+            added.push(MenuItem::row(MenuTarget::ExternalAudioTrack, display_label(&entry.label), entry.active, false));
+        }
+        added.push(MenuItem::action(ActionId::OpenExternalAudio, String::new(), false, false));
+        self.audio.splice(insert_at..insert_at, added);
+        self
     }
 
     /// Ajoute la ligne « Décalage audio » (et son sous-menu Avancer / Retarder / 0 ms) dans le sous-menu Audio
@@ -746,6 +795,7 @@ impl ContextMenu {
                     MenuTarget::AudioTrack(track_id) => MenuStep::SelectAudioTrack(track_id),
                     MenuTarget::ToggleClearVoices => MenuStep::ToggleClearVoices,
                     MenuTarget::ToggleNightMode => MenuStep::ToggleNightMode,
+                    MenuTarget::ExternalAudioTrack => MenuStep::SelectExternalAudio,
                     MenuTarget::SubtitleEmbedded(track_id) => MenuStep::SelectSubtitleTrack(track_id),
                     MenuTarget::SubtitleOff => MenuStep::DisableSubtitles,
                     MenuTarget::IntroSubmenu => self.open_level(MenuLevel::Intro),
