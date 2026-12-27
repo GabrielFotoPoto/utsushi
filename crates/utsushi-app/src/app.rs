@@ -19,13 +19,14 @@ use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandl
 use slint::winit_030::winit::window::WindowLevel;
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use utsushi_render::{ColorSetting, LogicalRect, VideoWindow, to_physical};
+use utsushi_store::prefs::NightStrength;
 use utsushi_store::{ColorChoice, WindowPlacement};
 use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, input_from_slint};
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
 use utsushi_ui::menu::{
-    AudioMenuEntry, ContextMenu, ExternalAudioMenuEntry, IntroMenu, MenuPress, MenuStep, ScaleChoice, SubtitleMenu,
-    SubtitleMenuEntry, display_label,
+    AudioMenuEntry, AudioProcessingMenu, ContextMenu, ExternalAudioMenuEntry, IntroMenu, MenuNightStrength, MenuPress,
+    MenuStep, ScaleChoice, SubtitleMenu, SubtitleMenuEntry, display_label,
 };
 use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::osd::{Osd, OsdMessage};
@@ -46,6 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
 };
 
+use crate::audio::AudioProcessing;
 use crate::clock::{local_date, unix_now};
 use crate::current::CurrentFile;
 use crate::data::{Change, Data, ExclusionNote, IntroFloor, PanelNote, fault_code, starts_fullscreen};
@@ -117,6 +119,15 @@ impl VolumeSaveSchedule {
 /// Retour à l'écran montré à l'ouverture quand un volume non par défaut a été restauré.
 fn startup_volume_osd(volume: i32) -> Option<OsdMessage> {
     (volume != 100).then_some(OsdMessage::Volume { percent: volume.clamp(0, 100) })
+}
+
+/// Convertit la force du mode nuit du stockage vers le libellé du menu Audio.
+fn menu_night_strength_of(strength: NightStrength) -> MenuNightStrength {
+    match strength {
+        NightStrength::Light => MenuNightStrength::Light,
+        NightStrength::Medium => MenuNightStrength::Medium,
+        NightStrength::Strong => MenuNightStrength::Strong,
+    }
 }
 
 /// Le thème intégré qui correspond au choix enregistré (C22).
@@ -402,6 +413,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         shortcuts_unavailable: Cell::new(false),
         menu_state: RefCell::new(None),
         audio_entries: RefCell::new(Vec::new()),
+        audio_multichannel: Cell::new(false),
         external_audio_entry: RefCell::new(None),
         audio_delay_ms: Cell::new(0),
         audio_delay_reset_osd: Cell::new(false),
@@ -576,6 +588,8 @@ struct App {
     menu_state: RefCell<Option<ContextMenu>>,
     /// Pistes audio du fichier pour la section Audio du menu (M.2), tenues à jour par le moteur.
     audio_entries: RefCell<Vec<AudioMenuEntry>>,
+    /// Vrai si la piste audio active est multicanal (> 2 canaux) : Voix claires y a un effet.
+    audio_multichannel: Cell<bool>,
     /// Piste audio externe chargée pour la vidéo en cours (lot Son 0.5, oubliée au changement de vidéo).
     external_audio_entry: RefCell<Option<ExternalAudioMenuEntry>>,
     /// Décalage audio/vidéo courant en ms (remis à 0 à chaque nouveau fichier, jamais écrit sur disque).
@@ -1497,9 +1511,10 @@ impl App {
                     self.show_osd(OsdMessage::AudioTrack { index, total, label });
                 }
             }
-            Event::AudioTracks { entries, serial } => {
+            Event::AudioTracks { entries, multichannel, serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
                     *self.audio_entries.borrow_mut() = entries;
+                    self.audio_multichannel.set(multichannel);
                 }
             }
             Event::AudioDelay { ms, bounded, serial } => {
@@ -1887,6 +1902,7 @@ impl App {
         }
         self.send(EngineCommand::SetColor(color_setting_of(prefs.color_matrix)));
         self.send(EngineCommand::SetAudioLanguage(self.preferred_audio_language()));
+        self.send(EngineCommand::SetAudioProcessing(AudioProcessing::from_prefs(&prefs)));
         // La langue change à chaud, sans redémarrage (C23) : en cas d'échec le texte courant reste lisible.
         if Language::resolve(language_of(prefs.language), system_language()).apply().is_err() {
             self.data.borrow_mut().language_not_applied();
@@ -1922,6 +1938,15 @@ impl App {
         main.set_pref_subtitle(crate::subtitle_style::view_of(&prefs));
         main.set_pref_subtitle_remember_available(true);
         main.set_pref_audio_remember(prefs.remember_audio);
+        main.set_pref_audio_clear_voices(prefs.audio_clear_voices);
+        main.set_pref_audio_clear_voices_db(i32::from(prefs.audio_clear_voices_db));
+        main.set_pref_audio_night_mode(prefs.audio_night_mode);
+        main.set_pref_audio_night_strength(match prefs.audio_night_strength {
+            NightStrength::Light => 0,
+            NightStrength::Medium => 1,
+            NightStrength::Strong => 2,
+        });
+        main.set_pref_audio_delay_step(i32::from(prefs.audio_delay_step_ms));
         snapping::set_enabled(prefs.magnetic_edges);
         main.set_private_mode(data.is_private());
         main.set_storage_unavailable(data.storage_unavailable() && !self.storage_notice_hidden.get());
@@ -2421,7 +2446,17 @@ impl App {
             let mut menu = ContextMenu::open_with_audio(model.playlist(), model.table(), audio_entries)
                 .with_external_audio(has_video, external_audio);
             if has_any_audio {
-                menu = menu.with_audio_delay(self.audio_delay_ms.get(), self.audio_delay_step_ms());
+                let prefs = self.data.borrow().preferences();
+                let processing = AudioProcessingMenu {
+                    clear_voices: prefs.audio_clear_voices,
+                    clear_voices_db: prefs.audio_clear_voices_db,
+                    multichannel: self.audio_multichannel.get(),
+                    night_mode: prefs.audio_night_mode,
+                    night_strength: menu_night_strength_of(prefs.audio_night_strength),
+                };
+                menu = menu
+                    .with_audio_delay(self.audio_delay_ms.get(), self.audio_delay_step_ms())
+                    .with_audio_processing(processing);
             }
             menu.with_subtitles(has_video.then(|| self.subtitle_menu()))
                 .with_intro(self.intro_menu(&model))
@@ -2740,6 +2775,20 @@ impl App {
             MenuStep::SelectAudioTrack(track_id) => {
                 self.close_menu(true);
                 self.send(EngineCommand::SelectAudioTrack { track_id });
+            }
+            MenuStep::ToggleClearVoices => {
+                self.close_menu(true);
+                let next = !self.data.borrow().preferences().audio_clear_voices;
+                self.on_pref_set("audio-clear-voices", i32::from(next));
+                self.show_osd(OsdMessage::ClearVoices { enabled: next });
+            }
+            MenuStep::ToggleNightMode => {
+                self.close_menu(true);
+                let prefs = self.data.borrow().preferences();
+                let next = !prefs.audio_night_mode;
+                let strength = menu_night_strength_of(prefs.audio_night_strength);
+                self.on_pref_set("audio-night-mode", i32::from(next));
+                self.show_osd(OsdMessage::NightMode { enabled: next, strength });
             }
             MenuStep::SelectExternalAudio => {
                 self.close_menu(true);

@@ -202,6 +202,37 @@ const SCALES: [ActionId; 5] = [
     ActionId::WindowScale200,
 ];
 
+/// Force du mode nuit affichée dans le menu Audio (lot Son 0.5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MenuNightStrength {
+    Light,
+    #[default]
+    Medium,
+    Strong,
+}
+
+impl MenuNightStrength {
+    /// Identifiant stable, traduit par `Texts.audio-night-strength-tag` (`ui/texts.slint`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Medium => "medium",
+            Self::Strong => "strong",
+        }
+    }
+}
+
+/// État des réglages Voix claires et Mode nuit montrés dans le sous-menu Audio (lot Son 0.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioProcessingMenu {
+    pub clear_voices: bool,
+    pub clear_voices_db: u8,
+    /// Vrai si la piste active a plus de 2 canaux (5.1 / 7.1) ; faux en mono/stéréo (« sans effet sur ce fichier »).
+    pub multichannel: bool,
+    pub night_mode: bool,
+    pub night_strength: MenuNightStrength,
+}
+
 /// Ce qu'une ligne déclenche.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuTarget {
@@ -214,6 +245,10 @@ pub enum MenuTarget {
     ExternalAudioTrack,
     /// La ligne « Décalage audio » dans le sous-menu Audio : ouvre le sous-menu de réglage.
     AudioDelaySubmenu,
+    /// La ligne « Voix claires » dans le sous-menu Audio (cochable même en mono/stéréo).
+    ToggleClearVoices,
+    /// La ligne « Mode nuit » dans le sous-menu Audio.
+    ToggleNightMode,
     /// La ligne « Sous-titres » : ouvre le sous-menu (ST.11).
     SubtitleSubmenu,
     /// La ligne « Début des vidéos du dossier » : ouvre le sous-menu (lot D-b3).
@@ -339,6 +374,8 @@ impl MenuItem {
             MenuTarget::AudioTrack(_) => "audio-track",
             MenuTarget::ExternalAudioTrack => "audio-external-track",
             MenuTarget::AudioDelaySubmenu => "audio-delay-submenu",
+            MenuTarget::ToggleClearVoices => "audio-clear-voices",
+            MenuTarget::ToggleNightMode => "audio-night-mode",
             MenuTarget::SubtitleSubmenu => "subtitles-submenu",
             MenuTarget::IntroSubmenu => "intro-submenu",
             MenuTarget::IntroSet(_) => "intro-set",
@@ -378,6 +415,10 @@ pub enum MenuStep {
     Perform(ActionId),
     /// Fermer le menu et passer à cette piste audio (identifiant de conteneur).
     SelectAudioTrack(u32),
+    /// Fermer le menu et basculer « Voix claires ».
+    ToggleClearVoices,
+    /// Fermer le menu et basculer « Mode nuit ».
+    ToggleNightMode,
     /// Fermer le menu et réactiver la piste audio externe chargée (lot Son 0.5).
     SelectExternalAudio,
     /// Fermer le menu et montrer ou cacher la piste de sous-titres externe.
@@ -523,6 +564,26 @@ impl ContextMenu {
         plus.detail = format!("+{step_ms} ms");
         let reset = MenuItem::action(ActionId::AudioDelayReset, self.audio_delay_shortcuts[2].clone(), false, false);
         self.audio_delay = vec![minus, plus, reset];
+        self
+    }
+
+    /// Ajoute les lignes « Voix claires » et « Mode nuit » dans le sous-menu Audio lorsqu'il existe au moins une piste.
+    /// « Voix claires » reste cochable même en mono/stéréo, avec la mention « sans effet sur ce fichier ».
+    pub fn with_audio_processing(mut self, opts: AudioProcessingMenu) -> ContextMenu {
+        if self.audio.is_empty() {
+            return self;
+        }
+        let mut voices = MenuItem::row(MenuTarget::ToggleClearVoices, String::new(), opts.clear_voices, false);
+        if opts.multichannel {
+            voices.shortcut = format!("+{} dB", opts.clear_voices_db);
+        } else {
+            voices.detail = "no-effect".to_owned();
+        }
+        self.audio.push(voices);
+
+        let mut night = MenuItem::row(MenuTarget::ToggleNightMode, String::new(), opts.night_mode, false);
+        night.detail = opts.night_strength.id().to_owned();
+        self.audio.push(night);
         self
     }
 
@@ -732,6 +793,8 @@ impl ContextMenu {
                     // Les sous-titres déjà affichés ou coupés : rien à demander.
                     MenuTarget::SubtitleEmbedded(_) | MenuTarget::SubtitleOff if item.checked => MenuStep::Close,
                     MenuTarget::AudioTrack(track_id) => MenuStep::SelectAudioTrack(track_id),
+                    MenuTarget::ToggleClearVoices => MenuStep::ToggleClearVoices,
+                    MenuTarget::ToggleNightMode => MenuStep::ToggleNightMode,
                     MenuTarget::ExternalAudioTrack => MenuStep::SelectExternalAudio,
                     MenuTarget::SubtitleEmbedded(track_id) => MenuStep::SelectSubtitleTrack(track_id),
                     MenuTarget::SubtitleOff => MenuStep::DisableSubtitles,

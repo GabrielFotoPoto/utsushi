@@ -18,9 +18,51 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use utsushi_audio::{
-    AudioOutputError, MAX_OUTPUT_LATENCY_US, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate,
-    TimeStretch, ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
+    AudioOutputError, CENTER_BOOST_DEFAULT_DB, Downmixer, MAX_OUTPUT_LATENCY_US, NightCompressor, NightStrength,
+    PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate, TimeStretch, TruePeakLimiter,
+    ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
 };
+
+/// Réglages de traitement audio appliqués dans la chaîne PCM (lot Son 0.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioProcessing {
+    pub clear_voices: bool,
+    pub clear_voices_db: u8,
+    pub night_mode: bool,
+    pub night_strength: NightStrength,
+}
+
+impl Default for AudioProcessing {
+    fn default() -> Self {
+        Self {
+            clear_voices: false,
+            clear_voices_db: CENTER_BOOST_DEFAULT_DB,
+            night_mode: false,
+            night_strength: NightStrength::Medium,
+        }
+    }
+}
+
+impl AudioProcessing {
+    /// Convertit les réglages de `utsushi-store` en configuration DSP temps réel.
+    pub fn from_prefs(prefs: &utsushi_store::Preferences) -> Self {
+        let night_strength = match prefs.audio_night_strength {
+            utsushi_store::prefs::NightStrength::Light => NightStrength::Light,
+            utsushi_store::prefs::NightStrength::Medium => NightStrength::Medium,
+            utsushi_store::prefs::NightStrength::Strong => NightStrength::Strong,
+        };
+        Self {
+            clear_voices: prefs.audio_clear_voices,
+            clear_voices_db: prefs.audio_clear_voices_db,
+            night_mode: prefs.audio_night_mode,
+            night_strength,
+        }
+    }
+
+    fn effective_center_boost_db(self) -> f32 {
+        if self.clear_voices { f32::from(self.clear_voices_db) } else { 0.0 }
+    }
+}
 #[cfg(windows)]
 use utsushi_ipc::Peer;
 use utsushi_ipc::{AudioRingInit, ErrorCode, Message, SeekMode};
@@ -119,6 +161,8 @@ pub trait AudioControl {
     fn set_paused(&mut self, paused: bool);
     fn seek(&mut self, target_us: i64) -> Result<(), ErrorKind>;
     fn set_volume(&mut self, percent: i32);
+    /// Met à jour les réglages de traitement audio temps réel (Voix claires, Mode nuit).
+    fn set_processing(&mut self, _processing: AudioProcessing) {}
     /// Vitesse à laquelle le son est joué désormais, en pour cent. Toujours suivie d'un saut : ce qui attendait dans la
     /// sortie avait été préparé à l'ancienne vitesse.
     fn set_rate(&mut self, _percent: i32) {}
@@ -136,6 +180,10 @@ pub trait AudioControl {
     }
     /// Nombre de blocs PCM reçus du fils audio : zéro tant que rien n'a joué (l'ouverture a pu échouer).
     fn blocks_received(&self) -> u64 {
+        0
+    }
+    /// Nombre de canaux d'entrée de la piste audio jouée (0 si le format n'est pas encore connu).
+    fn input_channels(&self) -> u8 {
         0
     }
     /// Demande la bascule vers la piste audio `track_id` du conteneur (M.1) ; l'issue vient par `take_track_result`.
@@ -577,6 +625,14 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     pending_pos: usize,
     scratch: Vec<f32>,
     downmix_scratch: Vec<f32>,
+    adapt_scratch: Vec<f32>,
+    limiter_flush_scratch: Vec<f32>,
+    /// Réglages de traitement temps réel (Voix claires, Mode nuit) et étages DSP pré-alloués.
+    processing: AudioProcessing,
+    downmixer: Option<Downmixer>,
+    night: Option<NightCompressor>,
+    limiter: Option<TruePeakLimiter>,
+    limiter_engaged: bool,
     blocks_received: u64,
     received_end_us: Option<i64>,
     output_state: AudioOutputState,
@@ -731,6 +787,13 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             pending_pos: 0,
             scratch: Vec::new(),
             downmix_scratch: Vec::new(),
+            adapt_scratch: Vec::new(),
+            limiter_flush_scratch: Vec::new(),
+            processing: AudioProcessing::default(),
+            downmixer: None,
+            night: None,
+            limiter: None,
+            limiter_engaged: false,
             blocks_received: 0,
             received_end_us: None,
             output_state: AudioOutputState::Pending,
@@ -759,6 +822,11 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
 
     pub fn blocks_received(&self) -> u64 {
         self.blocks_received
+    }
+
+    /// Nombre de canaux d'entrée du flux décodé (0 tant que le format n'est pas connu).
+    pub fn input_channels(&self) -> u8 {
+        self.input_format.map_or(0, PcmFormat::channels)
     }
 
     pub fn has_output(&self) -> bool {
@@ -828,6 +896,16 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         if let Some(stretch) = &mut self.stretch {
             stretch.reset();
         }
+        if let Some(downmixer) = &mut self.downmixer {
+            downmixer.reset_ramp();
+        }
+        if let Some(night) = &mut self.night {
+            night.reset();
+        }
+        if let Some(limiter) = &mut self.limiter {
+            limiter.reset();
+        }
+        self.limiter_engaged = false;
         self.last_clock_position_us.set(None);
         self.finish_deadline.set(None);
     }
@@ -855,11 +933,61 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         if let Some(stretch) = &mut self.stretch {
             stretch.set_rate_permille(permille(self.rate_percent));
         }
+        if let Some(downmixer) = &mut self.downmixer {
+            downmixer.reset_ramp();
+        }
+        if let Some(night) = &mut self.night {
+            night.reset();
+        }
+        if let Some(limiter) = &mut self.limiter {
+            limiter.reset();
+        }
+        self.limiter_engaged = false;
     }
 
     /// Règle le volume, borné à [0, 100] pour cent : les blocs PCM suivants sont mis à l'échelle (2.13).
     pub fn set_volume(&mut self, percent: i32) {
         self.volume = percent.clamp(0, 100);
+    }
+
+    /// Met à jour les réglages Voix claires et Mode nuit à la volée sans claquement ni allocation.
+    pub fn set_processing(&mut self, processing: AudioProcessing) {
+        self.processing = processing;
+        if let (Some(downmixer), Some(fmt)) = (&mut self.downmixer, self.input_format) {
+            downmixer.set_center_boost_db_ramped(processing.effective_center_boost_db(), fmt.sample_rate());
+        }
+        if let Some(night) = &mut self.night {
+            night.set_enabled(processing.night_mode);
+            night.set_strength(processing.night_strength);
+        }
+    }
+
+    /// Configure les étages DSP pré-alloués (`NightCompressor` et `TruePeakLimiter`) pour le format de sortie.
+    fn configure_output_dsp(&mut self, sample_rate: u32, channels: u8) -> Result<(), ErrorKind> {
+        let mut night = NightCompressor::new(sample_rate, channels).map_err(|_| ErrorKind::AudioStopped)?;
+        night.set_enabled(self.processing.night_mode);
+        night.set_strength(self.processing.night_strength);
+        let limiter = TruePeakLimiter::new(sample_rate, channels).map_err(|_| ErrorKind::AudioStopped)?;
+        let flush_samples = limiter.latency_frames().saturating_mul(usize::from(channels));
+        if self.limiter_flush_scratch.capacity() < flush_samples {
+            self.limiter_flush_scratch.reserve(flush_samples.saturating_sub(self.limiter_flush_scratch.len()));
+        }
+        self.night = Some(night);
+        self.limiter = Some(limiter);
+        self.limiter_engaged = false;
+        Ok(())
+    }
+
+    /// Configure le downmixer pré-alloué pour un format d'entrée multicanal (6 ou 8 canaux), ou le libère en mono/stéréo.
+    fn configure_input_downmixer(&mut self, channels: u8) -> Result<(), ErrorKind> {
+        if channels > 2 {
+            let dm = Downmixer::with_center_boost_db(channels, self.processing.effective_center_boost_db())
+                .map_err(|_| ErrorKind::AudioStopped)?;
+            self.downmixer = Some(dm);
+        } else {
+            self.downmixer = None;
+        }
+        Ok(())
     }
 
     /// Synchronise l'état pause/reprise de la sortie audio.
@@ -998,11 +1126,15 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                         output.clear();
                     }
                     let output_rate = self.output.as_ref().map_or(0, AudioOutput::sample_rate);
+                    let output_ch = self.output.as_ref().map_or(0, AudioOutput::channels);
                     if let Some(fmt) = self.input_format {
                         let resampler =
                             PcmResampler::new(fmt.sample_rate(), output_rate, resampler_channels(fmt.channels()))
                                 .map_err(|_| ErrorKind::AudioStopped)?;
                         self.resampler = Some(resampler);
+                    }
+                    if output_rate > 0 && output_ch > 0 {
+                        self.configure_output_dsp(output_rate, output_ch)?;
                     }
                     self.reset_clock();
                 }
@@ -1087,8 +1219,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                     if epoch == self.epoch {
                         if let Some(target_us) = self.seek_gate.completed() {
                             self.send_seek(target_us)?;
-                        } else {
+                        } else if !self.eos {
                             self.eos = true;
+                            self.flush_limiter_on_eos()?;
                         }
                     }
                 }
@@ -1125,6 +1258,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         self.input_format = Some(format);
         self.ring_init = Some(init.clone());
         self.ring_ready = true;
+        self.configure_input_downmixer(format.channels())?;
 
         if self.output.is_none() && !self.stop_gate.is_stopped() {
             // Ouverture lente hors barrière : `Drop` ne bloque jamais sur WASAPI.
@@ -1156,9 +1290,12 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                             return Ok(());
                         }
                     }
+                    let output_rate = output.sample_rate();
+                    let output_ch = output.channels();
                     self.resampler = Some(resampler);
                     self.output = Some(output);
                     self.output_state = AudioOutputState::Active;
+                    self.configure_output_dsp(output_rate, output_ch)?;
                     self.reset_clock();
                 }
                 Err(AudioOutputError::DeviceUnavailable) => {
@@ -1246,6 +1383,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         }
         self.ring_init = Some(init);
         self.input_format = Some(format);
+        self.configure_input_downmixer(format.channels())?;
         self.pending_pcm.clear();
         self.pending_pos = 0;
         // Le bloc de l'ancienne piste tenu (pause, sortie pleine) est rendu : le fils l'attend pour continuer.
@@ -1296,7 +1434,8 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             }
             let in_ch = block.format().channels();
             let (resampled, resampled_ch) = if in_ch > 2 {
-                if downmix_to_stereo(block.samples(), in_ch, &mut self.downmix_scratch).is_err() {
+                let downmixer = self.downmixer.as_mut().ok_or(ErrorKind::AudioStopped)?;
+                if downmixer.process_interleaved_unclipped_mut(block.samples(), &mut self.downmix_scratch).is_err() {
                     self.child.stop();
                     return Err(ErrorKind::AudioStopped);
                 }
@@ -1324,12 +1463,61 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                 )?;
                 (resampled, in_ch)
             };
-            let block_clock_pts = if resampled.is_empty() { None } else { self.resampler_first_pts.take() };
             let out_ch = output.channels();
-            if adapt_channels(&resampled, resampled_ch, out_ch, &mut self.pending_pcm).is_err() {
+            if adapt_channels(&resampled, resampled_ch, out_ch, &mut self.adapt_scratch).is_err() {
                 self.child.stop();
                 return Err(ErrorKind::AudioStopped);
             }
+            // Mode nuit (D) : court-circuité bit-exact quand inactif et rampe revenue à 1,0.
+            let night_bypassed = if let Some(night) = self.night.as_mut() {
+                if night.process_in_place(&mut self.adapt_scratch).is_err() {
+                    self.child.stop();
+                    return Err(ErrorKind::AudioStopped);
+                }
+                night.is_bypassed()
+            } else {
+                true
+            };
+            // Limiteur vraie crête -1,0 dBTP : actif en 5.1/7.1 (remplace soft_clip) ou quand Mode nuit agit ;
+            // court-circuité bit-exact pour mono/stéréo hors mode nuit.
+            let need_limiter = in_ch > 2 || !night_bypassed;
+            if let Some(limiter) = self.limiter.as_mut() {
+                match (self.limiter_engaged, need_limiter) {
+                    (false, false) => {
+                        self.pending_pcm.clear();
+                        self.pending_pcm.extend_from_slice(&self.adapt_scratch);
+                    }
+                    (false, true) => {
+                        if self.clock_anchor.is_some() {
+                            limiter.engage_from_bypass();
+                        } else {
+                            limiter.reset();
+                        }
+                        self.limiter_engaged = true;
+                        if limiter.process_interleaved(&self.adapt_scratch, &mut self.pending_pcm).is_err() {
+                            self.child.stop();
+                            return Err(ErrorKind::AudioStopped);
+                        }
+                    }
+                    (true, true) => {
+                        if limiter.process_interleaved(&self.adapt_scratch, &mut self.pending_pcm).is_err() {
+                            self.child.stop();
+                            return Err(ErrorKind::AudioStopped);
+                        }
+                    }
+                    (true, false) => {
+                        limiter.flush_to_bypass(&mut self.limiter_flush_scratch);
+                        self.pending_pcm.clear();
+                        self.pending_pcm.extend_from_slice(&self.limiter_flush_scratch);
+                        self.pending_pcm.extend_from_slice(&self.adapt_scratch);
+                        self.limiter_engaged = false;
+                    }
+                }
+            } else {
+                self.pending_pcm.clear();
+                self.pending_pcm.extend_from_slice(&self.adapt_scratch);
+            }
+            let block_clock_pts = if self.pending_pcm.is_empty() { None } else { self.resampler_first_pts.take() };
             apply_gain(&mut self.pending_pcm, self.volume);
             self.pending_pos = 0;
             self.pending_clock_pts = block_clock_pts;
@@ -1348,13 +1536,44 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         Ok(())
     }
 
+    /// Vidange les dernières trames retenues dans le limiteur à la réception de `Eos`.
+    fn flush_limiter_on_eos(&mut self) -> Result<(), ErrorKind> {
+        if !self.limiter_engaged {
+            return Ok(());
+        }
+        self.limiter_engaged = false;
+        let Some(limiter) = self.limiter.as_mut() else {
+            return Ok(());
+        };
+        if !limiter.has_buffered_frames() {
+            return Ok(());
+        }
+        limiter.flush_interleaved(&mut self.limiter_flush_scratch);
+        if self.limiter_flush_scratch.is_empty() {
+            return Ok(());
+        }
+        apply_gain(&mut self.limiter_flush_scratch, self.volume);
+        if self.pending_pos >= self.pending_pcm.len() {
+            self.pending_pcm.clear();
+            self.pending_pos = 0;
+        }
+        self.pending_pcm.extend_from_slice(&self.limiter_flush_scratch);
+        if self.clock_anchor.is_none() && self.pending_clock_pts.is_none() {
+            self.pending_clock_pts = self.resampler_first_pts.take();
+        }
+        if !self.paused {
+            self.flush_pending()?;
+        }
+        Ok(())
+    }
+
     fn flush_pending(&mut self) -> Result<(), ErrorKind> {
         if self.stop_gate.is_stopped() {
             return Ok(());
         }
-        let Some((offset_bytes, frames)) = self.pending_release else {
+        if self.pending_release.is_none() && self.pending_pos >= self.pending_pcm.len() {
             return Ok(());
-        };
+        }
         if let Some(output) = &mut self.output {
             let mut pending_anchor = if self.clock_anchor.is_none() {
                 self.pending_clock_pts.map(|base_pts_us| AudioClockAnchor {
@@ -1388,8 +1607,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         self.pending_pcm.clear();
         self.pending_pos = 0;
         self.pending_clock_pts = None;
-        self.pending_release = None;
-        self.release_block(offset_bytes, frames)
+        if let Some((offset_bytes, frames)) = self.pending_release.take() {
+            self.release_block(offset_bytes, frames)?;
+        }
+        Ok(())
     }
 
     fn release_block(&mut self, offset_bytes: u32, frames: u32) -> Result<(), ErrorKind> {
@@ -1424,6 +1645,10 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioControl for AudioPipeline<
         AudioPipeline::set_volume(self, percent);
     }
 
+    fn set_processing(&mut self, processing: AudioProcessing) {
+        AudioPipeline::set_processing(self, processing);
+    }
+
     fn poll(&mut self, file: &File) -> Result<(), ErrorKind> {
         AudioPipeline::poll(self, file)
     }
@@ -1434,6 +1659,14 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioControl for AudioPipeline<
 
     fn clock_finished(&self) -> bool {
         AudioPipeline::clock_finished(self)
+    }
+
+    fn blocks_received(&self) -> u64 {
+        AudioPipeline::blocks_received(self)
+    }
+
+    fn input_channels(&self) -> u8 {
+        AudioPipeline::input_channels(self)
     }
 
     fn select_track_at(&mut self, track_id: u32, shown_us: i64) {
@@ -1466,6 +1699,7 @@ enum AudioCmd {
     SetPaused(bool),
     Seek { target_us: i64, generation: u64 },
     SetVolume(i32),
+    SetProcessing(AudioProcessing),
     SetRate(i32),
     SelectTrack { track_id: u32, shown_us: Option<i64> },
     Stop,
@@ -1484,6 +1718,7 @@ impl Drop for FinishedGuard {
 
 struct AudioThreadTelemetry {
     blocks_received: Arc<AtomicU64>,
+    input_channels: Arc<AtomicU8>,
     output_state: Arc<AtomicU8>,
     output_frames_played: Arc<AtomicU64>,
     clock_generation: Arc<AtomicU64>,
@@ -1501,6 +1736,7 @@ impl AudioThreadTelemetry {
     fn new() -> Self {
         Self {
             blocks_received: Arc::new(AtomicU64::new(0)),
+            input_channels: Arc::new(AtomicU8::new(0)),
             output_state: Arc::new(AtomicU8::new(AudioOutputState::Pending as u8)),
             output_frames_played: Arc::new(AtomicU64::new(0)),
             clock_generation: Arc::new(AtomicU64::new(0)),
@@ -1516,6 +1752,7 @@ impl AudioThreadTelemetry {
     fn clone_handles(&self) -> Self {
         Self {
             blocks_received: Arc::clone(&self.blocks_received),
+            input_channels: Arc::clone(&self.input_channels),
             output_state: Arc::clone(&self.output_state),
             output_frames_played: Arc::clone(&self.output_frames_played),
             clock_generation: Arc::clone(&self.clock_generation),
@@ -1554,8 +1791,9 @@ impl AudioThreadTelemetry {
         if state == AudioOutputState::Active {
             self.output_frames_played.store(pipeline.output_frames_played(), Ordering::Release);
         }
-        // Publier `output_state` avant `blocks_received` garantit que tout observateur qui voit
-        // un bloc reçu dispose aussi de l'état résolu de la sortie WASAPI.
+        // Publier `input_channels` et `output_state` avant `blocks_received` garantit que tout observateur qui voit
+        // un bloc reçu dispose aussi du nombre de canaux d'entrée et de l'état résolu de la sortie WASAPI.
+        self.input_channels.store(pipeline.input_channels(), Ordering::Release);
         self.output_state.store(state as u8, Ordering::Release);
         self.blocks_received.store(pipeline.blocks_received(), Ordering::Release);
     }
@@ -1967,6 +2205,7 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
             }
             AudioCmd::Seek { target_us, generation } => pending_seek = Some((target_us, generation)),
             AudioCmd::SetVolume(percent) => pipeline.set_volume(percent),
+            AudioCmd::SetProcessing(processing) => pipeline.set_processing(processing),
             AudioCmd::SetRate(percent) => pipeline.set_rate(percent),
             AudioCmd::SelectTrack { track_id, shown_us: Some(shown_us) } => {
                 pipeline.select_track_at(track_id, shown_us);
@@ -2055,6 +2294,10 @@ impl AudioControl for AudioThread {
         let _ = self.cmd_tx.send(AudioCmd::SetVolume(percent));
     }
 
+    fn set_processing(&mut self, processing: AudioProcessing) {
+        let _ = self.cmd_tx.send(AudioCmd::SetProcessing(processing));
+    }
+
     fn set_rate(&mut self, percent: i32) {
         self.rate_percent = percent.clamp(25, 400);
         let _ = self.cmd_tx.send(AudioCmd::SetRate(self.rate_percent));
@@ -2108,6 +2351,10 @@ impl AudioControl for AudioThread {
 
     fn blocks_received(&self) -> u64 {
         self.telemetry.blocks_received.load(Ordering::Acquire)
+    }
+
+    fn input_channels(&self) -> u8 {
+        self.telemetry.input_channels.load(Ordering::Acquire)
     }
 
     fn exit_flag(&self) -> Option<Arc<AtomicBool>> {
@@ -5113,5 +5360,382 @@ mod tests {
         let mut healthy = recording_pipeline([ring_init(1), block_ready(1, 0, 8, 0)], &captured);
         healthy.poll(&dummy_file()).expect("B7 : principal reste vivant");
         assert_eq!(captured.lock().expect("samples").len(), 16);
+    }
+
+    #[test]
+    fn son_pr3_bypass_stereo_bit_exact_et_bascule_limiteur_horloge_et_eos() {
+        // Point 2, 3, 5 :
+        // - Stéréo mode nuit coupé : sortie bit-exacte, limiteur court-circuité.
+        // - Passage court-circuit -> mode nuit (limiteur) -> court-circuit :
+        //   sans claquement, sans trame perdue ni répétée, horloge exacte.
+        // - EOS : flush des dernières trames du limiteur ; seek / set_rate : reset.
+        struct SineRing {
+            format: Option<PcmFormat>,
+            phase: usize,
+            amp: f32,
+        }
+        impl AudioRing for SineRing {
+            fn accept_init(&mut self, ring: &AudioRingInit, _expected_handle: u64) -> Result<PcmFormat, RingError> {
+                let fmt = PcmFormat::new(ring.sample_rate, ring.channels).map_err(|_| RingError::InvalidParam("ch"))?;
+                self.format = Some(fmt);
+                Ok(fmt)
+            }
+            fn read_block<'a>(
+                &mut self,
+                _offset_bytes: u32,
+                frames: u32,
+                _pts_us: i64,
+                out: &'a mut Vec<f32>,
+            ) -> Result<ValidatedPcmBlock<'a>, RingError> {
+                let fmt = self.format.expect("init");
+                let ch = usize::from(fmt.channels());
+                out.clear();
+                out.reserve(frames as usize * ch);
+                for _ in 0..frames {
+                    let s = self.amp * (2.0 * std::f32::consts::PI * 220.0 * self.phase as f32 / 48_000.0).sin();
+                    for _ in 0..ch {
+                        out.push(s);
+                    }
+                    self.phase += 1;
+                }
+                ValidatedPcmBlock::validate(fmt, out).map_err(|_| RingError::NonFiniteSample)
+            }
+            fn reset_pts(&mut self) {}
+        }
+
+        // 1. Stéréo par défaut (réglages coupés) : strictement bit-exact.
+        let block_frames = 512u32;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        let peer = MockAudioPeer::new([ring_init(1), block_ready(1, 0, block_frames, 0)]);
+        let ring = SineRing { format: None, phase: 0, amp: 0.75 };
+        let mut pipeline = AudioPipeline::from_parts_with_stop(
+            peer,
+            ring,
+            42,
+            Box::new(move || Ok(RecordingOutput { samples: Arc::clone(&sink) })),
+            0,
+            false,
+            Arc::new(StopGate::new()),
+            100,
+        );
+        pipeline.poll(&dummy_file()).expect("poll stereo bypass");
+        let got = captured.lock().unwrap().clone();
+        assert_eq!(got.len(), block_frames as usize * 2);
+        for i in 0..block_frames as usize {
+            let expected = 0.75 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 48_000.0).sin();
+            assert_eq!(got[i * 2].to_bits(), expected.to_bits(), "stéréo par défaut non bit-exact à {i}");
+            assert_eq!(got[i * 2 + 1].to_bits(), expected.to_bits());
+        }
+
+        // 2. Bascule court-circuit -> mode nuit (limiteur) -> court-circuit -> mode nuit + EOS flush.
+        let total_blocks = 12usize;
+        let bf = 1024u32;
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        struct QueuePeer {
+            q: Arc<Mutex<VecDeque<ChildEvent>>>,
+        }
+        impl AudioPeer for QueuePeer {
+            fn next_event(&mut self, _wait: Duration) -> Option<ChildEvent> {
+                self.q.lock().unwrap().pop_front()
+            }
+            fn open(&mut self, _f: &File, _e: u32, _s: i64) -> Result<(), SendError> {
+                Ok(())
+            }
+            fn seek(&mut self, _e: u32, _m: SeekMode, _t: i64) -> Result<(), SendError> {
+                Ok(())
+            }
+            fn send(&mut self, _m: Message) -> Result<(), SendError> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+        struct ClockRecordingOutput {
+            samples: Arc<Mutex<Vec<f32>>>,
+            played: Arc<AtomicU64>,
+        }
+        impl AudioOutput for ClockRecordingOutput {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn channels(&self) -> u8 {
+                2
+            }
+            fn push_interleaved(&mut self, samples: &[f32]) -> Result<usize, PcmError> {
+                self.samples.lock().unwrap().extend_from_slice(samples);
+                Ok(samples.len())
+            }
+            fn pause(&mut self) -> Result<(), AudioOutputError> {
+                Ok(())
+            }
+            fn play(&mut self) -> Result<(), AudioOutputError> {
+                Ok(())
+            }
+            fn clear(&mut self) {}
+            fn stop(&mut self) {}
+            fn is_device_lost(&self) -> bool {
+                false
+            }
+            fn check_and_recover(&mut self) -> Result<bool, AudioOutputError> {
+                Ok(false)
+            }
+            fn frames_played(&self) -> u64 {
+                self.played.load(Ordering::Acquire)
+            }
+            fn queued_samples(&self) -> usize {
+                let pushed_frames = self.samples.lock().unwrap().len() / 2;
+                pushed_frames.saturating_sub(self.played.load(Ordering::Acquire) as usize) * 2
+            }
+            fn clock_snapshot(&self) -> (u64, u64) {
+                (self.played.load(Ordering::Acquire), 0)
+            }
+        }
+
+        let captured3 = Arc::new(Mutex::new(Vec::new()));
+        let sink3 = Arc::clone(&captured3);
+        let played3 = Arc::new(AtomicU64::new(0));
+        let played3_out = Arc::clone(&played3);
+        let mut p3 = AudioPipeline::from_parts_with_stop(
+            QueuePeer { q: Arc::clone(&queue) },
+            SineRing { format: None, phase: 0, amp: 0.95 },
+            42,
+            Box::new(move || {
+                Ok(ClockRecordingOutput { samples: Arc::clone(&sink3), played: Arc::clone(&played3_out) })
+            }),
+            0,
+            false,
+            Arc::new(StopGate::new()),
+            100,
+        );
+        queue.lock().unwrap().push_back(ring_init(1));
+        p3.poll(&dummy_file()).unwrap();
+
+        for b in 0..total_blocks {
+            if b == 2 || b == 10 {
+                p3.set_processing(AudioProcessing {
+                    night_mode: true,
+                    night_strength: utsushi_audio::NightStrength::Medium,
+                    ..AudioProcessing::default()
+                });
+            } else if b == 5 {
+                p3.set_processing(AudioProcessing::default());
+            }
+            let pts = (b as i64 * i64::from(bf)) * 1_000_000 / 48_000;
+            queue.lock().unwrap().push_back(block_ready(1, 0, bf, pts));
+            p3.poll(&dummy_file()).unwrap();
+
+            // Vérifie l'horloge : à chaque instant, si la sortie a joué N trames,
+            // clock_position_us == N * 1_000_000 / 48_000 (zéro saut de 3 ms).
+            let pushed_frames = (captured3.lock().unwrap().len() / 2) as u64;
+            played3.store(pushed_frames, Ordering::Release);
+            let clock = p3.clock_position_us().expect("horloge active");
+            let expected_us = (pushed_frames as i64) * 1_000_000 / 48_000;
+            assert!((clock - expected_us).abs() <= 1, "bloc {b} : horloge décalée ({clock} us vs {expected_us} us)");
+        }
+
+        // Avant EOS, le limiteur retient encore ~151 trames en mémoire tampon.
+        let before_eos_frames = captured3.lock().unwrap().len() / 2;
+        assert!(before_eos_frames < total_blocks * bf as usize, "le limiteur doit encore retenir des trames avant EOS");
+
+        // EOS : flush des dernières trames du limiteur.
+        queue.lock().unwrap().push_back(ChildEvent::Message(Message::Eos { epoch: 1 }));
+        p3.poll(&dummy_file()).unwrap();
+        let after_eos_frames = captured3.lock().unwrap().len() / 2;
+        assert_eq!(
+            after_eos_frames,
+            total_blocks * bf as usize,
+            "EOS doit vidanger exactement toutes les trames du limiteur (zéro perdue, zéro répétée)"
+        );
+
+        // clock_finished() reste faux tant que les trames vidangées ne sont pas jouées, puis vrai.
+        assert!(!p3.clock_finished(), "clock_finished doit attendre la lecture de la queue du limiteur");
+        played3.store(after_eos_frames as u64, Ordering::Release);
+        assert!(p3.clock_finished(), "clock_finished doit passer vrai une fois la queue jouée");
+
+        // Vérifie absence de claquement sur toute la sortie.
+        let out_all = captured3.lock().unwrap();
+        let frames_out = out_all.as_chunks::<2>().0;
+        let max_delta = frames_out
+            .iter()
+            .zip(frames_out.iter().skip(1))
+            .map(|(a, b)| (b[0] - a[0]).abs().max((b[1] - a[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(max_delta < 0.05, "claquement détecté dans AudioPipeline : max_delta = {max_delta:.4}");
+
+        // 3. Seek et changement de vitesse remettent le limiteur à zéro proprement.
+        p3.set_rate(150);
+        assert!(!p3.limiter_engaged);
+        p3.seek(0).unwrap();
+        assert!(!p3.limiter_engaged);
+    }
+
+    #[test]
+    fn son_pr3_51_limiteur_remplace_soft_clip_et_voix_claires_rampe() {
+        // Point 1 et 5 : en 5.1, le limiteur vraie crête (-1 dBTP) remplace soft_clip même réglages coupés,
+        // et Voix claires renforce le canal central sans dépasser -1 dBTP.
+        struct Center51Ring {
+            format: Option<PcmFormat>,
+            phase: usize,
+        }
+        impl AudioRing for Center51Ring {
+            fn accept_init(&mut self, ring: &AudioRingInit, _expected_handle: u64) -> Result<PcmFormat, RingError> {
+                let fmt = PcmFormat::new(ring.sample_rate, ring.channels).map_err(|_| RingError::InvalidParam("ch"))?;
+                self.format = Some(fmt);
+                Ok(fmt)
+            }
+            fn read_block<'a>(
+                &mut self,
+                _offset_bytes: u32,
+                frames: u32,
+                _pts_us: i64,
+                out: &'a mut Vec<f32>,
+            ) -> Result<ValidatedPcmBlock<'a>, RingError> {
+                let fmt = self.format.expect("init");
+                out.clear();
+                out.reserve(frames as usize * 6);
+                for _ in 0..frames {
+                    let s = 0.85 * (2.0 * std::f32::consts::PI * 440.0 * self.phase as f32 / 48_000.0).sin();
+                    out.extend_from_slice(&[s, s, s, 0.0, 0.5 * s, 0.5 * s]);
+                    self.phase += 1;
+                }
+                ValidatedPcmBlock::validate(fmt, out).map_err(|_| RingError::NonFiniteSample)
+            }
+            fn reset_pts(&mut self) {}
+        }
+
+        let init_51 = ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+            epoch: 1,
+            handle: 42,
+            capacity_bytes: AUDIO_RING_CAPACITY_BYTES,
+            sample_rate: 48_000,
+            channels: 6,
+            decoder: "mock".to_string(),
+        }));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        let peer = MockAudioPeer::new([
+            init_51,
+            block_ready(1, 0, 2048, 0),
+            block_ready(1, 0, 2048, 42_666),
+            ChildEvent::Message(Message::Eos { epoch: 1 }),
+        ]);
+        let mut p = AudioPipeline::from_parts_with_stop(
+            peer,
+            Center51Ring { format: None, phase: 0 },
+            42,
+            Box::new(move || Ok(RecordingOutput { samples: Arc::clone(&sink) })),
+            0,
+            false,
+            Arc::new(StopGate::new()),
+            100,
+        );
+        p.set_processing(AudioProcessing { clear_voices: true, clear_voices_db: 4, ..AudioProcessing::default() });
+        p.poll(&dummy_file()).unwrap();
+        let samples = captured.lock().unwrap();
+        assert_eq!(samples.len(), 4096 * 2, "toutes les trames 5.1 doivent sortir après EOS");
+        let max_abs = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        // -1,0 dBTP = 10^(-1/20) ~= 0,8913 ; soft_clip aurait laissé monter au-delà de 0,98.
+        assert!(max_abs <= 0.892, "le limiteur -1 dBTP doit borner les pics 5.1, mesuré {max_abs:.4}");
+    }
+
+    #[test]
+    fn son_pr3_51_reglages_coupes_limiteur_remplace_soft_clip_et_zero_alloc_flush() {
+        // Points 5 et 6 : réglages coupés par défaut (`AudioProcessing::default()`), en 5.1 le limiteur
+        // vraie crête (-1,0 dBTP) remplace `soft_clip`, et `limiter_flush_scratch` est pré-alloué dès
+        // `AudioRingInit` sans aucune réallocation lors de la vidange EOS.
+        struct Loud51Ring {
+            format: Option<PcmFormat>,
+            phase: usize,
+        }
+        impl AudioRing for Loud51Ring {
+            fn accept_init(&mut self, ring: &AudioRingInit, _expected_handle: u64) -> Result<PcmFormat, RingError> {
+                let fmt = PcmFormat::new(ring.sample_rate, ring.channels).map_err(|_| RingError::InvalidParam("ch"))?;
+                self.format = Some(fmt);
+                Ok(fmt)
+            }
+            fn read_block<'a>(
+                &mut self,
+                _offset_bytes: u32,
+                frames: u32,
+                _pts_us: i64,
+                out: &'a mut Vec<f32>,
+            ) -> Result<ValidatedPcmBlock<'a>, RingError> {
+                let fmt = self.format.expect("init");
+                out.clear();
+                out.reserve(frames as usize * 6);
+                for _ in 0..frames {
+                    let s = 0.9 * (2.0 * std::f32::consts::PI * 440.0 * self.phase as f32 / 48_000.0).sin();
+                    out.extend_from_slice(&[s, s, s, 0.0, 0.5 * s, 0.5 * s]);
+                    self.phase += 1;
+                }
+                ValidatedPcmBlock::validate(fmt, out).map_err(|_| RingError::NonFiniteSample)
+            }
+            fn reset_pts(&mut self) {}
+        }
+
+        let init_51 = ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+            epoch: 1,
+            handle: 42,
+            capacity_bytes: AUDIO_RING_CAPACITY_BYTES,
+            sample_rate: 48_000,
+            channels: 6,
+            decoder: "mock".to_string(),
+        }));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        let peer = MockAudioPeer::new([init_51]);
+        let mut p = AudioPipeline::from_parts_with_stop(
+            peer,
+            Loud51Ring { format: None, phase: 0 },
+            42,
+            Box::new(move || Ok(RecordingOutput { samples: Arc::clone(&sink) })),
+            0,
+            false,
+            Arc::new(StopGate::new()),
+            100,
+        );
+        // Aucun réglage activé : AudioProcessing::default().
+        p.poll(&dummy_file()).unwrap();
+        let cap_after_init = p.limiter_flush_scratch.capacity();
+        assert!(
+            cap_after_init >= 151 * 2,
+            "limiter_flush_scratch doit être pré-alloué dès AudioRingInit (capacité {cap_after_init})"
+        );
+
+        // Envoi des blocs + EOS sur un pipeline complet.
+        let captured2 = Arc::new(Mutex::new(Vec::new()));
+        let sink2 = Arc::clone(&captured2);
+        let peer2 = MockAudioPeer::new([
+            ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+                epoch: 1,
+                handle: 42,
+                capacity_bytes: AUDIO_RING_CAPACITY_BYTES,
+                sample_rate: 48_000,
+                channels: 6,
+                decoder: "mock".to_string(),
+            })),
+            block_ready(1, 0, 2048, 0),
+            ChildEvent::Message(Message::Eos { epoch: 1 }),
+        ]);
+        let mut p2 = AudioPipeline::from_parts_with_stop(
+            peer2,
+            Loud51Ring { format: None, phase: 0 },
+            42,
+            Box::new(move || Ok(RecordingOutput { samples: Arc::clone(&sink2) })),
+            0,
+            false,
+            Arc::new(StopGate::new()),
+            100,
+        );
+        p2.poll(&dummy_file()).unwrap();
+        assert_eq!(
+            p2.limiter_flush_scratch.capacity(),
+            cap_after_init,
+            "aucune réallocation attendue sur limiter_flush_scratch lors de EOS"
+        );
+        let samples = captured2.lock().unwrap();
+        assert_eq!(samples.len(), 2048 * 2);
+        let max_abs = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(max_abs <= 0.892, "en 5.1 réglages coupés, le limiteur -1 dBTP doit borner les pics ({max_abs:.4})");
     }
 }
