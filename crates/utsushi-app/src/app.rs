@@ -4550,6 +4550,32 @@ mod tests {
             "CB7 mode prive : resume.dat inchange"
         );
 
+        // 4. Dossier exclu (`excluded = true`, hors mode prive) : preferences.toml et resume.dat restent inchanges.
+        data.apply(crate::data::Change::Private(false));
+        let prefs_excluded_before = std::fs::read_to_string(dir.join("preferences.toml")).expect("prefs exclu");
+        let resume_excluded_before = std::fs::read_to_string(dir.join("resume.dat")).expect("resume exclu");
+        let ui_excluded = apply_audio_track_event(
+            Event::ExternalAudioTrack { label: utsushi_ui::osd::HiddenText("ZZ-TEST-exclu.flac".into()), serial: 5 },
+            &opening,
+            &mut data,
+            Some(&video),
+            true,
+            &mut ext_entry,
+            1_700_000_013,
+        );
+        assert_eq!(ui_excluded, Some(AudioTrackUiUpdate::External { label: "ZZ-TEST-exclu.flac".into() }));
+        assert_eq!(ext_entry.as_ref().map(|e| (e.label.as_str(), e.active)), Some(("ZZ-TEST-exclu.flac", true)));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("preferences.toml")).expect("prefs apres dossier exclu"),
+            prefs_excluded_before,
+            "CB7 dossier exclu : preferences.toml inchange"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("resume.dat")).expect("resume apres dossier exclu"),
+            resume_excluded_before,
+            "CB7 dossier exclu : resume.dat inchange"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

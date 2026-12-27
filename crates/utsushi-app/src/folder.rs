@@ -105,16 +105,79 @@ pub fn is_unc_path(path: &Path) -> bool {
     bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')
 }
 
+/// Pourquoi un chemin local est refuse par la liste d'autorises avant toute ouverture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPathError {
+    /// Chemin reseau UNC (`\\serveur\...`, `\\?\UNC\...`, `\\.\UNC\...`, `//serveur/...`).
+    Network,
+    /// Prefixe special Windows hors liste d'autorises (`\\?\GLOBALROOT\...`, `\\.\...`, `\\?\C:`, etc.).
+    DisallowedPrefix,
+}
+
+/// Vrai si `bytes` est un identifiant de volume GUID au format `8-4-4-4-12` en hexadecimal ASCII.
+fn is_volume_guid(bytes: &[u8]) -> bool {
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+/// Liste d'autorises partagee pour les chemins locaux avant toute ouverture (dossiers, sous-titres externes,
+/// pistes audio externes) :
+/// - chemin ordinaire avec lettre de lecteur (`X:\...`) ou relatif (pas de `\\` ou `//` initial),
+/// - chemin local etendu `\\?\X:\...`,
+/// - chemin de volume local `\\?\Volume{<guid>}\...` (deja accepte par `main`, y compris en retour de
+///   `GetFinalPathNameByHandleW` pour un volume monte sans lettre).
+///
+/// Tout chemin reseau UNC renvoie `Err(LocalPathError::Network)` ; tout autre prefixe `\\?\` ou `\\.\`
+/// (dont `\\?\GLOBALROOT\...`, `\\.\GLOBALROOT\...`, `\\.\PhysicalDrive0`, `\\.\NUL`, `\\?\pipe\...`,
+/// `\\?\C:` sans `\`) renvoie `Err(LocalPathError::DisallowedPrefix)` avant toute ouverture.
+pub fn check_local_path_allowed(path: &Path) -> Result<(), LocalPathError> {
+    if is_unc_path(path) {
+        return Err(LocalPathError::Network);
+    }
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        // Seul le prefixe verbatim exact `\\?\` suivi de `X:\` ou `Volume{<guid>}\` est autorise.
+        let Some(rest) = bytes.strip_prefix(br"\\?\") else {
+            return Err(LocalPathError::DisallowedPrefix);
+        };
+        let is_verbatim_drive = rest.len() >= 3 && rest[0].is_ascii_alphabetic() && rest[1] == b':' && rest[2] == b'\\';
+        let is_verbatim_volume = rest.len() >= 45
+            && rest[..7].eq_ignore_ascii_case(b"Volume{")
+            && is_volume_guid(&rest[7..43])
+            && rest[43] == b'}'
+            && rest[44] == b'\\';
+        if is_verbatim_drive || is_verbatim_volume {
+            return Ok(());
+        }
+        return Err(LocalPathError::DisallowedPrefix);
+    }
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && !matches!(prefix.kind(), Prefix::Disk(_))
+    {
+        return Err(LocalPathError::DisallowedPrefix);
+    }
+    Ok(())
+}
+
 /// Liste les fichiers video pris en charge d'un dossier, dans l'ordre naturel, sans recursion ni lien symbolique.
-/// Refuse les chemins reseau UNC avant tout acces disque.
+/// Refuse les chemins reseau UNC et prefixes speciaux hors liste d'autorises avant tout acces disque.
 pub fn list_folder(dir: &Path) -> Result<FolderListing, ListError> {
     list_folder_within(dir, MAX_ENTRIES)
 }
 
 /// Comme [`list_folder`], en lisant au plus `limit` entrees du dossier.
 pub fn list_folder_within(dir: &Path, limit: usize) -> Result<FolderListing, ListError> {
-    if is_unc_path(dir) {
-        return Err(ListError::NetworkPath);
+    if let Err(err) = check_local_path_allowed(dir) {
+        return Err(match err {
+            LocalPathError::Network => ListError::NetworkPath,
+            LocalPathError::DisallowedPrefix => ListError::Unreadable,
+        });
     }
     if dir.as_os_str().is_empty() {
         return Err(ListError::Unreadable);
@@ -562,6 +625,46 @@ mod tests {
         }
         for non_unc in [r"\\.\NUL", r"\\.\COM1", r"\\.\C:\DEMO-Serie", "//./NUL"] {
             assert!(!is_unc_path(Path::new(non_unc)), "{non_unc}");
+        }
+    }
+
+    #[test]
+    fn given_globalroot_or_device_prefix_folder_when_listed_then_refused_before_open() {
+        for disallowed in [
+            r"\\?\GLOBALROOT\Device\Mup\serveur\partage\ZZ-TEST",
+            r"\\.\GLOBALROOT\Device\Mup\serveur\partage\ZZ-TEST",
+            r"\\.\PhysicalDrive0",
+            r"\\.\NUL",
+            r"\\.\C:\ZZ-TEST",
+            "//./NUL",
+            r"\\?\pipe\ZZ-TEST",
+            r"\\?\C:",
+            r"\\?\Volume{pas-un-guid}\ZZ-TEST",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}",
+        ] {
+            assert_eq!(
+                check_local_path_allowed(Path::new(disallowed)),
+                Err(LocalPathError::DisallowedPrefix),
+                "{disallowed}"
+            );
+            assert_eq!(list_folder(Path::new(disallowed)), Err(ListError::Unreadable), "{disallowed}");
+        }
+        for allowed in [
+            r"C:\ZZ-TEST\video.mkv",
+            r"\\?\C:\ZZ-TEST\video.mkv",
+            "console.flac",
+            r"sous-dossier\ZZ-TEST.mkv",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\ZZ-TEST\video.mkv",
+        ] {
+            assert_eq!(check_local_path_allowed(Path::new(allowed)), Ok(()), "{allowed}");
+        }
+        for unc in [
+            r"\\serveur\partage\ZZ-TEST",
+            r"\\?\UNC\serveur\partage\ZZ-TEST",
+            r"\\.\UNC\serveur\partage\ZZ-TEST",
+            "//serveur/partage/ZZ-TEST",
+        ] {
+            assert_eq!(check_local_path_allowed(Path::new(unc)), Err(LocalPathError::Network), "{unc}");
         }
     }
 

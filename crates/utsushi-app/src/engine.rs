@@ -567,6 +567,8 @@ enum SwapTarget {
     External(ExternalAudioSource),
     /// Retour d'une piste externe vers une piste interne du fichier vidéo (`index` dans `audio_tracks`).
     Internal { index: usize },
+    /// Ouverture initiale différée d'une nouvelle vidéo lorsque 2 anciens pilotes terminent encore.
+    Initial { rank: usize, track_id: Option<u32> },
 }
 
 struct PendingAudioSwap<S> {
@@ -575,6 +577,44 @@ struct PendingAudioSwap<S> {
     started_at: Instant,
     /// Position audio demandée au lancement du candidat, pour détecter un écart au moment de la validation.
     open_target_us: i64,
+}
+
+/// Demande de bascule mise en file non bloquante tant que 2 processus audio sont encore vivants.
+/// Bornee par le meme delai d'ouverture que `PendingAudioSwap`.
+struct QueuedAudioSwap {
+    target: SwapTarget,
+    queued_at: Instant,
+}
+
+/// Suivi partage des anciens pilotes audio deja droppes dont le processus enfant termine de facon asynchrone.
+/// Conserve au niveau `Worker` entre sessions `Play` afin de garantir au plus 2 processus audio vivants a tout
+/// instant, y compris lors d'une fermeture suivie immediatement de l'ouverture d'une autre video.
+#[derive(Clone, Default)]
+struct StoppingAudio(Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>);
+
+impl StoppingAudio {
+    /// Point unique d'abandon d'un pilote audio : inscrit son `exit_flag` avant son `Drop` asynchrone.
+    fn retire<S: AudioControl>(&self, audio: S) {
+        let flag = audio.exit_flag();
+        drop(audio);
+        if let Some(flag) = flag
+            && !flag.load(AtomicOrdering::Acquire)
+        {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(flag);
+        }
+    }
+
+    /// Purge les anciens pilotes dont le processus enfant est reellement termine et retourne le reste.
+    fn reap(&self) -> usize {
+        let mut flags = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        flags.retain(|flag| !flag.load(AtomicOrdering::Acquire));
+        flags.len()
+    }
+
+    /// Nombre d'anciens pilotes encore en cours d'arret (appeler `reap()` avant pour un compte frais).
+    fn count(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 /// Transmet `OpenExternalAudio` à la session en cours uniquement si `cmd_session` correspond à la vidéo active.
@@ -622,9 +662,9 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     /// Candidat en cours d'ouverture (piste externe ou retour à l'interne) : au plus deux fils audio vivants.
     pending_audio_swap: Option<PendingAudioSwap<S>>,
     /// Demande de bascule en attente non bloquante tant qu'un ancien pilote audio n'a pas fini son arrêt asynchrone.
-    queued_audio_swap: Option<SwapTarget>,
-    /// Drapeaux de fin réelle des anciens pilotes audio déjà droppés (arrêt asynchrone) pour garantir <= 2 processus.
-    stopping_audio: Vec<Arc<AtomicBool>>,
+    queued_audio_swap: Option<QueuedAudioSwap>,
+    /// Drapeaux de fin réelle des anciens pilotes audio déjà droppés (partagés avec `Worker` entre sessions).
+    stopping_audio: StoppingAudio,
     /// Délai maximal d'ouverture d'un candidat avant abandon.
     audio_swap_timeout: Duration,
     /// Pistes audio du fichier et celle qui joue (M.1).
@@ -750,6 +790,8 @@ struct Worker {
     audio_language: Option<SubtitleLanguage>,
     /// Piste audio sans langue retenue pour le fichier en cours d'ouverture (consommée une fois).
     audio_track_id: Option<u32>,
+    /// Anciens pilotes audio en cours d'arrêt asynchrone, conservés entre sessions `Play` (<= 2 processus).
+    stopping_audio: StoppingAudio,
 }
 
 impl Worker {
@@ -768,6 +810,7 @@ impl Worker {
             volume: 100,
             audio_language: None,
             audio_track_id: None,
+            stopping_audio: StoppingAudio::default(),
         }
     }
 
@@ -1006,6 +1049,7 @@ impl Worker {
         let mut audio_tracks = AudioTracks::from_probe(&info.tracks);
         let mut audio_retry = None;
         let mut audio = None;
+        let mut queued_audio_swap = None;
         if plan.none_readable {
             (self.sink)(Event::AudioNotice { error: UserError::new(ErrorKind::UnsupportedAudio), serial: self.serial });
         } else if let Some(first) = plan.candidates.pop_front() {
@@ -1025,15 +1069,24 @@ impl Worker {
                     start.track_id,
                 )
             };
-            match spawn(AudioStart { track_id: first.track_id, start_us, paused: false, volume: self.volume }) {
-                Ok(driver) => {
-                    audio_tracks.set_active_rank(first.rank);
-                    audio = Some(driver);
+            if self.stopping_audio.reap() < 2 {
+                match spawn(AudioStart { track_id: first.track_id, start_us, paused: false, volume: self.volume }) {
+                    Ok(driver) => {
+                        audio_tracks.set_active_rank(first.rank);
+                        audio = Some(driver);
+                    }
+                    Err(kind) => (self.sink)(Event::AudioNotice { error: UserError::new(kind), serial: self.serial }),
                 }
-                Err(kind) => (self.sink)(Event::AudioNotice { error: UserError::new(kind), serial: self.serial }),
-            }
-            if audio.is_some() {
+                if audio.is_some() {
+                    audio_retry = Some(AudioRetry::new(plan.candidates, plan.default_skipped, Box::new(spawn)));
+                }
+            } else {
+                // Deux anciens pilotes de la session precedente terminent encore : ouverture differee non bloquante.
                 audio_retry = Some(AudioRetry::new(plan.candidates, plan.default_skipped, Box::new(spawn)));
+                queued_audio_swap = Some(QueuedAudioSwap {
+                    target: SwapTarget::Initial { rank: first.rank, track_id: first.track_id },
+                    queued_at: Instant::now(),
+                });
             }
         }
         if let Some(driver) = audio.as_mut() {
@@ -1066,8 +1119,8 @@ impl Worker {
             external_audio: None,
             external_audio_active: false,
             pending_audio_swap: None,
-            queued_audio_swap: None,
-            stopping_audio: Vec::new(),
+            queued_audio_swap,
+            stopping_audio: self.stopping_audio.clone(),
             audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
             audio_tracks,
             pending_switch: None,
@@ -1254,9 +1307,16 @@ impl Worker {
 
     // --- Fin de session et erreurs -----------------------------------------------------------------------------
 
+    /// Retire tous les pilotes audio de la session courante vers `self.stopping_audio` avant de la fermer.
+    fn retire_session_audio(&mut self) {
+        if let Phase::Playing(mut play) = std::mem::replace(&mut self.phase, Phase::Idle) {
+            play.retire_all_audio();
+        }
+    }
+
     /// Libère le fils courant et le pool du rendu (sans événement).
     fn close_session(&mut self) {
-        self.phase = Phase::Idle;
+        self.retire_session_audio();
         if let Some(renderer) = &mut self.renderer {
             let _ = renderer.release_pool();
         }
@@ -1271,7 +1331,7 @@ impl Worker {
         let kind = map::kind_of_render(error);
         if matches!(error, RenderError::DeviceLost(_) | RenderError::Gpu(_)) {
             // Le périphérique est perdu : le prochain fichier recrée le rendu.
-            self.phase = Phase::Idle;
+            self.retire_session_audio();
             self.renderer = None;
             (self.sink)(Event::Failed { error: UserError::new(kind), serial: self.serial });
         } else {
@@ -1284,6 +1344,12 @@ impl Worker {
             Stop::Kind(kind) => self.fail(kind),
             Stop::Render(error) => self.fail_render(&error),
         }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.retire_session_audio();
     }
 }
 
@@ -1440,7 +1506,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             Err(kind) => {
                 let played = audio.blocks_received() > 0;
                 let (stuck, received_end) = (audio.decoder_stuck(), audio.received_end_us());
-                self.audio = None;
+                self.clear_active_audio();
                 self.relaunches.heard |= played;
                 // Décodeur coincé après du son, ou fils relancé mort sans un bloc : même piste, jamais une autre.
                 let unproven = self.relaunches.pending.is_some() && !played;
@@ -1472,7 +1538,9 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     return;
                 }
                 // Refus à l'ouverture (rien n'a joué) : piste suivante à la position courante, sans boucle.
+                self.reap_stopping_audio();
                 if !played
+                    && self.live_audio_count() < 2
                     && let Some(retry) = self.audio_retry.as_mut()
                     && let Some(next) = retry.next(
                         SpeedMute::audio_target_us(self.resume_target_us, self.audio_delay_us),
@@ -1480,8 +1548,9 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                         self.audio_volume,
                     )
                 {
-                    self.audio = Some(next);
-                    if let Some(rank) = retry.last_rank() {
+                    let rank = retry.last_rank();
+                    self.set_active_audio(next);
+                    if let Some(rank) = rank {
                         self.audio_tracks.set_active_rank(rank);
                         sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
                     }
@@ -1492,63 +1561,89 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
     }
 
-    /// Enregistre le drapeau de fin réelle d'un pilote audio avant son `Drop` asynchrone, afin de ne jamais dépasser
-    /// deux processus audio simultanément en vie.
-    fn track_stopping_audio(&mut self, audio: S) {
-        let flag = audio.exit_flag();
-        drop(audio);
-        if let Some(flag) = flag
-            && !flag.load(AtomicOrdering::Acquire)
-        {
-            self.stopping_audio.push(flag);
+    /// Point unique d'abandon d'un pilote audio : inscrit son `exit_flag` dans `stopping_audio`.
+    fn retire_audio(&mut self, audio: S) {
+        self.stopping_audio.retire(audio);
+    }
+
+    fn clear_active_audio(&mut self) {
+        if let Some(old) = self.audio.take() {
+            self.retire_audio(old);
         }
+    }
+
+    fn clear_pending_audio_swap(&mut self) {
+        if let Some(old) = self.pending_audio_swap.take() {
+            self.retire_audio(old.audio);
+        }
+    }
+
+    /// Abandonne tous les pilotes audio de la session par le point unique (appele a la fermeture de session).
+    fn retire_all_audio(&mut self) {
+        self.clear_pending_audio_swap();
+        self.clear_active_audio();
+        self.queued_audio_swap = None;
+    }
+
+    fn set_active_audio(&mut self, audio: S) {
+        self.clear_active_audio();
+        self.audio = Some(audio);
+    }
+
+    fn set_pending_audio_swap(&mut self, pending: PendingAudioSwap<S>) {
+        self.clear_pending_audio_swap();
+        self.pending_audio_swap = Some(pending);
     }
 
     /// Purge les anciens pilotes audio dont le processus enfant est réellement terminé.
     fn reap_stopping_audio(&mut self) {
-        self.stopping_audio.retain(|flag| !flag.load(AtomicOrdering::Acquire));
+        self.stopping_audio.reap();
     }
 
     /// Nombre maximal de processus audio encore vivants (actif + candidat + en cours d'arrêt asynchrone).
     fn live_audio_count(&self) -> usize {
-        usize::from(self.audio.is_some()) + usize::from(self.pending_audio_swap.is_some()) + self.stopping_audio.len()
+        usize::from(self.audio.is_some()) + usize::from(self.pending_audio_swap.is_some()) + self.stopping_audio.count()
     }
 
-    /// Fait avancer un candidat en cours d'ouverture (piste externe ou retour à une piste interne) et dépile une
-    /// demande en attente dès que l'arrêt asynchrone d'un ancien pilote libère une place (<= 2 processus audio).
-    /// L'ancien fils (`self.audio`) reste actif tant que le candidat n'a pas livré un premier bloc valide ou atteint
-    /// `has_ended()`. Sur refus ou délai dépassé, le candidat est immédiatement détruit et l'ancien fils continue.
+    /// Fait avancer un candidat en cours d'ouverture (piste externe, retour à l'interne ou ouverture initiale
+    /// différée) et dépile une demande en attente dès que l'arrêt asynchrone d'un ancien pilote libère une place
+    /// (<= 2 processus audio). Si l'ancien processus ne se termine pas avant `audio_swap_timeout`, la demande en file
+    /// est abandonnée avec avis visible, sa poignée est fermée et le son actif continue.
     fn poll_pending_audio_swap(&mut self, sink: &Sink, serial: u32) {
         self.reap_stopping_audio();
         if self.pending_audio_swap.is_none()
-            && self.live_audio_count() < 2
-            && let Some(target) = self.queued_audio_swap.take()
+            && let Some(queued) = self.queued_audio_swap.as_ref()
         {
-            self.start_audio_swap(target, sink, serial);
+            if self.live_audio_count() < 2 {
+                let queued = self.queued_audio_swap.take().expect("queued_audio_swap present");
+                self.start_audio_swap(queued.target, sink, serial);
+            } else if queued.queued_at.elapsed() >= self.audio_swap_timeout {
+                let queued = self.queued_audio_swap.take().expect("queued_audio_swap present");
+                let is_external = matches!(queued.target, SwapTarget::External(_));
+                drop(queued);
+                let notice = if is_external { ErrorKind::ExternalAudioFailed } else { ErrorKind::AudioStopped };
+                sink(Event::AudioNotice { error: UserError::new(notice), serial });
+            }
         }
         let Some(pending) = self.pending_audio_swap.as_mut() else { return };
         let is_external = matches!(pending.target, SwapTarget::External(_));
         if pending.started_at.elapsed() >= self.audio_swap_timeout {
-            if let Some(old) = self.pending_audio_swap.take() {
-                self.track_stopping_audio(old.audio);
-            }
+            self.clear_pending_audio_swap();
             let notice = if is_external { ErrorKind::ExternalAudioFailed } else { ErrorKind::AudioStopped };
             sink(Event::AudioNotice { error: UserError::new(notice), serial });
             return;
         }
         let poll_file = match &pending.target {
             SwapTarget::External(src) => &src.file,
-            SwapTarget::Internal { .. } => &self._file,
+            SwapTarget::Internal { .. } | SwapTarget::Initial { .. } => &self._file,
         };
         match pending.audio.poll(poll_file) {
             Err(kind) => {
                 let target_internal = match pending.target {
                     SwapTarget::Internal { index } => Some(index),
-                    SwapTarget::External(_) => None,
+                    SwapTarget::External(_) | SwapTarget::Initial { .. } => None,
                 };
-                if let Some(old) = self.pending_audio_swap.take() {
-                    self.track_stopping_audio(old.audio);
-                }
+                self.clear_pending_audio_swap();
                 if let Some(index) = target_internal
                     && kind == ErrorKind::UnsupportedAudio
                 {
@@ -1573,9 +1668,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         let mut audio = pending.audio;
         let open_target_us = pending.open_target_us;
         // L'ancien fils ne s'arrête qu'après le premier bloc valide (ou fin de flux) du nouveau.
-        if let Some(old) = self.audio.take() {
-            self.track_stopping_audio(old);
-        }
+        self.clear_active_audio();
         self.pending_switch = None;
         self.relaunches = Relaunches::default();
         self.relaunches.heard = audio.blocks_received() > 0;
@@ -1597,7 +1690,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             let _ = audio.seek(now_target_us);
         }
         audio.set_paused(paused);
-        self.audio = Some(audio);
+        self.set_active_audio(audio);
 
         match pending.target {
             SwapTarget::External(src) => {
@@ -1612,6 +1705,17 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 self.external_audio_active = false;
                 announce_track(&mut self.audio_tracks, index, sink, serial);
             }
+            SwapTarget::Initial { rank, .. } => {
+                self.external_audio_active = false;
+                self.audio_tracks.set_active_rank(rank);
+                sink(Event::AudioTracks { entries: self.audio_tracks.menu_entries(), serial });
+                if let Some(retry) = self.audio_retry.as_mut()
+                    && retry.notice_due()
+                {
+                    retry.notice_given();
+                    sink(Event::AudioNotice { error: UserError::new(SKIPPED_NOTICE), serial });
+                }
+            }
         }
     }
 
@@ -1619,16 +1723,14 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// sinon met `target` en attente non bloquante (dernier choix gagnant, poignée remplacée fermée aussitôt)
     /// jusqu'à la fin réelle du pilote en cours d'arrêt, sans couper le son actif.
     fn enqueue_audio_swap(&mut self, target: SwapTarget, sink: &Sink, serial: u32) {
-        if let Some(old) = self.pending_audio_swap.take() {
-            self.track_stopping_audio(old.audio);
-        }
+        self.clear_pending_audio_swap();
         self.pending_switch = None;
         self.reap_stopping_audio();
         if self.live_audio_count() < 2 {
             self.queued_audio_swap = None;
             self.start_audio_swap(target, sink, serial);
         } else {
-            self.queued_audio_swap = Some(target);
+            self.queued_audio_swap = Some(QueuedAudioSwap { target, queued_at: Instant::now() });
         }
     }
 
@@ -1655,6 +1757,17 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     Err(ErrorKind::AudioStopped)
                 }
             }
+            SwapTarget::Initial { track_id, .. } => {
+                let start =
+                    AudioStart { track_id: *track_id, start_us: target_us, paused: true, volume: self.audio_volume };
+                if let Some(spawner) = self.audio_spawner.as_mut() {
+                    spawner(&self._file, start)
+                } else if let Some(retry) = self.audio_retry.as_mut() {
+                    retry.relaunch(start)
+                } else {
+                    Err(ErrorKind::AudioStopped)
+                }
+            }
         };
         let mut audio = match spawned {
             Ok(audio) => audio,
@@ -1667,8 +1780,12 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if percent != 100 {
             audio.set_rate(percent as i32);
         }
-        self.pending_audio_swap =
-            Some(PendingAudioSwap { audio, target, started_at: Instant::now(), open_target_us: target_us });
+        self.set_pending_audio_swap(PendingAudioSwap {
+            audio,
+            target,
+            started_at: Instant::now(),
+            open_target_us: target_us,
+        });
     }
 
     /// Ouvre un fichier audio externe en secours de la piste courante : tout candidat précédent est arrêté avant d'en
@@ -1720,6 +1837,10 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// Lance un fils sur la piste en cours (ou `announce`, demandée entre-temps), en avance sur l'image et au plus tôt à
     /// `floor`, en pause : il repart quand l'image l'a rejoint. Faux s'il n'a pas pu être lancé.
     fn start_same_audio(&mut self, announce: Option<usize>, floor: Option<i64>) -> bool {
+        self.reap_stopping_audio();
+        if self.live_audio_count() >= 2 {
+            return false;
+        }
         let relaunch_external = self.external_audio_active && announce.is_none();
         let track_id = if relaunch_external {
             None
@@ -1756,7 +1877,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if percent != 100 {
             audio.set_rate(percent as i32);
         }
-        self.audio = Some(audio);
+        self.set_active_audio(audio);
         self.relaunches.pending = Some(Pending { announce, start_us: Some(start_us) });
         true
     }
@@ -1766,7 +1887,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if self.audio.as_ref().is_some_and(AudioControl::decoder_stuck) {
             return;
         }
-        self.audio = None;
+        self.clear_active_audio();
         self.pending_switch = None;
         self.pending_audio_notice = Some(kind);
     }
@@ -1970,17 +2091,25 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     }
 
     /// « Piste audio suivante » (M.1) : la piste lisible suivante en cycle ; une seule lisible : rien ne change.
+    /// Pendant une demande en cours ou en file, la dernière demande l'emporte (annule/remplace la file proprement
+    /// en fermant sa poignée).
     fn request_next_audio_track(&mut self, sink: &Sink, serial: u32) {
-        if self.pending_switch.is_some() || self.pending_audio_swap.is_some() {
+        if self.pending_switch.is_some() {
             return;
         }
         if self.external_audio_active {
             match self.audio_tracks.first_selectable() {
                 Some(index) => self.begin_return_to_internal(index, sink, serial),
-                None => sink(Event::AudioTrackSingle { serial }),
+                None => {
+                    self.clear_pending_audio_swap();
+                    self.queued_audio_swap = None;
+                    sink(Event::AudioTrackSingle { serial });
+                }
             }
             return;
         }
+        self.clear_pending_audio_swap();
+        self.queued_audio_swap = None;
         if self.audio_tracks.is_empty() {
             return;
         }
@@ -2007,7 +2136,8 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             self.begin_return_to_internal(index, sink, serial);
             return;
         }
-        self.pending_audio_swap = None;
+        self.clear_pending_audio_swap();
+        self.queued_audio_swap = None;
         if self.audio_tracks.active() == Some(index) {
             if self.audio.is_some() {
                 announce_track(&mut self.audio_tracks, index, sink, serial);
@@ -2015,7 +2145,12 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             }
             self.held_after_end |= self.ended_sent;
             if !self.start_same_audio(Some(index), None) {
-                sink(Event::AudioNotice { error: UserError::new(ErrorKind::AudioStopped), serial });
+                self.reap_stopping_audio();
+                if self.live_audio_count() >= 2 {
+                    self.enqueue_audio_swap(SwapTarget::Internal { index }, sink, serial);
+                } else {
+                    sink(Event::AudioNotice { error: UserError::new(ErrorKind::AudioStopped), serial });
+                }
             }
             return;
         }
@@ -2027,7 +2162,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if let Some(pending) = self.relaunches.pending
             && self.audio.as_ref().is_some_and(|audio| audio.blocks_received() == 0)
         {
-            self.audio = None;
+            self.clear_active_audio();
             self.held_after_end |= self.ended_sent;
             if !self.start_same_audio(Some(index), pending.start_us) {
                 self.drop_audio(ErrorKind::AudioStopped);
@@ -2970,7 +3105,7 @@ mod recyclage_fils_tests {
             external_audio_active: false,
             pending_audio_swap: None,
             queued_audio_swap: None,
-            stopping_audio: Vec::new(),
+            stopping_audio: StoppingAudio::default(),
             audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         }
     }
@@ -3473,7 +3608,7 @@ mod recyclage_fils_tests {
             external_audio_active: false,
             pending_audio_swap: None,
             queued_audio_swap: None,
-            stopping_audio: Vec::new(),
+            stopping_audio: StoppingAudio::default(),
             audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         }
     }
@@ -4240,7 +4375,7 @@ mod son_s3_tests {
             external_audio_active: false,
             pending_audio_swap: None,
             queued_audio_swap: None,
-            stopping_audio: Vec::new(),
+            stopping_audio: StoppingAudio::default(),
             audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         }
     }
@@ -5604,7 +5739,7 @@ mod son_s3_tests {
             external_audio_active: false,
             pending_audio_swap: None,
             queued_audio_swap: None,
-            stopping_audio: Vec::new(),
+            stopping_audio: StoppingAudio::default(),
             audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         }
     }
@@ -5819,7 +5954,7 @@ mod son_s3_tests {
             external_audio_active: false,
             pending_audio_swap: None,
             queued_audio_swap: None,
-            stopping_audio: Vec::new(),
+            stopping_audio: StoppingAudio::default(),
             audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
@@ -5909,7 +6044,7 @@ mod son_s3_tests {
             external_audio_active: false,
             pending_audio_swap: None,
             queued_audio_swap: None,
-            stopping_audio: Vec::new(),
+            stopping_audio: StoppingAudio::default(),
             audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
         };
         let mut renderer = SimpleRenderer { shown: Vec::new() };
@@ -7009,7 +7144,7 @@ mod son_s3_tests {
             external_audio_active: false,
             pending_audio_swap: None,
             queued_audio_swap: None,
-            stopping_audio: Vec::new(),
+            stopping_audio: StoppingAudio::default(),
             audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
             audio_tracks: tracks,
             pending_switch: None,
@@ -7597,5 +7732,195 @@ mod son_s3_tests {
         live.fetch_sub(1, Ordering::AcqRel);
         drop(play);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 2 (delai de `queued_audio_swap` + `request_next_audio_track` pendant une file) :
+    /// GIVEN un ancien processus qui ne se termine pas WHEN une piste est demandee
+    /// THEN erreur visible apres le delai, poignee fermee et le son en cours continue.
+    /// Et GIVEN une demande en file WHEN `request_next_audio_track` est appele
+    /// THEN la derniere demande l'emporte et ferme la poignee en file.
+    #[test]
+    fn given_stuck_stopping_audio_when_queued_swap_times_out_then_error_emitted_handle_closed_and_active_audio_continues()
+     {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("ZZ-TEST-engine-queued-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path1 = dir.join("ZZ-TEST-stuck-cand1.flac");
+        let path2 = dir.join("ZZ-TEST-queued-timeout.flac");
+        let path3 = dir.join("ZZ-TEST-queued-next-cancels.flac");
+        for p in [&path1, &path2, &path3] {
+            std::fs::write(p, b"fLaC").unwrap();
+        }
+        let open_no_delete = |p: &std::path::Path| {
+            std::fs::OpenOptions::new().read(true).share_mode(1).open(p).expect("ouverture RO sans FILE_SHARE_DELETE")
+        };
+
+        type AsyncTrackedLog = Arc<Mutex<Vec<(Arc<Mutex<TrackedAudioState>>, Arc<AtomicBool>)>>>;
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let flags: AsyncTrackedLog = Arc::default();
+
+        let (active, active_st, active_flag) = TrackedAudio::new_async(
+            AudioStart { track_id: Some(1), start_us: 5_000_000, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        active_st.lock().unwrap().blocks = 5;
+
+        let spawner: ExternalAudioSpawner<TrackedAudio> = {
+            let live = Arc::clone(&live);
+            let peak = Arc::clone(&peak);
+            let flags = Arc::clone(&flags);
+            Box::new(move |_file, start| {
+                let (audio, st, flag) = TrackedAudio::new_async(start, Arc::clone(&live), &peak);
+                flags.lock().unwrap().push((st, flag));
+                Ok(audio)
+            })
+        };
+
+        let (sink, events) = test_sink();
+        let mut play = make_play_tracked(Some(active), internal_tracks_2(), spawner);
+        play.audio_tracks.set_active(0);
+        play.audio_swap_timeout = Duration::from_millis(15);
+
+        // 1. cand1 demarre (2 vivants), puis cand2 le remplace -> cand1 bloque en stopping_audio, cand2 est en file.
+        play.request_open_external_audio(open_no_delete(&path1), "ZZ-TEST-1.flac".into(), &sink, 1);
+        play.request_open_external_audio(open_no_delete(&path2), "ZZ-TEST-2.flac".into(), &sink, 1);
+        assert!(play.queued_audio_swap.is_some());
+        assert!(std::fs::remove_file(&path2).is_err(), "la poignee de cand2 est tenue en file");
+
+        // 2. Depassement du delai alors que cand1 ne se termine toujours pas -> erreur visible, poignee fermee, son actif intact.
+        std::thread::sleep(Duration::from_millis(25));
+        play.poll_audio(&sink, 1);
+        assert!(play.queued_audio_swap.is_none(), "la file doit etre videe apres delai");
+        std::fs::remove_file(&path2).expect("la poignee en file doit etre fermee apres delai");
+        assert!(!active_st.lock().unwrap().dropped, "le son en cours doit continuer intact");
+        assert!(
+            events.lock().unwrap().iter().any(|e| matches!(
+                e,
+                Event::AudioNotice { error, .. } if error.kind == ErrorKind::ExternalAudioFailed
+            )),
+            "une erreur visible doit etre emise apres delai"
+        );
+
+        // 3. Nouvelle demande en file (cand3), puis `request_next_audio_track` pendant que cand3 attend :
+        //    la derniere demande l'emporte et ferme la poignee de cand3 immediatement.
+        play.audio_swap_timeout = Duration::from_secs(5);
+        play.request_open_external_audio(open_no_delete(&path3), "ZZ-TEST-3.flac".into(), &sink, 1);
+        assert!(play.queued_audio_swap.is_some());
+        assert!(std::fs::remove_file(&path3).is_err(), "poignee de cand3 tenue en file");
+        play.request_next_audio_track(&sink, 1);
+        assert!(play.queued_audio_swap.is_none(), "request_next_audio_track doit annuler la file");
+        std::fs::remove_file(&path3).expect("la poignee de cand3 doit etre fermee immediatement");
+        assert_eq!(play.pending_switch, Some(1), "bascule vers la piste interne suivante lancee");
+        assert_eq!(peak.load(Ordering::Acquire), 2, "jamais plus de 2 processus vivants");
+
+        // Nettoyage.
+        flags.lock().unwrap()[0].1.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        active_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        drop(play);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 2 (<= 2 processus vivants sur choix rapides melant piste interne, piste externe et nouvelle video) :
+    /// GIVEN des choix rapides melant piste interne, piste externe et ouverture d'une nouvelle video B
+    /// THEN jamais plus de 2 processus audio vivants a tout instant, et la nouvelle video demarre son son des qu'une
+    /// place se libere.
+    #[test]
+    fn given_rapid_mixed_internal_external_and_new_video_switches_then_at_most_two_audio_processes_live() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type AsyncTrackedLog = Arc<Mutex<Vec<(Arc<Mutex<TrackedAudioState>>, Arc<AtomicBool>)>>>;
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let flags: AsyncTrackedLog = Arc::default();
+        let shared_stopping = StoppingAudio::default();
+
+        let make_spawner = |live: Arc<AtomicUsize>, peak: Arc<AtomicUsize>, flags: AsyncTrackedLog| {
+            let spawner: ExternalAudioSpawner<TrackedAudio> = Box::new(move |_file, start| {
+                let (audio, st, flag) = TrackedAudio::new_async(start, Arc::clone(&live), &peak);
+                flags.lock().unwrap().push((st, flag));
+                Ok(audio)
+            });
+            spawner
+        };
+
+        let (active_a, active_a_st, active_a_flag) = TrackedAudio::new_async(
+            AudioStart { track_id: Some(1), start_us: 5_000_000, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        active_a_st.lock().unwrap().blocks = 5;
+
+        let (sink, events) = test_sink();
+        let mut play_a = make_play_tracked(
+            Some(active_a),
+            internal_tracks_2(),
+            make_spawner(Arc::clone(&live), Arc::clone(&peak), Arc::clone(&flags)),
+        );
+        play_a.stopping_audio = shared_stopping.clone();
+        play_a.audio_tracks.set_active(0);
+
+        // 1. Video A : choix externe 1 (2 vivants : active_a + ext1), puis choix interne 2 via menu -> ext1 passe
+        //    dans stopping_audio (point unique).
+        play_a.request_open_external_audio(dummy_ro_file("mix-ext1"), "ZZ-TEST-ext1.flac".into(), &sink, 1);
+        assert_eq!(live.load(Ordering::Acquire), 2);
+        play_a.request_audio_track(2, &sink, 1);
+        assert_eq!(shared_stopping.reap(), 1, "ext1 doit etre inscrit dans stopping_audio par request_audio_track");
+        assert_eq!(live.load(Ordering::Acquire), 2);
+
+        // 2. Choix externe 2 pendant que ext1 termine encore -> mis en file sans depasser 2.
+        play_a.request_open_external_audio(dummy_ro_file("mix-ext2"), "ZZ-TEST-ext2.flac".into(), &sink, 1);
+        assert_eq!(flags.lock().unwrap().len(), 1, "aucun 3e processus ne doit etre lance");
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+
+        // 3. Fermeture rapide de la video A (`close_session` -> `retire_all_audio`) alors que active_a et ext1 ne
+        //    sont pas encore sortis : tous deux passent dans `shared_stopping` (2 processus en cours d'arret).
+        play_a.retire_all_audio();
+        drop(play_a);
+        assert_eq!(shared_stopping.reap(), 2, "retire_all_audio doit inscrire active_a dans stopping_audio partage");
+
+        // 4. Ouverture immediate de la video B partageant le meme `StoppingAudio` (comme `Worker::begin_decode`) :
+        //    tant que les 2 anciens processus de A sont vivants, l'audio initial de B reste en file (<= 2).
+        let mut play_b = make_play_tracked(
+            None,
+            internal_tracks_2(),
+            make_spawner(Arc::clone(&live), Arc::clone(&peak), Arc::clone(&flags)),
+        );
+        play_b.stopping_audio = shared_stopping.clone();
+        play_b.queued_audio_swap = Some(QueuedAudioSwap {
+            target: SwapTarget::Initial { rank: 0, track_id: Some(1) },
+            queued_at: Instant::now(),
+        });
+        play_b.poll_audio(&sink, 2);
+        assert_eq!(flags.lock().unwrap().len(), 1, "video B ne doit pas spawner tant que 2 anciens vivent");
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+
+        // 5. Un ancien processus de A (ext1) termine -> video B lance son audio (toujours <= 2).
+        flags.lock().unwrap()[0].1.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        play_b.poll_audio(&sink, 2);
+        assert_eq!(flags.lock().unwrap().len(), 2, "video B doit demarrer son audio des qu'une place se libere");
+        assert_eq!(live.load(Ordering::Acquire), 2);
+        assert_eq!(peak.load(Ordering::Acquire), 2, "JAMAIS plus de 2 processus audio vivants");
+
+        // 6. L'audio de video B livre un bloc -> valide sur video B.
+        flags.lock().unwrap()[1].0.lock().unwrap().blocks = 1;
+        play_b.poll_audio(&sink, 2);
+        assert!(play_b.audio.is_some());
+        assert_eq!(play_b.audio_tracks.active(), Some(0));
+        assert!(events.lock().unwrap().iter().any(|e| matches!(e, Event::AudioTracks { serial: 2, .. })));
+
+        // Nettoyage.
+        active_a_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        flags.lock().unwrap()[1].1.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        drop(play_b);
     }
 }
