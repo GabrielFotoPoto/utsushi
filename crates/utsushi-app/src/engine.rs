@@ -1567,7 +1567,8 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     }
 
     /// Choix d'une piste par son identifiant (menu, M.2) : sans effet si elle est inconnue, illisible ou si une
-    /// bascule est en cours ; rechoisir la piste déjà jouée la ré-annonce (pour la retenir) sans relancer le son.
+    /// bascule est en cours ; rechoisir la piste déjà jouée la ré-annonce (pour la retenir) sans relancer le son si
+    /// celui-ci tourne, ou tente de relancer le son s'il est tombé après une panne.
     fn request_audio_track(&mut self, track_id: u32, sink: &Sink, serial: u32) {
         if self.pending_switch.is_some() {
             return;
@@ -1579,7 +1580,14 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             return;
         }
         if self.audio_tracks.active() == Some(index) {
-            announce_track(&mut self.audio_tracks, index, sink, serial);
+            if self.audio.is_some() {
+                announce_track(&mut self.audio_tracks, index, sink, serial);
+                return;
+            }
+            self.held_after_end |= self.ended_sent;
+            if !self.start_same_audio(Some(index), None) {
+                sink(Event::AudioNotice { error: UserError::new(ErrorKind::AudioStopped), serial });
+            }
             return;
         }
         self.begin_switch(index);
@@ -4067,6 +4075,54 @@ mod son_s3_tests {
             "Event::AudioTrack attendu pour la piste deja jouee : {:?}",
             track_events(&events)
         );
+    }
+
+    /// GIVEN le son arrete apres une panne WHEN l'utilisateur rechoisit la piste deja cochee et que le relancement
+    /// reussit THEN un fils audio est relance sur cette piste (sans fausse annonce prematuree) et la piste est
+    /// annoncee des le premier bloc.
+    #[test]
+    fn given_stopped_audio_when_active_track_reselected_and_relaunch_succeeds_then_audio_restarts() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_sound(&starts);
+        play.audio = None;
+        let (sink, events) = test_sink();
+
+        play.request_audio_track(2, &sink, 9);
+
+        assert!(play.audio.is_some(), "le son doit etre relance sur la piste deja cochee");
+        let launched = starts.lock().expect("starts");
+        assert_eq!(launched.len(), 1, "un relancement attendu : {launched:?}");
+        assert_eq!(launched[0].track_id, Some(2));
+        drop(launched);
+        assert!(track_events(&events).is_empty(), "pas d'annonce avant que le son ne reparte");
+        assert!(audio_notices(&events).is_empty(), "pas d'avis d'erreur si la relance demarre");
+
+        play.audio.as_mut().expect("audio relance").blocks = 1;
+        play.poll_audio(&sink, 9);
+        assert!(
+            matches!(
+                track_events(&events).as_slice(),
+                [Event::AudioTrack { index: 1, total: 3, track_id: Some(2), serial: 9, .. }]
+            ),
+            "Event::AudioTrack attendu apres redemarrage effectif : {:?}",
+            track_events(&events)
+        );
+    }
+
+    /// GIVEN le son arrete apres une panne et impossible a relancer WHEN l'utilisateur rechoisit la piste deja cochee
+    /// THEN un avis AudioStopped dit pourquoi le son ne peut pas repartir et aucune fausse annonce AudioTrack ne part.
+    #[test]
+    fn given_stopped_audio_when_active_track_reselected_and_relaunch_fails_then_audio_stopped_notice_is_emitted() {
+        let mut play = play_with_three_tracks();
+        play.audio = None;
+        play.audio_retry = None;
+        let (sink, events) = test_sink();
+
+        play.request_audio_track(2, &sink, 9);
+
+        assert!(play.audio.is_none());
+        assert_eq!(audio_notices(&events), [ErrorKind::AudioStopped]);
+        assert!(track_events(&events).is_empty(), "aucune annonce AudioTrack si la relance echoue");
     }
 
     /// Point 5 : GIVEN Worker qui recoit SetAudioLanguage et SetAudioTrackId WHEN begin_decode planifie l'audio
