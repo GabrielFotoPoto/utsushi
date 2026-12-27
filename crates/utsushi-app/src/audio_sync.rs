@@ -201,6 +201,11 @@ impl SpeedMute {
         self.state != MuteState::Audible
     }
 
+    /// Vrai quand le son est préparé en pause et attend que l'image atteigne `due_us`.
+    pub fn is_rejoining(&self) -> bool {
+        matches!(self.state, MuteState::Rejoining { .. })
+    }
+
     /// Où le son préparé attend l'image, s'il n'est pas encore reparti.
     #[cfg(target_os = "macos")]
     pub fn waiting_at_us(&self) -> Option<i64> {
@@ -355,6 +360,62 @@ impl SpeedMute {
         } else {
             let at_us = self.lead_with_delay(percent, video_pos_us, None, audio_delay_us);
             audio.seek(at_us)?;
+        }
+        Ok(())
+    }
+
+    /// Recalcule l'attente (`due_us` et, si besoin, la cible de reprise) quand le décalage change pendant
+    /// [`MuteState::Rejoining`], même pour un petit pas (`<= AUDIO_DELAY_SMOOTH_MAX_US`).
+    pub fn update_rejoining_delay(
+        &mut self,
+        percent: u32,
+        video_pos_us: i64,
+        user_paused: bool,
+        audio: Option<&mut impl AudioControl>,
+        clock: &mut AudioSyncState,
+        audio_delay_us: i64,
+    ) -> Result<(), ErrorKind> {
+        let MuteState::Rejoining { at_us, past_damage, .. } = self.state else {
+            return Ok(());
+        };
+        if !AUDIBLE_RATES.contains(&percent) {
+            return Ok(());
+        }
+        let Some(audio) = audio else { return Ok(()) };
+        let scaled = |wall_us: i64| wall_us * i64::from(percent) / 100;
+        if user_paused {
+            if !past_damage {
+                let target = Self::audio_target_us(video_pos_us, audio_delay_us);
+                if target != at_us {
+                    audio.seek(target)?;
+                }
+                audio.set_paused(true);
+                if video_pos_us < audio_delay_us {
+                    self.state = MuteState::Rejoining {
+                        at_us: 0,
+                        due_us: audio_delay_us.saturating_sub(scaled(OUTPUT_START_US)),
+                        past_damage: false,
+                    };
+                } else {
+                    self.state = MuteState::Audible;
+                    self.is_announced = false;
+                }
+            } else {
+                let due_us = at_us.saturating_add(audio_delay_us).saturating_sub(scaled(OUTPUT_START_US));
+                self.state = MuteState::Rejoining { at_us, due_us, past_damage: true };
+            }
+            return Ok(());
+        }
+        let rejoin_video_us = at_us.saturating_add(audio_delay_us);
+        if rejoin_video_us >= video_pos_us {
+            let due_us = rejoin_video_us.saturating_sub(scaled(OUTPUT_START_US));
+            self.state = MuteState::Rejoining { at_us, due_us, past_damage };
+        } else {
+            clock.reset();
+            audio.set_paused(true);
+            let floor = past_damage.then_some(at_us);
+            let next_at_us = self.lead_with_delay(percent, video_pos_us, floor, audio_delay_us);
+            audio.seek(next_at_us)?;
         }
         Ok(())
     }

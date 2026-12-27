@@ -1662,10 +1662,23 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         let new_us = i64::from(next_ms) * 1_000;
         self.audio_delay_us = new_us;
         // Sous 200 ms : ajustement lisse sans saut du fils audio ; au-delà : seul le fils audio saute via SpeedMute.
+        // Si le son attend déjà l'image (`Rejoining`), même un petit pas doit recalculer `due_us` (et la cible si besoin).
         if new_us.abs_diff(old_us) > AUDIO_DELAY_SMOOTH_MAX_US as u64 {
             let percent = self.pacer.rate_percent();
             self.pacer.reset();
             if let Err(kind) = self.speed_mute.resync_delay(
+                percent,
+                self.resume_target_us,
+                self.paused || self.held_after_end,
+                self.audio.as_mut(),
+                &mut self.audio_sync,
+                new_us,
+            ) {
+                self.drop_audio(kind);
+            }
+        } else if new_us != old_us && self.speed_mute.is_rejoining() {
+            let percent = self.pacer.rate_percent();
+            if let Err(kind) = self.speed_mute.update_rejoining_delay(
                 percent,
                 self.resume_target_us,
                 self.paused || self.held_after_end,
@@ -5415,5 +5428,189 @@ mod son_s3_tests {
         play.reset_audio_delay(&sink, 7);
         assert_eq!(play.audio_delay_us, 0);
         assert_eq!(events.lock().expect("ev").len(), before, "aucun evenement sans piste audio");
+    }
+
+    /// PR 4 (Rejoining + petits pas) :
+    /// GIVEN un son en attente a 0 avec +2000 ms (due_us vers 2 s)
+    /// WHEN 40 appuis de -50 ms ramenent le decalage a 0 ms (chaque pas <= 200 ms)
+    /// THEN due_us est recalcule a chaque pas et le son repart immediatement a 0 sans attendre 2 s.
+    #[test]
+    fn given_rejoining_audio_when_delay_adjusted_by_small_steps_then_due_time_updates_and_resumes_immediately() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play.resume_target_us = 0;
+        play.audio_delay_us = 2_000_000;
+        let sink: Sink = Box::new(|_| {});
+
+        // Saut a 0 avec +2000 ms : le son attend a 0 que l'image atteigne 2 s.
+        play.speed_mute.seek_with_delay(100, 0, false, play.audio.as_mut(), 2_000_000).expect("seek");
+        assert!(play.speed_mute.is_silent());
+
+        // 10 pas de -50 ms => +1500 ms : l'attente recule vers 1,5 s sans seek audio inutile.
+        play.audio.as_mut().expect("audio").calls.clear();
+        for _ in 0..10 {
+            play.adjust_audio_delay(-50, &sink, 7);
+        }
+        assert_eq!(play.audio_delay_us, 1_500_000);
+        assert!(
+            play.audio.as_ref().expect("audio").calls.is_empty(),
+            "at_us=0 reste valide tant que video_pos <= new_delay"
+        );
+        let due_1500 = 1_500_000 - crate::audio_sync::OUTPUT_START_US;
+        play.speed_mute.rejoin(due_1500 - 1, play.audio.as_mut(), &mut play.audio_sync);
+        assert!(play.speed_mute.is_silent(), "pas encore a 1,5 s");
+
+        // 30 pas de -50 ms supplementaires (40 au total) => 0 ms : le son repart aussitot a t=0.
+        for _ in 0..30 {
+            play.adjust_audio_delay(-50, &sink, 7);
+        }
+        assert_eq!(play.audio_delay_us, 0);
+        play.speed_mute.rejoin(0, play.audio.as_mut(), &mut play.audio_sync);
+        assert!(!play.speed_mute.is_silent(), "le son doit repartir a t=0 sans attendre 2 s");
+        assert_eq!(
+            play.audio.as_ref().expect("audio").calls.last().map(String::as_str),
+            Some("pause false"),
+            "la sortie audio doit etre relancee"
+        );
+    }
+
+    /// PR 4 (Rejoining + petits pas quand l'image a avance) :
+    /// GIVEN un son en attente a 0 avec image a 1 s et decalage +1050 ms
+    /// WHEN deux petits pas de -50 ms ramenent le decalage a +950 ms (< position image)
+    /// THEN le son est recale en avance au lieu de repartir a 0 et de figer l'image.
+    #[test]
+    fn given_rejoining_audio_when_small_step_moves_target_behind_video_then_audio_reseeks_ahead() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play.resume_target_us = 1_000_000;
+        play.audio_delay_us = 1_050_000;
+        let sink: Sink = Box::new(|_| {});
+
+        play.speed_mute.seek_with_delay(100, 1_000_000, false, play.audio.as_mut(), 1_050_000).expect("seek");
+        play.audio.as_mut().expect("audio").calls.clear();
+
+        // -50 ms => +1000 ms (rejoin_video = 1_000_000 == video_pos : encore valide sans seek).
+        play.adjust_audio_delay(-50, &sink, 7);
+        assert!(play.audio.as_ref().expect("audio").calls.is_empty());
+
+        // -50 ms => +950 ms (rejoin_video = 950_000 < 1_000_000 : doit recaler en avance).
+        play.adjust_audio_delay(-50, &sink, 7);
+        let expected_at = (1_000_000 + crate::audio_sync::REJOIN_LEAD_US) - 950_000;
+        assert_eq!(
+            play.audio.as_ref().expect("audio").calls,
+            vec!["pause true".to_string(), format!("saut {expected_at}")]
+        );
+        let expected_due = (1_000_000 + crate::audio_sync::REJOIN_LEAD_US) - crate::audio_sync::OUTPUT_START_US;
+        play.speed_mute.rejoin(expected_due - 1, play.audio.as_mut(), &mut play.audio_sync);
+        assert!(play.speed_mute.is_silent());
+        play.speed_mute.rejoin(expected_due, play.audio.as_mut(), &mut play.audio_sync);
+        assert!(!play.speed_mute.is_silent());
+    }
+
+    /// PR 4 (Rejoining + petits pas apres changement de vitesse, pause/reprise et relance past_damage) :
+    /// Verifie que due_us et la reprise restent exacts dans chacun de ces cas.
+    #[test]
+    fn given_rejoining_after_rate_pause_or_relaunch_when_small_delay_steps_applied_then_rejoin_stays_exact() {
+        let sink: Sink = Box::new(|_| {});
+
+        // 1) Changement de vitesse 1x -> 2x en Rejoining puis petits pas : due_us tient compte de 2x.
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play.resume_target_us = 0;
+        play.audio_delay_us = 2_000_000;
+        play.speed_mute.seek_with_delay(100, 0, false, play.audio.as_mut(), 2_000_000).expect("seek");
+        play.set_rate(200, &sink, 7);
+        for _ in 0..10 {
+            play.adjust_audio_delay(-50, &sink, 7);
+        }
+        assert_eq!(play.audio_delay_us, 1_500_000);
+        let due_2x = 1_500_000 - crate::audio_sync::OUTPUT_START_US * 2;
+        play.speed_mute.rejoin(due_2x - 1, play.audio.as_mut(), &mut play.audio_sync);
+        assert!(play.speed_mute.is_silent(), "a 2x, ne doit pas repartir avant due_2x");
+        play.speed_mute.rejoin(due_2x, play.audio.as_mut(), &mut play.audio_sync);
+        assert!(!play.speed_mute.is_silent(), "a 2x, doit repartir exactement a due_2x");
+
+        // 2) Pause en Rejoining + petits pas jusqu'a 0 ms + reprise : repart immediatement.
+        let mut play_pause = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play_pause.resume_target_us = 0;
+        play_pause.audio_delay_us = 2_000_000;
+        play_pause.speed_mute.seek_with_delay(100, 0, false, play_pause.audio.as_mut(), 2_000_000).expect("seek");
+        play_pause.request_pause();
+        for _ in 0..40 {
+            play_pause.adjust_audio_delay(-50, &sink, 7);
+        }
+        assert_eq!(play_pause.audio_delay_us, 0);
+        play_pause.audio.as_mut().expect("audio").calls.clear();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        play_pause.request_resume(&mut renderer).expect("resume");
+        assert!(!play_pause.speed_mute.is_silent(), "apres pause + retour a 0 ms, plus rien a attendre");
+        assert_eq!(
+            play_pause.audio.as_ref().expect("audio").calls,
+            vec!["pause false".to_string()],
+            "reprise doit relancer le son immediatement"
+        );
+
+        // 2b) Pause en Rejoining + petits pas partiels (+1500 ms) + reprise : reste en attente jusqu'a 1,5 s.
+        let mut play_pause_partial = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play_pause_partial.resume_target_us = 0;
+        play_pause_partial.audio_delay_us = 2_000_000;
+        play_pause_partial
+            .speed_mute
+            .seek_with_delay(100, 0, false, play_pause_partial.audio.as_mut(), 2_000_000)
+            .expect("seek");
+        play_pause_partial.request_pause();
+        for _ in 0..10 {
+            play_pause_partial.adjust_audio_delay(-50, &sink, 7);
+        }
+        assert_eq!(play_pause_partial.audio_delay_us, 1_500_000);
+        play_pause_partial.request_resume(&mut renderer).expect("resume");
+        assert!(play_pause_partial.speed_mute.is_silent(), "reste en attente apres reprise tant que < 1,5 s");
+        let due_1500 = 1_500_000 - crate::audio_sync::OUTPUT_START_US;
+        play_pause_partial.speed_mute.rejoin(
+            due_1500 - 1,
+            play_pause_partial.audio.as_mut(),
+            &mut play_pause_partial.audio_sync,
+        );
+        assert!(play_pause_partial.speed_mute.is_silent());
+        play_pause_partial.speed_mute.rejoin(
+            due_1500,
+            play_pause_partial.audio.as_mut(),
+            &mut play_pause_partial.audio_sync,
+        );
+        assert!(!play_pause_partial.speed_mute.is_silent());
+
+        // 2c) Saut apres petits pas en Rejoining : utilise le nouveau decalage (+1500 ms) pour la nouvelle attente.
+        play_pause_partial
+            .speed_mute
+            .seek_with_delay(100, 500_000, false, play_pause_partial.audio.as_mut(), play_pause_partial.audio_delay_us)
+            .expect("seek");
+        assert!(play_pause_partial.speed_mute.is_silent());
+        play_pause_partial.speed_mute.rejoin(
+            due_1500 - 1,
+            play_pause_partial.audio.as_mut(),
+            &mut play_pause_partial.audio_sync,
+        );
+        assert!(play_pause_partial.speed_mute.is_silent());
+        play_pause_partial.speed_mute.rejoin(
+            due_1500,
+            play_pause_partial.audio.as_mut(),
+            &mut play_pause_partial.audio_sync,
+        );
+        assert!(!play_pause_partial.speed_mute.is_silent());
+
+        // 3) Relance past_damage (floor_us) + petit pas : due_us avance sans reculer sur le paquet bloquant.
+        let mut play_relaunch = make_play_with_scripted_audio(ScriptedAudio { blocks: 4, ..Default::default() });
+        play_relaunch.resume_target_us = 10_000_000;
+        play_relaunch.audio_delay_us = 0;
+        let at = play_relaunch.speed_mute.lead_with_delay(100, 10_000_000, Some(10_600_000), 0);
+        assert_eq!(at, 10_600_000);
+        play_relaunch.audio.as_mut().expect("audio").calls.clear();
+        play_relaunch.adjust_audio_delay(100, &sink, 7);
+        assert!(
+            play_relaunch.audio.as_ref().expect("audio").calls.is_empty(),
+            "past_damage ne doit pas reculer ni reseeker si at_us + delay >= video_pos"
+        );
+        let due_relaunch = 10_700_000 - crate::audio_sync::OUTPUT_START_US;
+        play_relaunch.speed_mute.rejoin(due_relaunch - 1, play_relaunch.audio.as_mut(), &mut play_relaunch.audio_sync);
+        assert!(play_relaunch.speed_mute.is_silent());
+        play_relaunch.speed_mute.rejoin(due_relaunch, play_relaunch.audio.as_mut(), &mut play_relaunch.audio_sync);
+        assert!(!play_relaunch.speed_mute.is_silent());
     }
 }
