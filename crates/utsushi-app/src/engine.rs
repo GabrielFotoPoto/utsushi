@@ -569,6 +569,8 @@ enum SwapTarget {
     Internal { index: usize },
     /// Ouverture initiale différée d'une nouvelle vidéo lorsque 2 anciens pilotes terminent encore.
     Initial { rank: usize, track_id: Option<u32> },
+    /// Repli `audio_retry` d'une ouverture initiale différée, mis en file tant que 2 pilotes terminent encore.
+    InitialRetry { fallback_error: ErrorKind },
 }
 
 struct PendingAudioSwap<S> {
@@ -1635,15 +1637,20 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
         let poll_file = match &pending.target {
             SwapTarget::External(src) => &src.file,
-            SwapTarget::Internal { .. } | SwapTarget::Initial { .. } => &self._file,
+            SwapTarget::Internal { .. } | SwapTarget::Initial { .. } | SwapTarget::InitialRetry { .. } => &self._file,
         };
         match pending.audio.poll(poll_file) {
             Err(kind) => {
                 let target_internal = match pending.target {
                     SwapTarget::Internal { index } => Some(index),
-                    SwapTarget::External(_) | SwapTarget::Initial { .. } => None,
+                    SwapTarget::External(_) | SwapTarget::Initial { .. } | SwapTarget::InitialRetry { .. } => None,
                 };
+                let is_initial = matches!(pending.target, SwapTarget::Initial { .. });
                 self.clear_pending_audio_swap();
+                if is_initial {
+                    self.retry_initial_audio(kind, sink, serial);
+                    return;
+                }
                 if let Some(index) = target_internal
                     && kind == ErrorKind::UnsupportedAudio
                 {
@@ -1716,6 +1723,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     sink(Event::AudioNotice { error: UserError::new(SKIPPED_NOTICE), serial });
                 }
             }
+            SwapTarget::InitialRetry { .. } => {}
         }
     }
 
@@ -1768,11 +1776,19 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     Err(ErrorKind::AudioStopped)
                 }
             }
+            SwapTarget::InitialRetry { fallback_error } => {
+                self.retry_initial_audio(*fallback_error, sink, serial);
+                return;
+            }
         };
         let mut audio = match spawned {
             Ok(audio) => audio,
             Err(kind) => {
-                sink(Event::AudioNotice { error: UserError::new(kind), serial });
+                if matches!(target, SwapTarget::Initial { .. }) {
+                    self.retry_initial_audio(kind, sink, serial);
+                } else {
+                    sink(Event::AudioNotice { error: UserError::new(kind), serial });
+                }
                 return;
             }
         };
@@ -1783,6 +1799,42 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.set_pending_audio_swap(PendingAudioSwap {
             audio,
             target,
+            started_at: Instant::now(),
+            open_target_us: target_us,
+        });
+    }
+
+    /// Repli d'ouverture initiale différée via `audio_retry`, en préservant la borne `<= 2` processus audio vivants.
+    fn retry_initial_audio(&mut self, kind: ErrorKind, sink: &Sink, serial: u32) {
+        self.reap_stopping_audio();
+        let has_remaining = self.audio_retry.as_ref().is_some_and(|retry| retry.remaining() > 0);
+        if !has_remaining {
+            sink(Event::AudioNotice { error: UserError::new(kind), serial });
+            return;
+        }
+        if self.live_audio_count() >= 2 {
+            self.queued_audio_swap = Some(QueuedAudioSwap {
+                target: SwapTarget::InitialRetry { fallback_error: kind },
+                queued_at: Instant::now(),
+            });
+            return;
+        }
+        let target_us = SpeedMute::audio_target_us(self.resume_target_us, self.audio_delay_us);
+        let next = self.audio_retry.as_mut().and_then(|retry| {
+            let audio = retry.next(target_us, true, self.audio_volume)?;
+            Some((audio, retry.last_rank().unwrap_or(0)))
+        });
+        let Some((mut audio, rank)) = next else {
+            sink(Event::AudioNotice { error: UserError::new(kind), serial });
+            return;
+        };
+        let percent = self.pacer.rate_percent();
+        if percent != 100 {
+            audio.set_rate(percent as i32);
+        }
+        self.set_pending_audio_swap(PendingAudioSwap {
+            audio,
+            target: SwapTarget::Initial { rank, track_id: None },
             started_at: Instant::now(),
             open_target_us: target_us,
         });
@@ -7922,5 +7974,252 @@ mod son_s3_tests {
         flags.lock().unwrap()[1].1.store(true, Ordering::Release);
         live.fetch_sub(1, Ordering::AcqRel);
         drop(play_b);
+    }
+
+    #[test]
+    fn given_two_stopping_audio_processes_when_deferred_initial_first_track_fails_then_second_track_plays_with_notice_and_at_most_two_live()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type AsyncTrackedLog = Arc<Mutex<Vec<(Option<u32>, Arc<Mutex<TrackedAudioState>>, Arc<AtomicBool>)>>>;
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let spawned: AsyncTrackedLog = Arc::default();
+        let shared_stopping = StoppingAudio::default();
+
+        // Deux anciens processus encore en cours d'arret asynchrone (2 vivants).
+        let (old1, _, old1_flag) = TrackedAudio::new_async(
+            AudioStart { track_id: Some(10), start_us: 0, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        let (old2, _, old2_flag) = TrackedAudio::new_async(
+            AudioStart { track_id: Some(11), start_us: 0, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        shared_stopping.retire(old1);
+        shared_stopping.retire(old2);
+        assert_eq!(live.load(Ordering::Acquire), 2);
+
+        let make_spawn = |live: Arc<AtomicUsize>, peak: Arc<AtomicUsize>, spawned: AsyncTrackedLog| {
+            move |start: AudioStart| -> Result<TrackedAudio, ErrorKind> {
+                let (audio, st, flag) = TrackedAudio::new_async(start, Arc::clone(&live), &peak);
+                if start.track_id == Some(1) {
+                    st.lock().unwrap().poll_err = Some(ErrorKind::UnsupportedAudio);
+                }
+                spawned.lock().unwrap().push((start.track_id, st, flag));
+                Ok(audio)
+            }
+        };
+
+        let spawner_fn = make_spawn(Arc::clone(&live), Arc::clone(&peak), Arc::clone(&spawned));
+        let spawner: ExternalAudioSpawner<TrackedAudio> = Box::new(move |_file, start| spawner_fn(start));
+
+        let (sink, events) = test_sink();
+        let mut play = make_play_tracked(None, internal_tracks_2(), spawner);
+        play.stopping_audio = shared_stopping.clone();
+        play.audio_retry = Some(AudioRetry::new(
+            VecDeque::from([AudioCandidate { rank: 1, track_id: Some(2) }]),
+            false,
+            Box::new(make_spawn(Arc::clone(&live), Arc::clone(&peak), Arc::clone(&spawned))),
+        ));
+        play.queued_audio_swap = Some(QueuedAudioSwap {
+            target: SwapTarget::Initial { rank: 0, track_id: Some(1) },
+            queued_at: Instant::now(),
+        });
+
+        // Tant que les 2 anciens processus vivent, rien ne demarre.
+        play.poll_audio(&sink, 2);
+        assert!(spawned.lock().unwrap().is_empty());
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+
+        // Une place se libere (old1 termine) -> piste 1 demarre (live = 2 : old2 + piste 1) et echoue au poll.
+        old1_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        play.poll_audio(&sink, 2);
+        assert_eq!(spawned.lock().unwrap().len(), 1, "seule la 1re piste doit demarrer pendant que old2 vit");
+        assert_eq!(spawned.lock().unwrap()[0].0, Some(1));
+        assert_eq!(live.load(Ordering::Acquire), 2, "old2 + piste 1 en cours d'arret");
+        assert_eq!(peak.load(Ordering::Acquire), 2, "jamais plus de 2 processus vivants");
+        assert!(audio_notices(&events).is_empty(), "pas d'erreur definitive tant qu'une piste de repli reste");
+
+        // La 1re piste termine son arret -> une place se libere, la 2e piste demarre (toujours <= 2).
+        spawned.lock().unwrap()[0].2.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        play.poll_audio(&sink, 2);
+        assert_eq!(spawned.lock().unwrap().len(), 2, "la 2e piste doit demarrer par audio_retry");
+        assert_eq!(spawned.lock().unwrap()[1].0, Some(2));
+        assert_eq!(peak.load(Ordering::Acquire), 2, "jamais plus de 2 processus vivants");
+
+        // La 2e piste livre un bloc -> activee avec le meme avis SKIPPED_NOTICE que d'habitude.
+        spawned.lock().unwrap()[1].1.lock().unwrap().blocks = 1;
+        play.poll_audio(&sink, 2);
+        assert!(play.audio.is_some());
+        assert_eq!(play.audio_tracks.active(), Some(1));
+        assert_eq!(audio_notices(&events), vec![SKIPPED_NOTICE]);
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+
+        // Nettoyage.
+        old2_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        spawned.lock().unwrap()[1].2.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        drop(play);
+    }
+
+    #[test]
+    fn given_two_stopping_audio_processes_when_all_deferred_initial_tracks_fail_then_single_error_no_loop_and_at_most_two_live()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type AsyncTrackedLog = Arc<Mutex<Vec<(Option<u32>, Arc<Mutex<TrackedAudioState>>, Arc<AtomicBool>)>>>;
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let spawned: AsyncTrackedLog = Arc::default();
+        let shared_stopping = StoppingAudio::default();
+
+        let (old1, _, old1_flag) = TrackedAudio::new_async(
+            AudioStart { track_id: Some(10), start_us: 0, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        let (old2, _, old2_flag) = TrackedAudio::new_async(
+            AudioStart { track_id: Some(11), start_us: 0, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        shared_stopping.retire(old1);
+        shared_stopping.retire(old2);
+
+        let make_spawn = |live: Arc<AtomicUsize>, peak: Arc<AtomicUsize>, spawned: AsyncTrackedLog| {
+            move |start: AudioStart| -> Result<TrackedAudio, ErrorKind> {
+                let (audio, st, flag) = TrackedAudio::new_async(start, Arc::clone(&live), &peak);
+                st.lock().unwrap().poll_err = Some(ErrorKind::UnsupportedAudio);
+                spawned.lock().unwrap().push((start.track_id, st, flag));
+                Ok(audio)
+            }
+        };
+
+        let spawner_fn = make_spawn(Arc::clone(&live), Arc::clone(&peak), Arc::clone(&spawned));
+        let spawner: ExternalAudioSpawner<TrackedAudio> = Box::new(move |_file, start| spawner_fn(start));
+
+        let (sink, events) = test_sink();
+        let mut play = make_play_tracked(None, internal_tracks_2(), spawner);
+        play.stopping_audio = shared_stopping.clone();
+        play.audio_retry = Some(AudioRetry::new(
+            VecDeque::from([AudioCandidate { rank: 1, track_id: Some(2) }]),
+            false,
+            Box::new(make_spawn(Arc::clone(&live), Arc::clone(&peak), Arc::clone(&spawned))),
+        ));
+        play.queued_audio_swap = Some(QueuedAudioSwap {
+            target: SwapTarget::Initial { rank: 0, track_id: Some(1) },
+            queued_at: Instant::now(),
+        });
+
+        // 1re place libre -> piste 1 demarre et echoue.
+        old1_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        play.poll_audio(&sink, 2);
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        assert!(audio_notices(&events).is_empty());
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+
+        // Piste 1 termine -> piste 2 demarre et echoue a son tour.
+        spawned.lock().unwrap()[0].2.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        play.poll_audio(&sink, 2);
+        assert_eq!(spawned.lock().unwrap().len(), 2);
+        assert_eq!(audio_notices(&events), vec![ErrorKind::UnsupportedAudio], "une seule erreur finale");
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+
+        // Piste 2 et old2 terminent -> aucun nouvel essai ni nouvelle erreur (pas de boucle).
+        spawned.lock().unwrap()[1].2.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        old2_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        for _ in 0..5 {
+            play.poll_audio(&sink, 2);
+        }
+        assert_eq!(spawned.lock().unwrap().len(), 2, "aucune boucle apres epuisement des pistes");
+        assert_eq!(audio_notices(&events), vec![ErrorKind::UnsupportedAudio], "toujours une seule erreur");
+        assert!(play.audio.is_none());
+        assert!(play.pending_audio_swap.is_none());
+        assert!(play.queued_audio_swap.is_none());
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+        drop(play);
+    }
+
+    #[test]
+    fn given_two_stopping_audio_processes_when_deferred_initial_first_track_fails_at_spawn_then_second_track_plays_with_notice_and_at_most_two_live()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type AsyncTrackedLog = Arc<Mutex<Vec<(Option<u32>, Arc<Mutex<TrackedAudioState>>, Arc<AtomicBool>)>>>;
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let spawned: AsyncTrackedLog = Arc::default();
+        let shared_stopping = StoppingAudio::default();
+
+        let (old1, _, old1_flag) = TrackedAudio::new_async(
+            AudioStart { track_id: Some(10), start_us: 0, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        let (old2, _, old2_flag) = TrackedAudio::new_async(
+            AudioStart { track_id: Some(11), start_us: 0, paused: false, volume: 80 },
+            Arc::clone(&live),
+            &peak,
+        );
+        shared_stopping.retire(old1);
+        shared_stopping.retire(old2);
+
+        let make_spawn = |live: Arc<AtomicUsize>, peak: Arc<AtomicUsize>, spawned: AsyncTrackedLog| {
+            move |start: AudioStart| -> Result<TrackedAudio, ErrorKind> {
+                if start.track_id == Some(1) {
+                    return Err(ErrorKind::UnsupportedAudio);
+                }
+                let (audio, st, flag) = TrackedAudio::new_async(start, Arc::clone(&live), &peak);
+                spawned.lock().unwrap().push((start.track_id, st, flag));
+                Ok(audio)
+            }
+        };
+
+        let spawner_fn = make_spawn(Arc::clone(&live), Arc::clone(&peak), Arc::clone(&spawned));
+        let spawner: ExternalAudioSpawner<TrackedAudio> = Box::new(move |_file, start| spawner_fn(start));
+
+        let (sink, events) = test_sink();
+        let mut play = make_play_tracked(None, internal_tracks_2(), spawner);
+        play.stopping_audio = shared_stopping.clone();
+        play.audio_retry = Some(AudioRetry::new(
+            VecDeque::from([AudioCandidate { rank: 1, track_id: Some(2) }]),
+            false,
+            Box::new(make_spawn(Arc::clone(&live), Arc::clone(&peak), Arc::clone(&spawned))),
+        ));
+        play.queued_audio_swap = Some(QueuedAudioSwap {
+            target: SwapTarget::Initial { rank: 0, track_id: Some(1) },
+            queued_at: Instant::now(),
+        });
+
+        // Une place se libere -> la 1re piste echoue au spawn, la 2e demarre aussitot (live = 2 : old2 + piste 2).
+        old1_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        play.poll_audio(&sink, 2);
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        assert_eq!(spawned.lock().unwrap()[0].0, Some(2));
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+
+        spawned.lock().unwrap()[0].1.lock().unwrap().blocks = 1;
+        play.poll_audio(&sink, 2);
+        assert!(play.audio.is_some());
+        assert_eq!(play.audio_tracks.active(), Some(1));
+        assert_eq!(audio_notices(&events), vec![SKIPPED_NOTICE]);
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+
+        old2_flag.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        spawned.lock().unwrap()[0].2.store(true, Ordering::Release);
+        live.fetch_sub(1, Ordering::AcqRel);
+        drop(play);
     }
 }
