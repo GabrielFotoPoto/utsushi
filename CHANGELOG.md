@@ -11,7 +11,7 @@ Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non sign�
 **À savoir**
 
 - **Windows seulement pour le son** : les nouveautés du son (Voix claires, Mode nuit, décalage audio/vidéo, piste audio externe) concernent Windows uniquement dans cette pré-version ; la partie macOS suivra.
-- **Son en 5.1 et 7.1** : même réglages coupés, le son change un peu par rapport à la `0.4.0` : un limiteur remplace l'ancien écrêtage, avec des pics plus propres et un niveau environ 1 dB plus bas.
+- **Son en 5.1 et 7.1** : même réglages coupés, le son change un peu par rapport à la `0.4.0` : un limiteur remplace l'ancien écrêtage, avec des pics plus propres, les plus forts étant environ 1 dB plus bas.
 - **Sécurité** : une forme de chemin réseau (`\\.\UNC\...`) était contactée avant d'être refusée pour les sous-titres externes ; c'est corrigé dans cette pré-version (le défaut était présent dans la `0.4.0`).
 - **Retour à la `0.4.0` après avoir changé un réglage du son** : `preferences.toml` reste en version 4. Tant qu'aucun des cinq nouveaux réglages du son (Voix claires, renfort des voix, Mode nuit, force du mode nuit, pas du décalage) n'est enregistré hors valeur par défaut, la `0.4.0` relit le fichier normalement. Dès qu'un de ces réglages est enregistré hors valeur par défaut, la `0.4.0` refuse tout le fichier pour clé inconnue : elle ne relit aucun réglage, mode privé compris, démarre avec les valeurs par défaut (mode privé désactivé), laisse le fichier intact sans l'écraser et n'écrit rien tant que vous ne choisissez pas de le remplacer. Gardez une copie de `preferences.toml` avant essai si vous comptez revenir en `0.4.0`.
 - **Limites** : pendant la fin de son d'un décalage audio positif, un changement de vitesse ou un réglage de plus de 200 ms coupe cette fin de son ; un lien symbolique ou une jonction locale vers un partage réseau n'est refusé qu'après l'ouverture du fichier (fermé aussitôt).
@@ -30,7 +30,7 @@ Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non sign�
 
 ### Corrigé
 
-- **Menu Audio après une panne du son (Windows)** : rechoisir dans le menu la piste audio déjà cochée lorsque le son s'est arrêté relance cette piste, ou signale que le son ne peut pas repartir au lieu de la re-annoncer sans son.
+- **Menu Audio après une panne du son (Windows)** : rechoisir dans le menu la piste audio déjà cochée lorsque le son s'est arrêté relance cette piste, ou signale que le son ne peut pas repartir au lieu de l'annoncer de nouveau sans son.
 - **Ouverture refusée pendant une lecture (Windows)** : lorsqu'un fichier est refusé avant l'ouverture, la lecture en cours s'arrête (plus d'image ni de son derrière l'écran d'erreur) et sa position de reprise est enregistrée normalement (hors mode privé et dossiers exclus).
 
 ## [0.4.0] - 2026-12-27
