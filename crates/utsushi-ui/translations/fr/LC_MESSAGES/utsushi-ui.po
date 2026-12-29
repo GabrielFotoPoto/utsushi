@@ -277,6 +277,54 @@ msgstr "Afficher les repères de chapitres"
 msgid "Chapitre"
 msgstr "Chapitre"
 
+msgid "Fermer les chapitres"
+msgstr "Fermer les chapitres"
+
+msgid "Chapitres..."
+msgstr "Chapitres..."
+
+msgid "Aucun chapitre"
+msgstr "Aucun chapitre"
+
+msgid "Chapitres ({})"
+msgstr "Chapitres ({})"
+
+msgid "Afficher la liste des chapitres"
+msgstr "Afficher la liste des chapitres"
+
+msgid "Fermer la liste des chapitres"
+msgstr "Fermer la liste des chapitres"
+
+msgid "Chapitre précédent dans la liste"
+msgstr "Chapitre précédent dans la liste"
+
+msgid "Chapitre suivant dans la liste"
+msgstr "Chapitre suivant dans la liste"
+
+msgid "Premier chapitre de la liste"
+msgstr "Premier chapitre de la liste"
+
+msgid "Dernier chapitre de la liste"
+msgstr "Dernier chapitre de la liste"
+
+msgid "Aller au chapitre sélectionné"
+msgstr "Aller au chapitre sélectionné"
+
+msgid "Chapitre précédent (liste)"
+msgstr "Chapitre précédent (liste)"
+
+msgid "Chapitre suivant (liste)"
+msgstr "Chapitre suivant (liste)"
+
+msgid "Premier chapitre"
+msgstr "Premier chapitre"
+
+msgid "Dernier chapitre"
+msgstr "Dernier chapitre"
+
+msgid "Lire le chapitre"
+msgstr "Lire le chapitre"
+
 msgid "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 msgstr "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 

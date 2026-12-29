@@ -8,6 +8,7 @@ import { SubtitleStyleView } from "subtitle_style.slint";
 import { GotoRow } from "temps.slint";
 import { EndChoiceRow } from "fin.slint";
 import { PlaylistPanel, PlaylistRow } from "liste.slint";
+import { ChapterPanel, ChapterRow } from "chapitres.slint";
 import { Texts } from "texts.slint";
 import { Platform } from "platform.slint";
 import { OsdWindow } from "osd.slint";
@@ -15,7 +16,7 @@ import { MenuRow, MenuWindow } from "menu.slint";
 import { PropertiesWindow, PropertyChapterRow, PropertyTrackRow } from "properties.slint";
 import { ShortcutRow, ShortcutsWindow } from "raccourcis.slint";
 
-export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, Platform, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, SubtitleStyleView, ShortcutsWindow, Theme, Texts }
+export { ChapterRow, Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, Platform, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, SubtitleStyleView, ShortcutsWindow, Theme, Texts }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -150,6 +151,16 @@ export component MainWindow inherits Window {
     in property <bool> pref-magnetic-edges: true;
     in property <bool> pref-show-chapter-markers: true;
     in property <[float]> chapter-markers: [];
+    // Liste interactive des chapitres (#76, lot Navigation L2).
+    in property <bool> has-chapters: false;
+    in property <bool> chapters-open: false;
+    in property <int> chapters-total: 0;
+    in property <int> chapters-current-number: 0;
+    in property <int> chapters-focused-number: 0;
+    in property <int> chapters-focus-tick: 0;
+    in property <[ChapterRow]> chapter-rows: [];
+    callback chapter-pick(int);
+    callback chapters-focus-changed(bool);
     // Style des sous-titres et langue preferee (lot ST.12) ; la piste active est-elle une image ?
     in property <SubtitleStyleView> pref-subtitle: { size: 50, color: 0, fill: 1, back: 0, position: 1, margin: 6, readable: true, contrast-white: 57, contrast-black: 57 };
     in property <bool> pref-subtitle-image-track: false;
@@ -422,6 +433,17 @@ export component MainWindow inherits Window {
                     close => { root.action("close-playlist"); }
                     focus-changed(has-focus) => { root.playlist-focus-changed(has-focus); }
                 }
+
+                if root.chapters-open && !root.prefs-open && !root.minimal : ChapterPanel {
+                    total: root.chapters-total;
+                    current-number: root.chapters-current-number;
+                    focused-number: root.chapters-focused-number;
+                    rows: root.chapter-rows;
+                    focus-tick: root.chapters-focus-tick;
+                    pick(index) => { root.chapter-pick(index); }
+                    close => { root.action("close-chapters"); }
+                    focus-changed(has-focus) => { root.chapters-focus-changed(has-focus); }
+                }
             }
 
             // --- Note sur la matrice de couleur devinee (C5) ---
@@ -582,6 +604,12 @@ export component MainWindow inherits Window {
                         text: Texts.fullscreen;
                         enabled: root.screen == 2;
                         clicked => { root.action("toggle-fullscreen"); }
+                    }
+                    if root.has-chapters : Button {
+                        name: "chapters";
+                        text: Texts.chapters-button;
+                        primary: root.chapters-open;
+                        clicked => { root.action("toggle-chapters"); }
                     }
                     Button {
                         name: "playlist";
@@ -807,6 +835,8 @@ export component BarWindow inherits Window {
     in property <float> marker-b: -1;
     in property <[float]> chapter-markers: [];
     in property <bool> show-chapter-markers: true;
+    in property <bool> has-chapters: false;
+    in property <bool> chapters-open: false;
 
     callback key-event(string, bool, bool, bool, bool) -> bool;
     callback action(string);
@@ -815,7 +845,7 @@ export component BarWindow inherits Window {
     callback pointer-moved();
 
     // Vrai si un controle de la barre a le focus clavier : la barre ne se masque pas (C37).
-    out property <bool> controls-focused: root-focus.has-focus || play.has-focus || seek.has-focus || shortcuts.has-focus || leave.has-focus;
+    out property <bool> controls-focused: root-focus.has-focus || play.has-focus || seek.has-focus || bar-chapters.has-focus || shortcuts.has-focus || leave.has-focus;
     public function focus-first() { play.take-focus(); }
 
     root-focus := FocusScope {
@@ -880,6 +910,14 @@ export component BarWindow inherits Window {
                     font-size: Theme.font-size;
                     vertical-alignment: center;
                     accessible-role: text;
+                }
+                bar-chapters := Button {
+                    visible: root.has-chapters;
+                    width: root.has-chapters ? self.preferred-width : 0px;
+                    name: "bar-chapters";
+                    text: Texts.chapters-button;
+                    primary: root.chapters-open;
+                    clicked => { root.action("toggle-chapters"); }
                 }
                 shortcuts := Button {
                     name: "bar-shortcuts";

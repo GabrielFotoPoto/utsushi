@@ -10,8 +10,8 @@ use utsushi_ui::properties::{
 };
 use utsushi_ui::shortcuts::{ShortcutEntry, ShortcutGroup};
 use utsushi_ui::{
-    BarWindow, Language, MainWindow, Model, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow,
-    Screen, ShortcutRow, ShortcutsWindow, format_time,
+    BarWindow, ChapterRow, Language, MainWindow, Model, PlaylistRow, PropertiesWindow, PropertyChapterRow,
+    PropertyTrackRow, Screen, ShortcutRow, ShortcutsWindow, format_time,
 };
 
 pub(crate) fn seconds(us: i64) -> f32 {
@@ -22,6 +22,19 @@ pub(crate) fn seconds(us: i64) -> f32 {
 fn set_chapter_markers_if_changed(current: &ModelRc<f32>, next: Vec<f32>, apply: impl FnOnce(ModelRc<f32>)) {
     let unchanged = current.row_count() == next.len()
         && next.iter().enumerate().all(|(i, v)| current.row_data(i).is_some_and(|cur| (cur - v).abs() < 1e-6));
+    if !unchanged {
+        apply(ModelRc::new(VecModel::from(next)));
+    }
+}
+
+/// Évite de reconstruire un `VecModel` Slint des lignes de chapitres à chaque rafraîchissement.
+fn set_chapter_rows_if_changed(
+    current: &ModelRc<ChapterRow>,
+    next: Vec<ChapterRow>,
+    apply: impl FnOnce(ModelRc<ChapterRow>),
+) {
+    let unchanged = current.row_count() == next.len()
+        && next.iter().enumerate().all(|(i, row)| current.row_data(i).is_some_and(|cur| cur == *row));
     if !unchanged {
         apply(ModelRc::new(VecModel::from(next)));
     }
@@ -82,6 +95,35 @@ pub fn show_model(main: &MainWindow, model: &Model) {
     main.set_prefs_open(model.preferences_open());
     let ratios = utsushi_ui::temps::chapter_marker_ratios(model.chapters(), duration);
     set_chapter_markers_if_changed(&main.get_chapter_markers(), ratios, |m| main.set_chapter_markers(m));
+    let chapters = model.chapters();
+    let has_chapters = model.has_video() && !chapters.is_empty();
+    main.set_has_chapters(has_chapters);
+    main.set_chapters_open(model.chapters_open());
+    main.set_chapters_total(i32::try_from(chapters.len()).unwrap_or(i32::MAX));
+    let current_ch = model.current_chapter_index();
+    main.set_chapters_current_number(current_ch.map_or(0, |i| i32::try_from(i + 1).unwrap_or(i32::MAX)));
+    let focused_ch = model.chapters_focused_index();
+    main.set_chapters_focused_number(if chapters.is_empty() {
+        0
+    } else {
+        i32::try_from(focused_ch + 1).unwrap_or(i32::MAX)
+    });
+    if model.chapters_open() {
+        let prefix = main.global::<utsushi_ui::view::Texts>().get_chapter_fallback();
+        let rows: Vec<ChapterRow> = chapters
+            .iter()
+            .enumerate()
+            .map(|(i, ch)| ChapterRow {
+                index: i32::try_from(i).unwrap_or(i32::MAX),
+                number: i32::try_from(i + 1).unwrap_or(i32::MAX),
+                title: utsushi_ui::temps::sanitize_chapter_title(&ch.title, i + 1, &prefix).into(),
+                time: format_time(ch.start_us).into(),
+                is_current: current_ch == Some(i),
+                is_focused: focused_ch == i,
+            })
+            .collect();
+        set_chapter_rows_if_changed(&main.get_chapter_rows(), rows, |m| main.set_chapter_rows(m));
+    }
     show_playlist(main, model);
 }
 
@@ -98,6 +140,8 @@ pub fn show_model_in_bar(bar: &BarWindow, model: &Model) {
     bar.set_marker_b(model.marker_b_us().map_or(-1.0, seconds));
     let ratios = utsushi_ui::temps::chapter_marker_ratios(model.chapters(), model.duration_us());
     set_chapter_markers_if_changed(&bar.get_chapter_markers(), ratios, |m| bar.set_chapter_markers(m));
+    bar.set_has_chapters(model.has_video() && !model.chapters().is_empty());
+    bar.set_chapters_open(model.chapters_open());
 }
 
 fn show_playlist(main: &MainWindow, model: &Model) {

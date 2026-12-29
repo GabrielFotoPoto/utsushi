@@ -830,6 +830,25 @@ impl App {
                 }
             }
         });
+        self.main.on_chapter_pick({
+            let weak = weak.clone();
+            move |index| {
+                if let Some(app) = with_app(&weak)
+                    && let Ok(idx) = usize::try_from(index)
+                {
+                    let effects = app.model.borrow_mut().pick_chapter_index(idx);
+                    app.apply(effects);
+                }
+            }
+        });
+        self.main.on_chapters_focus_changed({
+            let weak = weak.clone();
+            move |focused| {
+                if let Some(app) = with_app(&weak) {
+                    app.model.borrow_mut().set_chapters_focused(focused);
+                }
+            }
+        });
         self.main.on_dismiss_folder_notice({
             let weak = weak.clone();
             move || {
@@ -2388,7 +2407,8 @@ impl App {
     /// (sauf focus clavier dans la barre).
     fn poll_idle(&self) {
         let now = self.now();
-        let bar_focused = self.bar.borrow().as_ref().is_some_and(BarWindow::get_controls_focused);
+        let bar_focused = self.bar.borrow().as_ref().is_some_and(BarWindow::get_controls_focused)
+            || self.model.borrow().chapters_open();
         if self.bar_idle.borrow_mut().poll(now, bar_focused) {
             // Si la barre avait le premier plan, il revient à la fenêtre du lecteur (sinon un autre programme le prendrait) ;
             // rien n'est activé si la barre ne l'avait pas : pas de vol de focus.
@@ -2474,6 +2494,7 @@ impl App {
             let external_audio = self.external_audio_entry.borrow().clone();
             let has_any_audio = !audio_entries.is_empty() || external_audio.is_some();
             let mut menu = ContextMenu::open_with_audio(model.playlist(), model.table(), audio_entries)
+                .with_chapters(model.chapters_open(), !model.has_video() || model.chapters().is_empty())
                 .with_external_audio(has_video, external_audio);
             if has_any_audio {
                 let prefs = self.data.borrow().preferences();

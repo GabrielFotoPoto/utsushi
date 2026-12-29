@@ -277,6 +277,54 @@ msgstr "Show chapter markers"
 msgid "Chapitre"
 msgstr "Chapter"
 
+msgid "Fermer les chapitres"
+msgstr "Close chapters"
+
+msgid "Chapitres..."
+msgstr "Chapters..."
+
+msgid "Aucun chapitre"
+msgstr "No chapters"
+
+msgid "Chapitres ({})"
+msgstr "Chapters ({})"
+
+msgid "Afficher la liste des chapitres"
+msgstr "Show chapter list"
+
+msgid "Fermer la liste des chapitres"
+msgstr "Close chapter list"
+
+msgid "Chapitre précédent dans la liste"
+msgstr "Previous chapter in list"
+
+msgid "Chapitre suivant dans la liste"
+msgstr "Next chapter in list"
+
+msgid "Premier chapitre de la liste"
+msgstr "First chapter in list"
+
+msgid "Dernier chapitre de la liste"
+msgstr "Last chapter in list"
+
+msgid "Aller au chapitre sélectionné"
+msgstr "Jump to selected chapter"
+
+msgid "Chapitre précédent (liste)"
+msgstr "Previous chapter (list)"
+
+msgid "Chapitre suivant (liste)"
+msgstr "Next chapter (list)"
+
+msgid "Premier chapitre"
+msgstr "First chapter"
+
+msgid "Dernier chapitre"
+msgstr "Last chapter"
+
+msgid "Lire le chapitre"
+msgstr "Play chapter"
+
 msgid "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 msgstr "The --fullscreen command-line option overrides this setting."
 

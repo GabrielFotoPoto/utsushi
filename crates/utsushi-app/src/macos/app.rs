@@ -486,6 +486,14 @@ impl App {
             app.model.borrow_mut().set_playlist_focused(focused);
             app.refresh();
         }));
+        main.on_chapter_pick(self.callback(|app, index: i32| {
+            if let Ok(index) = usize::try_from(index) {
+                app.change(|model| model.pick_chapter_index(index));
+            }
+        }));
+        main.on_chapters_focus_changed(self.callback(|app, focused| {
+            app.model.borrow_mut().set_chapters_focused(focused);
+        }));
         let on_dismiss = self.callback(|app, ()| app.clear_folder_notice());
         main.on_dismiss_folder_notice(move || on_dismiss(()));
         let on_rect = self.callback(|app, rect| app.place_video(rect));
@@ -1354,7 +1362,8 @@ impl App {
         }
         let now = self.now();
         let is_bar_focused =
-            self.bar.borrow().as_ref().is_some_and(|bar| bar.component().get_controls_focused() && bar.is_key());
+            self.bar.borrow().as_ref().is_some_and(|bar| bar.component().get_controls_focused() && bar.is_key())
+                || self.model.borrow().chapters_open();
         if self.bar_idle.borrow_mut().poll(now, is_bar_focused) {
             self.hide_bar();
         }
@@ -1650,6 +1659,7 @@ impl App {
             | ActionId::CloseFile
             | ActionId::ToggleAlwaysOnTop => true,
             ActionId::TogglePlaylist => !model.playlist().is_empty(),
+            ActionId::ToggleChapters => has_file && !model.chapters().is_empty(),
             ActionId::TogglePlaylistShuffle => has_file && !model.playlist().is_empty(),
             ActionId::GotoTime | ActionId::OpenEndChoice => has_file && !model.is_fullscreen(),
             ActionId::NextChapter | ActionId::PreviousChapter => has_file && !model.chapters().is_empty(),
@@ -1661,6 +1671,7 @@ impl App {
             ActionId::ToggleFullscreen => model.is_fullscreen(),
             ActionId::ToggleMinimal => model.is_minimal(),
             ActionId::TogglePlaylist => model.playlist().is_open(),
+            ActionId::ToggleChapters => model.chapters_open(),
             ActionId::TogglePlaylistShuffle => model.playlist().is_shuffled(),
             ActionId::ToggleRemaining => model.remaining(),
             ActionId::ToggleBitrate => model.is_bitrate_shown(),

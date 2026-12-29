@@ -477,6 +477,18 @@ impl ContextMenu {
         Self::open_with_audio(playlist, table, Vec::new())
     }
 
+    /// Ajoute l'entrée « Chapitres... » au menu principal (cochée si ouverte, grisée s'il n'y a aucun chapitre).
+    pub fn with_chapters(mut self, open: bool, empty: bool) -> ContextMenu {
+        let pos = self
+            .main
+            .iter()
+            .position(|it| it.target == MenuTarget::Action(ActionId::TogglePlaylist))
+            .map_or(self.main.len(), |i| i + 1);
+        let item = MenuItem::action(ActionId::ToggleChapters, "Ctrl+Shift+C".to_owned(), open, empty);
+        self.main.insert(pos, item);
+        self
+    }
+
     /// Comme [`Self::open`], avec les pistes audio du fichier (aucune : pas d'entrée « Audio »).
     pub fn open_with_audio(playlist: &PlaylistState, table: &ActionTable, audio: Vec<AudioMenuEntry>) -> ContextMenu {
         let shortcut_of = |action| table.inputs_of(action).first().map(ToString::to_string).unwrap_or_default();
