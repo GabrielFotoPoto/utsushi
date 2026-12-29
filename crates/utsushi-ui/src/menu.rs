@@ -523,6 +523,22 @@ impl ContextMenu {
         }
     }
 
+    /// Ajoute les entrees de capture d'image (« Capturer l'image... » et « Copier l'image »), desactivees sans video
+    /// (issue #75, critere 7).
+    pub fn with_capture(mut self, has_video: bool, table: &ActionTable) -> ContextMenu {
+        let shortcut_of = |action| table.inputs_of(action).first().map(ToString::to_string).unwrap_or_default();
+        let insert_at = self
+            .main
+            .iter()
+            .position(|item| item.target == MenuTarget::Action(ActionId::Properties))
+            .map_or(self.main.len(), |pos| pos + 1);
+        let save = MenuItem::action(ActionId::CaptureImage, shortcut_of(ActionId::CaptureImage), false, !has_video);
+        let copy = MenuItem::action(ActionId::CopyImage, shortcut_of(ActionId::CopyImage), false, !has_video);
+        self.main.insert(insert_at, copy);
+        self.main.insert(insert_at, save);
+        self
+    }
+
     /// Ajoute la piste audio externe éventuelle et l'entrée « Ouvrir un fichier audio... » dans le sous-menu Audio
     /// lorsqu'une vidéo est ouverte (lot Son 0.5, y compris sur une vidéo sans piste audio interne, CB4).
     pub fn with_external_audio(mut self, has_video: bool, external: Option<ExternalAudioMenuEntry>) -> ContextMenu {

@@ -134,10 +134,14 @@ pub enum ActionId {
     WindowScale100,
     WindowScale150,
     WindowScale200,
+    /// Enregistre l'image courante en PNG (Ctrl+S, issue #75).
+    CaptureImage,
+    /// Copie l'image courante dans le presse-papiers (Ctrl+C hors champ texte, issue #75).
+    CopyImage,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 72] = [
+    pub const ALL: [ActionId; 74] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -210,6 +214,8 @@ impl ActionId {
         ActionId::WindowScale100,
         ActionId::WindowScale150,
         ActionId::WindowScale200,
+        ActionId::CaptureImage,
+        ActionId::CopyImage,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -287,6 +293,8 @@ impl ActionId {
             ActionId::WindowScale100 => "window-scale-original",
             ActionId::WindowScale150 => "window-scale-larger",
             ActionId::WindowScale200 => "window-scale-double",
+            ActionId::CaptureImage => "capture-image",
+            ActionId::CopyImage => "copy-image",
         }
     }
 
@@ -589,9 +597,11 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 91] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 93] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
+    ("Ctrl+S", Context::Always, "capture-image"),
+    ("Ctrl+C", Context::NoControlFocus, "copy-image"),
     ("Ctrl+P", Context::Always, "properties"),
     ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
     ("Ctrl+Shift+S", Context::Always, "toggle-playlist-shuffle"),
@@ -687,9 +697,11 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 91] = [
 
 /// Liaisons de macOS (maquette M.7). « Ctrl » y est la touche ⌘ : Slint la livre ainsi. Le plein
 /// écran, ⌃⌘F, n'est que dans la barre des menus ([`MacShortcut::of`]).
-pub const MACOS_BINDINGS: [Entry<'static>; 69] = [
+pub const MACOS_BINDINGS: [Entry<'static>; 71] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
+    ("Ctrl+S", Context::Always, "capture-image"),
+    ("Ctrl+C", Context::NoControlFocus, "copy-image"),
     ("Ctrl+Alt+Right", Context::Always, "next-file"),
     ("Ctrl+Alt+Left", Context::Always, "previous-file"),
     ("Ctrl+I", Context::Always, "properties"),

@@ -168,7 +168,18 @@ export global Texts {
         if (kind == "subtitle-none") { return @tr("" => "Aucun sous-titre dans ce fichier"); }
         if (kind == "playlist-shuffle-on") { return @tr("" => "Ordre : Aléatoire"); }
         if (kind == "playlist-shuffle-off") { return @tr("" => "Ordre : Séquentiel"); }
+        if (kind == "capture-copied") { return @tr("" => "Image copiée dans le presse-papiers."); }
+        if (kind == "capture-error") {
+            if (amount == 1) { return @tr("" => "Enregistrement impossible : le dossier choisi est introuvable."); }
+            if (amount == 2) { return @tr("" => "Enregistrement impossible : le dossier choisi est protégé en écriture."); }
+            if (amount == 3) { return @tr("" => "Enregistrement impossible : espace disque insuffisant."); }
+            if (amount == 4) { return @tr("" => "Copie dans le presse-papiers impossible."); }
+            return @tr("" => "Enregistrement de la capture impossible.");
+        }
         return "";
+    }
+    public pure function capture-saved(name: string) -> string {
+        return @tr("" => "Capture enregistrée : {}", name);
     }
     // Piste audio choisie (lot M.1) : `label` est un texte brut de la piste, deja assaini.
     public pure function audio-track(label: string, index: int, total: int) -> string {
@@ -559,6 +570,13 @@ export global Texts {
     }
     out property <string> menu-no-playlist: @tr("" => "aucune liste : ouvrez un dossier");
     out property <string> menu-properties: @tr("" => "Propriétés...");
+    out property <string> menu-capture-image: @tr("" => "Capturer l'image...");
+    out property <string> menu-copy-image: @tr("" => "Copier l'image");
+    out property <string> dialog-capture-folder: @tr("" => "Choisir le dossier des captures d'image");
+    out property <string> pref-capture-section: @tr("" => "Captures d'image");
+    out property <string> pref-capture-none: @tr("" => "Aucun dossier choisi (demandé à la première capture)");
+    out property <string> pref-capture-choose: @tr("" => "Choisir un dossier...");
+    out property <string> pref-capture-clear: @tr("" => "Oublier le dossier");
 
     // --- Fenetre Proprietes (lot T2) ---
     out property <string> properties-title: @tr("" => "Propriétés");
@@ -659,6 +677,8 @@ export global Texts {
         if (kind == "close-file") { return @tr("" => "Fermer le fichier"); }
         if (kind == "properties") { return @tr("" => "Propriétés du fichier"); }
         if (kind == "close-properties") { return @tr("" => "Fermer les propriétés"); }
+        if (kind == "capture-image") { return @tr("" => "Capturer l'image (PNG)"); }
+        if (kind == "copy-image") { return @tr("" => "Copier l'image"); }
         if (kind == "toggle-playlist") { return @tr("" => "Afficher la liste de lecture"); }
         if (kind == "toggle-playlist-shuffle") { return @tr("" => "Lecture aléatoire de la liste"); }
         if (kind == "close-playlist") { return @tr("" => "Fermer la liste de lecture"); }
@@ -702,6 +722,8 @@ export global Texts {
         if (kind == "next-file") { return @tr("" => "Fichier suivant"); }
         if (kind == "previous-file") { return @tr("" => "Fichier précédent"); }
         if (kind == "properties") { return @tr("" => "Propriétés du fichier"); }
+        if (kind == "capture-image") { return @tr("" => "Capturer l'image..."); }
+        if (kind == "copy-image") { return @tr("" => "Copier l'image"); }
         if (kind == "open-location") { return @tr("" => "Afficher dans le Finder"); }
         if (kind == "close-file") { return @tr("" => "Fermer le fichier"); }
         if (kind == "playback") { return @tr("" => "Lecture"); }

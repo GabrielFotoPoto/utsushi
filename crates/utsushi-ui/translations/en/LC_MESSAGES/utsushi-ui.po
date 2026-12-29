@@ -1519,3 +1519,49 @@ msgstr "Open an audio file"
 
 msgid "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
 msgstr "Audio files (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
+
+
+msgid "Capturer l'image..."
+msgstr "Capture frame..."
+
+msgid "Capturer l'image (PNG)"
+msgstr "Capture frame (PNG)"
+
+msgid "Copier l'image"
+msgstr "Copy frame"
+
+msgid "Capture enregistrée : {}"
+msgstr "Frame saved: {}"
+
+msgid "Image copiée dans le presse-papiers."
+msgstr "Frame copied to clipboard."
+
+msgid "Enregistrement impossible : le dossier choisi est introuvable."
+msgstr "Cannot save: the chosen folder was not found."
+
+msgid "Enregistrement impossible : le dossier choisi est protégé en écriture."
+msgstr "Cannot save: the chosen folder is read-only."
+
+msgid "Enregistrement impossible : espace disque insuffisant."
+msgstr "Cannot save: not enough disk space."
+
+msgid "Copie dans le presse-papiers impossible."
+msgstr "Could not copy frame to clipboard."
+
+msgid "Enregistrement de la capture impossible."
+msgstr "Could not save frame capture."
+
+msgid "Choisir le dossier des captures d'image"
+msgstr "Choose folder for frame captures"
+
+msgid "Captures d'image"
+msgstr "Frame captures"
+
+msgid "Aucun dossier choisi (demandé à la première capture)"
+msgstr "No folder chosen (asked on first capture)"
+
+msgid "Choisir un dossier..."
+msgstr "Choose folder..."
+
+msgid "Oublier le dossier"
+msgstr "Forget folder"

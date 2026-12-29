@@ -164,6 +164,10 @@ pub enum Effect {
     OpenProperties,
     /// Mettre la fenêtre à ce pourcentage de la vidéo (lot Z) : le programme mesure la fenêtre et l'écran.
     ScaleWindow(u32),
+    /// Enregistrer l'image courante en PNG (issue #75).
+    CaptureImage,
+    /// Copier l'image courante dans le presse-papiers (issue #75).
+    CopyImage,
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -610,7 +614,15 @@ impl Model {
             self.note_click(gesture, now);
         }
         let Some(action) = self.table.resolve(input, self.context()) else { return Vec::new() };
-        if repeat && matches!(action, ActionId::ToggleMute | ActionId::TogglePlaylist | ActionId::TogglePlaylistShuffle)
+        if repeat
+            && matches!(
+                action,
+                ActionId::ToggleMute
+                    | ActionId::TogglePlaylist
+                    | ActionId::TogglePlaylistShuffle
+                    | ActionId::CaptureImage
+                    | ActionId::CopyImage
+            )
         {
             return Vec::new();
         }
@@ -873,6 +885,8 @@ impl Model {
             ActionId::WindowScale100 => self.on_video(Effect::ScaleWindow(100)),
             ActionId::WindowScale150 => self.on_video(Effect::ScaleWindow(150)),
             ActionId::WindowScale200 => self.on_video(Effect::ScaleWindow(200)),
+            ActionId::CaptureImage => self.on_video(Effect::CaptureImage),
+            ActionId::CopyImage => self.on_video(Effect::CopyImage),
             ActionId::CloseProperties => Vec::new(),
         }
     }

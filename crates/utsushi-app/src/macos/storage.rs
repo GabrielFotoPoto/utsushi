@@ -158,6 +158,11 @@ impl Storage {
         self.tell(PanelNote::None, note);
     }
 
+    pub fn set_capture_dir(&self, dir: Option<PathBuf>) {
+        let saved = self.data.borrow_mut().set_capture_dir(dir);
+        self.tell(PanelNote::from(saved), ExclusionNote::None);
+    }
+
     pub fn replace_faulty_file(&self) {
         self.data.borrow_mut().replace_faulty_file(now());
     }
@@ -204,6 +209,9 @@ impl Storage {
         main.set_pref_recents(stored.recents);
         main.set_pref_always_on_top(stored.always_on_top);
         main.set_pref_start_fullscreen(stored.start_fullscreen);
+        main.set_pref_capture_dir(
+            stored.capture_dir.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()).into(),
+        );
         main.set_private_mode(data.is_private());
         main.set_prefs_note(self.note.get().code());
 

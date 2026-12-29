@@ -15,6 +15,16 @@ use crate::menu::MenuNightStrength;
 /// Combien de temps un retour reste affiché (maquette de l'OSD, valeur validée).
 pub const OSD_DURATION: Duration = Duration::from_millis(1500);
 
+/// Raison d'un echec de capture d'image (issue #75) : aucun chemin, jamais journalise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureErrorKind {
+    FolderMissing = 1,
+    PermissionDenied = 2,
+    DiskFull = 3,
+    ClipboardFailed = 4,
+    Failed = 5,
+}
+
 /// Un retour à l'écran. D'autres genres s'ajoutent ici (volume : sous-lot 2.13, chapitres : #76).
 #[derive(Clone, PartialEq, Eq)]
 pub enum OsdMessage {
@@ -68,6 +78,12 @@ pub enum OsdMessage {
     PlaylistShuffle { enabled: bool },
     /// Lecture d'une piste de sous-titres encore en cours après une seconde : reste jusqu'à son résultat.
     SubtitlesLoading,
+    /// Capture d'image enregistree : `name` est uniquement le nom neutre (`utsushi-capture-AAAAMMJJ-HHMMSS.png`).
+    CaptureSaved { name: String },
+    /// Image copiee dans le presse-papiers.
+    CaptureCopied,
+    /// Echec de capture d'image ou de copie (message lisible, sans chemin).
+    CaptureError(CaptureErrorKind),
 }
 
 /// Texte brut venu d'un fichier (intitulé de piste) : son `Debug` n'en montre que la taille (C29).
@@ -133,6 +149,9 @@ impl std::fmt::Debug for OsdMessage {
             Self::ScaleRefused { percent } => f.debug_struct("ScaleRefused").field("percent", percent).finish(),
             Self::PlaylistShuffle { enabled } => f.debug_struct("PlaylistShuffle").field("enabled", enabled).finish(),
             Self::SubtitlesLoading => write!(f, "SubtitlesLoading"),
+            Self::CaptureSaved { name } => f.debug_struct("CaptureSaved").field("name", name).finish(),
+            Self::CaptureCopied => write!(f, "CaptureCopied"),
+            Self::CaptureError(kind) => f.debug_tuple("CaptureError").field(kind).finish(),
         }
     }
 }
@@ -190,6 +209,9 @@ impl OsdMessage {
             Self::PlaylistShuffle { enabled: true } => "playlist-shuffle-on",
             Self::PlaylistShuffle { enabled: false } => "playlist-shuffle-off",
             Self::SubtitlesLoading => "subtitle-loading",
+            Self::CaptureSaved { .. } => "capture-saved",
+            Self::CaptureCopied => "capture-copied",
+            Self::CaptureError(_) => "capture-error",
         }
     }
 
@@ -201,7 +223,10 @@ impl OsdMessage {
             | Self::ScaleRefused { .. }
             | Self::IntroSkipped { .. }
             | Self::IntroSet { session: true, .. }
-            | Self::IntroForgotten { session: true } => Duration::from_secs(3),
+            | Self::IntroForgotten { session: true }
+            | Self::CaptureSaved { .. }
+            | Self::CaptureCopied
+            | Self::CaptureError(_) => Duration::from_secs(3),
             // Retirée par le résultat de la lecture, dont c'est la durée maximale.
             Self::SubtitlesLoading => Duration::from_secs(600),
             _ => OSD_DURATION,
@@ -229,7 +254,10 @@ impl OsdMessage {
             | Self::SubtitlesOff
             | Self::NoSubtitleTrack
             | Self::PlaylistShuffle { .. }
-            | Self::SubtitlesLoading => 0,
+            | Self::SubtitlesLoading
+            | Self::CaptureSaved { .. }
+            | Self::CaptureCopied => 0,
+            Self::CaptureError(kind) => *kind as i32,
             Self::Chapter { index, .. } => i32::from(*index),
             Self::AudioTrack { index, .. } => i32::from(*index),
             Self::AudioDelay { ms, .. } => i32::try_from(ms.unsigned_abs()).unwrap_or(i32::MAX),
@@ -254,6 +282,7 @@ impl OsdMessage {
             Self::AudioTrack { label, .. } | Self::ExternalAudioTrack { label } | Self::SubtitleTrack { label } => {
                 label.as_str()
             }
+            Self::CaptureSaved { name } => name.as_str(),
             _ => "",
         }
     }

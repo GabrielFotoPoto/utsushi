@@ -1519,3 +1519,49 @@ msgstr "Ouvrir un fichier audio"
 
 msgid "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
 msgstr "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
+
+
+msgid "Capturer l'image..."
+msgstr "Capturer l'image..."
+
+msgid "Capturer l'image (PNG)"
+msgstr "Capturer l'image (PNG)"
+
+msgid "Copier l'image"
+msgstr "Copier l'image"
+
+msgid "Capture enregistrée : {}"
+msgstr "Capture enregistrée : {}"
+
+msgid "Image copiée dans le presse-papiers."
+msgstr "Image copiée dans le presse-papiers."
+
+msgid "Enregistrement impossible : le dossier choisi est introuvable."
+msgstr "Enregistrement impossible : le dossier choisi est introuvable."
+
+msgid "Enregistrement impossible : le dossier choisi est protégé en écriture."
+msgstr "Enregistrement impossible : le dossier choisi est protégé en écriture."
+
+msgid "Enregistrement impossible : espace disque insuffisant."
+msgstr "Enregistrement impossible : espace disque insuffisant."
+
+msgid "Copie dans le presse-papiers impossible."
+msgstr "Copie dans le presse-papiers impossible."
+
+msgid "Enregistrement de la capture impossible."
+msgstr "Enregistrement de la capture impossible."
+
+msgid "Choisir le dossier des captures d'image"
+msgstr "Choisir le dossier des captures d'image"
+
+msgid "Captures d'image"
+msgstr "Captures d'image"
+
+msgid "Aucun dossier choisi (demandé à la première capture)"
+msgstr "Aucun dossier choisi (demandé à la première capture)"
+
+msgid "Choisir un dossier..."
+msgstr "Choisir un dossier..."
+
+msgid "Oublier le dossier"
+msgstr "Oublier le dossier"

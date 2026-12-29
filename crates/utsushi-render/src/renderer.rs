@@ -622,6 +622,86 @@ impl Renderer {
         Ok(Capture { width, height, bgra })
     }
 
+    /// Relit l'image affichee (y compris preservee pendant un recyclage) a la taille d'origine corrigee du ratio
+    /// d'affichage (SAR), avec les couleurs vues a l'ecran, sans sous-titres ni interface. Borne les dimensions avant
+    /// toute allocation.
+    pub fn capture_display(&mut self) -> Result<Capture, RenderError> {
+        self.check_device()?;
+        let (pool, held, is_active) = self.hold.redraw_source().ok_or(RenderError::NothingToShow)?;
+        let aspect =
+            if is_active { self.hold.display_aspect } else { self.hold.preserved.as_ref().and_then(|p| p.aspect) };
+        let (width, height) = crate::geometry::capture_dimensions(pool.width, pool.height, aspect)
+            .ok_or_else(|| RenderError::Gpu("dimensions de capture hors bornes".into()))?;
+        let max_dim = self.gpu.device.limits().max_texture_dimension_2d;
+        if width > max_dim || height > max_dim {
+            return Err(RenderError::Gpu("dimensions de capture superieures aux limites du GPU".into()));
+        }
+        let owned_target = if width != pool.width || height != pool.height {
+            Some(self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("capture-affichage"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: OUTPUT_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }))
+        } else {
+            None
+        };
+        let target = owned_target.as_ref().unwrap_or(&pool.target);
+        let bytes_per_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relecture-affichage"),
+            size: u64::from(bytes_per_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let view = target.create_view(&Default::default());
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        self.encode_pass(
+            &mut encoder,
+            &view,
+            Some(Rect { x: 0, y: 0, width, height }),
+            Some(&pool.slots[held.slot as usize].bind_group),
+        );
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.gpu.queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
+        rx.recv().map_err(|e| gpu_error("relecture", e))?.map_err(|e| gpu_error("relecture", e))?;
+        let mapped = slice.get_mapped_range().map_err(|e| gpu_error("relecture", e))?;
+        let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for row in mapped.chunks(bytes_per_row as usize).take(height as usize) {
+            bgra.extend_from_slice(&row[..(width as usize) * 4]);
+        }
+        drop(mapped);
+        readback.unmap();
+        self.take_gpu_error()?;
+        Ok(Capture { width, height, bgra })
+    }
+
     /// Détruit le périphérique : simule une perte (test de l'erreur lisible).
     #[doc(hidden)]
     pub fn destroy_device_for_test(&self) {

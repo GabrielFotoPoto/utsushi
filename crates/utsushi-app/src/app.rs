@@ -1050,6 +1050,8 @@ impl App {
                 Effect::SelectSubtitleTrack(track_id) => self.choose_subtitle_track(track_id),
                 Effect::NextSubtitleTrack => self.next_subtitle_track(),
                 Effect::ScaleWindow(percent) => self.ask_scale(percent),
+                Effect::CaptureImage => self.capture_image_to_file(),
+                Effect::CopyImage => self.copy_image_to_clipboard(),
             }
         }
         self.refresh();
@@ -1645,6 +1647,24 @@ impl App {
                 }
             }
         });
+        self.main.on_choose_capture_dir({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.choose_capture_dir();
+                }
+            }
+        });
+        self.main.on_clear_capture_dir({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    let saved = app.data.borrow_mut().set_capture_dir(None);
+                    app.note.set(PanelNote::from(saved));
+                    app.sync_data();
+                }
+            }
+        });
         self.main.on_remove_excluded({
             let weak = weak.clone();
             move |index| {
@@ -1755,6 +1775,81 @@ impl App {
         self.note.set(if done { PanelNote::Erased } else { PanelNote::SaveFailed });
         self.excluded_note.set(ExclusionNote::None);
         self.sync_data();
+    }
+
+    /// Choisit le dossier des captures d'image dans les preferences (issue #75).
+    fn choose_capture_dir(&self) {
+        let title = self.main.global::<Texts>().get_dialog_capture_folder().to_string();
+        if let Ok(Some(dir)) = dialog::pick_folder(Some(self.main_hwnd), &title) {
+            let saved = self.data.borrow_mut().set_capture_dir(Some(dir));
+            self.note.set(PanelNote::from(saved));
+            self.sync_data();
+        }
+    }
+
+    /// Capture l'image affichee en PNG dans le dossier retenu ou choisi au premier usage (issue #75).
+    fn capture_image_to_file(&self) {
+        let saved = self.data.borrow().preferences().capture_dir.clone();
+        let title = self.main.global::<Texts>().get_dialog_capture_folder().to_string();
+        let dir = match crate::capture::resolve_capture_folder(saved, || {
+            dialog::pick_folder(Some(self.main_hwnd), &title).ok().flatten()
+        }) {
+            crate::capture::CaptureFolderDecision::UseExisting(dir) => dir,
+            crate::capture::CaptureFolderDecision::ChosenAndRemember(dir) => {
+                let _ = self.data.borrow_mut().set_capture_dir(Some(dir.clone()));
+                self.sync_data();
+                dir
+            }
+            crate::capture::CaptureFolderDecision::Cancelled => return,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(EngineCommand::Capture(tx));
+        let _ = std::thread::Builder::new().name("utsushi-capture-wait".into()).spawn(move || {
+            let Ok(result) = rx.recv() else { return };
+            match result {
+                Ok(capture) => crate::capture::spawn_capture_save(capture, dir, |msg| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                            app.show_osd(msg);
+                        }
+                    });
+                }),
+                Err(utsushi_render::RenderError::NothingToShow) => {}
+                Err(_) => {
+                    let _ = slint::invoke_from_event_loop(|| {
+                        if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                            app.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed));
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /// Copie l'image affichee dans le presse-papiers hors du fil d'interface (issue #75).
+    fn copy_image_to_clipboard(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(EngineCommand::Capture(tx));
+        let _ = std::thread::Builder::new().name("utsushi-capture-wait".into()).spawn(move || {
+            let Ok(result) = rx.recv() else { return };
+            match result {
+                Ok(capture) => crate::capture::spawn_capture_copy(capture, |msg| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                            app.show_osd(msg);
+                        }
+                    });
+                }),
+                Err(utsushi_render::RenderError::NothingToShow) => {}
+                Err(_) => {
+                    let _ = slint::invoke_from_event_loop(|| {
+                        if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                            app.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed));
+                        }
+                    });
+                }
+            }
+        });
     }
 
     /// « Ajouter un dossier... » : dialogue de dossier de Windows, puis la liste d'exclusion (C93, C95). Le chemin
@@ -1948,6 +2043,9 @@ impl App {
             NightStrength::Strong => 2,
         });
         main.set_pref_audio_delay_step(i32::from(prefs.audio_delay_step_ms));
+        main.set_pref_capture_dir(
+            prefs.capture_dir.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()).into(),
+        );
         snapping::set_enabled(prefs.magnetic_edges);
         main.set_private_mode(data.is_private());
         main.set_storage_unavailable(data.storage_unavailable() && !self.storage_notice_hidden.get());
@@ -2445,6 +2543,7 @@ impl App {
             let external_audio = self.external_audio_entry.borrow().clone();
             let has_any_audio = !audio_entries.is_empty() || external_audio.is_some();
             let mut menu = ContextMenu::open_with_audio(model.playlist(), model.table(), audio_entries)
+                .with_capture(has_video, model.table())
                 .with_external_audio(has_video, external_audio);
             if has_any_audio {
                 let prefs = self.data.borrow().preferences();

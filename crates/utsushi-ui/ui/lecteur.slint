@@ -158,6 +158,9 @@ export component MainWindow inherits Window {
     in property <bool> pref-audio-night-mode: false;
     in property <int> pref-audio-night-strength: 1;
     in property <int> pref-audio-delay-step: 50;
+    in property <string> pref-capture-dir: "";
+    callback choose-capture-dir();
+    callback clear-capture-dir();
     in property <int> prefs-note: 0;
     in property <[RecentRow]> recents;
     in property <bool> recents-enabled: true;
@@ -740,6 +743,9 @@ export component MainWindow inherits Window {
             audio-night-mode: root.pref-audio-night-mode;
             audio-night-strength: root.pref-audio-night-strength;
             audio-delay-step: root.pref-audio-delay-step;
+            capture-dir: root.pref-capture-dir;
+            choose-capture-dir => { root.choose-capture-dir(); }
+            clear-capture-dir => { root.clear-capture-dir(); }
             note-code: root.prefs-note;
             excluded: root.excluded;
             excluded-note: root.excluded-note;

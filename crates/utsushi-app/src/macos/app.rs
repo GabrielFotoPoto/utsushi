@@ -513,6 +513,11 @@ impl App {
         main.on_dismiss_fault(button(|app| app.storage.dismiss(Notice::FaultyFile)));
         main.on_dismiss_storage_notice(button(|app| app.storage.dismiss(Notice::NoFolder)));
         main.on_add_excluded(button(App::exclude_folder));
+        main.on_choose_capture_dir(button(App::choose_capture_dir));
+        main.on_clear_capture_dir(button(|app| {
+            let _ = app.storage.set_capture_dir(None);
+            app.storage.show(&app.main);
+        }));
         main.on_retry_excluded(button(|app| {
             app.storage.change_exclusions(|data| {
                 data.reload_exclusions();
@@ -779,6 +784,8 @@ impl App {
                 | Effect::SelectSubtitleTrack(_)
                 | Effect::NextSubtitleTrack => {}
                 Effect::ScaleWindow(_) => {}
+                Effect::CaptureImage => self.capture_image_to_file(),
+                Effect::CopyImage => self.copy_image_to_clipboard(),
             }
         }
         self.resume_playback();
@@ -1578,6 +1585,57 @@ impl App {
         system::pick(&self.window, Pick::Folder, &prompt, then);
     }
 
+    fn choose_capture_dir(&self) {
+        let prompt = self.main.global::<Texts>().get_dialog_capture_folder();
+        let then = self.callback(|app, path: PathBuf| {
+            let _ = app.storage.set_capture_dir(Some(path));
+            app.storage.show(&app.main);
+        });
+        system::pick(&self.window, Pick::Folder, &prompt, then);
+    }
+
+    fn capture_image_to_file(&self) {
+        if let Some(dir) = self.storage.preferences().capture_dir.clone() {
+            self.run_capture_to_dir(dir);
+            return;
+        }
+        let prompt = self.main.global::<Texts>().get_dialog_capture_folder();
+        let then = self.callback(|app, dir: PathBuf| {
+            let _ = app.storage.set_capture_dir(Some(dir.clone()));
+            app.storage.show(&app.main);
+            app.run_capture_to_dir(dir);
+        });
+        system::pick(&self.window, Pick::Folder, &prompt, then);
+    }
+
+    fn run_capture_to_dir(&self, dir: PathBuf) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(EngineCommand::Capture(tx));
+        let on_osd = self.callback(|app, msg: OsdMessage| app.show_osd(msg));
+        let _ = std::thread::Builder::new().name("utsushi-capture-wait".into()).spawn(move || {
+            let Ok(result) = rx.recv() else { return };
+            match result {
+                Ok(capture) => crate::capture::spawn_capture_save(capture, dir, move |msg| on_osd(msg)),
+                Err(utsushi_render::RenderError::NothingToShow) => {}
+                Err(_) => on_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed)),
+            }
+        });
+    }
+
+    fn copy_image_to_clipboard(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(EngineCommand::Capture(tx));
+        let on_osd = self.callback(|app, msg: OsdMessage| app.show_osd(msg));
+        let _ = std::thread::Builder::new().name("utsushi-capture-wait".into()).spawn(move || {
+            let Ok(result) = rx.recv() else { return };
+            match result {
+                Ok(capture) => crate::capture::spawn_capture_copy(capture, move |msg| on_osd(msg)),
+                Err(utsushi_render::RenderError::NothingToShow) => {}
+                Err(_) => on_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed)),
+            }
+        });
+    }
+
     fn menu_labels(&self) -> impl Fn(&str) -> String {
         let main = self.main.clone_strong();
         move |name| main.global::<Texts>().invoke_mac_menu(name.into()).into()
@@ -1623,6 +1681,7 @@ impl App {
             | ActionId::Properties
             | ActionId::CloseFile
             | ActionId::ToggleAlwaysOnTop => true,
+            ActionId::CaptureImage | ActionId::CopyImage => model.has_video(),
             ActionId::TogglePlaylist => !model.playlist().is_empty(),
             ActionId::TogglePlaylistShuffle => has_file && !model.playlist().is_empty(),
             ActionId::GotoTime | ActionId::OpenEndChoice => has_file && !model.is_fullscreen(),
