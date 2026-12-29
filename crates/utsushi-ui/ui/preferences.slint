@@ -304,6 +304,7 @@ export component PreferencesPanel inherits Rectangle {
     in property <bool> always-on-top;
     in property <bool> start-fullscreen;
     in property <bool> magnetic-edges;
+    in property <bool> show-chapter-markers: true;
     // Style des sous-titres texte et langue preferee (lot ST.12) ; `subtitle-image-track` : la piste active est une image
     // (taille, couleurs et fond ne s'appliquent pas ; position et marge, si).
     in property <SubtitleStyleView> subtitle;
@@ -463,6 +464,12 @@ export component PreferencesPanel inherits Rectangle {
                             text: Texts.pref-magnetic-edges;
                             checked: root.magnetic-edges;
                             toggled => { root.set("magnetic-edges", root.magnetic-edges ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        if Platform.has-storage : Toggle {
+                            text: Texts.pref-show-chapter-markers;
+                            checked: root.show-chapter-markers;
+                            toggled => { root.set("chapter-markers", root.show-chapter-markers ? 0 : 1); }
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
                         if Platform.has-storage : Hint { text: Texts.window-hint; }

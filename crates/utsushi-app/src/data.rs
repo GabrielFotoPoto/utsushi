@@ -106,6 +106,8 @@ pub enum Change {
     StartFullscreen(bool),
     /// Aimantation aux bords des écrans et des fenêtres.
     MagneticEdges(bool),
+    /// Repères de chapitres sur la barre de position (#76).
+    ChapterMarkers(bool),
     /// Style des sous-titres texte (lot ST.12) : taille en dixièmes de pour cent, couleurs, fond, position, marge.
     SubtitleSize(u8),
     SubtitleColor(SubtitleTextColor),
@@ -167,6 +169,7 @@ impl Change {
             "always-on-top" => flag().map(Change::AlwaysOnTop),
             "start-fullscreen" => flag().map(Change::StartFullscreen),
             "magnetic-edges" => flag().map(Change::MagneticEdges),
+            "chapter-markers" => flag().map(Change::ChapterMarkers),
             "sub-size" => u8::try_from(value)
                 .ok()
                 .filter(|v| (MIN_SUBTITLE_SIZE..=MAX_SUBTITLE_SIZE).contains(v))
@@ -233,6 +236,7 @@ impl Change {
             Change::AlwaysOnTop(on) => prefs.always_on_top = on,
             Change::StartFullscreen(on) => prefs.start_fullscreen = on,
             Change::MagneticEdges(on) => prefs.magnetic_edges = on,
+            Change::ChapterMarkers(on) => prefs.show_chapter_markers = on,
             Change::SubtitleSize(size) => prefs.subtitle.size = size,
             Change::SubtitleColor(color) => prefs.subtitle.color = color,
             Change::SubtitleFill(fill) => prefs.subtitle.fill = fill,

@@ -65,6 +65,8 @@ pub fn show_model(main: &MainWindow, model: &Model) {
     main.set_end_choice_open(model.end_choice_open());
     main.set_end_choice_index(i32::try_from(model.end_choice_index()).unwrap_or(0));
     main.set_prefs_open(model.preferences_open());
+    let ratios = utsushi_ui::temps::chapter_marker_ratios(model.chapters(), duration);
+    main.set_chapter_markers(ModelRc::new(VecModel::from(ratios)));
     show_playlist(main, model);
 }
 
@@ -79,6 +81,8 @@ pub fn show_model_in_bar(bar: &BarWindow, model: &Model) {
     bar.set_muted(model.is_muted());
     bar.set_marker_a(model.marker_a_us().map_or(-1.0, seconds));
     bar.set_marker_b(model.marker_b_us().map_or(-1.0, seconds));
+    let ratios = utsushi_ui::temps::chapter_marker_ratios(model.chapters(), model.duration_us());
+    bar.set_chapter_markers(ModelRc::new(VecModel::from(ratios)));
 }
 
 fn show_playlist(main: &MainWindow, model: &Model) {

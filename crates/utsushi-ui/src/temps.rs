@@ -88,6 +88,85 @@ pub fn seek_time_label(seconds: f32) -> String {
     format_time((f64::from(seconds.max(0.0)) * 1_000_000.0) as i64)
 }
 
+/// Longueur maximale d'un titre de chapitre dans la bulle de survol (caractères Unicode).
+pub const MAX_CHAPTER_BUBBLE_CHARS: usize = 48;
+
+/// Positions relatives (0 à 1) des repères de chapitres sur la barre : triées, dédupliquées, rien au-delà de la
+/// durée, vide si la durée est inconnue. Borné à `MAX_CHAPTERS` (128).
+pub fn chapter_marker_ratios(chapters: &[crate::model::Chapter], duration_us: i64) -> Vec<f32> {
+    if duration_us <= 0 || chapters.is_empty() {
+        return Vec::new();
+    }
+    let dur = duration_us as f64;
+    let mut ratios: Vec<f32> = chapters
+        .iter()
+        .filter(|c| c.start_us >= 0 && c.start_us < duration_us)
+        .take(128)
+        .map(|c| (c.start_us as f64 / dur).clamp(0.0, 1.0) as f32)
+        .collect();
+    ratios.sort_by(|a, b| a.total_cmp(b));
+    ratios.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    ratios
+}
+
+/// Nettoie un titre de chapitre (donnée non fiable) pour la bulle de survol : retire les caractères de contrôle et
+/// de direction Unicode, réduit les espaces, remplace un titre vide par « `<prefix>` `<N>` », et tronque proprement.
+pub fn sanitize_chapter_title(raw: &str, number_1based: usize, fallback_prefix: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_CHAPTER_BUBBLE_CHARS * 4));
+    let mut last_space = false;
+    for ch in raw.chars() {
+        let is_bidi =
+            matches!(ch, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+        if ch.is_control() || is_bidi {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                last_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            last_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return format!("{fallback_prefix} {number_1based}");
+    }
+    let count = trimmed.chars().count();
+    if count <= MAX_CHAPTER_BUBBLE_CHARS {
+        trimmed.to_owned()
+    } else {
+        let keep = MAX_CHAPTER_BUBBLE_CHARS.saturating_sub(3);
+        let mut out: String = trimmed.chars().take(keep).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// Texte complet de la bulle de survol : heure seule (même arrondi à la seconde) si désactivé, durée inconnue ou
+/// aucun chapitre visé ; sinon « `mm:ss - <titre>` ».
+pub fn seek_hover_label(
+    seconds: f32,
+    chapters: &[crate::model::Chapter],
+    duration_us: i64,
+    enabled: bool,
+    fallback_prefix: &str,
+) -> String {
+    let time = seek_time_label(seconds);
+    if !enabled || duration_us <= 0 || chapters.is_empty() {
+        return time;
+    }
+    let target_us = (f64::from(seconds.max(0.0)) * 1_000_000.0) as i64;
+    let idx = chapters.partition_point(|c| c.start_us <= target_us);
+    if idx == 0 {
+        return time;
+    }
+    let chapter = &chapters[idx - 1];
+    format!("{time} - {}", sanitize_chapter_title(&chapter.title, idx, fallback_prefix))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

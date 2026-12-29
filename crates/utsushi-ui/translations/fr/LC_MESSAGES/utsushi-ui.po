@@ -271,6 +271,12 @@ msgstr "Ouvrir en plein écran au démarrage"
 msgid "Bords magnétiques"
 msgstr "Bords magnétiques"
 
+msgid "Afficher les repères de chapitres"
+msgstr "Afficher les repères de chapitres"
+
+msgid "Chapitre"
+msgstr "Chapitre"
+
 msgid "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 msgstr "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 

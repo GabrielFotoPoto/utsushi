@@ -402,6 +402,8 @@ pub struct Preferences {
     pub start_fullscreen: bool,
     /// Aimantation aux bords des écrans et des autres fenêtres lors du déplacement.
     pub magnetic_edges: bool,
+    /// Repères de chapitres sur la barre de position et titre dans la bulle de survol (#76, activés par défaut).
+    pub show_chapter_markers: bool,
     /// Position et taille retenues à la fermeture, sans case à cocher (D18) ; `None` : le système place la fenêtre.
     /// Le zoom n'est jamais retenu (C105).
     pub window: Option<WindowPlacement>,
@@ -442,6 +444,7 @@ impl Default for Preferences {
             always_on_top: false,
             start_fullscreen: false,
             magnetic_edges: true,
+            show_chapter_markers: true,
             window: None,
             subtitle: SubtitleStyle::default(),
             subtitle_language: None,
@@ -774,6 +777,7 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
             ("always_on_top", Value::Flag(b)) => prefs.always_on_top = *b,
             ("start_fullscreen", Value::Flag(b)) => prefs.start_fullscreen = *b,
             ("magnetic_edges", Value::Flag(b)) => prefs.magnetic_edges = *b,
+            ("show_chapter_markers", Value::Flag(b)) => prefs.show_chapter_markers = *b,
             // Style et langue des sous-titres : toute valeur invalide prend la valeur par défaut de sa clé (jamais de refus).
             (
                 "subtitle_size"
@@ -803,8 +807,17 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
             // Position et taille : lues ensemble après la boucle (les quatre ou aucune).
             ("window_x" | "window_y" | "window_w" | "window_h", _) => {}
             (
-                "version" | "language" | "theme" | "color_matrix" | "resume" | "recents" | "private_mode"
-                | "always_on_top" | "start_fullscreen" | "magnetic_edges",
+                "version"
+                | "language"
+                | "theme"
+                | "color_matrix"
+                | "resume"
+                | "recents"
+                | "private_mode"
+                | "always_on_top"
+                | "start_fullscreen"
+                | "magnetic_edges"
+                | "show_chapter_markers",
                 _,
             ) => {
                 return Err(PrefsFault::OutOfRange);
@@ -1019,6 +1032,7 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
          always_on_top = {}\n\
          start_fullscreen = {}\n\
          magnetic_edges = {}\n\
+         show_chapter_markers = {}\n\
          {window}{subtitles}{audio}",
         prefs.resume,
         prefs.recents,
@@ -1026,6 +1040,7 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
         prefs.private_mode,
         prefs.always_on_top,
         prefs.start_fullscreen,
-        prefs.magnetic_edges
+        prefs.magnetic_edges,
+        prefs.show_chapter_markers
     )
 }

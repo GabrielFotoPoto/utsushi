@@ -271,6 +271,12 @@ msgstr "Open in full screen at startup"
 msgid "Bords magnétiques"
 msgstr "Magnetic edges"
 
+msgid "Afficher les repères de chapitres"
+msgstr "Show chapter markers"
+
+msgid "Chapitre"
+msgstr "Chapter"
+
 msgid "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 msgstr "The --fullscreen command-line option overrides this setting."
 

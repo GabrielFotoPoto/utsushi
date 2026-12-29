@@ -148,6 +148,8 @@ export component MainWindow inherits Window {
     in property <bool> pref-always-on-top: false;
     in property <bool> pref-start-fullscreen: false;
     in property <bool> pref-magnetic-edges: true;
+    in property <bool> pref-show-chapter-markers: true;
+    in property <[float]> chapter-markers: [];
     // Style des sous-titres et langue preferee (lot ST.12) ; la piste active est-elle une image ?
     in property <SubtitleStyleView> pref-subtitle: { size: 50, color: 0, fill: 1, back: 0, position: 1, margin: 6, readable: true, contrast-white: 57, contrast-black: 57 };
     in property <bool> pref-subtitle-image-track: false;
@@ -517,6 +519,8 @@ export component MainWindow inherits Window {
                         value: root.position-seconds;
                         marker-a: root.marker-a-seconds;
                         marker-b: root.marker-b-seconds;
+                        chapter-markers: root.chapter-markers;
+                        show-chapter-markers: root.pref-show-chapter-markers;
                         top-limit: video-area.absolute-position.y + video-area.height;
                         seek-to(seconds) => { root.seek-to(seconds); }
                     }
@@ -730,6 +734,7 @@ export component MainWindow inherits Window {
             always-on-top: root.pref-always-on-top;
             start-fullscreen: root.pref-start-fullscreen;
             magnetic-edges: root.pref-magnetic-edges;
+            show-chapter-markers: root.pref-show-chapter-markers;
             subtitle: root.pref-subtitle;
             subtitle-image-track: root.pref-subtitle-image-track;
             subtitle-active-language: root.subtitle-language-rank;
@@ -800,6 +805,8 @@ export component BarWindow inherits Window {
     // Reperes A et B de la boucle (2.5), en secondes, -1 quand ils ne sont pas poses.
     in property <float> marker-a: -1;
     in property <float> marker-b: -1;
+    in property <[float]> chapter-markers: [];
+    in property <bool> show-chapter-markers: true;
 
     callback key-event(string, bool, bool, bool, bool) -> bool;
     callback action(string);
@@ -854,6 +861,9 @@ export component BarWindow inherits Window {
                     value: root.position-seconds;
                     marker-a: root.marker-a;
                     marker-b: root.marker-b;
+                    chapter-markers: root.chapter-markers;
+                    show-chapter-markers: root.show-chapter-markers;
+                    top-limit: 0px;
                     seek-to(seconds) => { root.seek-to(seconds); }
                 }
                 Text {
