@@ -763,6 +763,12 @@ impl App {
                 Effect::OpenFolderDialog => self.pick(Pick::Folder),
                 Effect::PlayPlaylistIndex(index) => self.open_playlist_index(index, false),
                 Effect::FocusPlaylist => self.main.invoke_focus_playlist(),
+                Effect::FocusChapters => {
+                    if self.model.borrow().is_fullscreen() {
+                        self.main.invoke_focus_window();
+                    }
+                    self.main.invoke_focus_chapters();
+                }
                 Effect::FocusWindow => self.main.invoke_focus_window(),
                 Effect::SetFullscreen(on) => self.set_fullscreen(on),
                 Effect::FocusBar => self.focus_bar(),

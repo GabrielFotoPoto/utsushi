@@ -136,6 +136,8 @@ pub enum Effect {
     PlayPlaylistIndex(usize),
     /// Placer le focus clavier dans la liste de lecture (Ctrl+Maj+P).
     FocusPlaylist,
+    /// Placer le focus clavier dans la liste des chapitres (Ctrl+Maj+C, #76).
+    FocusChapters,
     /// Rendre le focus clavier à la fenêtre principale (Échap sur la liste).
     FocusWindow,
     /// Ouvrir le menu contextuel (lot M.0) : le programme place la fenêtre du menu, le contenu vient de `menu`.
@@ -785,17 +787,21 @@ impl Model {
                     if self.chapters_open {
                         self.chapters_open = false;
                         self.chapters_focused = false;
+                        vec![Effect::FocusWindow]
                     } else {
+                        self.playlist.close_panel();
                         self.chapters_open = true;
                         self.chapters_focused_index = self.current_chapter_index().unwrap_or(0);
+                        vec![Effect::FocusChapters]
                     }
+                } else {
+                    Vec::new()
                 }
-                Vec::new()
             }
             ActionId::CloseChapters => {
                 self.chapters_open = false;
                 self.chapters_focused = false;
-                Vec::new()
+                vec![Effect::FocusWindow]
             }
             ActionId::ChaptersUp => {
                 self.chapters_focused_index = self.chapters_focused_index.saturating_sub(1);
@@ -902,6 +908,8 @@ impl Model {
                 if self.playlist.is_empty() {
                     Vec::new()
                 } else if self.playlist.toggle_open() {
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
                     vec![Effect::FocusPlaylist]
                 } else {
                     vec![Effect::FocusWindow]

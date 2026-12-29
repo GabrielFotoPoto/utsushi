@@ -1043,6 +1043,13 @@ impl App {
                 Effect::OpenFolderDialog => self.open_folder_dialog(),
                 Effect::PlayPlaylistIndex(index) => self.open_playlist_index(index, false),
                 Effect::FocusPlaylist => self.main.invoke_focus_playlist(),
+                Effect::FocusChapters => {
+                    if self.model.borrow().is_fullscreen() {
+                        // En plein écran, le clic vient de BarWindow : ramener le focus clavier vers MainWindow.
+                        self.main.invoke_focus_window();
+                    }
+                    self.main.invoke_focus_chapters();
+                }
                 Effect::FocusWindow => self.main.invoke_focus_window(),
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),

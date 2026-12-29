@@ -203,13 +203,117 @@ fn l2_c8_fullscreen_bar_stays_visible_while_chapter_list_open() {
     let mut model = Model::new(table());
     open_with_chapters(&mut model, vec![Chapter { start_us: 0, title: "ZZ-TEST-FS".into() }], 300_000_000);
     model.perform(ActionId::ToggleFullscreen);
-    model.handle_key(
+    let effects = model.handle_key(
         Input::Key(KeyCode::Char('c'), Modifiers { ctrl: true, alt: false, shift: true }),
         false,
         Duration::ZERO,
     );
     assert!(model.chapters_open());
+    assert_eq!(effects, vec![Effect::FocusChapters], "l'ouverture doit émettre FocusChapters");
 
     let hidden = timer.poll(Duration::from_secs(10), model.chapters_open());
     assert!(!hidden && !timer.is_hidden());
+
+    let close_effects = model.handle_key(Input::Key(KeyCode::Escape, Modifiers::NONE), false, Duration::ZERO);
+    assert_eq!(close_effects, vec![Effect::FocusWindow], "la fermeture rend le focus à la fenêtre");
+}
+
+#[test]
+fn l2_c4_mutual_exclusion_with_playlist() {
+    let mut model = Model::new(table());
+    open_with_chapters(&mut model, vec![Chapter { start_us: 0, title: "ZZ-TEST-Ch".into() }], 300_000_000);
+    model.playlist_mut().load("ZZ-TEST-Dir", vec!["a.mkv".into(), "b.mkv".into()], 0, false);
+    assert!(model.playlist().is_open());
+    assert!(!model.chapters_open());
+
+    assert_eq!(model.perform(ActionId::ToggleChapters), vec![Effect::FocusChapters]);
+    assert!(model.chapters_open());
+    assert!(!model.playlist().is_open(), "ouvrir Chapitres ferme la liste de lecture");
+
+    assert_eq!(model.perform(ActionId::TogglePlaylist), vec![Effect::FocusPlaylist]);
+    assert!(model.playlist().is_open());
+    assert!(!model.chapters_open(), "ouvrir la liste de lecture ferme Chapitres");
+}
+
+#[test]
+fn l2_real_window_focus_scroll_and_fullscreen_layout() {
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, PlatformError, WindowAdapter};
+    use slint::{ComponentHandle, ModelRc, PhysicalSize, VecModel};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use utsushi_ui::{ChapterRow, MainWindow};
+
+    thread_local! {
+        static WIN: std::cell::RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { std::cell::RefCell::new(None) };
+    }
+    struct Headless;
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            let w = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            WIN.with(|slot| *slot.borrow_mut() = Some(w.clone()));
+            Ok(w)
+        }
+    }
+    let _ = slint::platform::set_platform(Box::new(Headless));
+    let flush = || {
+        slint::platform::update_timers_and_animations();
+        WIN.with(|slot| {
+            if let Some(w) = slot.borrow().as_ref() {
+                w.draw_if_needed(|renderer| {
+                    let mut buf = vec![slint::platform::software_renderer::Rgb565Pixel(0); 1000 * 600];
+                    renderer.render(&mut buf, 1000);
+                });
+            }
+        });
+    };
+
+    let main = MainWindow::new().expect("MainWindow");
+    main.window().set_size(PhysicalSize::new(1000, 600));
+    main.show().expect("show");
+    main.window().dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+    main.set_screen(2);
+    main.set_fullscreen(true);
+
+    let focused_event = Rc::new(Cell::new(false));
+    let flag = focused_event.clone();
+    main.on_chapters_focus_changed(move |on| flag.set(on));
+
+    let rows: Vec<ChapterRow> = (0..128)
+        .map(|i| ChapterRow {
+            index: i,
+            number: i + 1,
+            title: format!("ZZ-TEST-{i}").into(),
+            time: "00:00".into(),
+            is_current: i == 79,
+            is_focused: i == 79,
+        })
+        .collect();
+    main.set_chapters_total(128);
+    main.set_chapters_focused_number(80);
+    main.set_chapter_rows(ModelRc::new(VecModel::from(rows)));
+    main.set_chapters_open(true);
+    flush();
+    assert!(
+        main.get_vw() <= 681.0,
+        "Point 3: vw={} recouvre le panneau (scroll_y={})",
+        main.get_vw(),
+        main.get_chapters_scroll_y()
+    );
+
+    // Point 1 : invoke_focus_chapters donne le focus clavier sans set_chapters_focused manuel.
+    main.invoke_focus_chapters();
+    flush();
+    assert!(
+        main.get_chapters_list_focused() || focused_event.get(),
+        "la liste des chapitres doit recevoir le focus clavier (focused_prop={}, event={}, focus_current={}, scroll_y={}, vw={})",
+        main.get_chapters_list_focused(),
+        focused_event.get(),
+        main.global::<utsushi_ui::view::Focus>().get_current(),
+        main.get_chapters_scroll_y(),
+        main.get_vw()
+    );
+
+    // Point 2 : ouverture sur chapitre 80/128 -> le défilement est déjà déplacé.
+    assert!(main.get_chapters_scroll_y() < 0.0, "scroll_y={}", main.get_chapters_scroll_y());
 }

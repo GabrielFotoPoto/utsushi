@@ -101,7 +101,6 @@ pub fn show_model(main: &MainWindow, model: &Model) {
     main.set_chapters_open(model.chapters_open());
     main.set_chapters_total(i32::try_from(chapters.len()).unwrap_or(i32::MAX));
     let current_ch = model.current_chapter_index();
-    main.set_chapters_current_number(current_ch.map_or(0, |i| i32::try_from(i + 1).unwrap_or(i32::MAX)));
     let focused_ch = model.chapters_focused_index();
     main.set_chapters_focused_number(if chapters.is_empty() {
         0

@@ -155,12 +155,14 @@ export component MainWindow inherits Window {
     in property <bool> has-chapters: false;
     in property <bool> chapters-open: false;
     in property <int> chapters-total: 0;
-    in property <int> chapters-current-number: 0;
     in property <int> chapters-focused-number: 0;
-    in property <int> chapters-focus-tick: 0;
+    property <int> chapters-focus-tick: 0;
     in property <[ChapterRow]> chapter-rows: [];
+    out property <bool> chapters-list-focused: false;
+    out property <length> chapters-scroll-y: 0px;
     callback chapter-pick(int);
     callback chapters-focus-changed(bool);
+    public function focus-chapters() { root.chapters-focus-tick += 1; }
     // Style des sous-titres et langue preferee (lot ST.12) ; la piste active est-elle une image ?
     in property <SubtitleStyleView> pref-subtitle: { size: 50, color: 0, fill: 1, back: 0, position: 1, margin: 6, readable: true, contrast-white: 57, contrast-black: 57 };
     in property <bool> pref-subtitle-image-track: false;
@@ -436,10 +438,15 @@ export component MainWindow inherits Window {
 
                 if root.chapters-open && !root.prefs-open && !root.minimal : ChapterPanel {
                     total: root.chapters-total;
-                    current-number: root.chapters-current-number;
                     focused-number: root.chapters-focused-number;
                     rows: root.chapter-rows;
                     focus-tick: root.chapters-focus-tick;
+                    init => {
+                        root.chapters-list-focused = self.list-has-focus;
+                        root.chapters-scroll-y = self.scroll-y;
+                    }
+                    changed list-has-focus => { root.chapters-list-focused = self.list-has-focus; }
+                    changed scroll-y => { root.chapters-scroll-y = self.scroll-y; }
                     pick(index) => { root.chapter-pick(index); }
                     close => { root.action("close-chapters"); }
                     focus-changed(has-focus) => { root.chapters-focus-changed(has-focus); }
