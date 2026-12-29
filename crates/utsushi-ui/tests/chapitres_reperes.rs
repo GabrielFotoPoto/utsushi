@@ -162,6 +162,14 @@ fn given_chapters_when_rendered_in_main_and_fullscreen_then_l1_criteria_hold() {
     move_to(main.window(), x1, y);
     assert_eq!(read_main().text, "");
 
+    // Critère 2 : sans chapitres avec une durée connue -> aucun repère, bulle avec heure seule.
+    assert!(chapter_marker_ratios(&[], DURATION_US).is_empty());
+    main.set_duration_seconds(DURATION_S);
+    main.set_chapter_markers(ModelRc::new(VecModel::from(Vec::<f32>::new())));
+    settle();
+    move_to(main.window(), x1, y);
+    assert_eq!(read_main().text, seek_time_label(expected_s));
+
     // Critère 6 : plein écran (BarWindow, 500x72) : bulle jamais rognée en haut.
     let bar = BarWindow::new().expect("BarWindow");
     wire_seek_time_bar(&bar);

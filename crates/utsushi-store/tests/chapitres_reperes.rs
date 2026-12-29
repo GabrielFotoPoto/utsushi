@@ -27,6 +27,10 @@ magnetic_edges = true\n";
 
 #[test]
 fn given_disabled_chapter_markers_when_rendered_and_parsed_then_value_is_retained_and_bad_type_rejected() {
+    // Par défaut (true), la clé est omise pour préserver la compatibilité en retour arrière (v4).
+    let default_rendered = prefs::render(&Preferences::default());
+    assert!(!default_rendered.contains("show_chapter_markers"), "{default_rendered}");
+
     let disabled = Preferences { show_chapter_markers: false, ..Preferences::default() };
     let rendered = prefs::render(&disabled);
     assert!(rendered.contains("show_chapter_markers = false\n"), "{rendered}");

@@ -780,19 +780,12 @@ impl App {
         self.main.global::<utsushi_ui::view::SeekTime>().on_bubble_label({
             let weak = weak.clone();
             move |seconds| match with_app(&weak) {
-                Some(app) => {
-                    let model = app.model.borrow();
-                    let enabled = app.data.borrow().preferences().show_chapter_markers;
-                    let prefix = app.main.global::<utsushi_ui::view::Texts>().get_chapter_fallback();
-                    utsushi_ui::temps::seek_hover_label(
-                        seconds,
-                        model.chapters(),
-                        model.duration_us(),
-                        enabled,
-                        &prefix,
-                    )
-                    .into()
-                }
+                Some(app) => panels::chapter_bubble_label(
+                    &app.main,
+                    &app.model.borrow(),
+                    app.data.borrow().preferences().show_chapter_markers,
+                    seconds,
+                ),
                 None => utsushi_ui::temps::seek_time_label(seconds).into(),
             }
         });
@@ -2272,19 +2265,12 @@ impl App {
         bar.global::<utsushi_ui::view::SeekTime>().on_bubble_label({
             let weak = weak.clone();
             move |seconds| match weak.as_ref().and_then(Weak::upgrade) {
-                Some(app) => {
-                    let model = app.model.borrow();
-                    let enabled = app.data.borrow().preferences().show_chapter_markers;
-                    let prefix = app.main.global::<utsushi_ui::view::Texts>().get_chapter_fallback();
-                    utsushi_ui::temps::seek_hover_label(
-                        seconds,
-                        model.chapters(),
-                        model.duration_us(),
-                        enabled,
-                        &prefix,
-                    )
-                    .into()
-                }
+                Some(app) => panels::chapter_bubble_label(
+                    &app.main,
+                    &app.model.borrow(),
+                    app.data.borrow().preferences().show_chapter_markers,
+                    seconds,
+                ),
                 None => utsushi_ui::temps::seek_time_label(seconds).into(),
             }
         });

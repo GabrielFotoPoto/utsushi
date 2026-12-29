@@ -1019,6 +1019,7 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
     let window = prefs.window.filter(|w| w.in_bounds()).map_or_else(String::new, |w| {
         format!("window_x = {}\nwindow_y = {}\nwindow_w = {}\nwindow_h = {}\n", w.x, w.y, w.width, w.height)
     });
+    let chapter_markers = if prefs.show_chapter_markers { "" } else { "show_chapter_markers = false\n" };
     format!(
         "# Preferences d'Utsushi. Ce fichier ne contient aucun chemin ni nom de fichier.\n\
          version = {version}\n\
@@ -1032,15 +1033,13 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
          always_on_top = {}\n\
          start_fullscreen = {}\n\
          magnetic_edges = {}\n\
-         show_chapter_markers = {}\n\
-         {window}{subtitles}{audio}",
+         {chapter_markers}{window}{subtitles}{audio}",
         prefs.resume,
         prefs.recents,
         prefs.volume,
         prefs.private_mode,
         prefs.always_on_top,
         prefs.start_fullscreen,
-        prefs.magnetic_edges,
-        prefs.show_chapter_markers
+        prefs.magnetic_edges
     )
 }

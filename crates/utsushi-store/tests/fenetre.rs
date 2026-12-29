@@ -211,7 +211,6 @@ fn le_fichier_ecrit_ne_contient_ni_chemin_ni_identifiant_d_ecran() {
                 "always_on_top",
                 "start_fullscreen",
                 "magnetic_edges",
-                "show_chapter_markers",
                 "window_x",
                 "window_y",
                 "window_w",
