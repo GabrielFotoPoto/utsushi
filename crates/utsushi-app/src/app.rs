@@ -1045,12 +1045,18 @@ impl App {
                 Effect::FocusPlaylist => self.main.invoke_focus_playlist(),
                 Effect::FocusChapters => {
                     if self.model.borrow().is_fullscreen() {
-                        // En plein écran, le clic vient de BarWindow : ramener le focus clavier vers MainWindow.
+                        // En plein écran, le clic peut venir de BarWindow : ne rendre le premier plan qu'à elle (pas de vol de focus).
+                        self.return_foreground_from_bar(self.bar_has_foreground());
                         self.main.invoke_focus_window();
                     }
                     self.main.invoke_focus_chapters();
                 }
-                Effect::FocusWindow => self.main.invoke_focus_window(),
+                Effect::FocusWindow => {
+                    if self.model.borrow().is_fullscreen() {
+                        self.return_foreground_from_bar(self.bar_has_foreground());
+                    }
+                    self.main.invoke_focus_window();
+                }
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),
                 Effect::StepFrame => self.send(EngineCommand::StepFrame),
@@ -2222,12 +2228,9 @@ impl App {
             self.idle_timer.stop();
             // Quitté depuis la barre (Échap) : elle avait le premier plan, il revient à la fenêtre du lecteur, sinon
             // le clavier n'atteindrait plus ses raccourcis (C21). Rien n'est activé si la barre ne l'avait pas.
-            let bar_had_foreground = self.bar_hwnd().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd);
+            let bar_had_foreground = self.bar_has_foreground();
             self.hide_bar();
-            if bar_had_foreground {
-                // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur vient d'appuyer sur une touche dans ce processus.
-                let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
-            }
+            self.return_foreground_from_bar(bar_had_foreground);
             self.main.set_cursor_hidden(false);
         }
     }
@@ -2375,6 +2378,17 @@ impl App {
         bar_failed || overlay_failed || menu_failed || shortcuts_failed || properties_failed
     }
 
+    fn bar_has_foreground(&self) -> bool {
+        self.bar_hwnd().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd)
+    }
+
+    fn return_foreground_from_bar(&self, had_foreground: bool) {
+        if had_foreground {
+            // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur vient d'interagir avec ce processus.
+            let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+        }
+    }
+
     fn bar_hwnd(&self) -> Option<HWND> {
         self.bar.borrow().as_ref().and_then(|bar| hwnd_of(bar.window()))
     }
@@ -2419,12 +2433,9 @@ impl App {
         if self.bar_idle.borrow_mut().poll(now, bar_focused) {
             // Si la barre avait le premier plan, il revient à la fenêtre du lecteur (sinon un autre programme le prendrait) ;
             // rien n'est activé si la barre ne l'avait pas : pas de vol de focus.
-            let had_foreground = self.bar_hwnd().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd);
+            let had_foreground = self.bar_has_foreground();
             self.hide_bar();
-            if had_foreground {
-                // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur interagissait avec ce processus.
-                let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
-            }
+            self.return_foreground_from_bar(had_foreground);
             self.main.invoke_focus_window();
         }
         if self.cursor_idle.borrow_mut().poll(now, false) {

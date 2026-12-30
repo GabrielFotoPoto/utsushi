@@ -765,11 +765,17 @@ impl App {
                 Effect::FocusPlaylist => self.main.invoke_focus_playlist(),
                 Effect::FocusChapters => {
                     if self.model.borrow().is_fullscreen() {
+                        self.return_key_from_bar();
                         self.main.invoke_focus_window();
                     }
                     self.main.invoke_focus_chapters();
                 }
-                Effect::FocusWindow => self.main.invoke_focus_window(),
+                Effect::FocusWindow => {
+                    if self.model.borrow().is_fullscreen() {
+                        self.return_key_from_bar();
+                    }
+                    self.main.invoke_focus_window();
+                }
                 Effect::SetFullscreen(on) => self.set_fullscreen(on),
                 Effect::FocusBar => self.focus_bar(),
                 Effect::Osd(message) => self.show_osd(message),
@@ -1423,6 +1429,13 @@ impl App {
         bar.on_seek_to(self.callback(|app, seconds| app.on_seek(seconds)));
         let on_moved = self.callback(|app, ()| app.on_activity());
         bar.on_pointer_moved(move || on_moved(()));
+    }
+
+    /// Rend la clé clavier à `self.window` seulement si la barre plein écran l'avait (pas de vol de focus).
+    fn return_key_from_bar(&self) {
+        if self.bar.borrow().as_ref().is_some_and(|bar| bar.is_key()) {
+            self.window.makeKeyAndOrderFront(None);
+        }
     }
 
     fn hide_bar(&self) {
