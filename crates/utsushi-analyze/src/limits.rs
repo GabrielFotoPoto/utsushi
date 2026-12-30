@@ -57,6 +57,13 @@ pub const MAX_SEEKHEAD_ENTRIES: u32 = 64;
 /// Nombre maximal d'éléments EBML examinés lors de l'ouverture d'un démux MKV (hors entrées `Cues`).
 pub const MAX_DEMUX_OPEN_ELEMENTS: u32 = 16_384;
 
+/// Taille maximale d'un en-tête EBML (identifiant de 1 à 4 octets, taille de 1 à 8 octets).
+pub const MAX_EBML_HEADER_LEN: u64 = 12;
+
+/// Budget d'octets dédié aux en-têtes de premier niveau du `Segment` lors du parcours d'ouverture MKV,
+/// déduit de [`MAX_DEMUX_OPEN_ELEMENTS`] (ne relève pas [`MAX_BYTES_READ`]).
+pub const MAX_TOP_LEVEL_HEADER_BYTES: u64 = MAX_DEMUX_OPEN_ELEMENTS as u64 * MAX_EBML_HEADER_LEN;
+
 /// Nombre maximal d'éléments EBML sautés entre deux paquets vidéo lors de la lecture MKV.
 pub const MAX_DEMUX_STEP_ELEMENTS: u32 = 4096;
 
