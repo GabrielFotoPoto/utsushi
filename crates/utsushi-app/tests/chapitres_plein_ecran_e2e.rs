@@ -14,6 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
@@ -212,8 +213,9 @@ fn given_fullscreen_with_chapters_when_bar_button_clicked_then_main_gets_foregro
     let bar_rect = rect_of(bar_hwnd);
     let bar_w = bar_rect.right - bar_rect.left;
     let bar_h = bar_rect.bottom - bar_rect.top;
-    // Sur BarWindow : à droite se trouvent [Chapitres] [?] [Quitter le plein écran].
-    let chapters_x = bar_w - 310;
+    // Sur BarWindow : à droite se trouvent [Chapitres] [?] [Quitter le plein écran], mis à l'échelle DPI.
+    let scale = unsafe { GetDpiForWindow(bar_hwnd) }.max(96) as f32 / 96.0;
+    let chapters_x = bar_w - (310.0 * scale).round() as i32;
     let chapters_y = bar_h / 2;
 
     // 1er clic sur « Chapitres » dans BarWindow.

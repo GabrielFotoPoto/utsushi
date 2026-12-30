@@ -157,6 +157,9 @@ export component MainWindow inherits Window {
     in property <length> fullscreen-bar-height: 0px;
     in property <int> chapters-total: 0;
     in property <int> chapters-focused-number: 0;
+    in property <string> chapters-prev-key: "";
+    in property <string> chapters-next-key: "";
+    in property <string> chapters-toggle-key: "";
     property <int> chapters-focus-tick: 0;
     in property <[ChapterRow]> chapter-rows: [];
     out property <bool> chapters-list-focused: false;
@@ -443,6 +446,9 @@ export component MainWindow inherits Window {
                         vertical-stretch: 1;
                         total: root.chapters-total;
                         focused-number: root.chapters-focused-number;
+                        prev-key: root.chapters-prev-key;
+                        next-key: root.chapters-next-key;
+                        toggle-key: root.chapters-toggle-key;
                         rows: root.chapter-rows;
                         focus-tick: root.chapters-focus-tick;
                         init => {

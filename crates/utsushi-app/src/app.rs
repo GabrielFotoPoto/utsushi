@@ -405,6 +405,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         main_hwnd,
         bar: RefCell::new(None),
         bar_unavailable: Cell::new(false),
+        chapter_rows_cache: RefCell::new(None),
         overlay: RefCell::new(None),
         overlay_unavailable: Cell::new(false),
         menu: RefCell::new(None),
@@ -575,6 +576,7 @@ struct App {
     bar: RefCell<Option<BarWindow>>,
     /// La barre n'a pas pu être créée (C103) : le plein écran continue sans elle, Échap le quitte toujours.
     bar_unavailable: Cell<bool>,
+    chapter_rows_cache: RefCell<Option<(u64, slint::SharedString)>>,
     /// La superposition des retours à l'écran (2.8) : créée au premier retour, jamais recréée (C62).
     overlay: RefCell<Option<Overlay>>,
     overlay_unavailable: Cell<bool>,
@@ -2025,12 +2027,12 @@ impl App {
     fn refresh(&self) {
         let model = self.model.borrow();
         panels::show_model(&self.main, &model);
+        panels::sync_chapter_rows(&self.main, &model, &mut self.chapter_rows_cache.borrow_mut(), false);
         sizing::set_suspended(model.is_minimal() || model.is_fullscreen() || !matches!(model.screen(), Screen::Video));
         snapping::set_fullscreen(model.is_fullscreen());
         if let Some(bar) = self.bar.borrow().as_ref() {
             panels::show_model_in_bar(bar, &model);
-            let h = bar.window().size().height as f32 / bar.window().scale_factor().max(1.0);
-            self.main.set_fullscreen_bar_height(h);
+            self.main.set_fullscreen_bar_height(self.fullscreen_bar_reserved_height());
         } else {
             self.main.set_fullscreen_bar_height(0.0);
         }
@@ -2253,6 +2255,15 @@ impl App {
             .unwrap_or_else(|| rect_of(self.main_hwnd))
     }
 
+    /// Zone réservée sous `ChapterPanel` en plein écran : du haut de la barre au bord bas de l'écran (`BAR_HEIGHT + BAR_MARGIN`).
+    fn fullscreen_bar_reserved_height(&self) -> f32 {
+        let (_, top, _, height) = self.screen_rect();
+        let (_, bar_top, _, _) = self.bar_rect();
+        let bottom = top + i32::try_from(height).unwrap_or(0);
+        let reserved_px = (bottom - bar_top).max(0) as f32;
+        reserved_px / self.main.window().scale_factor().max(1.0)
+    }
+
     fn bar_rect(&self) -> Rect {
         let scale = self.main.window().scale_factor();
         let (left, top, width, height) = self.screen_rect();
@@ -2271,6 +2282,7 @@ impl App {
         }
         if self.bar.borrow().is_some() {
             self.place_bar(true);
+            self.main.set_fullscreen_bar_height(self.fullscreen_bar_reserved_height());
             return;
         }
         self.create_bar();
@@ -2518,7 +2530,7 @@ impl App {
             let mut menu = ContextMenu::open_with_audio(model.playlist(), model.table(), audio_entries)
                 .with_chapters(
                     model.chapters_open(),
-                    !model.video_interactive() || model.chapters().is_empty(),
+                    !model.video_interactive() || model.is_minimal() || model.chapters().is_empty(),
                     model.table(),
                 )
                 .with_external_audio(has_video, external_audio);

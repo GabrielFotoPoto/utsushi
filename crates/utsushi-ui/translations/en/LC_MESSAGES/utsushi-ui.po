@@ -286,8 +286,8 @@ msgstr "Chapters..."
 msgid "Aucun chapitre"
 msgstr "No chapters"
 
-msgid "Alt+Gauche / Alt+Droite : chapitre précédent / suivant. Ctrl+Maj+C : ouvrir ou fermer."
-msgstr "Alt+Left / Alt+Right: previous / next chapter. Ctrl+Shift+C: open or close."
+msgid "{} / {} : chapitre précédent / suivant. {} : ouvrir ou fermer."
+msgstr "{} / {}: previous / next chapter. {}: open or close."
 
 msgid "Chapitres ({})"
 msgstr "Chapters ({})"

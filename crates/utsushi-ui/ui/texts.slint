@@ -332,7 +332,9 @@ export global Texts {
     out property <string> chapters-close: @tr("" => "Fermer les chapitres");
     out property <string> menu-show-chapters: @tr("" => "Chapitres...");
     out property <string> menu-no-chapters: @tr("" => "Aucun chapitre");
-    out property <string> chapters-footer: @tr("" => "Alt+Gauche / Alt+Droite : chapitre précédent / suivant. Ctrl+Maj+C : ouvrir ou fermer.");
+    pure public function chapters-footer(prev: string, next: string, toggle: string) -> string {
+        return @tr("" => "{} / {} : chapitre précédent / suivant. {} : ouvrir ou fermer.", prev, next, toggle);
+    }
     pure public function chapters-title(count: int) -> string {
         return @tr("" => "Chapitres ({})", count);
     }

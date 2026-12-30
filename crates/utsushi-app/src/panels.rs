@@ -27,6 +27,66 @@ fn set_chapter_markers_if_changed(current: &ModelRc<f32>, next: Vec<f32>, apply:
     }
 }
 
+/// Raccourcis affichés dans le pied d'aide du panneau des chapitres, lus dans la table (Windows ou macOS).
+pub fn chapters_footer_shortcuts(table: &utsushi_ui::actions::ActionTable, macos: bool) -> (String, String, String) {
+    let pick = |action: utsushi_ui::actions::ActionId| -> String {
+        if macos {
+            utsushi_ui::actions::MacShortcut::of(table, action).map(|s| s.to_string()).unwrap_or_default()
+        } else {
+            table.inputs_of(action).first().map(ToString::to_string).unwrap_or_default()
+        }
+    };
+    (
+        pick(utsushi_ui::actions::ActionId::PreviousChapter),
+        pick(utsushi_ui::actions::ActionId::NextChapter),
+        pick(utsushi_ui::actions::ActionId::ToggleChapters),
+    )
+}
+
+/// Synchronise les lignes du panneau des chapitres avec un cache porté par l'application (pas de `thread_local`).
+/// Vide `chapter_rows` dès que la liste est fermée afin qu'aucun titre ne reste en mémoire de l'interface.
+pub fn sync_chapter_rows(main: &MainWindow, model: &Model, cache: &mut Option<(u64, SharedString)>, macos: bool) {
+    let chapters = model.chapters();
+    if !model.chapters_open() || !model.has_video() || chapters.is_empty() {
+        if main.get_chapter_rows().row_count() > 0 {
+            main.set_chapter_rows(ModelRc::new(VecModel::from(Vec::new())));
+        }
+        *cache = None;
+        return;
+    }
+    let (prev_key, next_key, toggle_key) = chapters_footer_shortcuts(model.table(), macos);
+    main.set_chapters_prev_key(prev_key.into());
+    main.set_chapters_next_key(next_key.into());
+    main.set_chapters_toggle_key(toggle_key.into());
+    let current_ch = model.current_chapter_index();
+    let focused_ch = model.chapters_focused_index();
+    let prefix = main.global::<utsushi_ui::view::Texts>().get_chapter_fallback();
+    let current_rows = main.get_chapter_rows();
+    let same_shape = current_rows.row_count() == chapters.len()
+        && chapters.iter().enumerate().all(|(i, _)| {
+            current_rows
+                .row_data(i)
+                .is_some_and(|r| r.is_current == (current_ch == Some(i)) && r.is_focused == (focused_ch == i))
+        });
+    let key = (model.chapters_gen(), prefix.clone());
+    if !(same_shape && cache.as_ref() == Some(&key)) {
+        let rows: Vec<ChapterRow> = chapters
+            .iter()
+            .enumerate()
+            .map(|(i, ch)| ChapterRow {
+                index: i32::try_from(i).unwrap_or(i32::MAX),
+                number: i32::try_from(i + 1).unwrap_or(i32::MAX),
+                title: utsushi_ui::temps::sanitize_chapter_title(&ch.title, i + 1, &prefix).into(),
+                time: format_time(ch.start_us).into(),
+                is_current: current_ch == Some(i),
+                is_focused: focused_ch == i,
+            })
+            .collect();
+        main.set_chapter_rows(ModelRc::new(VecModel::from(rows)));
+        *cache = Some(key);
+    }
+}
+
 /// Texte de la bulle de survol (heure + titre de chapitre nettoyé), partagé entre Windows et macOS.
 pub fn chapter_bubble_label(main: &MainWindow, model: &Model, enabled: bool, seconds: f32) -> SharedString {
     let prefix = main.global::<utsushi_ui::view::Texts>().get_chapter_fallback();
@@ -87,49 +147,12 @@ pub fn show_model(main: &MainWindow, model: &Model) {
     main.set_has_chapters(has_chapters);
     main.set_chapters_open(model.chapters_open());
     main.set_chapters_total(i32::try_from(chapters.len()).unwrap_or(i32::MAX));
-    let current_ch = model.current_chapter_index();
     let focused_ch = model.chapters_focused_index();
     main.set_chapters_focused_number(if chapters.is_empty() {
         0
     } else {
         i32::try_from(focused_ch + 1).unwrap_or(i32::MAX)
     });
-    if !has_chapters {
-        if main.get_chapter_rows().row_count() > 0 {
-            main.set_chapter_rows(ModelRc::new(VecModel::from(Vec::new())));
-        }
-    } else if model.chapters_open() {
-        let prefix = main.global::<utsushi_ui::view::Texts>().get_chapter_fallback();
-        let current_rows = main.get_chapter_rows();
-        let same_shape = current_rows.row_count() == chapters.len()
-            && chapters.iter().enumerate().all(|(i, _)| {
-                current_rows
-                    .row_data(i)
-                    .is_some_and(|r| r.is_current == (current_ch == Some(i)) && r.is_focused == (focused_ch == i))
-            });
-        // Cache léger par génération + langue pour éviter de reconstruire 128 lignes à chaque rafraîchissement.
-        thread_local! {
-            static LAST_KEY: std::cell::RefCell<Option<(u64, SharedString)>> = const { std::cell::RefCell::new(None) };
-        }
-        let key = (model.chapters_gen(), prefix.clone());
-        let same_key = LAST_KEY.with(|slot| slot.borrow().as_ref() == Some(&key));
-        if !(same_shape && same_key) {
-            let rows: Vec<ChapterRow> = chapters
-                .iter()
-                .enumerate()
-                .map(|(i, ch)| ChapterRow {
-                    index: i32::try_from(i).unwrap_or(i32::MAX),
-                    number: i32::try_from(i + 1).unwrap_or(i32::MAX),
-                    title: utsushi_ui::temps::sanitize_chapter_title(&ch.title, i + 1, &prefix).into(),
-                    time: format_time(ch.start_us).into(),
-                    is_current: current_ch == Some(i),
-                    is_focused: focused_ch == i,
-                })
-                .collect();
-            main.set_chapter_rows(ModelRc::new(VecModel::from(rows)));
-            LAST_KEY.with(|slot| *slot.borrow_mut() = Some(key));
-        }
-    }
     show_playlist(main, model);
 }
 
@@ -493,5 +516,18 @@ mod tests {
 
         set_chapter_markers_if_changed(&current, vec![0.0, 0.3], |_| calls += 1);
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn given_default_and_macos_tables_when_formatting_chapters_footer_then_shortcuts_match_platform() {
+        let win = utsushi_ui::actions::ActionTable::standard().expect("standard");
+        let (prev_w, next_w, toggle_w) = chapters_footer_shortcuts(&win, false);
+        assert!(!prev_w.is_empty() && !next_w.is_empty());
+        assert_eq!(toggle_w, "Ctrl+Maj+C");
+
+        let mac = utsushi_ui::actions::ActionTable::new(&utsushi_ui::actions::MACOS_BINDINGS).expect("macOS");
+        let (prev_m, next_m, toggle_m) = chapters_footer_shortcuts(&mac, true);
+        assert!(!prev_m.is_empty() && !next_m.is_empty());
+        assert_eq!(toggle_m, "⇧⌘C");
     }
 }

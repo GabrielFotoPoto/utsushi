@@ -17,6 +17,9 @@ export struct ChapterRow {
 export component ChapterPanel inherits Rectangle {
     in property <int> total: 0;
     in property <int> focused-number: 0;
+    in property <string> prev-key: "";
+    in property <string> next-key: "";
+    in property <string> toggle-key: "";
     in property <[ChapterRow]> rows;
     in property <int> focus-tick: 0;
 
@@ -148,7 +151,7 @@ export component ChapterPanel inherits Rectangle {
             VerticalLayout {
                 padding: 8px;
                 Text {
-                    text: Texts.chapters-footer;
+                    text: Texts.chapters-footer(root.prev-key, root.next-key, root.toggle-key);
                     color: Theme.text-muted;
                     font-size: Theme.font-size * 0.78;
                     wrap: word-wrap;

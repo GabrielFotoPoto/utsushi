@@ -345,6 +345,17 @@ fn l2_real_window_focus_scroll_and_fullscreen_layout() {
     // Point 2 : ouverture sur chapitre 80/128 -> le défilement est déjà déplacé.
     assert!(main.get_chapters_scroll_y() < 0.0, "scroll_y={}", main.get_chapters_scroll_y());
 
+    // Blocker 1 : avec BAR_HEIGHT+BAR_MARGIN (96 px) réservés et chapitre 128 sélectionné, le défilement avance encore.
+    let scroll_80 = main.get_chapters_scroll_y();
+    main.set_fullscreen_bar_height(96.0);
+    main.set_chapters_focused_number(128);
+    flush();
+    assert!(
+        main.get_chapters_scroll_y() < scroll_80,
+        "chapitre 128 doit défiler au-dessus de la barre réservée (96 px) : scroll_80={scroll_80}, scroll_128={}",
+        main.get_chapters_scroll_y()
+    );
+
     // Blocker 2 : sans chapitre, bar-chapters est désactivé donc Tab ne s'y arrête pas.
     let bar = utsushi_ui::BarWindow::new().expect("BarWindow");
     bar.window().set_size(PhysicalSize::new(900, 72));

@@ -296,6 +296,7 @@ pub struct App {
     playlist_auto_advance: Cell<bool>,
     guard: RefCell<SleepGuard<Activity>>,
     bar_idle: RefCell<IdleTimer>,
+    chapter_rows_cache: RefCell<Option<(u64, slint::SharedString)>>,
     cursor_idle: RefCell<IdleTimer>,
     idle_timer: Timer,
     wheel: RefCell<[WheelAccumulator; 3]>,
@@ -383,6 +384,7 @@ impl App {
                 let _ = slint::invoke_from_event_loop(move || with_app(|app| app.on_system_request(request)));
             }))),
             bar_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
+            chapter_rows_cache: RefCell::new(None),
             cursor_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
             idle_timer: Timer::default(),
             wheel: RefCell::new([WheelAccumulator::new(), WheelAccumulator::new(), WheelAccumulator::new()]),
@@ -1178,11 +1180,11 @@ impl App {
     fn refresh(&self) {
         let model = self.model.borrow();
         panels::show_model(&self.main, &model);
+        panels::sync_chapter_rows(&self.main, &model, &mut self.chapter_rows_cache.borrow_mut(), true);
         if let Some(bar) = self.bar.borrow().as_ref() {
             bar.component().set_show_chapter_markers(self.main.get_pref_show_chapter_markers());
             panels::show_model_in_bar(bar.component(), &model);
-            let h = bar.component().window().size().height as f32 / bar.component().window().scale_factor().max(1.0);
-            self.main.set_fullscreen_bar_height(h);
+            self.main.set_fullscreen_bar_height(self.fullscreen_bar_reserved_height());
         } else {
             self.main.set_fullscreen_bar_height(0.0);
         }
@@ -1388,12 +1390,21 @@ impl App {
         }
     }
 
+    /// Zone réservée sous `ChapterPanel` en plein écran : du haut de la barre au bord bas de la fenêtre.
+    fn fullscreen_bar_reserved_height(&self) -> f32 {
+        let win = self.window.frame();
+        let bar = bottom_strip(win, BAR_HEIGHT, BAR_MARGIN);
+        let bar_top = bar.origin.y + bar.size.height;
+        (bar_top - win.origin.y).max(0.0) as f32
+    }
+
     fn show_bar(&self) {
         if !self.is_settled_in_fullscreen() {
             return;
         }
         let frame = bottom_strip(self.window.frame(), BAR_HEIGHT, BAR_MARGIN);
         if let Some(bar) = self.bar.borrow().as_ref() {
+            self.main.set_fullscreen_bar_height(self.fullscreen_bar_reserved_height());
             return bar.show(frame);
         }
         // Sans barre, le plein écran reste utilisable au clavier et par les menus.
@@ -1682,7 +1693,9 @@ impl App {
             | ActionId::CloseFile
             | ActionId::ToggleAlwaysOnTop => true,
             ActionId::TogglePlaylist => !model.playlist().is_empty(),
-            ActionId::ToggleChapters => model.video_interactive() && !model.chapters().is_empty(),
+            ActionId::ToggleChapters => {
+                model.video_interactive() && !model.is_minimal() && !model.chapters().is_empty()
+            }
             ActionId::TogglePlaylistShuffle => has_file && !model.playlist().is_empty(),
             ActionId::GotoTime | ActionId::OpenEndChoice => has_file && !model.is_fullscreen(),
             ActionId::NextChapter | ActionId::PreviousChapter => has_file && !model.chapters().is_empty(),
