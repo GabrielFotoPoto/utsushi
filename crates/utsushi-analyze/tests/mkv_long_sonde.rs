@@ -403,3 +403,30 @@ fn given_mkv_10181_clusters_et_corps_metadonnees_64kio_when_sonde_then_read_budg
     let err = probe(mkv).expect_err("corps Tracks > 64 Kio avec 10 181 Clusters doit depasser MAX_BYTES_READ");
     assert_eq!(err, ProbeError::ReadBudgetExceeded);
 }
+
+#[test]
+fn given_16384_clusters_connus_et_cluster_final_taille_inconnue_when_sonde_then_refuse() {
+    let build_with_trailing_unknown = |known_clusters: usize| {
+        let mut mkv = SparseMkv::build(known_clusters, 0, &[]);
+        // Remplace les Cues de fin par un Cluster de taille inconnue (ID + VINT 0xFF) qui termine le Segment.
+        let unknown_cluster_hdr = vec![0x1F, 0x43, 0xB6, 0x75, 0xFF];
+        let old_suffix_len = mkv.suffix.len() as u64;
+        mkv.suffix = unknown_cluster_hdr;
+        mkv.total_len = mkv.total_len - old_suffix_len + mkv.suffix.len() as u64;
+        let hlen = ebml_header().len();
+        let seg_payload_len = mkv.total_len - (hlen + 12) as u64;
+        let seg_hdr = ebml_elem_header(0x1853_8067, seg_payload_len);
+        assert_eq!(seg_hdr.len(), 12);
+        mkv.prefix[hlen..hlen + 12].copy_from_slice(&seg_hdr);
+        mkv
+    };
+
+    // 16 384 Clusters connus + 1 Cluster de taille inconnue en fin de Segment (pos == limit dans la 1re passe).
+    let err_16385 = probe(build_with_trailing_unknown(16_384))
+        .expect_err("16 384 Clusters connus + 1 Cluster final taille inconnue doivent etre refuses");
+    assert_eq!(err_16385, ProbeError::ElementTooLarge);
+
+    // 16 383 Clusters connus + 1 Cluster de taille inconnue en fin de Segment.
+    let res_16384 = probe(build_with_trailing_unknown(16_383));
+    assert!(res_16384.is_ok(), "16 383 + unknown-size final ne doit pas etre refuse: {res_16384:?}");
+}
