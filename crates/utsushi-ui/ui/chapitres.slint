@@ -143,5 +143,18 @@ export component ChapterPanel inherits Rectangle {
                 }
             }
         }
+        Rectangle { height: 1px; background: Theme.border; }
+        Rectangle {
+            VerticalLayout {
+                padding: 8px;
+                Text {
+                    text: Texts.chapters-footer;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-size * 0.78;
+                    wrap: word-wrap;
+                    accessible-role: none;
+                }
+            }
+        }
     }
 }

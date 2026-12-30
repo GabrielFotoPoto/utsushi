@@ -115,6 +115,36 @@ fn send_key(hwnd: HWND, vk: u16) {
     }
 }
 
+struct TestGuard {
+    child: Option<Child>,
+    main_hwnd: Option<HWND>,
+    root: PathBuf,
+}
+
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.main_hwnd {
+            // SAFETY : fenêtre vivante du processus fils de test.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(Some(_)) = child.try_wait() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 #[test]
 #[ignore = "affiche de vraies fenêtres en plein écran ; exige un GPU et les fils construits"]
 fn given_fullscreen_with_chapters_when_bar_button_clicked_then_main_gets_foreground_and_keys_jump_chapter() {
@@ -141,17 +171,19 @@ fn given_fullscreen_with_chapters_when_bar_button_clicked_then_main_gets_foregro
     let video = root.join(format!("{MARKER}.mp4"));
     std::fs::write(&video, with_ch).expect("écriture vidéo à chapitres");
 
-    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_utsushi"))
+    let child: Child = Command::new(env!("CARGO_BIN_EXE_utsushi"))
         .arg("--fullscreen")
         .arg(&video)
         .current_dir(&root)
         .env("LOCALAPPDATA", &local)
         .spawn()
         .expect("lancement de utsushi.exe");
+    let child_pid = child.id();
+    let mut guard = TestGuard { child: Some(child), main_hwnd: None, root };
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let (main_hwnd, bar_hwnd) = loop {
-        let mut wins = windows_of(child.id());
+        let mut wins = windows_of(child_pid);
         if wins.len() >= 2 {
             wins.sort_by_key(|h| {
                 let r = rect_of(*h);
@@ -162,6 +194,7 @@ fn given_fullscreen_with_chapters_when_bar_button_clicked_then_main_gets_foregro
         assert!(Instant::now() < deadline, "fenêtre plein écran ou barre introuvable (trouvé {})", wins.len());
         std::thread::sleep(Duration::from_millis(100));
     };
+    guard.main_hwnd = Some(main_hwnd);
 
     // Donne le premier plan à BarWindow (simule l'interaction réelle avec la barre du plein écran).
     // SAFETY : fenêtre vivante du processus fils.
@@ -206,12 +239,13 @@ fn given_fullscreen_with_chapters_when_bar_button_clicked_then_main_gets_foregro
     let fg_close = unsafe { GetForegroundWindow() };
     assert_eq!(fg_close, main_hwnd, "MainWindow doit garder le premier plan à la fermeture");
 
-    // Fermeture propre pour vérifier le volume inchangé (60 %) et la reprise sur le chapitre suivant.
+    // Fermeture propre pour vérifier le volume inchangé (60 %).
     let _ = unsafe { PostMessageW(Some(main_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-    let _ = child.wait();
+    if let Some(mut child) = guard.child.take() {
+        let _ = child.wait();
+    }
+    guard.main_hwnd = None;
 
     let prefs = std::fs::read_to_string(data.join("preferences.toml")).expect("prefs finales");
     assert!(prefs.contains("volume = 60\n"), "le volume ne doit pas bouger : {prefs}");
-
-    let _ = std::fs::remove_dir_all(&root);
 }

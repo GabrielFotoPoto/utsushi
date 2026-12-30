@@ -39,9 +39,10 @@ fn l2_c1_ctrl_shift_c_is_bound_and_noop_without_chapters_or_video() {
     assert!(!model.chapters_open());
     assert!(effects.is_empty());
 
-    let menu = ContextMenu::open(&PlaylistState::new(), &t).with_chapters(false, true);
+    let menu = ContextMenu::open(&PlaylistState::new(), &t).with_chapters(false, true, &t);
     let entry = menu.items().iter().find(|it| it.kind() == "toggle-chapters").expect("entrée Chapitres");
     assert!(entry.unavailable, "entrée grisée sans chapitre");
+    assert_eq!(entry.shortcut, "Ctrl+Maj+C", "raccourci lu dans la table");
 }
 
 #[test]
@@ -168,7 +169,7 @@ fn l2_c6_128_chapters_navigation_stays_in_bounds() {
 }
 
 #[test]
-fn l2_c7_opening_new_file_replaces_chapters_or_closes_list() {
+fn l2_c7_opening_new_file_closes_chapter_list() {
     let mut model = Model::new(table());
     open_with_chapters(&mut model, vec![Chapter { start_us: 0, title: "ZZ-TEST-Old".into() }], 300_000_000);
     model.handle_key(
@@ -178,7 +179,10 @@ fn l2_c7_opening_new_file_replaces_chapters_or_closes_list() {
     );
     assert!(model.chapters_open());
 
-    // Nouveau fichier avec chapitres : la liste reste ouverte avec les nouveaux chapitres.
+    // Changement de fichier réel (model.opening()) : ferme systématiquement la liste.
+    model.opening();
+    assert!(!model.chapters_open(), "model.opening() doit fermer la liste des chapitres");
+
     open_with_chapters(
         &mut model,
         vec![
@@ -187,14 +191,37 @@ fn l2_c7_opening_new_file_replaces_chapters_or_closes_list() {
         ],
         300_000_000,
     );
-    assert!(model.chapters_open());
+    assert!(!model.chapters_open(), "la liste reste fermée après ouverture d'un nouveau fichier");
     assert_eq!(model.chapters().len(), 2);
     assert_eq!(model.chapters()[0].title, "ZZ-TEST-New1");
 
-    // Nouveau fichier sans chapitres : la liste se ferme.
+    // Nouveau fichier sans chapitres : la liste reste fermée et vide.
+    model.opening();
     open_with_chapters(&mut model, Vec::new(), 300_000_000);
     assert!(!model.chapters_open());
     assert!(model.chapters().is_empty());
+}
+
+#[test]
+fn l2_minimal_mode_blocks_and_closes_chapters() {
+    let mut model = Model::new(table());
+    open_with_chapters(&mut model, vec![Chapter { start_us: 0, title: "ZZ-TEST-Min".into() }], 300_000_000);
+    model.perform(ActionId::ToggleChapters);
+    assert!(model.chapters_open());
+
+    // Entrer en vue minimale ferme la liste.
+    model.perform(ActionId::ToggleMinimal);
+    assert!(model.is_minimal());
+    assert!(!model.chapters_open());
+
+    // En vue minimale, ToggleChapters ne fait rien.
+    model.perform(ActionId::ToggleChapters);
+    assert!(!model.chapters_open());
+
+    // Quitter la vue minimale ne fait pas surgir la liste.
+    model.perform(ActionId::ToggleMinimal);
+    assert!(!model.is_minimal());
+    assert!(!model.chapters_open());
 }
 
 #[test]
@@ -291,6 +318,7 @@ fn l2_real_window_focus_scroll_and_fullscreen_layout() {
         .collect();
     main.set_chapters_total(128);
     main.set_chapters_focused_number(80);
+    main.set_fullscreen_bar_height(84.0);
     main.set_chapter_rows(ModelRc::new(VecModel::from(rows)));
     main.set_chapters_open(true);
     flush();
@@ -316,4 +344,23 @@ fn l2_real_window_focus_scroll_and_fullscreen_layout() {
 
     // Point 2 : ouverture sur chapitre 80/128 -> le défilement est déjà déplacé.
     assert!(main.get_chapters_scroll_y() < 0.0, "scroll_y={}", main.get_chapters_scroll_y());
+
+    // Blocker 2 : sans chapitre, bar-chapters est désactivé donc Tab ne s'y arrête pas.
+    let bar = utsushi_ui::BarWindow::new().expect("BarWindow");
+    bar.window().set_size(PhysicalSize::new(900, 72));
+    bar.show().expect("show");
+    bar.window().dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+    bar.set_has_chapters(false);
+    bar.invoke_focus_first();
+    for _ in 0..8 {
+        bar.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: slint::platform::Key::Tab.into() });
+        bar.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: slint::platform::Key::Tab.into() });
+        assert_ne!(
+            bar.global::<utsushi_ui::view::Focus>().get_current().as_str(),
+            "bar-chapters",
+            "Tab ne doit pas s'arrêter sur bar-chapters sans chapitre"
+        );
+    }
 }

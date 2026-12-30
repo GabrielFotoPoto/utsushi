@@ -292,6 +292,7 @@ pub struct Model {
     playlist: PlaylistState,
     /// Chapitres du fichier courant (MP4 ou MKV, #76), triés par `start_us`, jamais enregistrés.
     chapters: Vec<Chapter>,
+    chapters_gen: u64,
     chapters_open: bool,
     chapters_focused_index: usize,
     chapters_focused: bool,
@@ -332,6 +333,7 @@ impl Model {
             muted: false,
             playlist: PlaylistState::new(),
             chapters: Vec::new(),
+            chapters_gen: 0,
             chapters_open: false,
             chapters_focused_index: 0,
             chapters_focused: false,
@@ -348,8 +350,12 @@ impl Model {
         &self.chapters
     }
 
+    pub fn chapters_gen(&self) -> u64 {
+        self.chapters_gen
+    }
+
     pub fn chapters_open(&self) -> bool {
-        self.chapters_open && !self.chapters.is_empty()
+        self.chapters_open && !self.chapters.is_empty() && !self.minimal
     }
 
     pub fn chapters_focused_index(&self) -> usize {
@@ -379,6 +385,7 @@ impl Model {
         chapters.sort_by_key(|c| c.start_us);
         chapters.dedup_by_key(|c| c.start_us);
         self.chapters = chapters;
+        self.chapters_gen = self.chapters_gen.wrapping_add(1);
         if self.chapters.is_empty() {
             self.chapters_open = false;
             self.chapters_focused_index = 0;
@@ -783,7 +790,7 @@ impl Model {
             ActionId::NextChapter => self.next_chapter(),
             ActionId::PreviousChapter => self.previous_chapter(),
             ActionId::ToggleChapters => {
-                if self.video_interactive() && !self.chapters.is_empty() {
+                if self.video_interactive() && !self.chapters.is_empty() && !self.minimal {
                     if self.chapters_open {
                         self.chapters_open = false;
                         self.chapters_focused = false;
@@ -799,9 +806,13 @@ impl Model {
                 }
             }
             ActionId::CloseChapters => {
-                self.chapters_open = false;
-                self.chapters_focused = false;
-                vec![Effect::FocusWindow]
+                if self.chapters_open {
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
+                    vec![Effect::FocusWindow]
+                } else {
+                    Vec::new()
+                }
             }
             ActionId::ChaptersUp => {
                 self.chapters_focused_index = self.chapters_focused_index.saturating_sub(1);
@@ -844,6 +855,8 @@ impl Model {
                     self.minimal = false;
                 } else if self.has_video() && !self.preferences_open {
                     self.minimal = true;
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
                 }
                 Vec::new()
             }
@@ -984,6 +997,9 @@ impl Model {
 
     /// Un fichier est donné au moteur : analyse puis démarrage.
     pub fn opening(&mut self) -> Vec<Effect> {
+        self.chapters_open = false;
+        self.chapters_focused = false;
+        self.chapters_focused_index = 0;
         self.rate = 100;
         self.requested_rate = 100;
         self.preferences_open = false;
@@ -1105,6 +1121,7 @@ impl Model {
         self.marker_b_us = None;
         self.marker_error = None;
         self.chapters.clear();
+        self.chapters_gen = self.chapters_gen.wrapping_add(1);
         self.chapters_open = false;
         self.chapters_focused_index = 0;
         self.chapters_focused = false;

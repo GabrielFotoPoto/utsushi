@@ -2029,6 +2029,10 @@ impl App {
         snapping::set_fullscreen(model.is_fullscreen());
         if let Some(bar) = self.bar.borrow().as_ref() {
             panels::show_model_in_bar(bar, &model);
+            let h = bar.window().size().height as f32 / bar.window().scale_factor().max(1.0);
+            self.main.set_fullscreen_bar_height(h);
+        } else {
+            self.main.set_fullscreen_bar_height(0.0);
         }
         let covered = model.preferences_open() || model.notice_shown();
         self.show_video(model.has_video() && !covered);
@@ -2512,7 +2516,11 @@ impl App {
             let external_audio = self.external_audio_entry.borrow().clone();
             let has_any_audio = !audio_entries.is_empty() || external_audio.is_some();
             let mut menu = ContextMenu::open_with_audio(model.playlist(), model.table(), audio_entries)
-                .with_chapters(model.chapters_open(), !model.has_video() || model.chapters().is_empty())
+                .with_chapters(
+                    model.chapters_open(),
+                    !model.video_interactive() || model.chapters().is_empty(),
+                    model.table(),
+                )
                 .with_external_audio(has_video, external_audio);
             if has_any_audio {
                 let prefs = self.data.borrow().preferences();

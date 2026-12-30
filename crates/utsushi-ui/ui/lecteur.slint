@@ -154,6 +154,7 @@ export component MainWindow inherits Window {
     // Liste interactive des chapitres (#76, lot Navigation L2).
     in property <bool> has-chapters: false;
     in property <bool> chapters-open: false;
+    in property <length> fullscreen-bar-height: 0px;
     in property <int> chapters-total: 0;
     in property <int> chapters-focused-number: 0;
     property <int> chapters-focus-tick: 0;
@@ -436,20 +437,28 @@ export component MainWindow inherits Window {
                     focus-changed(has-focus) => { root.playlist-focus-changed(has-focus); }
                 }
 
-                if root.chapters-open && !root.prefs-open && !root.minimal : ChapterPanel {
-                    total: root.chapters-total;
-                    focused-number: root.chapters-focused-number;
-                    rows: root.chapter-rows;
-                    focus-tick: root.chapters-focus-tick;
-                    init => {
-                        root.chapters-list-focused = self.list-has-focus;
-                        root.chapters-scroll-y = self.scroll-y;
+                if root.chapters-open && !root.prefs-open && !root.minimal : VerticalLayout {
+                    width: 320px;
+                    ChapterPanel {
+                        vertical-stretch: 1;
+                        total: root.chapters-total;
+                        focused-number: root.chapters-focused-number;
+                        rows: root.chapter-rows;
+                        focus-tick: root.chapters-focus-tick;
+                        init => {
+                            root.chapters-list-focused = self.list-has-focus;
+                            root.chapters-scroll-y = self.scroll-y;
+                        }
+                        changed list-has-focus => { root.chapters-list-focused = self.list-has-focus; }
+                        changed scroll-y => { root.chapters-scroll-y = self.scroll-y; }
+                        pick(index) => { root.chapter-pick(index); }
+                        close => { root.action("close-chapters"); }
+                        focus-changed(has-focus) => { root.chapters-focus-changed(has-focus); }
                     }
-                    changed list-has-focus => { root.chapters-list-focused = self.list-has-focus; }
-                    changed scroll-y => { root.chapters-scroll-y = self.scroll-y; }
-                    pick(index) => { root.chapter-pick(index); }
-                    close => { root.action("close-chapters"); }
-                    focus-changed(has-focus) => { root.chapters-focus-changed(has-focus); }
+                    if root.fullscreen && root.fullscreen-bar-height > 0px : Rectangle {
+                        height: root.fullscreen-bar-height;
+                        background: Theme.surface;
+                    }
                 }
             }
 
@@ -919,6 +928,7 @@ export component BarWindow inherits Window {
                     accessible-role: text;
                 }
                 bar-chapters := Button {
+                    enabled: root.has-chapters;
                     visible: root.has-chapters;
                     width: root.has-chapters ? self.preferred-width : 0px;
                     name: "bar-chapters";

@@ -477,14 +477,16 @@ impl ContextMenu {
         Self::open_with_audio(playlist, table, Vec::new())
     }
 
-    /// Ajoute l'entrée « Chapitres... » au menu principal (cochée si ouverte, grisée s'il n'y a aucun chapitre).
-    pub fn with_chapters(mut self, open: bool, empty: bool) -> ContextMenu {
+    /// Ajoute l'entrée « Chapitres... » au menu principal (cochée si ouverte, grisée si indisponible),
+    /// avec le raccourci lu dans la table d'actions.
+    pub fn with_chapters(mut self, open: bool, unavailable: bool, table: &ActionTable) -> ContextMenu {
         let pos = self
             .main
             .iter()
             .position(|it| it.target == MenuTarget::Action(ActionId::TogglePlaylist))
             .map_or(self.main.len(), |i| i + 1);
-        let item = MenuItem::action(ActionId::ToggleChapters, "Ctrl+Shift+C".to_owned(), open, empty);
+        let shortcut = table.inputs_of(ActionId::ToggleChapters).first().map(ToString::to_string).unwrap_or_default();
+        let item = MenuItem::action(ActionId::ToggleChapters, shortcut, open, unavailable);
         self.main.insert(pos, item);
         self
     }

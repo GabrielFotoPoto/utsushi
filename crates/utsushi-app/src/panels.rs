@@ -27,19 +27,6 @@ fn set_chapter_markers_if_changed(current: &ModelRc<f32>, next: Vec<f32>, apply:
     }
 }
 
-/// Évite de reconstruire un `VecModel` Slint des lignes de chapitres à chaque rafraîchissement.
-fn set_chapter_rows_if_changed(
-    current: &ModelRc<ChapterRow>,
-    next: Vec<ChapterRow>,
-    apply: impl FnOnce(ModelRc<ChapterRow>),
-) {
-    let unchanged = current.row_count() == next.len()
-        && next.iter().enumerate().all(|(i, row)| current.row_data(i).is_some_and(|cur| cur == *row));
-    if !unchanged {
-        apply(ModelRc::new(VecModel::from(next)));
-    }
-}
-
 /// Texte de la bulle de survol (heure + titre de chapitre nettoyé), partagé entre Windows et macOS.
 pub fn chapter_bubble_label(main: &MainWindow, model: &Model, enabled: bool, seconds: f32) -> SharedString {
     let prefix = main.global::<utsushi_ui::view::Texts>().get_chapter_fallback();
@@ -107,21 +94,41 @@ pub fn show_model(main: &MainWindow, model: &Model) {
     } else {
         i32::try_from(focused_ch + 1).unwrap_or(i32::MAX)
     });
-    if model.chapters_open() {
+    if !has_chapters {
+        if main.get_chapter_rows().row_count() > 0 {
+            main.set_chapter_rows(ModelRc::new(VecModel::from(Vec::new())));
+        }
+    } else if model.chapters_open() {
         let prefix = main.global::<utsushi_ui::view::Texts>().get_chapter_fallback();
-        let rows: Vec<ChapterRow> = chapters
-            .iter()
-            .enumerate()
-            .map(|(i, ch)| ChapterRow {
-                index: i32::try_from(i).unwrap_or(i32::MAX),
-                number: i32::try_from(i + 1).unwrap_or(i32::MAX),
-                title: utsushi_ui::temps::sanitize_chapter_title(&ch.title, i + 1, &prefix).into(),
-                time: format_time(ch.start_us).into(),
-                is_current: current_ch == Some(i),
-                is_focused: focused_ch == i,
-            })
-            .collect();
-        set_chapter_rows_if_changed(&main.get_chapter_rows(), rows, |m| main.set_chapter_rows(m));
+        let current_rows = main.get_chapter_rows();
+        let same_shape = current_rows.row_count() == chapters.len()
+            && chapters.iter().enumerate().all(|(i, _)| {
+                current_rows
+                    .row_data(i)
+                    .is_some_and(|r| r.is_current == (current_ch == Some(i)) && r.is_focused == (focused_ch == i))
+            });
+        // Cache léger par génération + langue pour éviter de reconstruire 128 lignes à chaque rafraîchissement.
+        thread_local! {
+            static LAST_KEY: std::cell::RefCell<Option<(u64, SharedString)>> = const { std::cell::RefCell::new(None) };
+        }
+        let key = (model.chapters_gen(), prefix.clone());
+        let same_key = LAST_KEY.with(|slot| slot.borrow().as_ref() == Some(&key));
+        if !(same_shape && same_key) {
+            let rows: Vec<ChapterRow> = chapters
+                .iter()
+                .enumerate()
+                .map(|(i, ch)| ChapterRow {
+                    index: i32::try_from(i).unwrap_or(i32::MAX),
+                    number: i32::try_from(i + 1).unwrap_or(i32::MAX),
+                    title: utsushi_ui::temps::sanitize_chapter_title(&ch.title, i + 1, &prefix).into(),
+                    time: format_time(ch.start_us).into(),
+                    is_current: current_ch == Some(i),
+                    is_focused: focused_ch == i,
+                })
+                .collect();
+            main.set_chapter_rows(ModelRc::new(VecModel::from(rows)));
+            LAST_KEY.with(|slot| *slot.borrow_mut() = Some(key));
+        }
     }
     show_playlist(main, model);
 }

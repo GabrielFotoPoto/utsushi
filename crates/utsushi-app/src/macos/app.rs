@@ -1181,6 +1181,10 @@ impl App {
         if let Some(bar) = self.bar.borrow().as_ref() {
             bar.component().set_show_chapter_markers(self.main.get_pref_show_chapter_markers());
             panels::show_model_in_bar(bar.component(), &model);
+            let h = bar.component().window().size().height as f32 / bar.component().window().scale_factor().max(1.0);
+            self.main.set_fullscreen_bar_height(h);
+        } else {
+            self.main.set_fullscreen_bar_height(0.0);
         }
         let is_covered = model.preferences_open() || model.notice_shown();
         let is_shown = model.has_video() && !is_covered;
@@ -1678,7 +1682,7 @@ impl App {
             | ActionId::CloseFile
             | ActionId::ToggleAlwaysOnTop => true,
             ActionId::TogglePlaylist => !model.playlist().is_empty(),
-            ActionId::ToggleChapters => has_file && !model.chapters().is_empty(),
+            ActionId::ToggleChapters => model.video_interactive() && !model.chapters().is_empty(),
             ActionId::TogglePlaylistShuffle => has_file && !model.playlist().is_empty(),
             ActionId::GotoTime | ActionId::OpenEndChoice => has_file && !model.is_fullscreen(),
             ActionId::NextChapter | ActionId::PreviousChapter => has_file && !model.chapters().is_empty(),
