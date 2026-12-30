@@ -3850,16 +3850,16 @@ fn apply_refuse_open(
 
 #[cfg(test)]
 mod tests {
-    /// La saisie directe du debut passe par le meme enregistrement et le meme message que la ligne « ici ».
-    /// Garde de regression sur la source (`App` n'est pas constructible sans fenetre).
+    /// La saisie directe du début passe par le même enregistrement et le même message que la ligne « ici ».
+    /// Garde de régression sur la source (`App` n'est pas constructible sans fenêtre).
     #[test]
     fn given_the_intro_input_or_menu_when_validated_then_both_save_through_the_same_path_with_an_osd() {
         let source = include_str!("app.rs").replace("\r\n", "\n");
         let source = &source[..source.find("#[cfg(test)]\nmod").expect("modules d'essais")];
         let from = source.find("MenuStep::ChooseIntro =>").expect("la ligne du menu ouvre la saisie");
         let choose: String = source[from..].chars().take(320).collect();
-        assert!(choose.contains("data.intro_start(path)"), "le debut retenu prefill la saisie");
-        assert!(choose.contains("open_intro_input(retained)"), "la saisie du debut s'ouvre");
+        assert!(choose.contains("data.intro_start(path)"), "le début retenu préremplit la saisie");
+        assert!(choose.contains("open_intro_input(retained)"), "la saisie du début s'ouvre");
         for needle in ["MenuStep::SetIntro(secs) =>", "Effect::SetIntro(secs) =>"] {
             let from = source.find(needle).expect(needle);
             let tail: String = source[from..].chars().take(200).collect();
@@ -3869,8 +3869,8 @@ mod tests {
         let body = &source[from..];
         let end = body[1..].find("\n    fn ").map_or(body.len(), |i| i + 1);
         let body = &body[..end];
-        assert!(body.contains(".set_intro(path, secs, unix_now())"), "meme appel a set_intro");
-        assert!(body.contains("OsdMessage::IntroSet { secs, session: !written }"), "meme message a l'ecran");
+        assert!(body.contains(".set_intro(path, secs, unix_now())"), "même appel à set_intro");
+        assert!(body.contains("OsdMessage::IntroSet { secs, session: !written }"), "même message à l'écran");
     }
 
     /// Lot Z3 : un menu ouvert décrit le fichier affiché ; il se ferme quand ce fichier part (suivant, fermeture,

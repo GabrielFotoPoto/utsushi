@@ -1081,16 +1081,23 @@ impl Model {
         Vec::new()
     }
 
-    /// Ouvre la boîte de saisie du début des vidéos d'un dossier, préremplie du début retenu (`retained`).
+    /// Ouvre la boîte de saisie du début des vidéos d'un dossier, préremplie du début retenu (`retained`). En plein
+    /// écran, le plein écran est quitté d'abord pour que la barre et sa boîte se voient ; la lecture continue.
     pub fn open_intro_input(&mut self, retained: Option<u32>) -> Vec<Effect> {
-        if self.has_video() && !self.preferences_open && !self.fullscreen && self.notice.is_none() {
-            self.end_choice_open = false;
-            self.close_goto();
-            self.goto_open = true;
-            self.goto_purpose = GotoPurpose::Intro;
-            self.intro_prefill = retained;
+        if !self.has_video() || self.preferences_open || self.notice.is_some() {
+            return Vec::new();
         }
-        Vec::new()
+        let mut effects = Vec::new();
+        if self.fullscreen {
+            self.set_fullscreen(false);
+            effects.push(Effect::SetFullscreen(false));
+        }
+        self.end_choice_open = false;
+        self.close_goto();
+        self.goto_open = true;
+        self.goto_purpose = GotoPurpose::Intro;
+        self.intro_prefill = retained;
+        effects
     }
 
     fn close_goto(&mut self) {

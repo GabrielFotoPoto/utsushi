@@ -1,6 +1,6 @@
-//! Lot debut du dossier : la boite de saisie reutilise le composant de « Aller a un temps » dans la vraie fenetre
-//! du lecteur, sans ecran : focus sur le champ, prefill, touches de saisie qui ne declenchent aucun raccourci de
-//! lecture, Echap qui rend le focus a la video.
+//! Lot début du dossier : la boîte de saisie réutilise le composant de « Aller à un temps » dans la vraie fenêtre
+//! du lecteur, sans écran : focus sur le champ, préremplissage, touches de saisie qui ne déclenchent aucun raccourci
+//! de lecture, Échap qui rend le focus à la vidéo.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -43,8 +43,8 @@ fn reveal(main: &MainWindow) {
 
 #[test]
 fn given_the_intro_input_box_when_driven_by_keys_then_it_prefills_validates_and_consumes_playback_keys() {
-    slint::platform::set_platform(Box::new(Headless)).expect("plateforme sans ecran");
-    let main = MainWindow::new().expect("fenetre du lecteur");
+    slint::platform::set_platform(Box::new(Headless)).expect("plateforme sans écran");
+    let main = MainWindow::new().expect("fenêtre du lecteur");
     main.window().set_size(PhysicalSize::new(1000, 640));
     main.show().expect("show");
     main.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
@@ -81,7 +81,7 @@ fn given_the_intro_input_box_when_driven_by_keys_then_it_prefills_validates_and_
         let submitted = Rc::clone(&submitted);
         main.on_goto_submit(move |text| submitted.borrow_mut().push(text.to_string()));
     }
-    // 1. Boite ouverte avec un debut retenu : champ prerempli, focus a l'ouverture, Entree envoie ce debut.
+    // 1. Boîte ouverte avec un début retenu : champ prérempli, focus à l'ouverture, Entrée envoie ce début.
     model.borrow_mut().open_intro_input(Some(42));
     main.set_goto_intro(true);
     main.set_goto_prefill(model.borrow().goto_prefill().into());
@@ -95,7 +95,7 @@ fn given_the_intro_input_box_when_driven_by_keys_then_it_prefills_validates_and_
     reveal(&main);
     settle();
 
-    // 2. Chiffres, fleches et Espace restent dans le champ : aucun raccourci de lecture ne part.
+    // 2. Chiffres, flèches et Espace restent dans le champ : aucun raccourci de lecture ne part.
     model.borrow_mut().open_intro_input(None);
     main.set_goto_intro(true);
     main.set_goto_prefill("".into());
@@ -114,10 +114,10 @@ fn given_the_intro_input_box_when_driven_by_keys_then_it_prefills_validates_and_
     ] {
         press(main.window(), key);
     }
-    assert!(received.borrow().is_empty(), "la saisie ne doit pas arriver a la table : {:?}", received.borrow());
+    assert!(received.borrow().is_empty(), "la saisie ne doit pas arriver à la table : {:?}", received.borrow());
     assert!(model.borrow().is_playing(), "Espace ne met pas la lecture en pause");
-    assert_eq!(model.borrow().volume(), volume_before, "les fleches ne reglent pas le volume");
-    assert_eq!(model.borrow().position_us(), position_before, "les fleches ne deplacent pas la video");
+    assert_eq!(model.borrow().volume(), volume_before, "les flèches ne règlent pas le volume");
+    assert_eq!(model.borrow().position_us(), position_before, "les flèches ne déplacent pas la vidéo");
     press(main.window(), Key::Return);
     assert_eq!(submitted.borrow().len(), 2);
     assert_eq!(submitted.borrow()[1].trim(), "2");
@@ -126,7 +126,7 @@ fn given_the_intro_input_box_when_driven_by_keys_then_it_prefills_validates_and_
     reveal(&main);
     settle();
 
-    // 3. Echap remonte a la table, ferme la boite sans rien envoyer et rend le focus a la video.
+    // 3. Échap remonte à la table, ferme la boîte sans rien envoyer et rend le focus à la vidéo.
     model.borrow_mut().open_intro_input(Some(42));
     main.set_goto_intro(true);
     main.set_goto_prefill("00:42".into());
@@ -135,13 +135,47 @@ fn given_the_intro_input_box_when_driven_by_keys_then_it_prefills_validates_and_
     assert_eq!(focused_main(&main), "goto-field");
     received.borrow_mut().clear();
     press(main.window(), Key::Escape);
-    assert!(!received.borrow().is_empty(), "Echap doit arriver a la table : {:?}", received.borrow());
-    assert!(!model.borrow().goto_open(), "Echap ferme la boite");
-    assert_eq!(submitted.borrow().len(), 2, "Echap n'envoie rien");
+    assert!(!received.borrow().is_empty(), "Échap doit arriver à la table : {:?}", received.borrow());
+    assert!(!model.borrow().goto_open(), "Échap ferme la boîte");
+    assert_eq!(submitted.borrow().len(), 2, "Échap n'envoie rien");
     main.set_goto_open(false);
-    assert_eq!(focused_main(&main), "position", "le focus revient a la video");
+    assert_eq!(focused_main(&main), "position", "le focus revient à la vidéo");
+    reveal(&main);
+    settle();
 
-    // Les textes de la boite sont traduits.
+    // 4. Bascule entre les deux modes sans fermer la boîte : chaque boîte renaît avec son champ et le focus.
+    let sync_box = |model: &Rc<RefCell<Model>>, main: &MainWindow| {
+        let m = model.borrow();
+        main.set_goto_intro(m.goto_is_intro());
+        main.set_goto_prefill(m.goto_prefill().into());
+        main.set_goto_open(m.goto_open());
+    };
+    // Aller à un temps -> Choisir le début... : l'ancienne saisie ne reste pas sous le nouveau titre.
+    model.borrow_mut().perform(ActionId::GotoTime);
+    sync_box(&model, &main);
+    reveal(&main);
+    assert_eq!(focused_main(&main), "goto-field");
+    press(main.window(), SharedString::from("1"));
+    press(main.window(), SharedString::from("2"));
+    model.borrow_mut().open_intro_input(Some(42));
+    sync_box(&model, &main);
+    reveal(&main);
+    assert_eq!(focused_main(&main), "goto-field", "le champ du début prend le focus à la bascule");
+    press(main.window(), Key::Return);
+    assert_eq!(
+        submitted.borrow().last().map(String::as_str),
+        Some("00:42"),
+        "le champ vaut exactement le préremplissage"
+    );
+    // Choisir le début... -> Aller à un temps : le champ redevient vide, sans garder le préremplissage.
+    model.borrow_mut().perform(ActionId::GotoTime);
+    sync_box(&model, &main);
+    reveal(&main);
+    assert_eq!(focused_main(&main), "goto-field", "le champ de « Aller à un temps » reprend le focus à la bascule");
+    press(main.window(), Key::Return);
+    assert_eq!(submitted.borrow().last().map(String::as_str), Some(""), "le champ de « Aller à un temps » est vide");
+
+    // Les textes de la boîte sont traduits.
     let texts = main.global::<Texts>();
     assert_eq!(texts.get_menu_intro_choose(), "Choisir le début...");
     assert_eq!(texts.get_menu_intro_input_hint(), "de 0:01 à 5:00");
