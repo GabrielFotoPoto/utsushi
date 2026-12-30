@@ -10,7 +10,7 @@
 mod commun;
 
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -176,6 +176,8 @@ fn given_fullscreen_with_chapters_when_bar_button_clicked_then_main_gets_foregro
         .arg(&video)
         .current_dir(&root)
         .env("LOCALAPPDATA", &local)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .expect("lancement de utsushi.exe");
     let child_pid = child.id();
