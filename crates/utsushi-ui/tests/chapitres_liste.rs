@@ -345,15 +345,30 @@ fn l2_real_window_focus_scroll_and_fullscreen_layout() {
     // Point 2 : ouverture sur chapitre 80/128 -> le défilement est déjà déplacé.
     assert!(main.get_chapters_scroll_y() < 0.0, "scroll_y={}", main.get_chapters_scroll_y());
 
-    // Blocker 1 : avec BAR_HEIGHT+BAR_MARGIN (96 px) réservés et chapitre 128 sélectionné, le défilement avance encore.
-    let scroll_80 = main.get_chapters_scroll_y();
-    main.set_fullscreen_bar_height(96.0);
+    // Blocker 1 : avec BAR_HEIGHT+BAR_MARGIN (96 px) réservés et chapitre 128 sélectionné,
+    // le panneau et la ligne 128 doivent être entièrement compris au-dessus de la barre.
+    let bar_reserved: f32 = 96.0;
+    main.set_fullscreen_bar_height(bar_reserved);
     main.set_chapters_focused_number(128);
     flush();
+    let row_h = main.global::<utsushi_ui::view::Theme>().get_control_height();
+    let list_top = main.get_chapters_list_top();
+    let scroll_y = main.get_chapters_scroll_y();
+    let row_128_top = 127.0 * row_h + scroll_y + list_top;
+    let row_128_bottom = 128.0 * row_h + scroll_y + list_top;
+    let panel_bottom = main.get_chapters_panel_bottom();
+    let max_bottom = 600.0 - 96.0;
     assert!(
-        main.get_chapters_scroll_y() < scroll_80,
-        "chapitre 128 doit défiler au-dessus de la barre réservée (96 px) : scroll_80={scroll_80}, scroll_128={}",
-        main.get_chapters_scroll_y()
+        panel_bottom <= max_bottom + 0.5,
+        "panneau chapitres recouvert par la barre : panel_bottom={panel_bottom} > max_bottom={max_bottom} (bar_reserved={bar_reserved})"
+    );
+    assert!(
+        row_128_bottom <= max_bottom + 0.5,
+        "ligne 128 recouverte par la barre : bottom={row_128_bottom} > max_bottom={max_bottom} (bar_reserved={bar_reserved}, list_top={list_top}, scroll_y={scroll_y}, row_h={row_h})"
+    );
+    assert!(
+        row_128_top >= list_top - 0.5,
+        "haut ligne 128 hors zone de liste : top={row_128_top} < list_top={list_top}"
     );
 
     // Blocker 2 : sans chapitre, bar-chapters est désactivé donc Tab ne s'y arrête pas.

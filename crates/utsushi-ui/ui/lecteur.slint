@@ -164,6 +164,8 @@ export component MainWindow inherits Window {
     in property <[ChapterRow]> chapter-rows: [];
     out property <bool> chapters-list-focused: false;
     out property <length> chapters-scroll-y: 0px;
+    out property <length> chapters-list-top: 0px;
+    out property <length> chapters-panel-bottom: 0px;
     callback chapter-pick(int);
     callback chapters-focus-changed(bool);
     public function focus-chapters() { root.chapters-focus-tick += 1; }
@@ -454,9 +456,13 @@ export component MainWindow inherits Window {
                         init => {
                             root.chapters-list-focused = self.list-has-focus;
                             root.chapters-scroll-y = self.scroll-y;
+                            root.chapters-list-top = self.list-top;
+                            root.chapters-panel-bottom = self.panel-bottom;
                         }
                         changed list-has-focus => { root.chapters-list-focused = self.list-has-focus; }
                         changed scroll-y => { root.chapters-scroll-y = self.scroll-y; }
+                        changed list-top => { root.chapters-list-top = self.list-top; }
+                        changed panel-bottom => { root.chapters-panel-bottom = self.panel-bottom; }
                         pick(index) => { root.chapter-pick(index); }
                         close => { root.action("close-chapters"); }
                         focus-changed(has-focus) => { root.chapters-focus-changed(has-focus); }

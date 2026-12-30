@@ -29,6 +29,8 @@ export component ChapterPanel inherits Rectangle {
 
     out property <bool> list-has-focus: list-fs.has-focus;
     out property <length> scroll-y: scroller.content-y;
+    out property <length> list-top: scroller.absolute-position.y;
+    out property <length> panel-bottom: root.absolute-position.y + root.height;
     function reveal-focused() {
         if (root.focused-number > 0 && scroller.height > 0px) {
             let row-h = Theme.control-height;
