@@ -70,11 +70,18 @@ impl Wiring {
             received.borrow_mut().push(text.to_string());
             let Some(input) = input_from_slint(&text, Modifiers { ctrl, alt, shift }) else { return false };
             if let Some(window) = weak.upgrade() {
-                model.borrow_mut().set_control_focused(window.get_arrows_owned_by_control());
+                let mut m = model.borrow_mut();
+                m.set_control_focused(window.get_arrows_owned_by_control());
+                m.set_capture_prompt_open(window.get_capture_prompt() != 0);
             }
             let bound = model.borrow().is_bound(input);
             if bound {
-                model.borrow_mut().handle_key(input, repeat, std::time::Duration::ZERO);
+                let effects = model.borrow_mut().handle_key(input, repeat, std::time::Duration::ZERO);
+                if effects.contains(&utsushi_ui::Effect::CancelCapturePrompt)
+                    && let Some(window) = weak.upgrade()
+                {
+                    window.invoke_capture_prompt_cancel();
+                }
             }
             bound
         }
@@ -130,6 +137,111 @@ fn given_the_real_windows_without_a_screen_when_driven_by_keys_and_languages_the
     the_goto_texts_follow_the_language(&main);
     the_loop_texts_follow_the_language(&main);
     the_volume_is_displayed_in_the_bars(&main);
+    capture_prompt_keyboard_and_visibility(&main, &wiring);
+}
+
+/// Ecran de choix de capture (etats 4 et 6) : focus sur le bouton principal a l'ouverture, Tab entre les deux
+/// boutons, Echap annule la capture sans quitter le plein ecran ni la vue minimale, focus rendu au lecteur ensuite,
+/// et la zone video se reduit pour ne pas le recouvrir (en plein ecran et en vue minimale).
+fn capture_prompt_keyboard_and_visibility(main: &MainWindow, wiring: &Wiring) {
+    let cancelled = Rc::new(std::cell::Cell::new(0usize));
+    let weak = main.as_weak();
+    let cancelled_cb = cancelled.clone();
+    main.on_capture_prompt_cancel(move || {
+        cancelled_cb.set(cancelled_cb.get() + 1);
+        if let Some(w) = weak.upgrade() {
+            w.set_capture_prompt(0);
+        }
+    });
+
+    // Mise en lecture plein ecran.
+    {
+        let mut model = wiring.model.borrow_mut();
+        model.opening();
+        model.started(60_000_000);
+        let _ = model.perform(utsushi_ui::actions::ActionId::ToggleFullscreen);
+        assert!(model.is_fullscreen());
+    }
+    main.set_prefs_open(false);
+    main.set_screen(2);
+    main.set_minimal(false);
+    main.set_fullscreen(true);
+    main.set_capture_prompt(0);
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    settle();
+
+    let vh_fullscreen_idle = main.get_vh();
+    assert!(vh_fullscreen_idle > 0.0, "zone video active en plein ecran");
+
+    // Ouverture etat 1 (premier usage) en plein ecran.
+    main.set_capture_prompt_sample("utsushi-capture-20261230-020000.png".into());
+    main.set_capture_prompt(1);
+    // Sans ecran, rien ne dessine : un evenement de pointeur fait creer le composant conditionnel.
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    settle();
+
+    assert_eq!(focused_main(main), "capture-prompt-choose", "focus sur le bouton principal en plein ecran");
+    assert!(
+        main.get_vh() < vh_fullscreen_idle,
+        "en plein ecran, la zone video doit se reduire sous l'ecran de choix ({} < {})",
+        main.get_vh(),
+        vh_fullscreen_idle
+    );
+
+    // Tab atteint le bouton secondaire meme en plein ecran (sans etre vole par la barre).
+    press(main.window(), Key::Tab);
+    assert_eq!(focused_main(main), "capture-prompt-cancel", "Tab atteint le bouton Annuler en plein ecran");
+
+    // Echap annule la capture SANS quitter le plein ecran et rend le focus au lecteur.
+    press(main.window(), Key::Escape);
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    settle();
+    assert_eq!(cancelled.get(), 1, "Echap doit annuler la capture");
+    assert_eq!(main.get_capture_prompt(), 0);
+    assert!(wiring.model.borrow().is_fullscreen(), "Echap sur l'ecran de capture ne doit pas quitter le plein ecran");
+    assert!(main.get_fullscreen(), "la fenetre reste en plein ecran");
+    assert_eq!(focused_main(main), "window", "focus rendu au lecteur apres annulation");
+    assert_eq!(main.get_vh(), vh_fullscreen_idle, "la zone video reprend toute la hauteur");
+
+    // Passage en vue minimale (hors plein ecran).
+    {
+        let mut model = wiring.model.borrow_mut();
+        let _ = model.perform(utsushi_ui::actions::ActionId::ExitFullscreen);
+        let _ = model.perform(utsushi_ui::actions::ActionId::ToggleMinimal);
+        assert!(!model.is_fullscreen() && model.is_minimal());
+    }
+    main.set_fullscreen(false);
+    main.set_minimal(true);
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    settle();
+
+    let vh_minimal_idle = main.get_vh();
+    assert!(vh_minimal_idle > 0.0);
+
+    // Ouverture etat 2 (dossier disparu) en vue minimale.
+    main.set_capture_prompt(2);
+    main.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(1.0, 1.0) });
+    settle();
+    assert_eq!(focused_main(main), "capture-prompt-choose", "focus sur le bouton principal en vue minimale");
+    assert!(
+        main.get_vh() < vh_minimal_idle,
+        "en vue minimale, la zone video doit se reduire sous l'ecran de choix ({} < {})",
+        main.get_vh(),
+        vh_minimal_idle
+    );
+
+    // Echap annule la capture SANS quitter la vue minimale et rend le focus au lecteur.
+    press(main.window(), Key::Escape);
+    settle();
+    assert_eq!(cancelled.get(), 2, "Echap doit annuler la capture en vue minimale");
+    assert_eq!(main.get_capture_prompt(), 0);
+    assert!(wiring.model.borrow().is_minimal(), "Echap sur l'ecran de capture ne doit pas quitter la vue minimale");
+    assert_eq!(focused_main(main), "window", "focus rendu au lecteur en vue minimale");
+
+    // Nettoyage de l'etat pour ne pas perturber la suite.
+    main.set_minimal(false);
+    let _ = wiring.model.borrow_mut().perform(utsushi_ui::actions::ActionId::ToggleMinimal);
+    settle();
 }
 
 fn the_volume_is_displayed_in_the_bars(main: &MainWindow) {

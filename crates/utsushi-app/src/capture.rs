@@ -736,6 +736,40 @@ pub fn current_local_timestamp() -> CaptureTimestamp {
     CaptureTimestamp { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0 }
 }
 
+/// Convertit `bgra` (serre, `width * 4` octets par ligne) en RGBA ligne par ligne dans `dst` en respectant
+/// `dst_bytes_per_row` (qui peut inclure du bourrage d'alignement AppKit). Refuse toute geometrie incoherente
+/// pour ne jamais depasser le tampon.
+#[cfg(any(target_os = "macos", test))]
+fn copy_bgra_to_rgba_rows(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    dst: &mut [u8],
+    dst_bytes_per_row: usize,
+) -> Result<(), CaptureError> {
+    validate_bgra_buffer(width, height, bgra)?;
+    let row_bytes = (width as usize).checked_mul(4).ok_or(CaptureError::InvalidDimensions)?;
+    let rows = height as usize;
+    if dst_bytes_per_row < row_bytes {
+        return Err(CaptureError::EncodeFailed);
+    }
+    let required_dst = dst_bytes_per_row.checked_mul(rows).ok_or(CaptureError::EncodeFailed)?;
+    if dst.len() < required_dst {
+        return Err(CaptureError::EncodeFailed);
+    }
+    for y in 0..rows {
+        let src_row = &bgra[y * row_bytes..(y + 1) * row_bytes];
+        let dst_row = &mut dst[y * dst_bytes_per_row..y * dst_bytes_per_row + row_bytes];
+        for (src_px, dst_px) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = src_px[3];
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, CaptureError> {
     use objc2::AnyThread;
@@ -766,20 +800,26 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8
     }
     .ok_or(CaptureError::EncodeFailed)?;
 
-    // Convertit BGRA -> RGBA directement dans le tampon interne de `rep` (sans allocation intermediaire).
-    // SAFETY: bitmapData pointe vers le tampon interne de `rep` de taille `bgra.len()` octets.
+    let actual_w = rep.pixelsWide();
+    let actual_h = rep.pixelsHigh();
+    let actual_bpr = rep.bytesPerRow();
+    if actual_w != w || actual_h != h || actual_bpr < bytes_per_row {
+        return Err(CaptureError::EncodeFailed);
+    }
+    let dst_stride = usize::try_from(actual_bpr).map_err(|_| CaptureError::EncodeFailed)?;
+    let rows = usize::try_from(actual_h).map_err(|_| CaptureError::EncodeFailed)?;
+    let dst_len = dst_stride.checked_mul(rows).ok_or(CaptureError::EncodeFailed)?;
+
+    // Convertit BGRA -> RGBA ligne par ligne dans le tampon interne de `rep` en respectant `bytesPerRow`.
+    // SAFETY: `rep` a valide `pixelsWide == w`, `pixelsHigh == h` et `bytesPerRow == dst_stride >= w * 4` ;
+    // `bitmapData()` pointe vers au moins `dst_stride * rows` octets valides.
     unsafe {
         let dst = rep.bitmapData();
         if dst.is_null() {
             return Err(CaptureError::EncodeFailed);
         }
-        let dst_slice = std::slice::from_raw_parts_mut(dst, bgra.len());
-        for (src_px, dst_px) in bgra.as_chunks::<4>().0.iter().zip(dst_slice.as_chunks_mut::<4>().0.iter_mut()) {
-            dst_px[0] = src_px[2];
-            dst_px[1] = src_px[1];
-            dst_px[2] = src_px[0];
-            dst_px[3] = src_px[3];
-        }
+        let dst_slice = std::slice::from_raw_parts_mut(dst, dst_len);
+        copy_bgra_to_rgba_rows(bgra, width, height, dst_slice, dst_stride)?;
     }
 
     let props = NSDictionary::new();
@@ -1088,6 +1128,74 @@ mod tests {
     fn critere_9_nom_neutre_sans_titre_ni_chemin() {
         let name = capture_filename(sample_ts(), None);
         assert_eq!(name, "utsushi-capture-20261229-143012.png");
+    }
+
+    #[test]
+    fn point_5_spawn_capture_save_dossier_manquant_renvoie_folder_missing_avec_image_intacte() {
+        // Cas 1 : dossier qui n'existe pas.
+        let missing = std::env::temp_dir().join(format!("ZZ-TEST-utsushi-capture-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing);
+        let original_pixels = vec![10u8, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255];
+        let cap = Capture { width: 2, height: 2, bgra: original_pixels.clone() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_capture_save(cap, missing, 0, move |outcome| {
+            let _ = tx.send(outcome);
+        });
+        let outcome = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("reponse capture");
+        let recovered = match outcome {
+            CaptureSaveOutcome::FolderMissing(c) => c,
+            CaptureSaveOutcome::Saved(_) => panic!("attendu FolderMissing, recu Saved"),
+            CaptureSaveOutcome::Error(msg) => panic!("attendu FolderMissing, recu Error({msg:?})"),
+        };
+        assert_eq!(recovered.width, 2);
+        assert_eq!(recovered.height, 2);
+        assert_eq!(recovered.bgra, original_pixels, "l'image capturee doit rester intacte");
+
+        // Cas 2 : dossier supprime entre-temps, puis nouvel enregistrement dans un dossier valide.
+        let vanished = test_dir("vanished");
+        fs::remove_dir_all(&vanished).unwrap();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        spawn_capture_save(recovered, vanished, 0, move |outcome| {
+            let _ = tx2.send(outcome);
+        });
+        let recovered2 = match rx2.recv_timeout(std::time::Duration::from_secs(5)).expect("reponse 2") {
+            CaptureSaveOutcome::FolderMissing(c) => c,
+            _ => panic!("attendu FolderMissing apres suppression du dossier"),
+        };
+
+        let replacement = test_dir("replacement");
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        spawn_capture_save(recovered2, replacement.clone(), 0, move |outcome| {
+            let _ = tx3.send(outcome);
+        });
+        let outcome3 = rx3.recv_timeout(std::time::Duration::from_secs(5)).expect("reponse 3");
+        match outcome3 {
+            CaptureSaveOutcome::Saved(OsdMessage::CaptureSaved { name, note: 0 }) => {
+                assert!(replacement.join(&name).is_file(), "le PNG doit etre ecrit dans le nouveau dossier");
+            }
+            _ => panic!("attendu Saved apres choix d'un nouveau dossier"),
+        }
+        let _ = fs::remove_dir_all(&replacement);
+    }
+
+    #[test]
+    fn point_4_copy_bgra_to_rgba_rows_respecte_bytes_per_row_et_refuse_depassement() {
+        // 2x2 pixels BGRA : ligne 0 = [B=1,G=2,R=3,A=4], [5,6,7,8] ; ligne 1 = [9,10,11,12], [13,14,15,16]
+        let bgra: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        // bytesPerRow = 12 (> width * 4 = 8 : 4 octets de bourrage par ligne).
+        let mut dst = vec![0xAAu8; 24];
+        copy_bgra_to_rgba_rows(&bgra, 2, 2, &mut dst, 12).expect("copie ligne par ligne avec bourrage");
+        assert_eq!(&dst[0..8], &[3, 2, 1, 4, 7, 6, 5, 8]);
+        assert_eq!(&dst[8..12], &[0xAA, 0xAA, 0xAA, 0xAA], "bourrage ligne 0 non ecrase");
+        assert_eq!(&dst[12..20], &[11, 10, 9, 12, 15, 14, 13, 16]);
+        assert_eq!(&dst[20..24], &[0xAA, 0xAA, 0xAA, 0xAA], "bourrage ligne 1 non ecrase");
+
+        // bytesPerRow < width * 4 : erreur propre, jamais de depassement.
+        let mut small = vec![0u8; 16];
+        assert_eq!(copy_bgra_to_rgba_rows(&bgra, 2, 2, &mut small, 4), Err(CaptureError::EncodeFailed));
+        // Tampon destination trop court pour bytesPerRow * height : erreur propre.
+        let mut short_dst = vec![0u8; 20];
+        assert_eq!(copy_bgra_to_rgba_rows(&bgra, 2, 2, &mut short_dst, 12), Err(CaptureError::EncodeFailed));
     }
 
     #[cfg(windows)]

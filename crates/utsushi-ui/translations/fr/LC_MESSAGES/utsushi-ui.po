@@ -1589,3 +1589,6 @@ msgstr "Le dossier retenu n'existe plus ou ne peut pas être utilisé. Aucun fic
 
 msgid "Choisir un autre dossier"
 msgstr "Choisir un autre dossier"
+
+msgid "Annuler la capture d'image"
+msgstr "Annuler la capture d'image"

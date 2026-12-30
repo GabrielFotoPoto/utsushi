@@ -1589,3 +1589,6 @@ msgstr "The remembered folder no longer exists or cannot be used. No file was sa
 
 msgid "Choisir un autre dossier"
 msgstr "Choose another folder"
+
+msgid "Annuler la capture d'image"
+msgstr "Cancel image capture"

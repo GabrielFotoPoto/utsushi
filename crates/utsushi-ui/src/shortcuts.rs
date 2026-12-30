@@ -129,6 +129,7 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
         | ActionId::CloseProperties
         | ActionId::CaptureImage
         | ActionId::CopyImage
+        | ActionId::CancelCapturePrompt
         | ActionId::TogglePlaylist
         | ActionId::TogglePlaylistShuffle
         | ActionId::ClosePlaylist

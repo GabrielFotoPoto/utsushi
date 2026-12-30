@@ -458,17 +458,38 @@ impl Renderer {
 
         let (sender, mapped) = mpsc::channel();
         buffer.map_async(wgpu::MapMode::Read, .., move |result| drop(sender.send(result)));
-        self.gpu.wait_timeout(CAPTURE_GPU_TIMEOUT)?;
-        mapped
-            .recv_timeout(CAPTURE_GPU_TIMEOUT)
-            .map_err(|e| gpu_error("relecture", e))?
-            .map_err(|e| gpu_error("relecture", e))?;
+        self.wait_capture_readback(&mapped)?;
         let bytes = buffer.get_mapped_range(..).map_err(|e| gpu_error("relecture", e))?;
         let rows = bytes.chunks(bytes_per_row as usize);
         let bgra = rows.flat_map(|row| &row[..width as usize * 4]).copied().collect();
         drop(bytes);
         self.gpu.check()?;
         Ok(Capture { width, height, bgra })
+    }
+
+    /// Attend la fin du transfert GPU et la mise en memoire dans un seul budget total (`CAPTURE_GPU_TIMEOUT`),
+    /// en verifiant l'erreur GPU en cas d'expiration.
+    fn wait_capture_readback(
+        &self,
+        mapped: &mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    ) -> Result<(), RenderError> {
+        let started = Instant::now();
+        if let Err(err) = self.gpu.wait_timeout(CAPTURE_GPU_TIMEOUT) {
+            self.gpu.check()?;
+            return Err(err);
+        }
+        let remaining = CAPTURE_GPU_TIMEOUT.checked_sub(started.elapsed()).unwrap_or(Duration::ZERO);
+        match mapped.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.gpu.check()?;
+                Err(gpu_error("relecture", err))
+            }
+            Err(err) => {
+                self.gpu.check()?;
+                Err(gpu_error("relecture", err))
+            }
+        }
     }
 
     /// Relit l'image affichee a la taille d'origine corrigee du ratio d'affichage (SAR), bornee avant allocation.
@@ -512,11 +533,7 @@ impl Renderer {
 
         let (sender, mapped) = mpsc::channel();
         buffer.map_async(wgpu::MapMode::Read, .., move |result| drop(sender.send(result)));
-        self.gpu.wait_timeout(CAPTURE_GPU_TIMEOUT)?;
-        mapped
-            .recv_timeout(CAPTURE_GPU_TIMEOUT)
-            .map_err(|e| gpu_error("relecture", e))?
-            .map_err(|e| gpu_error("relecture", e))?;
+        self.wait_capture_readback(&mapped)?;
         let bytes = buffer.get_mapped_range(..).map_err(|e| gpu_error("relecture", e))?;
         let rows = bytes.chunks(bytes_per_row as usize);
         let bgra = rows.flat_map(|row| &row[..width as usize * 4]).copied().collect();

@@ -98,6 +98,7 @@ export component MainWindow inherits Window {
         || root.prefs-open
         || root.goto-open
         || root.end-choice-open
+        || root.capture-prompt != 0
         || (root.rates-open && !root.fullscreen && !root.minimal);
     callback choose-rate(int);
     callback goto-submit(string);
@@ -244,6 +245,9 @@ export component MainWindow inherits Window {
     changed screen => { root.rates-open = false; root-focus.focus(); }
     changed fullscreen => { root-focus.focus(); }
     changed minimal => { root.rates-open = false; root-focus.focus(); }
+    changed capture-prompt => {
+        if (root.capture-prompt == 0 && !root.prefs-open) { root-focus.focus(); }
+    }
 
     root-focus := FocusScope {
         changed has-focus => { if (self.has-focus) { Focus.current = "window"; } }
@@ -492,18 +496,24 @@ export component MainWindow inherits Window {
                 secondary => { root.dismiss-fault(); }
             }
             if root.capture-prompt == 1 && !root.prefs-open : Notice {
+                auto-focus: true;
                 text: Texts.capture-first-title;
                 detail: Texts.capture-first-detail(root.capture-prompt-sample);
                 primary-text: Texts.capture-first-choose;
+                primary-name: "capture-prompt-choose";
                 secondary-text: Texts.cancel;
+                secondary-name: "capture-prompt-cancel";
                 primary => { root.capture-prompt-choose(); }
                 secondary => { root.capture-prompt-cancel(); }
             }
             if root.capture-prompt == 2 && !root.prefs-open : Notice {
+                auto-focus: true;
                 text: Texts.capture-missing-title;
                 detail: Texts.capture-missing-detail;
                 primary-text: Texts.capture-missing-choose;
+                primary-name: "capture-prompt-choose";
                 secondary-text: Texts.close;
+                secondary-name: "capture-prompt-cancel";
                 primary => { root.capture-prompt-choose(); }
                 secondary => { root.capture-prompt-cancel(); }
             }

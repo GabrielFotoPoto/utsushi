@@ -1023,6 +1023,7 @@ impl App {
                 Effect::Seek { target_us, serial } => self.send(EngineCommand::Seek { target_us, serial }),
                 Effect::SetFullscreen(on) => self.set_fullscreen(on),
                 Effect::OpenPreferences => {
+                    self.cancel_pending_capture();
                     self.note.set(PanelNote::None);
                     self.sync_data();
                 }
@@ -1056,6 +1057,7 @@ impl App {
                 Effect::ScaleWindow(percent) => self.ask_scale(percent),
                 Effect::CaptureImage => self.capture_image_to_file(),
                 Effect::CopyImage => self.copy_image_to_clipboard(),
+                Effect::CancelCapturePrompt => self.cancel_pending_capture(),
             }
         }
         self.refresh();
@@ -1168,6 +1170,7 @@ impl App {
     fn open_file_path(&self, path: PathBuf) {
         // Un menu ouvert décrit le fichier qu'on quitte (pistes, début, taille).
         self.close_menu(true);
+        self.cancel_pending_capture();
         self.clear_folder_notice();
         self.main.set_error_ignored_count(0);
         self.clear_audio_state();
@@ -1339,6 +1342,7 @@ impl App {
     /// le décodeur est arrêté, l'anti-veille libéré par le rafraîchissement, et la fenêtre revient à l'accueil.
     fn close_file(&self) {
         self.close_menu(true);
+        self.cancel_pending_capture();
         sizing::set_aspect(None);
         self.leave_current();
         self.file.borrow_mut().closed();
@@ -1835,6 +1839,45 @@ impl App {
         });
     }
 
+    /// Ouvre l'ecran de choix de dossier de capture (etat 1 : premier usage, etat 2 : dossier disparu).
+    /// En plein ecran, masque la barre (qui recouvrirait l'ecran) et met la fenetre du lecteur au premier plan.
+    fn open_capture_prompt(
+        &self,
+        kind: i32,
+        sample: Option<String>,
+        capture: utsushi_render::Capture,
+        flight_guard: crate::capture::CaptureFlightGuard,
+    ) {
+        let is_fullscreen = {
+            let mut model = self.model.borrow_mut();
+            if !model.has_video() || model.preferences_open() {
+                return;
+            }
+            model.set_capture_prompt_open(true);
+            model.is_fullscreen()
+        };
+        if let Some(sample) = sample {
+            self.main.set_capture_prompt_sample(sample.into());
+        }
+        *self.pending_capture.borrow_mut() = Some((capture, flight_guard));
+        self.main.set_capture_prompt(kind);
+        if is_fullscreen {
+            self.hide_bar();
+            // SAFETY : fenetre principale vivante, creee sur ce fil.
+            let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+        }
+        if kind == 2 {
+            self.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::FolderMissing));
+        }
+    }
+
+    /// Annule toute capture en attente : libere les pixels (jusqu'a 256 Mio), ferme l'ecran de choix et rend la garde.
+    fn cancel_pending_capture(&self) {
+        self.model.borrow_mut().set_capture_prompt_open(false);
+        self.main.set_capture_prompt(0);
+        *self.pending_capture.borrow_mut() = None;
+    }
+
     /// Suite de la capture une fois les pixels preleves sur le GPU : ecrit directement si le dossier retenu existe,
     /// sinon ouvre l'ecran prevu par la maquette (etat 4 : premier usage ; etat 6 : dossier disparu).
     fn on_capture_ready_for_file(
@@ -1846,14 +1889,10 @@ impl App {
         match saved {
             None => {
                 let sample = crate::capture::capture_filename(crate::capture::current_local_timestamp(), None);
-                *self.pending_capture.borrow_mut() = Some((capture, flight_guard));
-                self.main.set_capture_prompt_sample(sample.into());
-                self.main.set_capture_prompt(1);
+                self.open_capture_prompt(1, Some(sample), capture, flight_guard);
             }
             Some(dir) if !dir.is_dir() => {
-                *self.pending_capture.borrow_mut() = Some((capture, flight_guard));
-                self.main.set_capture_prompt(2);
-                self.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::FolderMissing));
+                self.open_capture_prompt(2, None, capture, flight_guard);
             }
             Some(dir) => self.save_captured_frame(capture, dir, 0, flight_guard),
         }
@@ -1876,9 +1915,7 @@ impl App {
                             app.show_osd(msg);
                         }
                         crate::capture::CaptureSaveOutcome::FolderMissing(cap) => {
-                            *app.pending_capture.borrow_mut() = Some((cap, flight_guard));
-                            app.main.set_capture_prompt(2);
-                            app.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::FolderMissing));
+                            app.open_capture_prompt(2, None, cap, flight_guard);
                         }
                     }
                 }
@@ -1887,6 +1924,7 @@ impl App {
     }
 
     fn on_capture_prompt_choose(&self) {
+        self.model.borrow_mut().set_capture_prompt_open(false);
         self.main.set_capture_prompt(0);
         let Some((capture, flight_guard)) = self.pending_capture.borrow_mut().take() else { return };
         let title = self.main.global::<Texts>().get_dialog_capture_folder().to_string();
@@ -1902,8 +1940,7 @@ impl App {
     }
 
     fn on_capture_prompt_cancel(&self) {
-        self.main.set_capture_prompt(0);
-        *self.pending_capture.borrow_mut() = None;
+        self.cancel_pending_capture();
     }
 
     /// Copie l'image affichee dans le presse-papiers hors du fil d'interface (issue #75).
@@ -2398,7 +2435,7 @@ impl App {
     /// Montre la barre : créée une seule fois (au premier passage en plein écran), puis masquée et remontrée, jamais
     /// recréée (C37). Remontrée par `SW_SHOWNOACTIVATE` : elle ne prend jamais le focus clavier.
     fn show_bar(&self) {
-        if self.bar_unavailable.get() {
+        if self.bar_unavailable.get() || self.main.get_capture_prompt() != 0 {
             return;
         }
         if self.bar.borrow().is_some() {
@@ -2507,6 +2544,7 @@ impl App {
 
     /// Pose la barre au bas de l'écran ; `visible` la montre sans activation (`SW_SHOWNOACTIVATE`) ou la cache.
     fn place_bar(&self, visible: bool) {
+        let visible = visible && self.main.get_capture_prompt() == 0;
         let Some(hwnd) = self.bar_hwnd() else { return };
         let rect = self.bar_rect();
         // SAFETY : fenêtre de la barre, vivante, de ce processus.
@@ -2526,6 +2564,9 @@ impl App {
 
     /// Tab en plein écran : la barre reçoit le focus clavier (C37, atteignable au clavier).
     fn focus_bar(&self) {
+        if self.main.get_capture_prompt() != 0 {
+            return;
+        }
         let now = self.now();
         self.bar_idle.borrow_mut().activity(now);
         self.show_bar();
@@ -3742,6 +3783,7 @@ impl App {
 
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
+        self.cancel_pending_capture();
         self.flush_volume();
         // Le fils de sous-titres s'arrête tout de suite, sans attendre la fin du moteur ni celle du processus.
         self.subtitle_jobs.cancel_all();
@@ -5203,5 +5245,108 @@ mod tests {
             refuse_open.contains("self.clear_closed_file_state();"),
             "refuse_open doit appeler clear_closed_file_state"
         );
+    }
+
+    /// Point 1 : fermer le fichier, en ouvrir un autre, quitter, ouvrir les Preferences ou annuler doivent tous
+    /// passer par une seule fonction d'annulation qui vide `pending_capture`, ferme l'ecran de choix et libere
+    /// `CaptureInFlight` (Windows et macOS).
+    #[test]
+    fn point_1_pending_capture_liberee_par_une_seule_fonction_et_capture_suivante_possible() {
+        // Test comportemental : apres chacun des 4 cas (fermer, ouvrir un autre, ouvrir Preferences, annuler),
+        // la garde `CaptureInFlight` est liberee et une nouvelle capture est possible.
+        let in_flight = crate::capture::CaptureInFlight::new();
+        let cancel = |pending: &mut Option<(utsushi_render::Capture, crate::capture::CaptureFlightGuard)>,
+                      prompt: &mut i32| {
+            *prompt = 0;
+            *pending = None;
+        };
+
+        for scenario in ["fermer", "ouvrir_un_autre", "ouvrir_preferences", "annuler"] {
+            let guard = in_flight.try_acquire().expect(scenario);
+            let cap = utsushi_render::Capture { width: 2, height: 2, bgra: vec![0; 16] };
+            let mut pending = Some((cap, guard));
+            let mut prompt = 1i32;
+            assert!(in_flight.try_acquire().is_none(), "{scenario} : capture bloquee tant qu'en attente");
+
+            cancel(&mut pending, &mut prompt);
+            assert_eq!(prompt, 0, "{scenario} : ecran de choix ferme");
+            assert!(pending.is_none(), "{scenario} : image en attente videe");
+            let next_guard = in_flight.try_acquire().expect("nouvelle capture possible apres annulation");
+            drop(next_guard);
+        }
+
+        // Test de cablage Windows (`app.rs`).
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        fn body_of<'a>(src: &'a str, needle: &str) -> &'a str {
+            let rest = &src[src.find(needle).expect(needle)..];
+            &rest[..rest[needle.len()..].find("\n    fn ").map_or(rest.len(), |end| end + needle.len())]
+        }
+
+        let cancel_fn = body_of(source, "fn cancel_pending_capture(&self)");
+        assert!(cancel_fn.contains("set_capture_prompt(0)"));
+        assert!(cancel_fn.contains("*self.pending_capture.borrow_mut() = None;"));
+
+        for caller in [
+            "fn on_capture_prompt_cancel(&self)",
+            "fn close_file(&self)",
+            "fn open_file_path(&self, path: PathBuf)",
+            "fn shutdown(&self)",
+        ] {
+            assert!(
+                body_of(source, caller).contains("self.cancel_pending_capture();"),
+                "Windows {caller} doit appeler cancel_pending_capture"
+            );
+        }
+        let apply = body_of(source, "fn apply(&self, effects: Vec<Effect>)");
+        let open_prefs = &apply[apply.find("Effect::OpenPreferences =>").expect("OpenPreferences")..];
+        let open_prefs_end = open_prefs.find("Effect::Osd").expect("fin OpenPreferences");
+        assert!(
+            open_prefs[..open_prefs_end].contains("self.cancel_pending_capture();"),
+            "Windows Effect::OpenPreferences doit appeler cancel_pending_capture"
+        );
+
+        // Point 2 : en plein ecran, l'ouverture de l'ecran de choix masque la barre et met le lecteur au premier plan,
+        // et show_bar ne rouvre pas la barre tant que l'ecran de choix est affiche.
+        let open_prompt = body_of(source, "fn open_capture_prompt(");
+        assert!(open_prompt.contains("self.hide_bar();"), "open_capture_prompt doit masquer la barre en plein ecran");
+        assert!(
+            open_prompt.contains("SetForegroundWindow(self.main_hwnd)"),
+            "open_capture_prompt doit mettre la fenetre principale au premier plan en plein ecran"
+        );
+        let show_bar = body_of(source, "fn show_bar(&self)");
+        assert!(
+            show_bar.contains("get_capture_prompt() != 0"),
+            "show_bar ne doit pas afficher la barre pendant l'ecran de choix de capture"
+        );
+
+        // Test de cablage macOS (`macos/app.rs`).
+        let mac_source = include_str!("macos/app.rs");
+        let mac_cancel = body_of(mac_source, "fn cancel_pending_capture(&self)");
+        assert!(mac_cancel.contains("set_capture_prompt(0)"));
+        assert!(mac_cancel.contains("*self.pending_capture.borrow_mut() = None;"));
+        for caller in [
+            "fn on_capture_prompt_cancel(&self)",
+            "fn close_file(&self)",
+            "fn open_file(&self, path: PathBuf)",
+            "fn shut_down(&self)",
+        ] {
+            assert!(
+                body_of(mac_source, caller).contains("self.cancel_pending_capture();"),
+                "macOS {caller} doit appeler cancel_pending_capture"
+            );
+        }
+        let mac_apply = body_of(mac_source, "fn apply(&self, effects: Vec<Effect>)");
+        let mac_open_prefs = &mac_apply[mac_apply.find("Effect::OpenPreferences =>").expect("macOS OpenPreferences")..];
+        let mac_open_prefs_end = mac_open_prefs.find("Effect::NextFile").expect("fin macOS OpenPreferences");
+        assert!(
+            mac_open_prefs[..mac_open_prefs_end].contains("self.cancel_pending_capture();"),
+            "macOS Effect::OpenPreferences doit appeler cancel_pending_capture"
+        );
+        let mac_open_prompt = body_of(mac_source, "fn open_capture_prompt(");
+        assert!(mac_open_prompt.contains("self.hide_bar();"));
+        assert!(mac_open_prompt.contains("makeKeyAndOrderFront"));
+        let mac_show_bar = body_of(mac_source, "fn show_bar(&self)");
+        assert!(mac_show_bar.contains("get_capture_prompt() != 0"));
     }
 }

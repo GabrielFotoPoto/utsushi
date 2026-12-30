@@ -138,10 +138,12 @@ pub enum ActionId {
     CaptureImage,
     /// Copie l'image courante dans le presse-papiers (Ctrl+C hors champ texte, issue #75).
     CopyImage,
+    /// Annule l'ecran de choix du dossier de capture (Echap, sans quitter le plein ecran).
+    CancelCapturePrompt,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 74] = [
+    pub const ALL: [ActionId; 75] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -216,6 +218,7 @@ impl ActionId {
         ActionId::WindowScale200,
         ActionId::CaptureImage,
         ActionId::CopyImage,
+        ActionId::CancelCapturePrompt,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -295,6 +298,7 @@ impl ActionId {
             ActionId::WindowScale200 => "window-scale-double",
             ActionId::CaptureImage => "capture-image",
             ActionId::CopyImage => "copy-image",
+            ActionId::CancelCapturePrompt => "cancel-capture-prompt",
         }
     }
 
@@ -500,6 +504,8 @@ pub enum Context {
     PlaylistFocused,
     /// Le panneau de la liste de lecture est ouvert (S.7 vidéo) : Échap le ferme.
     PlaylistShown,
+    /// L'ecran de choix du dossier de capture est ouvert (issue #75) : Echap l'annule sans quitter le plein ecran.
+    CapturePromptShown,
     Fullscreen,
     /// Plein écran, focus clavier **hors** de la barre : Tab y entre (dans la barre, Tab parcourt ses contrôles).
     FullscreenOutsideBar,
@@ -523,6 +529,8 @@ pub struct ContextState {
     pub playlist_shown: bool,
     /// La liste de lecture a le focus clavier (S.7 vidéo).
     pub playlist_focused: bool,
+    /// L'ecran de choix du dossier de capture est ouvert (issue #75).
+    pub capture_prompt_shown: bool,
     pub fullscreen: bool,
     /// Un contrôle de la barre du plein écran a le focus clavier (C37).
     pub bar_focused: bool,
@@ -543,7 +551,9 @@ impl ContextState {
             self.end_choice_shown.then_some(Context::EndChoiceShown),
             (self.playlist_shown && self.playlist_focused).then_some(Context::PlaylistFocused),
             self.playlist_shown.then_some(Context::PlaylistShown),
-            (self.fullscreen && !self.bar_focused).then_some(Context::FullscreenOutsideBar),
+            self.capture_prompt_shown.then_some(Context::CapturePromptShown),
+            (self.fullscreen && !self.bar_focused && !self.capture_prompt_shown)
+                .then_some(Context::FullscreenOutsideBar),
             self.fullscreen.then_some(Context::Fullscreen),
             self.minimal.then_some(Context::Minimal),
             (!self.control_focused
@@ -551,7 +561,8 @@ impl ContextState {
                 && !self.error_shown
                 && !self.goto_shown
                 && !self.end_choice_shown
-                && !self.playlist_focused)
+                && !self.playlist_focused
+                && !self.capture_prompt_shown)
                 .then_some(Context::NoControlFocus),
             Some(Context::Always),
         ]
@@ -597,11 +608,12 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 93] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 94] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+S", Context::Always, "capture-image"),
     ("Ctrl+C", Context::NoControlFocus, "copy-image"),
+    ("Escape", Context::CapturePromptShown, "cancel-capture-prompt"),
     ("Ctrl+P", Context::Always, "properties"),
     ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
     ("Ctrl+Shift+S", Context::Always, "toggle-playlist-shuffle"),

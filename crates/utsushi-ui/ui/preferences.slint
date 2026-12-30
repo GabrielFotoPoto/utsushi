@@ -6,7 +6,7 @@
 import { Theme } from "theme.slint";
 import { Platform } from "platform.slint";
 import { Texts } from "texts.slint";
-import { Button, FocusRing } from "controles.slint";
+import { Button, Focus, FocusRing } from "controles.slint";
 import { SubtitleColors, SubtitleStyleView } from "subtitle_style.slint";
 
 // Un dossier exclu : son chemin (montre a l'utilisateur lui-meme) et un bouton pour le retirer de la liste.
@@ -1209,9 +1209,19 @@ export component Notice inherits Rectangle {
     in property <string> text;
     in property <string> detail;
     in property <string> primary-text;
+    in property <string> primary-name;
     in property <string> secondary-text;
+    in property <string> secondary-name;
+    in property <bool> auto-focus: false;
     callback primary();
     callback secondary();
+    public function focus-primary() {
+        primary-btn.take-focus();
+        if (root.primary-name != "") { Focus.current = root.primary-name; }
+    }
+    init => {
+        if (root.auto-focus) { root.focus-primary(); }
+    }
     height: content.preferred-height + Theme.spacing;
     border-width: 2px;
     border-color: Theme.accent;
@@ -1236,12 +1246,14 @@ export component Notice inherits Rectangle {
         HorizontalLayout {
             spacing: Theme.spacing;
             alignment: start;
-            Button {
+            primary-btn := Button {
+                name: root.primary-name;
                 text: root.primary-text;
                 primary: true;
                 clicked => { root.primary(); }
             }
-            if root.secondary-text != "" : Button {
+            if root.secondary-text != "" : secondary-btn := Button {
+                name: root.secondary-name;
                 text: root.secondary-text;
                 clicked => { root.secondary(); }
             }
