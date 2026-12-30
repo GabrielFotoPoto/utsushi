@@ -61,8 +61,10 @@ pub const MAX_DEMUX_OPEN_ELEMENTS: u32 = 16_384;
 pub const MAX_EBML_HEADER_LEN: u64 = 12;
 
 /// Budget d'octets dédié aux en-têtes de premier niveau du `Segment` lors du parcours d'ouverture MKV,
-/// déduit de [`MAX_DEMUX_OPEN_ELEMENTS`] (ne relève pas [`MAX_BYTES_READ`]).
-pub const MAX_TOP_LEVEL_HEADER_BYTES: u64 = MAX_DEMUX_OPEN_ELEMENTS as u64 * MAX_EBML_HEADER_LEN;
+/// déduit de [`MAX_DEMUX_OPEN_ELEMENTS`] (Clusters) et [`MAX_EBML_ELEMENTS`] (autres éléments de
+/// premier niveau), sans relever [`MAX_BYTES_READ`].
+pub const MAX_TOP_LEVEL_HEADER_BYTES: u64 =
+    (MAX_DEMUX_OPEN_ELEMENTS as u64 + MAX_EBML_ELEMENTS as u64) * MAX_EBML_HEADER_LEN;
 
 /// Nombre maximal d'éléments EBML sautés entre deux paquets vidéo lors de la lecture MKV.
 pub const MAX_DEMUX_STEP_ELEMENTS: u32 = 4096;

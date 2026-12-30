@@ -303,3 +303,34 @@ fn given_voids_premier_niveau_en_masse_when_sonde_then_refuse() {
     let err = probe(mkv).expect_err("2 050 Void doivent etre refuses");
     assert_eq!(err, ProbeError::TooManyBoxes);
 }
+
+#[test]
+fn given_mkv_16384_clusters_entete_12_octets_et_cues_fin_when_sonde_then_accepte_et_16385_refuse() {
+    // En-tête de 12 octets : ID 4 octets + taille VINT forcée sur 8 octets (0x01..).
+    let build_12b = |cluster_count: usize| {
+        let mut mkv = SparseMkv::build(cluster_count, 150, &[]);
+        let cluster_payload_size: u64 = 1_200_000;
+        let mut hdr12 = vec![0x1F, 0x43, 0xB6, 0x75];
+        hdr12.extend_from_slice(&(0x0100_0000_0000_0000u64 | cluster_payload_size).to_be_bytes());
+        assert_eq!(hdr12.len(), 12);
+        let old_hdr_len = mkv.cluster_header.len() as u64;
+        mkv.cluster_header = hdr12;
+        mkv.cluster_stride = 12 + cluster_payload_size;
+        let extra = cluster_count.saturating_sub(1) as u64;
+        mkv.total_len += extra * (12 - old_hdr_len);
+        // Mettre à jour la taille du Segment dans prefix (VINT 8 octets en fin de Segment header).
+        let seg_payload_len =
+            mkv.total_len - mkv.clusters_start + (mkv.clusters_start - (ebml_header().len() + 12) as u64);
+        let seg_hdr = ebml_elem_header(0x1853_8067, seg_payload_len);
+        assert_eq!(seg_hdr.len(), 12);
+        let hlen = ebml_header().len();
+        mkv.prefix[hlen..hlen + 12].copy_from_slice(&seg_hdr);
+        mkv
+    };
+
+    let info = probe(build_12b(16_384)).expect("16 384 clusters a en-tete de 12 octets doivent passer");
+    assert_eq!(info.chapters.len(), MAX_CHAPTERS);
+
+    let err = probe(build_12b(16_385)).expect_err("16 385 clusters a en-tete de 12 octets doivent etre refuses");
+    assert_eq!(err, ProbeError::TooManyBoxes);
+}
