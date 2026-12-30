@@ -86,6 +86,8 @@ export component MainWindow inherits Window {
     in property <int> goto-error-code: 0;
     in property <string> goto-error-input;
     in property <string> goto-duration-text: "00:00";
+    in property <bool> goto-intro: false;
+    in property <string> goto-prefill;
     // Le temps de droite est le temps restant (`duration-text` vaut alors « -mm:ss »).
     in property <bool> remaining: false;
     in property <int> rate: 100;
@@ -550,6 +552,13 @@ export component MainWindow inherits Window {
                     duration-text: root.goto-duration-text;
                     error-code: root.goto-error-code;
                     error-input: root.goto-error-input;
+                    title: root.goto-intro ? Texts.menu-intro : "";
+                    label-text: root.goto-intro ? "" : Texts.goto-label;
+                    placeholder: root.goto-intro ? Texts.menu-intro-input-placeholder : Texts.goto-placeholder;
+                    go-text: root.goto-intro ? Texts.validate : Texts.goto-go;
+                    hint-text: root.goto-intro ? Texts.menu-intro-input-hint : Texts.goto-hint(root.goto-duration-text);
+                    initial-text: root.goto-intro ? root.goto-prefill : "";
+                    intro: root.goto-intro;
                     submit(text) => { root.goto-submit(text); }
                     cancel => { root.action("close-goto"); }
                 }

@@ -779,6 +779,7 @@ impl App {
                 | Effect::SelectSubtitleTrack(_)
                 | Effect::NextSubtitleTrack => {}
                 Effect::ScaleWindow(_) => {}
+                Effect::SetIntro(_) => {}
             }
         }
         self.resume_playback();

@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use crate::actions::{ActionId, ActionTable, ContextState, Gesture, Input};
 use crate::errors::UserError;
+use crate::format_time;
 use crate::osd::OsdMessage;
 use crate::playlist::PlaylistState;
-use crate::temps::{TimeError, parse_time, right_time_text};
+use crate::temps::{TimeError, parse_intro_seconds, parse_time, right_time_text};
 
 /// Pas du seek des flèches et de la molette (C40, C21), en microsecondes.
 pub const STEP_US: i64 = 5_000_000;
@@ -164,6 +165,8 @@ pub enum Effect {
     OpenProperties,
     /// Mettre la fenêtre à ce pourcentage de la vidéo (lot Z) : le programme mesure la fenêtre et l'écran.
     ScaleWindow(u32),
+    /// Retenir ce début, en secondes, pour le dossier du fichier affiché (saisie directe du début).
+    SetIntro(u32),
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -237,6 +240,13 @@ pub struct GotoError {
     pub input: String,
 }
 
+/// Ce que la boîte de saisie règle : un temps à atteindre ou le début des vidéos du dossier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GotoPurpose {
+    Time,
+    Intro,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ClickSnapshot {
     at: Duration,
@@ -270,6 +280,8 @@ pub struct Model {
     pub requested_rate: i32,
     goto_open: bool,
     goto_error: Option<GotoError>,
+    goto_purpose: GotoPurpose,
+    intro_prefill: Option<u32>,
     /// Le temps de droite montre le temps restant (affichage de la session, jamais enregistré : 2.3).
     remaining: bool,
     /// Repères A et B de la boucle A-B (2.5) : propres au fichier, jamais enregistrés.
@@ -315,6 +327,8 @@ impl Model {
             requested_rate: 100,
             goto_open: false,
             goto_error: None,
+            goto_purpose: GotoPurpose::Time,
+            intro_prefill: None,
             remaining: false,
             marker_a_us: None,
             marker_b_us: None,
@@ -486,6 +500,19 @@ impl Model {
     /// Le message de la dernière saisie refusée ; la boîte reste ouverte avec la saisie.
     pub fn goto_error(&self) -> Option<&GotoError> {
         self.goto_error.as_ref()
+    }
+
+    /// La boîte ouverte règle le début des vidéos du dossier (sinon, un temps à atteindre).
+    pub fn goto_is_intro(&self) -> bool {
+        self.goto_open && self.goto_purpose == GotoPurpose::Intro
+    }
+
+    /// La saisie à préremplir dans la boîte du début : le début retenu, en `mm:ss`, ou vide.
+    pub fn goto_prefill(&self) -> String {
+        if !self.goto_is_intro() {
+            return String::new();
+        }
+        self.intro_prefill.map_or_else(String::new, |secs| format_time(i64::from(secs) * 1_000_000))
     }
 
     /// Le temps de droite est le temps restant.
@@ -1047,7 +1074,21 @@ impl Model {
     fn open_goto(&mut self) -> Vec<Effect> {
         if self.has_video() && !self.preferences_open && !self.fullscreen && self.notice.is_none() {
             self.end_choice_open = false;
+            self.goto_purpose = GotoPurpose::Time;
+            self.intro_prefill = None;
             self.goto_open = true;
+        }
+        Vec::new()
+    }
+
+    /// Ouvre la boîte de saisie du début des vidéos d'un dossier, préremplie du début retenu (`retained`).
+    pub fn open_intro_input(&mut self, retained: Option<u32>) -> Vec<Effect> {
+        if self.has_video() && !self.preferences_open && !self.fullscreen && self.notice.is_none() {
+            self.end_choice_open = false;
+            self.close_goto();
+            self.goto_open = true;
+            self.goto_purpose = GotoPurpose::Intro;
+            self.intro_prefill = retained;
         }
         Vec::new()
     }
@@ -1055,6 +1096,8 @@ impl Model {
     fn close_goto(&mut self) {
         self.goto_open = false;
         self.goto_error = None;
+        self.goto_purpose = GotoPurpose::Time;
+        self.intro_prefill = None;
     }
 
     /// Pose le repère A à `at_us` (la position courante par l'action). Sans vidéo interactive, rien ne se passe.
@@ -1124,6 +1167,18 @@ impl Model {
     pub fn submit_goto(&mut self, text: &str) -> Vec<Effect> {
         if !self.goto_open {
             return Vec::new();
+        }
+        if self.goto_purpose == GotoPurpose::Intro {
+            return match parse_intro_seconds(text) {
+                Ok(secs) => {
+                    self.close_goto();
+                    vec![Effect::SetIntro(secs)]
+                }
+                Err(kind) => {
+                    self.goto_error = Some(GotoError { kind, input: echo_of(text) });
+                    Vec::new()
+                }
+            };
         }
         match parse_time(text, self.duration_us) {
             Ok(target_us) => {

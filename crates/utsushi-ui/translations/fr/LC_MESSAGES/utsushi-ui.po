@@ -307,6 +307,9 @@ msgstr "Effacer"
 msgid "Annuler"
 msgstr "Annuler"
 
+msgid "Valider"
+msgstr "Valider"
+
 msgid "Réinitialiser les réglages..."
 msgstr "Réinitialiser les réglages..."
 
@@ -1321,6 +1324,21 @@ msgstr "placez-vous entre 0:01 et 5:00"
 
 msgid "aucun début retenu pour ce dossier"
 msgstr "aucun début retenu pour ce dossier"
+
+msgid "Choisir le début..."
+msgstr "Choisir le début..."
+
+msgid "de 0:01 à 5:00"
+msgstr "de 0:01 à 5:00"
+
+msgid "2 ou 0:02"
+msgstr "2 ou 0:02"
+
+msgid "« {} » n'est pas un temps. Saisissez par exemple 2 ou 0:02."
+msgstr "« {} » n'est pas un temps. Saisissez par exemple 2 ou 0:02."
+
+msgid "« {} » est hors bornes. Saisissez un début entre 0:01 et 5:00."
+msgstr "« {} » est hors bornes. Saisissez un début entre 0:01 et 5:00."
 
 msgid "Commencer les vidéos de ce dossier ici ({})"
 msgstr "Commencer les vidéos de ce dossier ici ({})"

@@ -11,6 +11,14 @@ export component GotoRow inherits Rectangle {
     in property <int> error-code: 0;
     // Copie bornee de la saisie refusee, citee par le message.
     in property <string> error-input;
+    // La meme boite sert a « Aller a un temps » (valeurs par defaut) et a « Choisir le debut... ».
+    in property <string> title;
+    in property <string> label-text;
+    in property <string> placeholder;
+    in property <string> go-text;
+    in property <string> hint-text;
+    in property <string> initial-text;
+    in property <bool> intro: false;
     callback submit(string);
     callback cancel();
 
@@ -22,6 +30,7 @@ export component GotoRow inherits Rectangle {
     public function focus-field() { field.focus(); }
     // Le focus est pris avant que `changed` ait pu relever l'etat de depart : le nom est donc pose ici aussi.
     init => {
+        if (root.initial-text != "") { field.text = root.initial-text; }
         field.focus();
         Focus.current = "goto-field";
     }
@@ -36,10 +45,17 @@ export component GotoRow inherits Rectangle {
     layout := VerticalLayout {
         padding: Theme.spacing / 2;
         spacing: Theme.spacing / 2;
+        if root.title != "" : Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.font-size * 1.15;
+            font-weight: 600;
+            accessible-role: text;
+        }
         HorizontalLayout {
             spacing: Theme.spacing;
-            Text {
-                text: Texts.goto-label;
+            if root.label-text != "" : Text {
+                text: root.label-text;
                 color: Theme.text;
                 font-size: Theme.font-size;
                 vertical-alignment: center;
@@ -61,13 +77,13 @@ export component GotoRow inherits Rectangle {
                         color: Theme.text;
                         font-size: Theme.font-size;
                         single-line: true;
-                        accessible-label: Texts.goto-field;
+                        accessible-label: root.title != "" ? root.title : Texts.goto-field;
                         accepted => { root.submit(self.text); }
                     }
                 }
-                if field.text == "" : Text {
+                if field.text == "" && root.placeholder != "" : Text {
                     x: Theme.spacing;
-                    text: Texts.goto-placeholder;
+                    text: root.placeholder;
                     color: Theme.text-muted;
                     font-size: Theme.font-size;
                     vertical-alignment: center;
@@ -77,7 +93,7 @@ export component GotoRow inherits Rectangle {
             }
             Button {
                 name: "goto-go";
-                text: Texts.goto-go;
+                text: root.go-text;
                 primary: true;
                 clicked => { root.submit(field.text); }
             }
@@ -86,8 +102,8 @@ export component GotoRow inherits Rectangle {
                 text: Texts.cancel;
                 clicked => { root.cancel(); }
             }
-            Text {
-                text: Texts.goto-hint(root.duration-text);
+            if root.hint-text != "" : Text {
+                text: root.hint-text;
                 color: Theme.text-muted;
                 font-size: Theme.font-size;
                 vertical-alignment: center;
@@ -95,7 +111,7 @@ export component GotoRow inherits Rectangle {
             }
         }
         if root.error-code != 0 : Text {
-            text: Texts.goto-error(root.error-code, root.error-input, root.duration-text);
+            text: root.intro ? Texts.menu-intro-error(root.error-code, root.error-input) : Texts.goto-error(root.error-code, root.error-input, root.duration-text);
             color: Theme.error;
             font-size: Theme.font-size;
             wrap: word-wrap;
