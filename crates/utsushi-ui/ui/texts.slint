@@ -178,7 +178,9 @@ export global Texts {
         }
         return "";
     }
-    public pure function capture-saved(name: string) -> string {
+    public pure function capture-saved(name: string, note: int) -> string {
+        if (note == 1) { return @tr("" => "Capture enregistrée : {} (dossier non retenu en mode privé)", name); }
+        if (note == 2) { return @tr("" => "Capture enregistrée : {} (dossier non retenu)", name); }
         return @tr("" => "Capture enregistrée : {}", name);
     }
     // Piste audio choisie (lot M.1) : `label` est un texte brut de la piste, deja assaini.
@@ -577,6 +579,14 @@ export global Texts {
     out property <string> pref-capture-none: @tr("" => "Aucun dossier choisi (demandé à la première capture)");
     out property <string> pref-capture-choose: @tr("" => "Choisir un dossier...");
     out property <string> pref-capture-clear: @tr("" => "Oublier le dossier");
+    out property <string> capture-first-title: @tr("" => "Choisir où enregistrer les captures");
+    public pure function capture-first-detail(sample: string) -> string {
+        return @tr("" => "Lors de votre première capture, choisissez un dossier. Utsushi le retiendra pour les suivantes (modifiable dans les préférences). Nom neutre : {}", sample);
+    }
+    out property <string> capture-first-choose: @tr("" => "Choisir un dossier et enregistrer");
+    out property <string> capture-missing-title: @tr("" => "Dossier des captures introuvable");
+    out property <string> capture-missing-detail: @tr("" => "Le dossier retenu n'existe plus ou ne peut pas être utilisé. Aucun fichier n'a été enregistré.");
+    out property <string> capture-missing-choose: @tr("" => "Choisir un autre dossier");
 
     // --- Fenetre Proprietes (lot T2) ---
     out property <string> properties-title: @tr("" => "Propriétés");

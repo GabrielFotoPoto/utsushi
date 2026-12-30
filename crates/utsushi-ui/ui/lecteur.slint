@@ -161,6 +161,11 @@ export component MainWindow inherits Window {
     in property <string> pref-capture-dir: "";
     callback choose-capture-dir();
     callback clear-capture-dir();
+    // Ecrans de capture (maquette etats 4 et 6) : 0 aucun, 1 premier usage, 2 dossier disparu.
+    in property <int> capture-prompt: 0;
+    in property <string> capture-prompt-sample: "";
+    callback capture-prompt-choose();
+    callback capture-prompt-cancel();
     in property <int> prefs-note: 0;
     in property <[RecentRow]> recents;
     in property <bool> recents-enabled: true;
@@ -485,6 +490,22 @@ export component MainWindow inherits Window {
                 secondary-text: Texts.close;
                 primary => { root.replace-faulty(); }
                 secondary => { root.dismiss-fault(); }
+            }
+            if root.capture-prompt == 1 && !root.prefs-open : Notice {
+                text: Texts.capture-first-title;
+                detail: Texts.capture-first-detail(root.capture-prompt-sample);
+                primary-text: Texts.capture-first-choose;
+                secondary-text: Texts.cancel;
+                primary => { root.capture-prompt-choose(); }
+                secondary => { root.capture-prompt-cancel(); }
+            }
+            if root.capture-prompt == 2 && !root.prefs-open : Notice {
+                text: Texts.capture-missing-title;
+                detail: Texts.capture-missing-detail;
+                primary-text: Texts.capture-missing-choose;
+                secondary-text: Texts.close;
+                primary => { root.capture-prompt-choose(); }
+                secondary => { root.capture-prompt-cancel(); }
             }
 
             // --- Barre de commandes : fixe sous la video en fenetre (choix 1), absente en plein ecran ---

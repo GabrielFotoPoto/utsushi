@@ -4,6 +4,13 @@
 //! Sous Windows, la copie exclut l'image de l'historique du presse-papiers et de la synchronisation nuage
 //! (`CanIncludeInClipboardHistory` = 0, `CanUploadToCloudClipboard` = 0) conformement a la documentation Microsoft :
 //! https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats
+//!
+//! Sous macOS, la copie limite le contenu a cet appareil (`prepareForNewContentsWithOptions:` avec
+//! `NSPasteboardContentsOptions::CurrentHostOnly`) et pose les marqueurs `org.nspasteboard.TransientType` et
+//! `org.nspasteboard.ConcealedType` conformement a la documentation Apple et a la convention nspasteboard.org :
+//! - https://developer.apple.com/documentation/appkit/nspasteboard/preparefornewcontents(with:)
+//! - https://developer.apple.com/documentation/appkit/nspasteboard/contentsoptions/currenthostonly
+//! - https://nspasteboard.org/
 
 #![allow(unsafe_code)]
 
@@ -11,7 +18,8 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use utsushi_render::{Capture, MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM};
 use utsushi_ui::osd::{CaptureErrorKind, OsdMessage};
@@ -22,10 +30,42 @@ pub const WIN_CLIPBOARD_HISTORY_FORMAT: &str = "CanIncludeInClipboardHistory";
 pub const WIN_CLOUD_CLIPBOARD_FORMAT: &str = "CanUploadToCloudClipboard";
 pub const WIN_PNG_CLIPBOARD_FORMAT: &str = "PNG";
 
+/// Marqueurs macOS pour exclure la capture des gestionnaires d'historique de presse-papiers.
+/// Reference : https://nspasteboard.org/
+pub const MACOS_PASTEBOARD_TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
+pub const MACOS_PASTEBOARD_CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
+
 /// Nombre maximal de suffixes de collision dans une meme seconde (`-2` .. `-999`).
 const MAX_COLLISION_SUFFIX: u32 = 999;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Verrou leger garantissant qu'une seule capture d'image est en vol a la fois.
+#[derive(Clone, Default)]
+pub struct CaptureInFlight(Arc<AtomicBool>);
+
+impl CaptureInFlight {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Tente de reserver la capture en vol ; renvoie `None` si une capture est deja en cours.
+    pub fn try_acquire(&self) -> Option<CaptureFlightGuard> {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| CaptureFlightGuard(Arc::clone(&self.0)))
+    }
+}
+
+/// Garde RAII liberant `CaptureInFlight` des qu'elle est detruite (succes, erreur ou annulation).
+pub struct CaptureFlightGuard(Arc<AtomicBool>);
+
+impl Drop for CaptureFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// Horodatage local pour le nom neutre `utsushi-capture-AAAAMMJJ-HHMMSS.png`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,8 +245,28 @@ pub fn save_png_atomic(dir: &Path, ts: CaptureTimestamp, png: &[u8]) -> Result<S
     })
 }
 
-/// Variante testable permettant d'injecter une panne d'ecriture (ex. disque plein en cours d'ecriture).
-fn save_png_atomic_with_writer<F>(dir: &Path, ts: CaptureTimestamp, write_fn: F) -> Result<String, CaptureError>
+/// Supprime le fichier temporaire avec une seconde tentative si la premiere echoue (sans exposer le chemin).
+fn remove_temp_with_retry(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => return,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(_) => {}
+    }
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("utsushi: nettoyage du fichier temporaire de capture incomplet");
+    }
+}
+
+/// Variante testable permettant d'injecter une panne d'ecriture ou de forcer le repli sans lien dur.
+fn save_png_atomic_with_options<F>(
+    dir: &Path,
+    ts: CaptureTimestamp,
+    allow_hard_link: bool,
+    write_fn: F,
+) -> Result<String, CaptureError>
 where
     F: FnOnce(&mut File) -> io::Result<()>,
 {
@@ -232,10 +292,15 @@ where
         let suffix = if attempt == 0 { None } else { Some(attempt + 1) };
         let filename = capture_filename(ts, suffix);
         let target = dir.join(&filename);
-        match fs::hard_link(&tmp_path, &target) {
+        let hard_link_result = if allow_hard_link {
+            fs::hard_link(&tmp_path, &target)
+        } else {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "hard link disabled"))
+        };
+        match hard_link_result {
             Ok(()) => {
                 // `target` pointe sur le fichier complet ; supprimer le nom temporaire.
-                let _ = fs::remove_file(&tmp_path);
+                remove_temp_with_retry(&tmp_path);
                 guard.disarm();
                 return Ok(filename);
             }
@@ -245,22 +310,43 @@ where
             }
             Err(_) => {
                 // Repli pour systemes de fichiers sans liens durs (ex. FAT32/exFAT) :
-                // ne jamais ecraser un fichier existant.
-                if target.exists() {
-                    continue;
-                }
-                match fs::rename(&tmp_path, &target) {
+                // creation exclusive atomique (`create_new(true)`), sans jamais ecraser un fichier ni un lien symbolique.
+                let mut dst = match OpenOptions::new().write(true).create_new(true).open(&target) {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(classify_io_error(&err)),
+                };
+                let mut target_guard = TempFileGuard::new(target.clone());
+                let copy_res = File::open(&tmp_path).and_then(|mut src| {
+                    io::copy(&mut src, &mut dst)?;
+                    dst.flush()?;
+                    dst.sync_all()
+                });
+                drop(dst);
+                match copy_res {
                     Ok(()) => {
+                        target_guard.disarm();
+                        remove_temp_with_retry(&tmp_path);
                         guard.disarm();
                         return Ok(filename);
                     }
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(err) => return Err(classify_io_error(&err)),
+                    Err(err) => {
+                        drop(target_guard);
+                        return Err(classify_io_error(&err));
+                    }
                 }
             }
         }
     }
     Err(CaptureError::WriteFailed)
+}
+
+/// Variante testable permettant d'injecter une panne d'ecriture (ex. disque plein en cours d'ecriture).
+fn save_png_atomic_with_writer<F>(dir: &Path, ts: CaptureTimestamp, write_fn: F) -> Result<String, CaptureError>
+where
+    F: FnOnce(&mut File) -> io::Result<()>,
+{
+    save_png_atomic_with_options(dir, ts, true, write_fn)
 }
 
 /// Construit un DIB v3 (BITMAPINFOHEADER 40 octets + pixels BGRA 32 bits de bas en haut) pour `CF_DIB`.
@@ -305,8 +391,9 @@ pub trait ClipboardWriter {
     fn set_data(&mut self, format: ClipboardFormat<'_>, bytes: &[u8]) -> Result<(), CaptureError>;
 }
 
-/// Ecrit l'image (`CF_DIB` + `PNG`) et les drapeaux d'exclusion vie privee (`CanIncludeInClipboardHistory` = 0,
-/// `CanUploadToCloudClipboard` = 0) dans `writer`.
+/// Ecrit d'abord les drapeaux d'exclusion vie privee (`CanIncludeInClipboardHistory` = 0,
+/// `CanUploadToCloudClipboard` = 0), puis l'image (`CF_DIB` + `PNG`) dans `writer`.
+/// En cas d'echec partiel, vide le presse-papiers afin de ne jamais laisser l'image sans ses exclusions.
 /// Documentation Microsoft : https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats
 pub fn write_image_payload_to_clipboard<W: ClipboardWriter>(
     writer: &mut W,
@@ -318,26 +405,51 @@ pub fn write_image_payload_to_clipboard<W: ClipboardWriter>(
     let dib = build_dib_v3_from_bgra(width, height, bgra)?;
     let zero_dword = 0u32.to_le_bytes();
     writer.clear()?;
-    writer.set_data(ClipboardFormat::Dib, &dib)?;
-    writer.set_data(ClipboardFormat::Registered(WIN_PNG_CLIPBOARD_FORMAT), png)?;
-    writer.set_data(ClipboardFormat::Registered(WIN_CLIPBOARD_HISTORY_FORMAT), &zero_dword)?;
-    writer.set_data(ClipboardFormat::Registered(WIN_CLOUD_CLIPBOARD_FORMAT), &zero_dword)?;
-    Ok(())
+    let result = (|| {
+        writer.set_data(ClipboardFormat::Registered(WIN_CLIPBOARD_HISTORY_FORMAT), &zero_dword)?;
+        writer.set_data(ClipboardFormat::Registered(WIN_CLOUD_CLIPBOARD_FORMAT), &zero_dword)?;
+        writer.set_data(ClipboardFormat::Dib, &dib)?;
+        writer.set_data(ClipboardFormat::Registered(WIN_PNG_CLIPBOARD_FORMAT), png)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = writer.clear();
+    }
+    result
+}
+
+/// Code d'avertissement OSD si le dossier des captures n'a pas ete persiste (point 8).
+pub fn capture_dir_save_note(saved: crate::data::Saved) -> u8 {
+    match saved {
+        crate::data::Saved::Written => 0,
+        crate::data::Saved::NotSaved(crate::data::NotSaved::PrivateMode) => 1,
+        crate::data::Saved::NotSaved(crate::data::NotSaved::FaultyFile) | crate::data::Saved::Failed => 2,
+    }
+}
+
+/// Issue de l'enregistrement d'une capture hors du fil d'interface.
+pub enum CaptureSaveOutcome {
+    Saved(OsdMessage),
+    FolderMissing(Capture),
+    Error(OsdMessage),
 }
 
 /// Lance l'encodage PNG et l'enregistrement atomique hors du fil d'interface (critere 8).
-pub fn spawn_capture_save<F>(capture: Capture, dir: PathBuf, on_done: F)
+/// Si le dossier disparait entre-temps, renvoie `CaptureSaveOutcome::FolderMissing(capture)` afin que l'interface
+/// propose un autre dossier sans perdre l'image capturee.
+pub fn spawn_capture_save<F>(capture: Capture, dir: PathBuf, note: u8, on_done: F)
 where
-    F: FnOnce(OsdMessage) + Send + 'static,
+    F: FnOnce(CaptureSaveOutcome) + Send + 'static,
 {
     let _ = std::thread::Builder::new().name("utsushi-capture".into()).spawn(move || {
-        let msg = match encode_bgra_to_png(capture.width, capture.height, &capture.bgra)
+        let outcome = match encode_bgra_to_png(capture.width, capture.height, &capture.bgra)
             .and_then(|png| save_png_atomic(&dir, current_local_timestamp(), &png))
         {
-            Ok(name) => OsdMessage::CaptureSaved { name },
-            Err(err) => OsdMessage::CaptureError(err.to_osd_kind()),
+            Ok(name) => CaptureSaveOutcome::Saved(OsdMessage::CaptureSaved { name, note }),
+            Err(CaptureError::FolderMissing) => CaptureSaveOutcome::FolderMissing(capture),
+            Err(err) => CaptureSaveOutcome::Error(OsdMessage::CaptureError(err.to_osd_kind())),
         };
-        on_done(msg);
+        on_done(outcome);
     });
 }
 
@@ -398,7 +510,7 @@ mod win_impl {
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
     use windows::core::PCWSTR;
 
     const CF_DIB: u32 = 8;
@@ -579,6 +691,9 @@ mod win_impl {
             frame.SetSize(width, height).map_err(|_| CaptureError::EncodeFailed)?;
             let mut pixel_format = GUID_WICPixelFormat32bppBGRA;
             frame.SetPixelFormat(&mut pixel_format).map_err(|_| CaptureError::EncodeFailed)?;
+            if pixel_format != GUID_WICPixelFormat32bppBGRA {
+                return Err(CaptureError::EncodeFailed);
+            }
             frame.WritePixels(height, stride, bgra).map_err(|_| CaptureError::EncodeFailed)?;
             frame.Commit().map_err(|_| CaptureError::EncodeFailed)?;
             encoder.Commit().map_err(|_| CaptureError::EncodeFailed)?;
@@ -590,6 +705,11 @@ mod win_impl {
         let len = usize::try_from(stat.cbSize).map_err(|_| CaptureError::EncodeFailed)?;
         // SAFETY: stream a ete cree par CreateStreamOnHGlobal.
         let hglobal = unsafe { GetHGlobalFromStream(&stream) }.map_err(|_| CaptureError::EncodeFailed)?;
+        // SAFETY: hglobal est un HGLOBAL valide ; on borne `len` par la taille reelle du bloc.
+        let global_size = unsafe { GlobalSize(hglobal) };
+        if global_size == 0 || len > global_size {
+            return Err(CaptureError::EncodeFailed);
+        }
         let lock = GlobalLockGuard::lock(hglobal)?;
         Ok(lock.as_slice(len).to_vec())
     }
@@ -605,9 +725,10 @@ pub fn current_local_timestamp() -> CaptureTimestamp {
     let s = formatter.stringFromDate(&NSDate::date()).to_string();
     let bytes = s.as_bytes();
     if bytes.len() == 14 {
-        let parse = |range: std::ops::Range<usize>| std::str::from_utf8(&bytes[range]).ok()?.parse().ok();
+        let parse_u16 = |range: std::ops::Range<usize>| std::str::from_utf8(&bytes[range]).ok()?.parse::<u16>().ok();
+        let parse_u8 = |range: std::ops::Range<usize>| std::str::from_utf8(&bytes[range]).ok()?.parse::<u8>().ok();
         if let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) =
-            (parse(0..4), parse(4..6), parse(6..8), parse(8..10), parse(10..12), parse(12..14))
+            (parse_u16(0..4), parse_u8(4..6), parse_u8(6..8), parse_u8(8..10), parse_u8(10..12), parse_u8(12..14))
         {
             return CaptureTimestamp { year, month, day, hour, minute, second };
         }
@@ -626,13 +747,7 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8
     let h = isize::try_from(height).map_err(|_| CaptureError::InvalidDimensions)?;
     let bytes_per_row = w.checked_mul(4).ok_or(CaptureError::InvalidDimensions)?;
 
-    // Convertit BGRA -> RGBA pour NSBitmapImageRep.
-    let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
-        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-    }
-
-    // SAFETY: `rep` alloue son propre tampon RGBA (`planes: null_mut()`) aux dimensions validees `w x h`.
+    // SAFETY: `rep` alloue directement son tampon RGBA (`planes: null_mut()`) aux dimensions validees `w x h`.
     let rep = unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),
@@ -651,13 +766,20 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8
     }
     .ok_or(CaptureError::EncodeFailed)?;
 
-    // SAFETY: bitmapData pointe vers le tampon interne de `rep` de taille `rgba.len()` octets.
+    // Convertit BGRA -> RGBA directement dans le tampon interne de `rep` (sans allocation intermediaire).
+    // SAFETY: bitmapData pointe vers le tampon interne de `rep` de taille `bgra.len()` octets.
     unsafe {
         let dst = rep.bitmapData();
         if dst.is_null() {
             return Err(CaptureError::EncodeFailed);
         }
-        std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst, rgba.len());
+        let dst_slice = std::slice::from_raw_parts_mut(dst, bgra.len());
+        for (src_px, dst_px) in bgra.chunks_exact(4).zip(dst_slice.chunks_exact_mut(4)) {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = src_px[3];
+        }
     }
 
     let props = NSDictionary::new();
@@ -669,16 +791,31 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8
 
 #[cfg(target_os = "macos")]
 pub fn copy_capture_to_system_clipboard(capture: &Capture) -> Result<(), CaptureError> {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
-    use objc2_foundation::NSData;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypePNG};
+    use objc2_foundation::{NSData, NSString};
 
     let png = encode_bgra_to_png(capture.width, capture.height, &capture.bgra)?;
     let pasteboard = NSPasteboard::generalPasteboard();
-    pasteboard.clearContents();
+    // Limite la copie a cet appareil (desactive Universal Clipboard) :
+    // https://developer.apple.com/documentation/appkit/nspasteboard/preparefornewcontents(with:)
+    // https://developer.apple.com/documentation/appkit/nspasteboard/contentsoptions/currenthostonly
+    pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+
+    // Pose les marqueurs d'exclusion d'historique AVANT l'image (https://nspasteboard.org/).
+    let empty = NSData::new();
+    let transient = NSString::from_str(MACOS_PASTEBOARD_TRANSIENT_TYPE);
+    let concealed = NSString::from_str(MACOS_PASTEBOARD_CONCEALED_TYPE);
     let data = NSData::with_bytes(&png);
+
+    let ok_transient = pasteboard.setData_forType(Some(&empty), &transient);
+    let ok_concealed = ok_transient && pasteboard.setData_forType(Some(&empty), &concealed);
     // SAFETY: NSPasteboardTypePNG est une constante AppKit valide.
-    let ok = unsafe { pasteboard.setData_forType(Some(&data), NSPasteboardTypePNG) };
-    if ok { Ok(()) } else { Err(CaptureError::ClipboardFailed) }
+    let ok_png = ok_concealed && pasteboard.setData_forType(Some(&data), unsafe { NSPasteboardTypePNG });
+    if !ok_png {
+        pasteboard.clearContents();
+        return Err(CaptureError::ClipboardFailed);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -777,17 +914,35 @@ mod tests {
 
     struct MockClipboard {
         cleared: bool,
+        clear_count: usize,
+        fail_on_write: Option<usize>,
+        write_calls: usize,
         entries: Vec<(String, Vec<u8>)>,
+    }
+
+    impl MockClipboard {
+        fn new() -> Self {
+            Self { cleared: false, clear_count: 0, fail_on_write: None, write_calls: 0, entries: Vec::new() }
+        }
+
+        fn failing_at(step: usize) -> Self {
+            Self { cleared: false, clear_count: 0, fail_on_write: Some(step), write_calls: 0, entries: Vec::new() }
+        }
     }
 
     impl ClipboardWriter for MockClipboard {
         fn clear(&mut self) -> Result<(), CaptureError> {
             self.cleared = true;
+            self.clear_count += 1;
             self.entries.clear();
             Ok(())
         }
 
         fn set_data(&mut self, format: ClipboardFormat<'_>, bytes: &[u8]) -> Result<(), CaptureError> {
+            self.write_calls += 1;
+            if self.fail_on_write == Some(self.write_calls) {
+                return Err(CaptureError::ClipboardFailed);
+            }
             let key = match format {
                 ClipboardFormat::Dib => "CF_DIB".to_string(),
                 ClipboardFormat::Registered(name) => name.to_string(),
@@ -798,17 +953,24 @@ mod tests {
     }
 
     #[test]
-    fn criteres_5_et_6_payload_presse_papiers_avec_exclusions_windows() {
+    fn criteres_5_et_6_payload_presse_papiers_avec_exclusions_windows_avant_image() {
         let bgra: [u8; 16] = [
             10, 20, 30, 255, // ligne 0 (haut)
             40, 50, 60, 255, 70, 80, 90, 255, // ligne 1 (bas)
             100, 110, 120, 255,
         ];
         let png = encode_bgra_to_png(2, 2, &bgra).expect("PNG");
-        let mut mock = MockClipboard { cleared: false, entries: Vec::new() };
+        let mut mock = MockClipboard::new();
         write_image_payload_to_clipboard(&mut mock, 2, 2, &bgra, &png).expect("clipboard payload");
 
         assert!(mock.cleared);
+        let keys: Vec<&str> = mock.entries.iter().map(|(k, _)| k.as_str()).collect();
+        // Point 1 : exclusions posees AVANT CF_DIB et PNG.
+        assert_eq!(
+            keys,
+            vec![WIN_CLIPBOARD_HISTORY_FORMAT, WIN_CLOUD_CLIPBOARD_FORMAT, "CF_DIB", WIN_PNG_CLIPBOARD_FORMAT]
+        );
+
         let find = |k: &str| mock.entries.iter().find(|(name, _)| name == k).map(|(_, v)| v.as_slice());
         // Critere 5 : CF_DIB (bottom-up : ligne 1 en premier) et PNG presents.
         let dib = find("CF_DIB").expect("CF_DIB");
@@ -818,6 +980,60 @@ mod tests {
         // Critere 6 : historique et synchronisation nuage desactives (DWORD 0).
         assert_eq!(find(WIN_CLIPBOARD_HISTORY_FORMAT), Some(&0u32.to_le_bytes()[..]));
         assert_eq!(find(WIN_CLOUD_CLIPBOARD_FORMAT), Some(&0u32.to_le_bytes()[..]));
+    }
+
+    #[test]
+    fn point_1_echec_partiel_presse_papiers_vide_tout_jamais_d_image_sans_exclusions() {
+        let bgra: [u8; 16] = [255; 16];
+        let png = encode_bgra_to_png(2, 2, &bgra).expect("PNG");
+        for fail_step in 1..=4 {
+            let mut mock = MockClipboard::failing_at(fail_step);
+            let err = write_image_payload_to_clipboard(&mut mock, 2, 2, &bgra, &png).unwrap_err();
+            assert_eq!(err, CaptureError::ClipboardFailed, "etape {fail_step}");
+            assert!(
+                mock.entries.is_empty(),
+                "presse-papiers doit etre vide apres echec a l'etape {fail_step} : {:?}",
+                mock.entries
+            );
+            assert!(mock.clear_count >= 2, "EmptyClipboard doit etre rappele apres echec a l'etape {fail_step}");
+        }
+    }
+
+    #[test]
+    fn point_5_une_seule_capture_en_vol_a_la_fois() {
+        let in_flight = CaptureInFlight::new();
+        let guard = in_flight.try_acquire().expect("premiere capture acceptee");
+        assert!(in_flight.try_acquire().is_none(), "seconde capture simultanee ignoree");
+        drop(guard);
+        let guard2 = in_flight.try_acquire().expect("capture suivante acceptee apres liberation");
+        drop(guard2);
+    }
+
+    #[test]
+    fn point_6_repli_sans_lien_dur_creation_exclusive_sans_ecrasement() {
+        let dir = test_dir("fallback-exclusive");
+        let n1 = save_png_atomic_with_options(&dir, sample_ts(), false, |f| {
+            f.write_all(b"PNG-A")?;
+            f.flush()
+        })
+        .expect("premiere capture sans lien dur");
+        let n2 = save_png_atomic_with_options(&dir, sample_ts(), false, |f| {
+            f.write_all(b"PNG-B")?;
+            f.flush()
+        })
+        .expect("seconde capture sans lien dur");
+        assert_eq!(n1, "utsushi-capture-20261229-143012.png");
+        assert_eq!(n2, "utsushi-capture-20261229-143012-2.png");
+        assert_eq!(fs::read(dir.join(&n1)).unwrap(), b"PNG-A");
+        assert_eq!(fs::read(dir.join(&n2)).unwrap(), b"PNG-B");
+        // Aucun fichier .tmp ne doit rester.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "aucun .tmp restant : {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -831,12 +1047,40 @@ mod tests {
         let caller_tid = std::thread::current().id();
         let (tx, rx) = std::sync::mpsc::channel();
         let cap = Capture { width: 2, height: 2, bgra: vec![255; 16] };
-        spawn_capture_save(cap, dir.clone(), move |msg| {
-            let _ = tx.send((std::thread::current().id(), msg));
+        spawn_capture_save(cap, dir.clone(), 0, move |outcome| {
+            let _ = tx.send((std::thread::current().id(), outcome));
         });
-        let (worker_tid, msg) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("reponse capture");
+        let (worker_tid, outcome) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("reponse capture");
         assert_ne!(worker_tid, caller_tid, "encodage doit tourner hors du fil d'interface");
-        assert!(matches!(msg, OsdMessage::CaptureSaved { .. }), "msg: {msg:?}");
+        assert!(matches!(outcome, CaptureSaveOutcome::Saved(OsdMessage::CaptureSaved { note: 0, .. })));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn point_3_et_8_capture_d_abord_puis_choix_dossier_et_avertissement_non_retenu() {
+        let dir = test_dir("capture-first");
+        let mut active_frame = Capture { width: 2, height: 2, bgra: [0, 0, 255, 255].repeat(4) };
+        let captured = active_frame.clone();
+        // La video change pendant que l'utilisateur choisit son dossier : l'image capturee ne change pas.
+        active_frame.bgra = [255, 0, 0, 255].repeat(4);
+
+        let decision = resolve_capture_folder(None, || Some(dir.clone()));
+        let chosen = match decision {
+            CaptureFolderDecision::ChosenAndRemember(d) => d,
+            other => panic!("attendu ChosenAndRemember, recu {other:?}"),
+        };
+        let png_first = encode_bgra_to_png(captured.width, captured.height, &captured.bgra).unwrap();
+        let png_later = encode_bgra_to_png(active_frame.width, active_frame.height, &active_frame.bgra).unwrap();
+        assert_ne!(png_first, png_later);
+
+        let name = save_png_atomic(&chosen, sample_ts(), &png_first).unwrap();
+        assert_eq!(fs::read(chosen.join(&name)).unwrap(), png_first);
+
+        // Point 8 : codes d'avertissement pour set_capture_dir.
+        assert_eq!(capture_dir_save_note(crate::data::Saved::Written), 0);
+        assert_eq!(capture_dir_save_note(crate::data::Saved::NotSaved(crate::data::NotSaved::PrivateMode)), 1);
+        assert_eq!(capture_dir_save_note(crate::data::Saved::NotSaved(crate::data::NotSaved::FaultyFile)), 2);
+        assert_eq!(capture_dir_save_note(crate::data::Saved::Failed), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

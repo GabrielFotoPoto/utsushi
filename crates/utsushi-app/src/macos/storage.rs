@@ -158,9 +158,14 @@ impl Storage {
         self.tell(PanelNote::None, note);
     }
 
-    pub fn set_capture_dir(&self, dir: Option<PathBuf>) {
+    pub fn capture_dir(&self) -> Option<PathBuf> {
+        self.data.borrow().preferences().capture_dir.clone()
+    }
+
+    pub fn set_capture_dir(&self, dir: Option<PathBuf>) -> crate::data::Saved {
         let saved = self.data.borrow_mut().set_capture_dir(dir);
         self.tell(PanelNote::from(saved), ExclusionNote::None);
+        saved
     }
 
     pub fn replace_faulty_file(&self) {

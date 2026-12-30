@@ -25,6 +25,9 @@ pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// Délai d'attente d'une fence (C13).
 pub const FENCE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Delai maximal d'attente du GPU lors de la relecture d'une capture d'image (#75).
+pub const CAPTURE_GPU_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug)]
 pub struct RendererConfig {
     pub adapter: AdapterChoice,
@@ -609,8 +612,13 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
-        rx.recv().map_err(|e| gpu_error("relecture", e))?.map_err(|e| gpu_error("relecture", e))?;
+        self.gpu
+            .device
+            .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(CAPTURE_GPU_TIMEOUT) })
+            .map_err(|e| gpu_error("attente du GPU", e))?;
+        rx.recv_timeout(CAPTURE_GPU_TIMEOUT)
+            .map_err(|e| gpu_error("relecture", e))?
+            .map_err(|e| gpu_error("relecture", e))?;
         let mapped = slice.get_mapped_range().map_err(|e| gpu_error("relecture", e))?;
         let mut bgra = Vec::with_capacity((width * height * 4) as usize);
         for row in mapped.chunks(bytes_per_row as usize).take(height as usize) {
@@ -689,8 +697,13 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
-        rx.recv().map_err(|e| gpu_error("relecture", e))?.map_err(|e| gpu_error("relecture", e))?;
+        self.gpu
+            .device
+            .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(CAPTURE_GPU_TIMEOUT) })
+            .map_err(|e| gpu_error("attente du GPU", e))?;
+        rx.recv_timeout(CAPTURE_GPU_TIMEOUT)
+            .map_err(|e| gpu_error("relecture", e))?
+            .map_err(|e| gpu_error("relecture", e))?;
         let mapped = slice.get_mapped_range().map_err(|e| gpu_error("relecture", e))?;
         let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
         for row in mapped.chunks(bytes_per_row as usize).take(height as usize) {

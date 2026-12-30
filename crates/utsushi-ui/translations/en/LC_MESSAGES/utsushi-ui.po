@@ -1565,3 +1565,27 @@ msgstr "Choose folder..."
 
 msgid "Oublier le dossier"
 msgstr "Forget folder"
+
+msgid "Capture enregistrée : {} (dossier non retenu en mode privé)"
+msgstr "Frame saved: {} (folder not saved in private mode)"
+
+msgid "Capture enregistrée : {} (dossier non retenu)"
+msgstr "Frame saved: {} (folder not saved)"
+
+msgid "Choisir où enregistrer les captures"
+msgstr "Choose where to save captures"
+
+msgid "Lors de votre première capture, choisissez un dossier. Utsushi le retiendra pour les suivantes (modifiable dans les préférences). Nom neutre : {}"
+msgstr "For your first capture, choose a folder. Utsushi will remember it for the next ones (changeable in preferences). Neutral name: {}"
+
+msgid "Choisir un dossier et enregistrer"
+msgstr "Choose a folder and save"
+
+msgid "Dossier des captures introuvable"
+msgstr "Captures folder not found"
+
+msgid "Le dossier retenu n'existe plus ou ne peut pas être utilisé. Aucun fichier n'a été enregistré."
+msgstr "The remembered folder no longer exists or cannot be used. No file was saved."
+
+msgid "Choisir un autre dossier"
+msgstr "Choose another folder"

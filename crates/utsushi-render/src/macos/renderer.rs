@@ -22,6 +22,9 @@ pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// Pas des tentatives de [`Renderer::refresh`] : assez court pour que le retour de la fenêtre ne se voie pas.
 const EXPOSURE_POLL: Duration = Duration::from_millis(50);
 
+/// Delai maximal d'attente du GPU lors de la relecture d'une capture d'image (#75).
+pub const CAPTURE_GPU_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug, Default)]
 pub struct RendererConfig {
     /// Réglage de matrice des préférences (C31).
@@ -455,8 +458,11 @@ impl Renderer {
 
         let (sender, mapped) = mpsc::channel();
         buffer.map_async(wgpu::MapMode::Read, .., move |result| drop(sender.send(result)));
-        self.gpu.wait()?;
-        mapped.recv().map_err(|e| gpu_error("relecture", e))?.map_err(|e| gpu_error("relecture", e))?;
+        self.gpu.wait_timeout(CAPTURE_GPU_TIMEOUT)?;
+        mapped
+            .recv_timeout(CAPTURE_GPU_TIMEOUT)
+            .map_err(|e| gpu_error("relecture", e))?
+            .map_err(|e| gpu_error("relecture", e))?;
         let bytes = buffer.get_mapped_range(..).map_err(|e| gpu_error("relecture", e))?;
         let rows = bytes.chunks(bytes_per_row as usize);
         let bgra = rows.flat_map(|row| &row[..width as usize * 4]).copied().collect();
@@ -506,8 +512,11 @@ impl Renderer {
 
         let (sender, mapped) = mpsc::channel();
         buffer.map_async(wgpu::MapMode::Read, .., move |result| drop(sender.send(result)));
-        self.gpu.wait()?;
-        mapped.recv().map_err(|e| gpu_error("relecture", e))?.map_err(|e| gpu_error("relecture", e))?;
+        self.gpu.wait_timeout(CAPTURE_GPU_TIMEOUT)?;
+        mapped
+            .recv_timeout(CAPTURE_GPU_TIMEOUT)
+            .map_err(|e| gpu_error("relecture", e))?
+            .map_err(|e| gpu_error("relecture", e))?;
         let bytes = buffer.get_mapped_range(..).map_err(|e| gpu_error("relecture", e))?;
         let rows = bytes.chunks(bytes_per_row as usize);
         let bgra = rows.flat_map(|row| &row[..width as usize * 4]).copied().collect();

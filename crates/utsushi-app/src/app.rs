@@ -473,6 +473,8 @@ fn build(setup: Setup) -> Result<(), StartError> {
         first_use_hidden: Cell::new(false),
         fault_hidden: Cell::new(false),
         storage_notice_hidden: Cell::new(false),
+        capture_in_flight: crate::capture::CaptureInFlight::new(),
+        pending_capture: RefCell::new(None),
         prefs_were_open: Cell::new(false),
         guard: RefCell::new(SleepGuard::new(WindowsExecutionState)),
         bar_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
@@ -671,6 +673,8 @@ struct App {
     first_use_hidden: Cell<bool>,
     fault_hidden: Cell<bool>,
     storage_notice_hidden: Cell<bool>,
+    capture_in_flight: crate::capture::CaptureInFlight,
+    pending_capture: RefCell<Option<(utsushi_render::Capture, crate::capture::CaptureFlightGuard)>>,
     prefs_were_open: Cell<bool>,
     guard: RefCell<SleepGuard<WindowsExecutionState>>,
     bar_idle: RefCell<IdleTimer>,
@@ -1665,6 +1669,22 @@ impl App {
                 }
             }
         });
+        self.main.on_capture_prompt_choose({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.on_capture_prompt_choose();
+                }
+            }
+        });
+        self.main.on_capture_prompt_cancel({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.on_capture_prompt_cancel();
+                }
+            }
+        });
         self.main.on_remove_excluded({
             let weak = weak.clone();
             move |index| {
@@ -1787,35 +1807,24 @@ impl App {
         }
     }
 
-    /// Capture l'image affichee en PNG dans le dossier retenu ou choisi au premier usage (issue #75).
+    /// Capture l'image affichee D'ABORD, puis demande le dossier si besoin (maquette etats 4 et 6), puis ecrit (issue #75).
     fn capture_image_to_file(&self) {
-        let saved = self.data.borrow().preferences().capture_dir.clone();
-        let title = self.main.global::<Texts>().get_dialog_capture_folder().to_string();
-        let dir = match crate::capture::resolve_capture_folder(saved, || {
-            dialog::pick_folder(Some(self.main_hwnd), &title).ok().flatten()
-        }) {
-            crate::capture::CaptureFolderDecision::UseExisting(dir) => dir,
-            crate::capture::CaptureFolderDecision::ChosenAndRemember(dir) => {
-                let _ = self.data.borrow_mut().set_capture_dir(Some(dir.clone()));
-                self.sync_data();
-                dir
-            }
-            crate::capture::CaptureFolderDecision::Cancelled => return,
-        };
+        let Some(flight_guard) = self.capture_in_flight.try_acquire() else { return };
         let (tx, rx) = std::sync::mpsc::channel();
         self.send(EngineCommand::Capture(tx));
         let _ = std::thread::Builder::new().name("utsushi-capture-wait".into()).spawn(move || {
             let Ok(result) = rx.recv() else { return };
             match result {
-                Ok(capture) => crate::capture::spawn_capture_save(capture, dir, |msg| {
+                Ok(capture) => {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
-                            app.show_osd(msg);
+                            app.on_capture_ready_for_file(capture, flight_guard);
                         }
                     });
-                }),
+                }
                 Err(utsushi_render::RenderError::NothingToShow) => {}
                 Err(_) => {
+                    drop(flight_guard);
                     let _ = slint::invoke_from_event_loop(|| {
                         if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
                             app.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed));
@@ -1826,14 +1835,87 @@ impl App {
         });
     }
 
+    /// Suite de la capture une fois les pixels preleves sur le GPU : ecrit directement si le dossier retenu existe,
+    /// sinon ouvre l'ecran prevu par la maquette (etat 4 : premier usage ; etat 6 : dossier disparu).
+    fn on_capture_ready_for_file(
+        &self,
+        capture: utsushi_render::Capture,
+        flight_guard: crate::capture::CaptureFlightGuard,
+    ) {
+        let saved = self.data.borrow().preferences().capture_dir.clone();
+        match saved {
+            None => {
+                let sample = crate::capture::capture_filename(crate::capture::current_local_timestamp(), None);
+                *self.pending_capture.borrow_mut() = Some((capture, flight_guard));
+                self.main.set_capture_prompt_sample(sample.into());
+                self.main.set_capture_prompt(1);
+            }
+            Some(dir) if !dir.is_dir() => {
+                *self.pending_capture.borrow_mut() = Some((capture, flight_guard));
+                self.main.set_capture_prompt(2);
+                self.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::FolderMissing));
+            }
+            Some(dir) => self.save_captured_frame(capture, dir, 0, flight_guard),
+        }
+    }
+
+    fn save_captured_frame(
+        &self,
+        capture: utsushi_render::Capture,
+        dir: PathBuf,
+        note: u8,
+        flight_guard: crate::capture::CaptureFlightGuard,
+    ) {
+        crate::capture::spawn_capture_save(capture, dir, note, move |outcome| {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                    match outcome {
+                        crate::capture::CaptureSaveOutcome::Saved(msg)
+                        | crate::capture::CaptureSaveOutcome::Error(msg) => {
+                            drop(flight_guard);
+                            app.show_osd(msg);
+                        }
+                        crate::capture::CaptureSaveOutcome::FolderMissing(cap) => {
+                            *app.pending_capture.borrow_mut() = Some((cap, flight_guard));
+                            app.main.set_capture_prompt(2);
+                            app.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::FolderMissing));
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn on_capture_prompt_choose(&self) {
+        self.main.set_capture_prompt(0);
+        let Some((capture, flight_guard)) = self.pending_capture.borrow_mut().take() else { return };
+        let title = self.main.global::<Texts>().get_dialog_capture_folder().to_string();
+        let Ok(Some(dir)) = dialog::pick_folder(Some(self.main_hwnd), &title) else {
+            drop(flight_guard);
+            return;
+        };
+        let saved = self.data.borrow_mut().set_capture_dir(Some(dir.clone()));
+        self.note.set(PanelNote::from(saved));
+        self.sync_data();
+        let note = crate::capture::capture_dir_save_note(saved);
+        self.save_captured_frame(capture, dir, note, flight_guard);
+    }
+
+    fn on_capture_prompt_cancel(&self) {
+        self.main.set_capture_prompt(0);
+        *self.pending_capture.borrow_mut() = None;
+    }
+
     /// Copie l'image affichee dans le presse-papiers hors du fil d'interface (issue #75).
     fn copy_image_to_clipboard(&self) {
+        let Some(flight_guard) = self.capture_in_flight.try_acquire() else { return };
         let (tx, rx) = std::sync::mpsc::channel();
         self.send(EngineCommand::Capture(tx));
         let _ = std::thread::Builder::new().name("utsushi-capture-wait".into()).spawn(move || {
             let Ok(result) = rx.recv() else { return };
             match result {
-                Ok(capture) => crate::capture::spawn_capture_copy(capture, |msg| {
+                Ok(capture) => crate::capture::spawn_capture_copy(capture, move |msg| {
+                    drop(flight_guard);
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
                             app.show_osd(msg);
@@ -1842,6 +1924,7 @@ impl App {
                 }),
                 Err(utsushi_render::RenderError::NothingToShow) => {}
                 Err(_) => {
+                    drop(flight_guard);
                     let _ = slint::invoke_from_event_loop(|| {
                         if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
                             app.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed));

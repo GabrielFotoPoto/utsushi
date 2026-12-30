@@ -271,6 +271,8 @@ pub struct App {
     mtm: MainThreadMarker,
     model: RefCell<Model>,
     storage: Storage,
+    capture_in_flight: crate::capture::CaptureInFlight,
+    pending_capture: RefCell<Option<(utsushi_render::Capture, crate::capture::CaptureFlightGuard)>>,
     settings: Cell<Settings>,
     theme: RefCell<Theme>,
     /// Arrêté avant que la vue ne soit libérée.
@@ -359,6 +361,8 @@ impl App {
             window,
             mtm,
             model: RefCell::new(model),
+            capture_in_flight: crate::capture::CaptureInFlight::new(),
+            pending_capture: RefCell::new(None),
             settings: Cell::new(settings),
             theme: RefCell::new(theme),
             engine: RefCell::new(Some(engine)),
@@ -518,6 +522,8 @@ impl App {
             let _ = app.storage.set_capture_dir(None);
             app.storage.show(&app.main);
         }));
+        main.on_capture_prompt_choose(button(App::on_capture_prompt_choose));
+        main.on_capture_prompt_cancel(button(App::on_capture_prompt_cancel));
         main.on_retry_excluded(button(|app| {
             app.storage.change_exclusions(|data| {
                 data.reload_exclusions();
@@ -1239,6 +1245,7 @@ impl App {
             "limited" => texts.invoke_limited(message.amount(), message.requested()),
             "chapter" => texts.invoke_chapter(message.amount(), message.requested(), message.detail().into()),
             "audio-track" => texts.invoke_audio_track(message.detail().into(), message.amount(), message.requested()),
+            "capture-saved" => texts.invoke_capture_saved(message.detail().into(), message.amount()),
             kind => texts.invoke_osd(kind.into(), message.amount()),
         };
         self.osd.borrow_mut().show(message, self.now());
@@ -1595,43 +1602,122 @@ impl App {
     }
 
     fn capture_image_to_file(&self) {
-        if let Some(dir) = self.storage.preferences().capture_dir.clone() {
-            self.run_capture_to_dir(dir);
-            return;
-        }
-        let prompt = self.main.global::<Texts>().get_dialog_capture_folder();
-        let then = self.callback(|app, dir: PathBuf| {
-            let _ = app.storage.set_capture_dir(Some(dir.clone()));
-            app.storage.show(&app.main);
-            app.run_capture_to_dir(dir);
-        });
-        system::pick(&self.window, Pick::Folder, &prompt, then);
-    }
-
-    fn run_capture_to_dir(&self, dir: PathBuf) {
+        let Some(flight_guard) = self.capture_in_flight.try_acquire() else { return };
         let (tx, rx) = std::sync::mpsc::channel();
         self.send(EngineCommand::Capture(tx));
-        let on_osd = self.callback(|app, msg: OsdMessage| app.show_osd(msg));
         let _ = std::thread::Builder::new().name("utsushi-capture-wait".into()).spawn(move || {
             let Ok(result) = rx.recv() else { return };
             match result {
-                Ok(capture) => crate::capture::spawn_capture_save(capture, dir, move |msg| on_osd(msg)),
+                Ok(capture) => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(move |app| app.on_capture_ready_for_file(capture, flight_guard));
+                    });
+                }
                 Err(utsushi_render::RenderError::NothingToShow) => {}
-                Err(_) => on_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed)),
+                Err(_) => {
+                    drop(flight_guard);
+                    let _ = slint::invoke_from_event_loop(|| {
+                        with_app(|app| {
+                            app.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed))
+                        });
+                    });
+                }
             }
         });
     }
 
+    fn on_capture_ready_for_file(
+        &self,
+        capture: utsushi_render::Capture,
+        flight_guard: crate::capture::CaptureFlightGuard,
+    ) {
+        match self.storage.capture_dir() {
+            None => {
+                let sample = crate::capture::capture_filename(crate::capture::current_local_timestamp(), None);
+                *self.pending_capture.borrow_mut() = Some((capture, flight_guard));
+                self.main.set_capture_prompt_sample(sample.into());
+                self.main.set_capture_prompt(1);
+            }
+            Some(dir) if !dir.is_dir() => {
+                *self.pending_capture.borrow_mut() = Some((capture, flight_guard));
+                self.main.set_capture_prompt(2);
+                self.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::FolderMissing));
+            }
+            Some(dir) => self.save_captured_frame(capture, dir, 0, flight_guard),
+        }
+    }
+
+    fn save_captured_frame(
+        &self,
+        capture: utsushi_render::Capture,
+        dir: PathBuf,
+        note: u8,
+        flight_guard: crate::capture::CaptureFlightGuard,
+    ) {
+        crate::capture::spawn_capture_save(capture, dir, note, move |outcome| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(move |app| match outcome {
+                    crate::capture::CaptureSaveOutcome::Saved(msg) | crate::capture::CaptureSaveOutcome::Error(msg) => {
+                        drop(flight_guard);
+                        app.show_osd(msg);
+                    }
+                    crate::capture::CaptureSaveOutcome::FolderMissing(cap) => {
+                        *app.pending_capture.borrow_mut() = Some((cap, flight_guard));
+                        app.main.set_capture_prompt(2);
+                        app.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::FolderMissing));
+                    }
+                });
+            });
+        });
+    }
+
+    fn on_capture_prompt_choose(&self) {
+        self.main.set_capture_prompt(0);
+        if self.pending_capture.borrow().is_none() {
+            return;
+        }
+        let prompt = self.main.global::<Texts>().get_dialog_capture_folder();
+        let then = self.callback(|app, choice: Option<PathBuf>| {
+            let Some((capture, flight_guard)) = app.pending_capture.borrow_mut().take() else { return };
+            let Some(dir) = choice else {
+                drop(flight_guard);
+                return;
+            };
+            let saved = app.storage.set_capture_dir(Some(dir.clone()));
+            app.storage.show(&app.main);
+            let note = crate::capture::capture_dir_save_note(saved);
+            app.save_captured_frame(capture, dir, note, flight_guard);
+        });
+        system::pick_optional(&self.window, Pick::Folder, &prompt, then);
+    }
+
+    fn on_capture_prompt_cancel(&self) {
+        self.main.set_capture_prompt(0);
+        *self.pending_capture.borrow_mut() = None;
+    }
+
     fn copy_image_to_clipboard(&self) {
+        let Some(flight_guard) = self.capture_in_flight.try_acquire() else { return };
         let (tx, rx) = std::sync::mpsc::channel();
         self.send(EngineCommand::Capture(tx));
-        let on_osd = self.callback(|app, msg: OsdMessage| app.show_osd(msg));
         let _ = std::thread::Builder::new().name("utsushi-capture-wait".into()).spawn(move || {
             let Ok(result) = rx.recv() else { return };
             match result {
-                Ok(capture) => crate::capture::spawn_capture_copy(capture, move |msg| on_osd(msg)),
+                Ok(capture) => crate::capture::spawn_capture_copy(capture, move |msg| {
+                    drop(flight_guard);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(move |app| app.show_osd(msg));
+                    });
+                }),
                 Err(utsushi_render::RenderError::NothingToShow) => {}
-                Err(_) => on_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed)),
+                Err(_) => {
+                    drop(flight_guard);
+                    let _ = slint::invoke_from_event_loop(|| {
+                        with_app(|app| {
+                            app.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed))
+                        });
+                    });
+                }
             }
         });
     }

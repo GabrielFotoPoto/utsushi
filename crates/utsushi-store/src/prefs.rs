@@ -692,7 +692,7 @@ fn read_pairs(text: &str) -> Result<RawPrefs, PrefsFault> {
             return Err(PrefsFault::DuplicateKey);
         }
         let parsed = if key == "capture_dir" {
-            read_path_value(value.trim()).unwrap_or_else(|_| Value::Text(String::new()))
+            read_path_value(value.trim())?
         } else {
             match read_value(value.trim()) {
                 Ok(value) => value,
@@ -711,8 +711,19 @@ fn read_pairs(text: &str) -> Result<RawPrefs, PrefsFault> {
 /// Longueur maximale (en octets) d'un chemin `capture_dir` dans `preferences.toml`.
 const MAX_CAPTURE_DIR_BYTES: usize = 4096;
 
-/// Lit une chaine TOML basique pour `capture_dir` (supporte `\\` et `\"`, rejette les caracteres de controle).
+/// Lit une chaine TOML basique (`"..."`, avec `\\`, `\"`, `\uXXXX`, `\UXXXXXXXX`) ou litterale (`'...'`)
+/// pour `capture_dir` ; refuse clairement toute syntaxe invalide ou caractere de controle (jamais d'effacement silencieux).
 fn read_path_value(text: &str) -> Result<Value, PrefsFault> {
+    if let Some(inner) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+        if inner.is_empty()
+            || inner.len() > MAX_CAPTURE_DIR_BYTES
+            || inner.contains('\'')
+            || inner.chars().any(char::is_control)
+        {
+            return Err(PrefsFault::Malformed);
+        }
+        return Ok(Value::Text(inner.to_owned()));
+    }
     let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
         return Err(PrefsFault::Malformed);
     };
@@ -723,6 +734,8 @@ fn read_path_value(text: &str) -> Result<Value, PrefsFault> {
             match chars.next() {
                 Some('\\') => '\\',
                 Some('"') => '"',
+                Some('u') => parse_unicode_escape(&mut chars, 4)?,
+                Some('U') => parse_unicode_escape(&mut chars, 8)?,
                 _ => return Err(PrefsFault::Malformed),
             }
         } else if c.is_control() {
@@ -730,12 +743,28 @@ fn read_path_value(text: &str) -> Result<Value, PrefsFault> {
         } else {
             c
         };
+        if ch.is_control() {
+            return Err(PrefsFault::Malformed);
+        }
         out.push(ch);
         if out.len() > MAX_CAPTURE_DIR_BYTES {
             return Err(PrefsFault::Malformed);
         }
     }
+    if out.is_empty() {
+        return Err(PrefsFault::Malformed);
+    }
     Ok(Value::Text(out))
+}
+
+fn parse_unicode_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Result<char, PrefsFault> {
+    let mut code: u32 = 0;
+    for _ in 0..digits {
+        let hex = chars.next().ok_or(PrefsFault::Malformed)?;
+        let val = hex.to_digit(16).ok_or(PrefsFault::Malformed)?;
+        code = (code << 4) | val;
+    }
+    char::from_u32(code).ok_or(PrefsFault::Malformed)
 }
 
 fn read_value(text: &str) -> Result<Value, PrefsFault> {
@@ -872,9 +901,7 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
             ("capture_dir", Value::Text(t)) if !t.is_empty() => {
                 prefs.capture_dir = Some(std::path::PathBuf::from(t));
             }
-            ("capture_dir", _) => {
-                prefs.capture_dir = None;
-            }
+            ("capture_dir", _) => return Err(PrefsFault::OutOfRange),
             // Position et taille : lues ensemble après la boucle (les quatre ou aucune).
             ("window_x" | "window_y" | "window_w" | "window_h", _) => {}
             (

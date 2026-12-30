@@ -79,7 +79,8 @@ pub enum OsdMessage {
     /// Lecture d'une piste de sous-titres encore en cours après une seconde : reste jusqu'à son résultat.
     SubtitlesLoading,
     /// Capture d'image enregistree : `name` est uniquement le nom neutre (`utsushi-capture-AAAAMMJJ-HHMMSS.png`).
-    CaptureSaved { name: String },
+    /// `note` : 0 normal, 1 dossier non retenu en mode prive, 2 dossier non retenu.
+    CaptureSaved { name: String, note: u8 },
     /// Image copiee dans le presse-papiers.
     CaptureCopied,
     /// Echec de capture d'image ou de copie (message lisible, sans chemin).
@@ -149,7 +150,9 @@ impl std::fmt::Debug for OsdMessage {
             Self::ScaleRefused { percent } => f.debug_struct("ScaleRefused").field("percent", percent).finish(),
             Self::PlaylistShuffle { enabled } => f.debug_struct("PlaylistShuffle").field("enabled", enabled).finish(),
             Self::SubtitlesLoading => write!(f, "SubtitlesLoading"),
-            Self::CaptureSaved { name } => f.debug_struct("CaptureSaved").field("name", name).finish(),
+            Self::CaptureSaved { name, note } => {
+                f.debug_struct("CaptureSaved").field("name", name).field("note", note).finish()
+            }
             Self::CaptureCopied => write!(f, "CaptureCopied"),
             Self::CaptureError(kind) => f.debug_tuple("CaptureError").field(kind).finish(),
         }
@@ -255,8 +258,8 @@ impl OsdMessage {
             | Self::NoSubtitleTrack
             | Self::PlaylistShuffle { .. }
             | Self::SubtitlesLoading
-            | Self::CaptureSaved { .. }
             | Self::CaptureCopied => 0,
+            Self::CaptureSaved { note, .. } => i32::from(*note),
             Self::CaptureError(kind) => *kind as i32,
             Self::Chapter { index, .. } => i32::from(*index),
             Self::AudioTrack { index, .. } => i32::from(*index),
@@ -282,7 +285,7 @@ impl OsdMessage {
             Self::AudioTrack { label, .. } | Self::ExternalAudioTrack { label } | Self::SubtitleTrack { label } => {
                 label.as_str()
             }
-            Self::CaptureSaved { name } => name.as_str(),
+            Self::CaptureSaved { name, .. } => name.as_str(),
             _ => "",
         }
     }
