@@ -709,7 +709,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 94] = [
 
 /// Liaisons de macOS (maquette M.7). « Ctrl » y est la touche ⌘ : Slint la livre ainsi. Le plein
 /// écran, ⌃⌘F, n'est que dans la barre des menus ([`MacShortcut::of`]).
-pub const MACOS_BINDINGS: [Entry<'static>; 71] = [
+pub const MACOS_BINDINGS: [Entry<'static>; 72] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+S", Context::Always, "capture-image"),
@@ -771,6 +771,7 @@ pub const MACOS_BINDINGS: [Entry<'static>; 71] = [
     ("Left", Context::EndChoiceShown, "end-choice-left"),
     ("Right", Context::EndChoiceShown, "end-choice-right"),
     ("Enter", Context::EndChoiceShown, "end-choice-confirm"),
+    ("Escape", Context::CapturePromptShown, "cancel-capture-prompt"),
     ("Escape", Context::EndChoiceShown, "close-end-choice"),
     ("Escape", Context::ShortcutsShown, "close-shortcuts"),
     ("Escape", Context::PropertiesShown, "close-properties"),
@@ -1120,6 +1121,30 @@ mod tests {
         ];
         for (action, key) in mockup {
             assert_eq!(MacShortcut::of(&table, action).map(|key| key.to_string()).as_deref(), Some(key), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn echap_annule_la_capture_sans_quitter_le_plein_ecran_sur_windows_et_macos() {
+        let escape = Input::parse("Escape").expect("touche Escape");
+        let in_fullscreen_prompt =
+            ContextState { capture_prompt_shown: true, fullscreen: true, ..ContextState::default() };
+        let in_windowed_prompt = ContextState { capture_prompt_shown: true, ..ContextState::default() };
+
+        for (label, table) in [
+            ("Windows (DEFAULT_BINDINGS)", ActionTable::standard().expect("table Windows valide")),
+            ("macOS (MACOS_BINDINGS)", ActionTable::macos().expect("table macOS valide")),
+        ] {
+            assert_eq!(
+                table.resolve(escape, in_fullscreen_prompt),
+                Some(ActionId::CancelCapturePrompt),
+                "{label} : Echap pendant l'ecran de choix en plein ecran doit annuler la capture, pas quitter le plein ecran"
+            );
+            assert_eq!(
+                table.resolve(escape, in_windowed_prompt),
+                Some(ActionId::CancelCapturePrompt),
+                "{label} : Echap pendant l'ecran de choix en fenetre doit annuler la capture"
+            );
         }
     }
 

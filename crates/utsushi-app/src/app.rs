@@ -1840,7 +1840,8 @@ impl App {
     }
 
     /// Ouvre l'ecran de choix de dossier de capture (etat 1 : premier usage, etat 2 : dossier disparu).
-    /// En plein ecran, masque la barre (qui recouvrirait l'ecran) et met la fenetre du lecteur au premier plan.
+    /// En plein ecran, masque la barre (qui recouvrirait l'ecran) et ne rend le premier plan au lecteur que si la
+    /// barre l'avait.
     fn open_capture_prompt(
         &self,
         kind: i32,
@@ -1862,9 +1863,9 @@ impl App {
         *self.pending_capture.borrow_mut() = Some((capture, flight_guard));
         self.main.set_capture_prompt(kind);
         if is_fullscreen {
+            let bar_had_foreground = self.bar_has_foreground();
             self.hide_bar();
-            // SAFETY : fenetre principale vivante, creee sur ce fil.
-            let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+            self.return_foreground_from_bar(bar_had_foreground);
         }
         if kind == 2 {
             self.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::FolderMissing));
@@ -2559,6 +2560,21 @@ impl App {
         if let Some(hwnd) = self.bar_hwnd() {
             // SAFETY : fenêtre de la barre, vivante, de ce processus.
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        }
+    }
+
+    /// Indique si la barre du plein ecran a actuellement le premier plan (a lire avant `hide_bar`).
+    fn bar_has_foreground(&self) -> bool {
+        // SAFETY : lecture seule du handle de fenetre au premier plan.
+        self.bar_hwnd().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd)
+    }
+
+    /// Rend le premier plan a la fenetre du lecteur si la barre l'avait avant d'etre masquee.
+    /// Rien n'est active si la barre ne l'avait pas : aucun vol de focus.
+    fn return_foreground_from_bar(&self, bar_had_foreground: bool) {
+        if bar_had_foreground {
+            // SAFETY : fenetre du lecteur, vivante ; la barre de ce processus avait le premier plan.
+            let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
         }
     }
 
@@ -5306,14 +5322,30 @@ mod tests {
             "Windows Effect::OpenPreferences doit appeler cancel_pending_capture"
         );
 
-        // Point 2 : en plein ecran, l'ouverture de l'ecran de choix masque la barre et met le lecteur au premier plan,
-        // et show_bar ne rouvre pas la barre tant que l'ecran de choix est affiche.
+        // Point 2 : en plein ecran, l'ouverture de l'ecran de choix lit si la barre a le premier plan AVANT
+        // `hide_bar`, puis ne rend le premier plan au lecteur que si la barre l'avait (`return_foreground_from_bar`),
+        // et `show_bar` ne rouvre pas la barre tant que l'ecran de choix est affiche.
         let open_prompt = body_of(source, "fn open_capture_prompt(");
-        assert!(open_prompt.contains("self.hide_bar();"), "open_capture_prompt doit masquer la barre en plein ecran");
+        let win_check = open_prompt
+            .find("self.bar_has_foreground()")
+            .expect("Windows open_capture_prompt doit lire bar_has_foreground");
+        let win_hide = open_prompt.find("self.hide_bar();").expect("Windows open_capture_prompt doit masquer la barre");
+        let win_return = open_prompt
+            .find("self.return_foreground_from_bar(")
+            .expect("Windows open_capture_prompt doit appeler return_foreground_from_bar");
+        assert!(win_check < win_hide, "Windows : bar_has_foreground doit etre appele AVANT hide_bar");
+        assert!(win_hide < win_return, "Windows : return_foreground_from_bar doit etre appele APRES hide_bar");
         assert!(
-            open_prompt.contains("SetForegroundWindow(self.main_hwnd)"),
-            "open_capture_prompt doit mettre la fenetre principale au premier plan en plein ecran"
+            !open_prompt.contains("SetForegroundWindow"),
+            "Windows : open_capture_prompt ne doit pas appeler SetForegroundWindow sans condition"
         );
+        let win_bar_fg = body_of(source, "fn bar_has_foreground(&self)");
+        assert!(win_bar_fg.contains("self.bar_hwnd()"));
+        assert!(win_bar_fg.contains("GetForegroundWindow()"));
+        let win_return_fg = body_of(source, "fn return_foreground_from_bar(&self, bar_had_foreground: bool)");
+        assert!(win_return_fg.contains("if bar_had_foreground"));
+        assert!(win_return_fg.contains("SetForegroundWindow(self.main_hwnd)"));
+
         let show_bar = body_of(source, "fn show_bar(&self)");
         assert!(
             show_bar.contains("get_capture_prompt() != 0"),
@@ -5344,8 +5376,33 @@ mod tests {
             "macOS Effect::OpenPreferences doit appeler cancel_pending_capture"
         );
         let mac_open_prompt = body_of(mac_source, "fn open_capture_prompt(");
-        assert!(mac_open_prompt.contains("self.hide_bar();"));
-        assert!(mac_open_prompt.contains("makeKeyAndOrderFront"));
+        let mac_check = mac_open_prompt
+            .find("self.bar_has_foreground()")
+            .expect("macOS open_capture_prompt doit lire bar_has_foreground");
+        let mac_hide =
+            mac_open_prompt.find("self.hide_bar();").expect("macOS open_capture_prompt doit masquer la barre");
+        let mac_return = mac_open_prompt
+            .find("self.return_foreground_from_bar(")
+            .expect("macOS open_capture_prompt doit appeler return_foreground_from_bar");
+        assert!(mac_check < mac_hide, "macOS : bar_has_foreground doit etre appele AVANT hide_bar");
+        assert!(mac_hide < mac_return, "macOS : return_foreground_from_bar doit etre appele APRES hide_bar");
+        assert!(
+            !mac_open_prompt.contains("makeKeyAndOrderFront"),
+            "macOS : open_capture_prompt ne doit pas appeler makeKeyAndOrderFront sans condition"
+        );
+        let mac_bar_fg = body_of(mac_source, "fn bar_has_foreground(&self)");
+        assert!(
+            mac_bar_fg.contains("ChildWindow::is_key") || mac_bar_fg.contains("isKeyWindow()"),
+            "macOS bar_has_foreground doit verifier que la barre est la fenetre cle"
+        );
+        let mac_window_source = include_str!("macos/window.rs");
+        assert!(
+            body_of(mac_window_source, "pub fn is_key(&self)").contains("isKeyWindow()"),
+            "ChildWindow::is_key doit interroger isKeyWindow()"
+        );
+        let mac_return_fg = body_of(mac_source, "fn return_foreground_from_bar(&self, bar_had_foreground: bool)");
+        assert!(mac_return_fg.contains("if bar_had_foreground"));
+        assert!(mac_return_fg.contains("self.window.makeKeyAndOrderFront(None)"));
         let mac_show_bar = body_of(mac_source, "fn show_bar(&self)");
         assert!(mac_show_bar.contains("get_capture_prompt() != 0"));
     }

@@ -1410,6 +1410,18 @@ impl App {
         }
     }
 
+    /// Indique si la barre du plein ecran est actuellement la fenetre cle (a lire avant `hide_bar`).
+    fn bar_has_foreground(&self) -> bool {
+        self.bar.borrow().as_ref().is_some_and(ChildWindow::is_key)
+    }
+
+    /// Rend le premier plan a la fenetre du lecteur si la barre etait la fenetre cle avant d'etre masquee.
+    fn return_foreground_from_bar(&self, bar_had_foreground: bool) {
+        if bar_had_foreground {
+            self.window.makeKeyAndOrderFront(None);
+        }
+    }
+
     fn focus_bar(&self) {
         if self.main.get_capture_prompt() != 0 {
             return;
@@ -1656,8 +1668,9 @@ impl App {
         *self.pending_capture.borrow_mut() = Some((capture, flight_guard));
         self.main.set_capture_prompt(kind);
         if is_fullscreen {
+            let bar_had_foreground = self.bar_has_foreground();
             self.hide_bar();
-            self.window.makeKeyAndOrderFront(None);
+            self.return_foreground_from_bar(bar_had_foreground);
         }
         if kind == 2 {
             self.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::FolderMissing));
