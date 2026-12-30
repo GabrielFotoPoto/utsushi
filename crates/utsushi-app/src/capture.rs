@@ -774,7 +774,7 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8
             return Err(CaptureError::EncodeFailed);
         }
         let dst_slice = std::slice::from_raw_parts_mut(dst, bgra.len());
-        for (src_px, dst_px) in bgra.chunks_exact(4).zip(dst_slice.chunks_exact_mut(4)) {
+        for (src_px, dst_px) in bgra.as_chunks::<4>().0.iter().zip(dst_slice.as_chunks_mut::<4>().0.iter_mut()) {
             dst_px[0] = src_px[2];
             dst_px[1] = src_px[1];
             dst_px[2] = src_px[0];
