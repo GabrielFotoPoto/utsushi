@@ -1316,8 +1316,8 @@ msgstr "Touche Début : revenir à 0:00"
 msgid "Début des vidéos du dossier"
 msgstr "Début des vidéos du dossier"
 
-msgid "placez-vous entre 0:05 et 5:00"
-msgstr "placez-vous entre 0:05 et 5:00"
+msgid "placez-vous entre 0:01 et 5:00"
+msgstr "placez-vous entre 0:01 et 5:00"
 
 msgid "aucun début retenu pour ce dossier"
 msgstr "aucun début retenu pour ce dossier"

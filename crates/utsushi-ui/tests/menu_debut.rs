@@ -54,11 +54,30 @@ fn given_a_retained_intro_when_forget_is_chosen_then_the_menu_asks_to_forget_it(
 
 #[test]
 fn given_a_position_out_of_range_when_enter_is_pressed_on_its_row_then_nothing_happens() {
-    let mut menu = open_submenu(3, false, None);
+    let mut menu = open_submenu(0, false, None);
     assert_eq!((menu.selected(), menu.items()[0].unavailable), (0, true), "D8 : atteignable");
     assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Stay);
     assert_eq!(menu.on_key(MenuPress::Down), MenuStep::Select(1));
     assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Stay, "rien à oublier");
     assert_eq!(menu.on_key(MenuPress::Close), MenuStep::Reshape);
     assert_eq!(menu.level(), MenuLevel::Main);
+}
+
+/// GIVEN une vidéo à 0:02 WHEN le sous-menu s'ouvre THEN « Commencer les vidéos de ce dossier ici (0:02) » est active.
+#[test]
+fn given_a_video_at_0_02_when_the_intro_menu_opens_then_starting_here_is_active() {
+    let mut menu = open_submenu(2, true, None);
+    let row = menu.items()[0].clone();
+    assert_eq!(row.target, MenuTarget::IntroSet(2));
+    assert_eq!((row.label.as_str(), row.unavailable, row.kind()), ("0:02", false, "intro-set"));
+    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::SetIntro(2));
+}
+
+/// GIVEN une vidéo à 0:00 WHEN le sous-menu s'ouvre THEN la ligne est grisée et Entrée ne fait rien.
+#[test]
+fn given_a_video_at_0_00_when_the_intro_menu_opens_then_starting_here_is_greyed_out() {
+    let mut menu = open_submenu(0, false, None);
+    assert_eq!(menu.items()[0].target, MenuTarget::IntroSet(0));
+    assert!(menu.items()[0].unavailable, "ligne grisée");
+    assert_eq!(menu.on_key(MenuPress::Activate), MenuStep::Stay);
 }

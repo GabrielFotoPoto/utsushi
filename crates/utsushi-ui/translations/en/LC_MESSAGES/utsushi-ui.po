@@ -1316,8 +1316,8 @@ msgstr "Home key: back to 0:00"
 msgid "Début des vidéos du dossier"
 msgstr "Start of the videos in this folder"
 
-msgid "placez-vous entre 0:05 et 5:00"
-msgstr "move between 0:05 and 5:00"
+msgid "placez-vous entre 0:01 et 5:00"
+msgstr "move between 0:01 and 5:00"
 
 msgid "aucun début retenu pour ce dossier"
 msgstr "no start saved for this folder"

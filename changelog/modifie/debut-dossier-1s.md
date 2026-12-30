@@ -1,0 +1,1 @@
+- **Début des vidéos d'un dossier** : le début retenu peut descendre jusqu'à 1 s (au lieu de 5 s), jusqu'à 5:00 ; la reprise de lecture garde son minimum de 5 s. Une version antérieure qui relit un `intro.dat` contenant une valeur sous 5 s rejette le fichier entier et perd tous les débuts de dossier.

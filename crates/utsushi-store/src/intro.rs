@@ -9,8 +9,8 @@ use crate::resume::{MAX_FUTURE_SECS, parse_number};
 /// Conservation sans usage : 365 jours, comme la reprise.
 pub use crate::resume::RETENTION_SECS;
 
-/// Début le plus court, en secondes : comme la reprise.
-pub const MIN_SECS: u32 = 5;
+/// Début le plus court, en secondes : 1 s, contre 5 s pour la reprise.
+pub const MIN_SECS: u32 = 1;
 /// Début le plus long, en secondes : au-delà, ce n'est plus un générique.
 pub const MAX_SECS: u32 = 300;
 /// Nombre maximal de dossiers : au-delà, le moins récemment utilisé est remplacé.
