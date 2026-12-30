@@ -4,6 +4,8 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::time::Instant;
 
+use utsushi_analyze::demux::DemuxError;
+use utsushi_analyze::demux::mkv::MkvDemuxer;
 use utsushi_analyze::{ProbeError, probe};
 use utsushi_ipc::Container;
 use utsushi_ipc::limits::MAX_CHAPTERS;
@@ -333,4 +335,71 @@ fn given_mkv_16384_clusters_entete_12_octets_et_cues_fin_when_sonde_then_accepte
 
     let err = probe(build_12b(16_385)).expect_err("16 385 clusters a en-tete de 12 octets doivent etre refuses");
     assert_eq!(err, ProbeError::TooManyBoxes);
+}
+
+#[test]
+fn given_demuxer_direct_when_2048_non_clusters_passent_2049_et_16385_clusters_refuses() {
+    // `SparseMkv::build` place deja 5 non-clusters (Info, Tracks, Chapters, Tags, Cues) avant/apres.
+    let make_voids = |total_non_clusters: usize| {
+        let count = total_non_clusters - 5;
+        let mut v = Vec::with_capacity(count * 2);
+        for _ in 0..count {
+            v.extend_from_slice(&ebml_elem(0xEC, &[]));
+        }
+        v
+    };
+
+    // 2 048 non-clusters : accepte par MkvDemuxer::open direct.
+    let ok = SparseMkv::build(1, 1, &make_voids(2_048));
+    let demux = MkvDemuxer::open(ok).expect("2 048 non-clusters doivent passer dans MkvDemuxer::open");
+    drop(demux);
+
+    // 2 049 non-clusters : refuse par `other_budget` dans scan_segment_top_level.
+    let ko_other = SparseMkv::build(1, 1, &make_voids(2_049));
+    let err = MkvDemuxer::open(ko_other).err().expect("2 049 non-clusters doivent echouer");
+    assert_eq!(err, DemuxError::LimitExceeded);
+
+    // 16 385 Clusters : refuse par `cluster_budget` dans scan_segment_top_level.
+    let ko_clusters = SparseMkv::build(16_385, 0, &[]);
+    let err = MkvDemuxer::open(ko_clusters).err().expect("16 385 clusters doivent echouer");
+    assert_eq!(err, DemuxError::LimitExceeded);
+}
+
+#[test]
+fn given_mkv_10181_clusters_et_corps_metadonnees_64kio_when_sonde_then_read_budget_exceeded() {
+    // Un second TrackEntry video avec CodecPrivate de 64 Kio consomme MAX_BYTES_READ hors en-tetes de premier niveau.
+    let mut big_avcc = make_minimal_avcc();
+    big_avcc.resize(64 * 1024, 0);
+    let mut vid = Vec::new();
+    vid.extend_from_slice(&ebml_uint(0xB0, 1920));
+    vid.extend_from_slice(&ebml_uint(0xBA, 1080));
+    let mut te = Vec::new();
+    te.extend_from_slice(&ebml_uint(0xD7, 9));
+    te.extend_from_slice(&ebml_uint(0x83, 1));
+    te.extend_from_slice(&ebml_str(0x86, "V_MPEG4/ISO/AVC"));
+    te.extend_from_slice(&ebml_elem(0x63A2, &big_avcc));
+    te.extend_from_slice(&ebml_elem(0xE0, &vid));
+    let tracks_big = ebml_elem(0x1654_AE6B, &ebml_elem(0xAE, &te));
+
+    // Utiliser un MKV de 10 181 clusters avec ces pistes volumineuses (via Void -> non, vrai Tracks de 64 Kio).
+    let mut mkv = SparseMkv::build(10_181, 0, &[]);
+    let hlen = ebml_header().len() + 12;
+    let info_body = [ebml_uint(0x2A_D7B1, 1_000_000), ebml_elem(0x4489, &11_820_000.0f64.to_be_bytes())].concat();
+    let info = ebml_elem(0x1549_A966, &info_body);
+    let new_first_cluster_rel = (info.len() + tracks_big.len()) as u64;
+    let extra = 10_180u64;
+    let seg_payload_len =
+        new_first_cluster_rel + mkv.first_cluster.len() as u64 + extra * mkv.cluster_stride + mkv.suffix.len() as u64;
+    let mut prefix = ebml_header();
+    prefix.extend_from_slice(&ebml_elem_header(0x1853_8067, seg_payload_len));
+    prefix.extend_from_slice(&info);
+    prefix.extend_from_slice(&tracks_big);
+    assert!(prefix.len() > hlen);
+    mkv.clusters_start = prefix.len() as u64;
+    mkv.total_len =
+        prefix.len() as u64 + mkv.first_cluster.len() as u64 + extra * mkv.cluster_stride + mkv.suffix.len() as u64;
+    mkv.prefix = prefix;
+
+    let err = probe(mkv).expect_err("corps Tracks > 64 Kio avec 10 181 Clusters doit depasser MAX_BYTES_READ");
+    assert_eq!(err, ProbeError::ReadBudgetExceeded);
 }
