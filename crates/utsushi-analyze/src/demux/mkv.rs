@@ -442,21 +442,26 @@ impl<R: Read + Seek> MkvDemuxer<R> {
     /// `Segment`, lit `Info`, `Tracks`, `SeekHead` et `Cues`, puis positionne le lecteur sur le
     /// premier `Cluster`.
     pub fn open(reader: R) -> Result<Self, DemuxError> {
-        let mut noop = |_: bool| {};
-        Self::open_with_cues_hook(reader, &mut noop)
+        let mut noop_cues = |_: bool| {};
+        let mut noop_top = |_: bool| {};
+        Self::open_with_hooks(reader, &mut noop_cues, &mut noop_top)
     }
 
     /// Variante utilisée par la sonde : `cues_hook(true/false)` signale les lectures qui analysent
-    /// réellement un élément `Cues` de niveau 1 du Segment (avant le premier Cluster ou référencé
-    /// par le SeekHead).
-    pub(crate) fn open_with_cues_hook(reader: R, cues_hook: &mut dyn FnMut(bool)) -> Result<Self, DemuxError> {
+    /// réellement un élément `Cues` de niveau 1 du Segment, et `top_level_hook(true/false)` signale
+    /// la lecture des seuls en-têtes de premier niveau du Segment (jamais le corps des éléments).
+    pub(crate) fn open_with_hooks(
+        reader: R,
+        cues_hook: &mut dyn FnMut(bool),
+        top_level_hook: &mut dyn FnMut(bool),
+    ) -> Result<Self, DemuxError> {
         let mut cursor = EbmlCursor::new(reader)?;
         parse_ebml_header(&mut cursor)?;
         let (segment_data_start, segment_end) = locate_segment(&mut cursor)?;
 
         // Passe 1 (CF2c-3) : parcours borné des en-têtes de premier niveau du Segment uniquement.
         // Aucun corps d'Attachments n'est lu ; la carte sert de liste blanche avant tout seek.
-        let seg_index = scan_segment_top_level(&mut cursor, segment_data_start, segment_end)?;
+        let seg_index = scan_segment_top_level(&mut cursor, segment_data_start, segment_end, top_level_hook)?;
         let first_cluster_pos = seg_index.cluster_positions.first().copied();
 
         let mut budget = MAX_DEMUX_OPEN_ELEMENTS;
@@ -987,9 +992,11 @@ fn scan_segment_top_level<R: Read + Seek>(
     cursor: &mut EbmlCursor<R>,
     segment_data_start: u64,
     segment_end: u64,
+    top_level_hook: &mut dyn FnMut(bool),
 ) -> Result<SegmentIndex, DemuxError> {
     cursor.seek_to(segment_data_start)?;
-    let mut elem_budget = MAX_DEMUX_OPEN_ELEMENTS;
+    let mut cluster_budget = MAX_DEMUX_OPEN_ELEMENTS;
+    let mut other_budget = crate::limits::MAX_EBML_ELEMENTS;
     let mut depth_budget = MAX_DEMUX_OPEN_ELEMENTS;
     let mut top_level = Vec::new();
     let mut cluster_positions = Vec::new();
@@ -997,9 +1004,17 @@ fn scan_segment_top_level<R: Read + Seek>(
     let mut total_cues_bytes = 0u64;
 
     while cursor.pos < segment_end {
-        tick_budget(&mut elem_budget)?;
         let elem_start = cursor.pos;
-        let (id, size) = cursor.read_header(segment_end)?;
+        // Seul l'en-tête EBML de premier niveau utilise le budget dédié ; le corps reste dans MAX_BYTES_READ.
+        top_level_hook(true);
+        let header = cursor.read_header(segment_end);
+        top_level_hook(false);
+        let (id, size) = header?;
+        if id == ID_CLUSTER {
+            tick_budget(&mut cluster_budget)?;
+        } else {
+            tick_budget(&mut other_budget)?;
+        }
         top_level.push((elem_start, id));
         match id {
             ID_CLUSTER => {
