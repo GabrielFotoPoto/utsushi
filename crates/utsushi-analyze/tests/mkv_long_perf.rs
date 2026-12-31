@@ -130,9 +130,14 @@ fn given_long_mkv_when_scanning_subtitles_then_blocks_are_skipped_without_per_bl
     assert!(s.reads <= 200, "trop de reads pendant le balayage sous-titres : {}", s.reads);
 }
 
-fn build_zz_test_mkv_with_cues(clusters: u32, sub_clusters: &[u32], cue_clusters: &[u32]) -> Vec<u8> {
+fn build_zz_test_mkv_with_cues_ext(
+    clusters: u32,
+    sub_clusters: &[u32],
+    cue_clusters: &[u32],
+    num_frames_tag: Option<u64>,
+    with_rel_pos: bool,
+) -> Vec<u8> {
     let head = build_mkv_subtitles(&[MkvSubtitleTrack::srt(2, "fra", "ZZ-TEST")]);
-    // Garde uniquement l'en-tete EBML + Segment + Metadata (avant le 1er Cluster).
     let seg_pos = head.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment");
     let seg_data_start = {
         let at = seg_pos + 4;
@@ -141,8 +146,47 @@ fn build_zz_test_mkv_with_cues(clusters: u32, sub_clusters: &[u32], cue_clusters
     };
     let first_cluster = head[seg_data_start..].windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).expect("Cluster")
         + seg_data_start;
-    let meta = head[seg_data_start..first_cluster].to_vec();
+    let mut meta = head[seg_data_start..first_cluster].to_vec();
     let ebml_hdr = head[..seg_pos].to_vec();
+
+    // Injecte TrackUID=0x2222 dans la TrackEntry de la piste 2 si num_frames_tag est demande.
+    let track_uid = 0x2222u64;
+    if num_frames_tag.is_some()
+        && let Some(tracks_off) = meta.windows(4).position(|w| w == [0x16, 0x54, 0xAE, 0x6B])
+    {
+        let sz_off = tracks_off + 4;
+        let w = meta[sz_off].leading_zeros() as usize + 1;
+        let tracks_end = sz_off + w + {
+            let mut val = u64::from(meta[sz_off] & (0xFFu8.checked_shr(w as u32).unwrap_or(0)));
+            for &b in &meta[sz_off + 1..sz_off + w] {
+                val = (val << 8) | u64::from(b);
+            }
+            val as usize
+        };
+        let mut tpos = sz_off + w;
+        let mut new_tracks_body = Vec::new();
+        while tpos < tracks_end {
+            let id = meta[tpos];
+            if id != 0xAE {
+                break;
+            }
+            let sw = meta[tpos + 1].leading_zeros() as usize + 1;
+            let mut sz = u64::from(meta[tpos + 1] & (0xFFu8.checked_shr(sw as u32).unwrap_or(0)));
+            for &b in &meta[tpos + 2..tpos + 1 + sw] {
+                sz = (sz << 8) | u64::from(b);
+            }
+            let body_start = tpos + 1 + sw;
+            let body_end = body_start + sz as usize;
+            let mut entry_body = meta[body_start..body_end].to_vec();
+            if entry_body.windows(3).any(|x| x == [0xD7, 0x81, 0x02]) {
+                entry_body.extend(element(&[0x73, 0xC5], &track_uid.to_be_bytes()[6..]));
+            }
+            new_tracks_body.extend(element(&[0xAE], &entry_body));
+            tpos = body_end;
+        }
+        let new_tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &new_tracks_body);
+        meta.splice(tracks_off..tracks_end, new_tracks);
+    }
 
     // Construit les clusters (chaque cluster a ~16 Kio de video factice pour > 64 Kio au total).
     let mut video = vec![0u8; 4096];
@@ -150,6 +194,7 @@ fn build_zz_test_mkv_with_cues(clusters: u32, sub_clusters: &[u32], cue_clusters
     video[4] = 0x65;
     let mut clusters_buf = Vec::new();
     let mut rel_positions = Vec::new();
+    let mut rel_in_cluster = vec![None::<u64>; clusters as usize];
     for c in 0..clusters {
         rel_positions.push((meta.len() + clusters_buf.len()) as u64);
         let mut body = element(&[0xE7], &(10_000 + c * 1000).to_be_bytes());
@@ -157,6 +202,7 @@ fn build_zz_test_mkv_with_cues(clusters: u32, sub_clusters: &[u32], cue_clusters
             body.extend(simple_block(1, b * 20, &video));
         }
         if sub_clusters.contains(&c) {
+            rel_in_cluster[c as usize] = Some(body.len() as u64);
             let mut group = element(&[0xA1], &[0x82, 0, 0, 0, b'Z', b'Z', b'-', b'O', b'K']);
             group.extend(element(&[0x9B], &500u32.to_be_bytes()));
             body.extend(element(&[0xA0], &group));
@@ -164,7 +210,17 @@ fn build_zz_test_mkv_with_cues(clusters: u32, sub_clusters: &[u32], cue_clusters
         clusters_buf.extend(element(&[0x1F, 0x43, 0xB6, 0x75], &body));
     }
 
-    // Construit Cues avec une taille connue pour pouvoir le placer avant les clusters.
+    let tags_elem = if let Some(nf) = num_frames_tag {
+        let targets = element(&[0x63, 0xC0], &element(&[0x63, 0xC5], &track_uid.to_be_bytes()[6..]));
+        let mut st = element(&[0x45, 0xA3], b"NUMBER_OF_FRAMES");
+        st.extend(element(&[0x44, 0x87], nf.to_string().as_bytes()));
+        let mut tag = targets;
+        tag.extend(element(&[0x67, 0xC8], &st));
+        element(&[0x12, 0x54, 0xC3, 0x67], &element(&[0x73, 0x73], &tag))
+    } else {
+        Vec::new()
+    };
+
     let cues_for = |offset: u64| {
         let mut cues_body = Vec::new();
         for &c in cue_clusters {
@@ -174,6 +230,11 @@ fn build_zz_test_mkv_with_cues(clusters: u32, sub_clusters: &[u32], cue_clusters
             let be = rel.to_be_bytes();
             let first = be.iter().position(|&b| b != 0).unwrap_or(7);
             pos_elem.extend(element(&[0xF1], &be[first..]));
+            if with_rel_pos && let Some(rp) = rel_in_cluster[c as usize] {
+                let rbe = rp.to_be_bytes();
+                let rfirst = rbe.iter().position(|&b| b != 0).unwrap_or(7);
+                pos_elem.extend(element(&[0xF0], &rbe[rfirst..]));
+            }
 
             let mut cp = Vec::new();
             let t = 10_000 + c * 1000;
@@ -185,19 +246,25 @@ fn build_zz_test_mkv_with_cues(clusters: u32, sub_clusters: &[u32], cue_clusters
         }
         element(&[0x1C, 0x53, 0xBB, 0x6B], &cues_body)
     };
-    let mut cues_len = cues_for(0).len() as u64;
-    let mut cues_elem = cues_for(cues_len);
+    let base_off = tags_elem.len() as u64;
+    let mut cues_len = cues_for(base_off).len() as u64;
+    let mut cues_elem = cues_for(base_off + cues_len);
     if cues_elem.len() as u64 != cues_len {
         cues_len = cues_elem.len() as u64;
-        cues_elem = cues_for(cues_len);
+        cues_elem = cues_for(base_off + cues_len);
     }
 
     let mut seg_body = meta;
+    seg_body.extend(tags_elem);
     seg_body.extend(cues_elem);
     seg_body.extend(clusters_buf);
     let mut out = ebml_hdr;
     out.extend(element(&[0x18, 0x53, 0x80, 0x67], &seg_body));
     out
+}
+
+fn build_zz_test_mkv_with_cues(clusters: u32, sub_clusters: &[u32], cue_clusters: &[u32]) -> Vec<u8> {
+    build_zz_test_mkv_with_cues_ext(clusters, sub_clusters, cue_clusters, Some(cue_clusters.len() as u64), false)
 }
 
 #[test]
@@ -223,5 +290,36 @@ fn given_mkv_with_lying_cues_when_scanned_then_falls_back_to_full_scan_without_l
     let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("open ok");
     let scan = demux.read_subtitle_blocks(2).expect("scan ok");
     assert_eq!(scan.blocks.len(), 1, "repli sur parcours complet requis si Cues ment");
+    assert!(!scan.partial);
+}
+
+#[test]
+fn given_mkv_with_incomplete_cues_missing_one_block_when_scanned_then_falls_back_to_full_scan() {
+    // 3 blocs reels (clusters 5, 25, 45), mais Cues n'en liste que 2 (5 et 45) ; NUMBER_OF_FRAMES=3.
+    let bytes = build_zz_test_mkv_with_cues_ext(50, &[5, 25, 45], &[5, 45], Some(3), false);
+    let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("open ok");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert_eq!(scan.blocks.len(), 3, "une ligne manquante dans Cues ne doit jamais etre perdue en silence");
+    assert!(!scan.partial);
+}
+
+#[test]
+fn given_mkv_with_cues_without_number_of_frames_when_scanned_then_falls_back_to_full_scan() {
+    // Sans NUMBER_OF_FRAMES dans Tags, impossible de prouver que Cues est complet -> repli complet.
+    let bytes = build_zz_test_mkv_with_cues_ext(50, &[5, 25, 45], &[5, 45], None, false);
+    let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("open ok");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert_eq!(scan.blocks.len(), 3, "sans preuve NUMBER_OF_FRAMES, aucun bloc ne doit etre perdu");
+    assert!(!scan.partial);
+}
+
+#[test]
+fn given_mkv_with_cues_and_relative_position_when_scanned_then_reads_blocks_directly() {
+    let bytes = build_zz_test_mkv_with_cues_ext(50, &[5, 45], &[5, 45], Some(2), true);
+    let stats = Rc::new(Cell::new(IoStats::default()));
+    let mut demux = MkvDemuxer::open(CountingCursor::new(bytes, Rc::clone(&stats))).expect("open ok");
+    stats.set(IoStats::default());
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert_eq!(scan.blocks.len(), 2);
     assert!(!scan.partial);
 }

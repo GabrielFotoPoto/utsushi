@@ -41,6 +41,7 @@ const ID_DURATION: u32 = 0x4489;
 const ID_TRACKS: u32 = 0x1654_AE6B;
 const ID_TRACK_ENTRY: u32 = 0xAE;
 const ID_TRACK_NUMBER: u32 = 0xD7;
+const ID_TRACK_UID: u32 = 0x73C5;
 const ID_TRACK_TYPE: u32 = 0x83;
 const ID_CODEC_ID: u32 = 0x86;
 const ID_CODEC_PRIVATE: u32 = 0x63A2;
@@ -71,6 +72,7 @@ const ID_CUE_TIME: u32 = 0xB3;
 const ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
 const ID_CUE_TRACK: u32 = 0xF7;
 const ID_CUE_CLUSTER_POSITION: u32 = 0xF1;
+const ID_CUE_RELATIVE_POSITION: u32 = 0xF0;
 
 const ID_CLUSTER: u32 = 0x1F43_B675;
 const ID_CLUSTER_TIMESTAMP: u32 = 0xE7;
@@ -88,6 +90,13 @@ const ID_CHAPTER_TIME_START: u32 = 0x91;
 const ID_CHAPTER_DISPLAY: u32 = 0x80;
 const ID_CHAPTER_STRING: u32 = 0x85;
 const ID_TAGS: u32 = 0x1254_C367;
+const ID_TAG: u32 = 0x7373;
+const ID_TARGETS: u32 = 0x63C0;
+const ID_TAG_TRACK_UID: u32 = 0x63C5;
+const ID_SIMPLE_TAG: u32 = 0x67C8;
+const ID_TAG_NAME: u32 = 0x45A3;
+const ID_TAG_STRING: u32 = 0x4487;
+const MAX_TAGS_BYTES: u64 = 64 * 1024;
 
 const TRACK_TYPE_VIDEO: u64 = 1;
 const TRACK_TYPE_AUDIO: u64 = 2;
@@ -105,6 +114,13 @@ struct RawCue {
     cue_time: u64,
     track: u64,
     cluster_abs_pos: u64,
+    rel_pos: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SubtitleCueRef {
+    cluster_abs_pos: u64,
+    rel_pos: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -139,6 +155,7 @@ struct SegmentIndex {
 /// sélectionnable ou la piste de sous-titres.
 struct ParsedEntry {
     number: u64,
+    uid: Option<u64>,
     info: TrackInfo,
     video: Option<ParsedVideoTrack>,
     subtitle: Option<MkvSubtitleTrack>,
@@ -528,7 +545,9 @@ pub struct MkvDemuxer<R> {
     cluster_positions: Vec<u64>,
     cues: Vec<CueEntry>,
     /// Positions de `Cluster` (validées, triées, dédupliquées) annoncées par `Cues` pour chaque piste de sous-titres.
-    subtitle_cue_clusters: Vec<(u64, Vec<u64>)>,
+    subtitle_cue_clusters: Vec<(u64, Vec<SubtitleCueRef>)>,
+    /// Nombre de blocs attendu d'après `Tags` (`NUMBER_OF_FRAMES`) pour chaque piste de sous-titres.
+    subtitle_expected_frames: Vec<(u64, u64)>,
     scanned_end: u64,
     attachments_skipped: u32,
     current_cluster_end: Option<u64>,
@@ -573,6 +592,8 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let mut video_track: Option<ParsedVideoTrack> = None;
         let mut parsed_tracks: Vec<TrackInfo> = Vec::new();
         let mut parsed_subtitles: Vec<MkvSubtitleTrack> = Vec::new();
+        let mut subtitle_uids: Vec<(u64, u64)> = Vec::new();
+        let mut tag_frame_counts: Vec<(u64, u64)> = Vec::new();
         let mut parsed_chapters: Vec<ChapterInfo> = Vec::new();
         let mut chapters_seen = false;
         let mut raw_cues: Vec<RawCue> = Vec::new();
@@ -605,10 +626,11 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     cursor.seek_to(elem_start)?;
                     let (_, size) = cursor.read_header(segment_end)?;
                     let end = cursor.resolve_end(size, segment_end, false)?;
-                    let (video, tracks, subtitles) = parse_tracks(&mut cursor, end, &mut budget)?;
+                    let (video, tracks, subtitles, uids) = parse_tracks(&mut cursor, end, &mut budget)?;
                     video_track = Some(video);
                     parsed_tracks = tracks;
                     parsed_subtitles = subtitles;
+                    subtitle_uids = uids;
                 }
                 ID_CUES => {
                     cursor.seek_to(elem_start)?;
@@ -640,6 +662,18 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     let end = cursor.resolve_end(size, segment_end, false)?;
                     parsed_chapters = parse_chapters(&mut cursor, end, &mut budget)?;
                     chapters_seen = true;
+                }
+                ID_TAGS => {
+                    cursor.seek_to(elem_start)?;
+                    let (_, size) = cursor.read_header(segment_end)?;
+                    if let Some(sz) = size
+                        && sz <= MAX_TAGS_BYTES
+                    {
+                        let end = cursor.resolve_end(Some(sz), segment_end, false)?;
+                        if let Ok(found) = parse_tags_number_of_frames(&mut cursor, end, &mut budget) {
+                            tag_frame_counts.extend(found);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -695,10 +729,11 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 cursor.seek_to(pos)?;
                 let (_, size) = cursor.read_header(segment_end)?;
                 let end = cursor.resolve_end(size, segment_end, false)?;
-                let (video, tracks, subtitles) = parse_tracks(&mut cursor, end, &mut budget)?;
+                let (video, tracks, subtitles, uids) = parse_tracks(&mut cursor, end, &mut budget)?;
                 video_track = Some(video);
                 parsed_tracks = tracks;
                 parsed_subtitles = subtitles;
+                subtitle_uids = uids;
             }
         }
         if let Some(pos) = seek_targets.cues
@@ -743,6 +778,23 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 parsed_chapters = parse_chapters(&mut cursor, end, &mut budget)?;
             }
         }
+        if tag_frame_counts.is_empty() {
+            for &(pos, id) in &seg_index.top_level {
+                if id != ID_TAGS {
+                    continue;
+                }
+                cursor.seek_to(pos)?;
+                let (_, size) = cursor.read_header(segment_end)?;
+                if let Some(sz) = size
+                    && sz <= MAX_TAGS_BYTES
+                {
+                    let end = cursor.resolve_end(Some(sz), segment_end, false)?;
+                    if let Ok(found) = parse_tags_number_of_frames(&mut cursor, end, &mut budget) {
+                        tag_frame_counts.extend(found);
+                    }
+                }
+            }
+        }
 
         let mut track = video_track.ok_or(DemuxError::NoVideoTrack)?;
         let scale_ns = timestamp_scale_ns.unwrap_or(DEFAULT_TIMESTAMP_SCALE_NS);
@@ -762,7 +814,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         // Convertit les Cues de la piste vidéo sélectionnée en microsecondes et trie par PTS.
         // CF2c-3 : chaque offset de Cues doit être exactement le début d'un Cluster connu (aucune lecture).
         let mut cues = Vec::new();
-        let mut subtitle_cue_clusters: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut subtitle_cue_clusters: Vec<(u64, Vec<SubtitleCueRef>)> = Vec::new();
         for rc in raw_cues {
             if seg_index.cluster_positions.binary_search(&rc.cluster_abs_pos).is_err() {
                 if is_unverifiable_offset(&seg_index, rc.cluster_abs_pos) {
@@ -774,17 +826,27 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 let pts_us = ticks_to_us(i128::from(rc.cue_time), scale_ns)?;
                 cues.push(CueEntry { pts_us, cluster_abs_pos: rc.cluster_abs_pos });
             } else if parsed_subtitles.iter().any(|s| !s.ambiguous && s.track_number == rc.track) {
+                let cue_ref = SubtitleCueRef { cluster_abs_pos: rc.cluster_abs_pos, rel_pos: rc.rel_pos };
                 if let Some((_, list)) = subtitle_cue_clusters.iter_mut().find(|(t, _)| *t == rc.track) {
-                    list.push(rc.cluster_abs_pos);
+                    list.push(cue_ref);
                 } else {
-                    subtitle_cue_clusters.push((rc.track, vec![rc.cluster_abs_pos]));
+                    subtitle_cue_clusters.push((rc.track, vec![cue_ref]));
                 }
             }
         }
         cues.sort_by_key(|c| c.pts_us);
         for (_, list) in &mut subtitle_cue_clusters {
-            list.sort_unstable();
-            list.dedup();
+            list.sort_by_key(|r| (r.cluster_abs_pos, r.rel_pos));
+            list.dedup_by_key(|r| (r.cluster_abs_pos, r.rel_pos));
+        }
+        let mut subtitle_expected_frames = Vec::new();
+        for (track_num, uid) in subtitle_uids {
+            if parsed_subtitles.iter().any(|s| !s.ambiguous && s.track_number == track_num) {
+                let matches: Vec<u64> = tag_frame_counts.iter().filter(|(u, _)| *u == uid).map(|(_, n)| *n).collect();
+                if matches.len() == 1 {
+                    subtitle_expected_frames.push((track_num, matches[0]));
+                }
+            }
         }
 
         // CF2c-2 : sondage borné du premier bloc vidéo dès l'ouverture (refus si lacé ou introuvable dans la borne).
@@ -811,6 +873,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             cluster_positions: seg_index.cluster_positions,
             cues,
             subtitle_cue_clusters,
+            subtitle_expected_frames,
             scanned_end: seg_index.scanned_end,
             attachments_skipped: seg_index.attachments_skipped,
             current_cluster_end: None,
@@ -1569,15 +1632,18 @@ fn parse_info<R: Read + Seek>(
     Ok((scale, duration))
 }
 
+type ParsedTracks = (ParsedVideoTrack, Vec<TrackInfo>, Vec<MkvSubtitleTrack>, Vec<(u64, u64)>);
+
 fn parse_tracks<R: Read + Seek>(
     cursor: &mut EbmlCursor<R>,
     end: u64,
     budget: &mut u32,
-) -> Result<(ParsedVideoTrack, Vec<TrackInfo>, Vec<MkvSubtitleTrack>), DemuxError> {
+) -> Result<ParsedTracks, DemuxError> {
     let mut track_count = 0u32;
     let mut selected: Option<ParsedVideoTrack> = None;
     let mut tracks: Vec<TrackInfo> = Vec::new();
     let mut subtitles: Vec<MkvSubtitleTrack> = Vec::new();
+    let mut subtitle_uids: Vec<(u64, u64)> = Vec::new();
     let mut numbers: Vec<u64> = Vec::new();
     while cursor.pos < end {
         tick_budget(budget)?;
@@ -1591,7 +1657,12 @@ fn parse_tracks<R: Read + Seek>(
             let entry = parse_track_entry(cursor, elem_end, budget)?;
             numbers.push(entry.number);
             tracks.push(entry.info);
-            subtitles.extend(entry.subtitle);
+            if let Some(sub) = entry.subtitle {
+                if let Some(uid) = entry.uid {
+                    subtitle_uids.push((sub.track_number, uid));
+                }
+                subtitles.push(sub);
+            }
             if selected.is_none()
                 && let Some(video) = entry.video
             {
@@ -1607,7 +1678,7 @@ fn parse_tracks<R: Read + Seek>(
             subtitle.ambiguous = true;
         }
     }
-    Ok((selected.ok_or(DemuxError::NoVideoTrack)?, tracks, subtitles))
+    Ok((selected.ok_or(DemuxError::NoVideoTrack)?, tracks, subtitles, subtitle_uids))
 }
 
 fn parse_track_entry<R: Read + Seek>(
@@ -1616,6 +1687,7 @@ fn parse_track_entry<R: Read + Seek>(
     budget: &mut u32,
 ) -> Result<ParsedEntry, DemuxError> {
     let mut track_number: Option<u64> = None;
+    let mut track_uid: Option<u64> = None;
     let mut duplicate_track_number = false;
     let mut track_type: Option<u64> = None;
     let mut codec_id: Option<Vec<u8>> = None;
@@ -1652,6 +1724,9 @@ fn parse_track_entry<R: Read + Seek>(
                     duplicate_track_number = true;
                 }
                 track_number = Some(n);
+            }
+            ID_TRACK_UID if elem_end - cursor.pos <= 8 => {
+                track_uid = Some(cursor.read_uint(elem_end - cursor.pos, elem_end)?);
             }
             ID_TRACK_TYPE => {
                 track_type = Some(cursor.read_uint(elem_end - cursor.pos, elem_end)?);
@@ -1750,10 +1825,16 @@ fn parse_track_entry<R: Read + Seek>(
             ambiguous: u32::try_from(num).is_err() || duplicate_track_number,
             info: track_info.clone(),
         };
-        return Ok(ParsedEntry { number: num, info: track_info, video: None, subtitle: Some(subtitle) });
+        return Ok(ParsedEntry {
+            number: num,
+            uid: track_uid,
+            info: track_info,
+            video: None,
+            subtitle: Some(subtitle),
+        });
     }
     if track_type != Some(TRACK_TYPE_VIDEO) {
-        return Ok(ParsedEntry { number: num, info: track_info, video: None, subtitle: None });
+        return Ok(ParsedEntry { number: num, uid: track_uid, info: track_info, video: None, subtitle: None });
     }
     if let Some(err) = has_encoding_error {
         return Err(err);
@@ -1769,6 +1850,7 @@ fn parse_track_entry<R: Read + Seek>(
     }
     Ok(ParsedEntry {
         number: num,
+        uid: track_uid,
         info: track_info,
         video: Some(ParsedVideoTrack {
             track_number: num,
@@ -1995,6 +2077,74 @@ fn parse_content_compression<R: Read + Seek>(
     Ok(settings)
 }
 
+/// Lit les couples `(TrackUID, NUMBER_OF_FRAMES)` d'un élément `Tags` borné (`<= MAX_TAGS_BYTES`).
+fn parse_tags_number_of_frames<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    end: u64,
+    budget: &mut u32,
+) -> Result<Vec<(u64, u64)>, DemuxError> {
+    let mut out = Vec::new();
+    while cursor.pos < end {
+        tick_budget(budget)?;
+        let (id, size) = cursor.read_header(end)?;
+        let elem_end = cursor.resolve_end(size, end, false)?;
+        if id == ID_TAG {
+            let mut uid: Option<u64> = None;
+            let mut frames: Option<u64> = None;
+            while cursor.pos < elem_end {
+                tick_budget(budget)?;
+                let (cid, csz) = cursor.read_header(elem_end)?;
+                let cend = cursor.resolve_end(csz, elem_end, false)?;
+                match cid {
+                    ID_TARGETS => {
+                        while cursor.pos < cend {
+                            tick_budget(budget)?;
+                            let (tid, tsz) = cursor.read_header(cend)?;
+                            let tend = cursor.resolve_end(tsz, cend, false)?;
+                            if tid == ID_TAG_TRACK_UID && tend - cursor.pos <= 8 {
+                                uid = Some(cursor.read_uint(tend - cursor.pos, tend)?);
+                            }
+                            cursor.seek_to(tend)?;
+                        }
+                    }
+                    ID_SIMPLE_TAG => {
+                        let mut name = Vec::new();
+                        let mut val = Vec::new();
+                        while cursor.pos < cend {
+                            tick_budget(budget)?;
+                            let (sid, ssz) = cursor.read_header(cend)?;
+                            let send = cursor.resolve_end(ssz, cend, false)?;
+                            match sid {
+                                ID_TAG_NAME if send - cursor.pos <= 64 => {
+                                    name = cursor.read_bytes_bounded(send - cursor.pos, 64, send)?;
+                                }
+                                ID_TAG_STRING if send - cursor.pos <= 32 => {
+                                    val = cursor.read_bytes_bounded(send - cursor.pos, 32, send)?;
+                                }
+                                _ => {}
+                            }
+                            cursor.seek_to(send)?;
+                        }
+                        if name == b"NUMBER_OF_FRAMES"
+                            && let Ok(s) = std::str::from_utf8(&val)
+                            && let Ok(n) = s.trim().parse::<u64>()
+                        {
+                            frames = Some(n);
+                        }
+                    }
+                    _ => {}
+                }
+                cursor.seek_to(cend)?;
+            }
+            if let (Some(u), Some(n)) = (uid, frames) {
+                out.push((u, n));
+            }
+        }
+        cursor.seek_to(elem_end)?;
+    }
+    Ok(out)
+}
+
 fn parse_cues<R: Read + Seek>(
     cursor: &mut EbmlCursor<R>,
     end: u64,
@@ -2013,7 +2163,7 @@ fn parse_cues<R: Read + Seek>(
                 return Err(DemuxError::IndexTooLarge);
             }
             let mut cue_time: Option<u64> = None;
-            let mut positions: Vec<(u64, u64)> = Vec::new();
+            let mut positions: Vec<(u64, u64, Option<u64>)> = Vec::new();
             let mut point_elems = 64u32;
             while cursor.pos < elem_end {
                 tick_budget(&mut point_elems)?;
@@ -2026,6 +2176,7 @@ fn parse_cues<R: Read + Seek>(
                     ID_CUE_TRACK_POSITIONS => {
                         let mut track: Option<u64> = None;
                         let mut cluster_pos: Option<u64> = None;
+                        let mut rel_pos: Option<u64> = None;
                         while cursor.pos < cend {
                             tick_budget(&mut point_elems)?;
                             let (pid, psz) = cursor.read_header(cend)?;
@@ -2034,6 +2185,9 @@ fn parse_cues<R: Read + Seek>(
                                 ID_CUE_TRACK => track = Some(cursor.read_uint(pend - cursor.pos, pend)?),
                                 ID_CUE_CLUSTER_POSITION => {
                                     cluster_pos = Some(cursor.read_uint(pend - cursor.pos, pend)?);
+                                }
+                                ID_CUE_RELATIVE_POSITION => {
+                                    rel_pos = Some(cursor.read_uint(pend - cursor.pos, pend)?);
                                 }
                                 _ => {}
                             }
@@ -2044,7 +2198,7 @@ fn parse_cues<R: Read + Seek>(
                             if abs >= segment_end {
                                 return Err(DemuxError::MalformedData);
                             }
-                            positions.push((t, abs));
+                            positions.push((t, abs, rel_pos));
                         }
                     }
                     _ => {}
@@ -2052,11 +2206,11 @@ fn parse_cues<R: Read + Seek>(
                 cursor.skip_to(cend)?;
             }
             if let Some(ct) = cue_time {
-                for (t, abs) in positions {
+                for (t, abs, rel_pos) in positions {
                     if out.len() >= MAX_INDEX_ENTRIES as usize {
                         return Err(DemuxError::IndexTooLarge);
                     }
-                    out.push(RawCue { cue_time: ct, track: t, cluster_abs_pos: abs });
+                    out.push(RawCue { cue_time: ct, track: t, cluster_abs_pos: abs, rel_pos });
                 }
             }
         } else {

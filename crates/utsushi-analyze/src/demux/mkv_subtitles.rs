@@ -224,6 +224,8 @@ impl Stop {
 
 type Flow<T> = Result<T, Stop>;
 
+type IndexedCluster = (u64, Vec<(u64, Option<u64>)>);
+
 impl<R: Read + Seek> MkvDemuxer<R> {
     /// Les pistes de sous-titres déclarées dans `Tracks`, dans l'ordre du fichier.
     pub fn subtitle_tracks(&self) -> &[MkvSubtitleTrack] {
@@ -272,7 +274,10 @@ impl<R: Read + Seek> MkvDemuxer<R> {
     ) -> Result<Vec<(u64, SubtitleScan)>, DemuxError> {
         let primary = self.readable_track(track_number)?;
         let mut tracks = vec![primary];
-        if tracks.iter().all(|track| !is_image_codec(track.codec)) {
+        // Si la piste demandée dispose d'un index Cues prouvé complet par Tags, ne pas annuler le gain
+        // en y mêlant les autres pistes (souvent bien plus volumineuses).
+        let primary_indexed = self.is_track_cue_indexed(track_number);
+        if !primary_indexed && tracks.iter().all(|track| !is_image_codec(track.codec)) {
             let others = self.subtitle_tracks.iter().filter(|track| {
                 track.track_number != track_number
                     && !is_image_codec(track.codec)
@@ -383,52 +388,102 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         Ok(())
     }
 
-    /// Construit la liste triée/dédupliquée des clusters indexés si **toutes** les pistes demandées ont des `Cues`.
-    fn collect_subtitle_cue_clusters(&self, slots: &[Slot]) -> Option<Vec<(u64, Vec<u64>)>> {
+    fn is_track_cue_indexed(&self, track_number: u64) -> bool {
+        self.subtitle_expected_frames.iter().any(|(t, _)| *t == track_number)
+            && self.subtitle_cue_clusters.iter().any(|(t, list)| *t == track_number && !list.is_empty())
+    }
+
+    /// Construit la liste triée/dédupliquée des clusters indexés si **toutes** les pistes demandées ont des `Cues`
+    /// et un `NUMBER_OF_FRAMES` connu dans `Tags` (preuve de complétude).
+    fn collect_subtitle_cue_clusters(&self, slots: &[Slot]) -> Option<Vec<IndexedCluster>> {
         if slots.is_empty() {
             return None;
         }
-        let mut by_cluster: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
+        let mut by_cluster: std::collections::BTreeMap<u64, Vec<(u64, Option<u64>)>> =
+            std::collections::BTreeMap::new();
         for slot in slots {
-            let list =
-                self.subtitle_cue_clusters.iter().find(|(t, _)| *t == slot.track.track_number).map(|(_, l)| l)?;
-            if list.is_empty() {
+            if !self.is_track_cue_indexed(slot.track.track_number) {
                 return None;
             }
-            for &cluster_pos in list {
-                by_cluster.entry(cluster_pos).or_default().push(slot.track.track_number);
+            let list =
+                self.subtitle_cue_clusters.iter().find(|(t, _)| *t == slot.track.track_number).map(|(_, l)| l)?;
+            for cue_ref in list {
+                by_cluster.entry(cue_ref.cluster_abs_pos).or_default().push((slot.track.track_number, cue_ref.rel_pos));
             }
         }
         Some(by_cluster.into_iter().collect())
     }
 
-    /// Parcourt uniquement les clusters annoncés par `Cues`. Renvoie `Ok(false)` dès qu'un cluster annoncé
-    /// n'est pas un `Cluster` valide ou ne contient aucun bloc de la piste promise (index mensonger).
+    /// Parcourt uniquement les clusters annoncés par `Cues` (en sautant directement via `CueRelativePosition`
+    /// lorsqu'il est présent pour toutes les pistes attendues dans le cluster). Renvoie `Ok(false)` dès qu'un
+    /// cluster/bloc annoncé est invalide, ne contient pas la piste promise, ou si le total final ne correspond
+    /// pas au `NUMBER_OF_FRAMES` des `Tags` (index incomplet ou mensonger).
     fn scan_indexed_clusters(
         &mut self,
         scan: &mut Scan<impl FnMut() -> Duration>,
-        indexed: &[(u64, Vec<u64>)],
+        indexed: &[IndexedCluster],
     ) -> Flow<bool> {
-        for (cluster_pos, expected_tracks) in indexed {
+        for (cluster_pos, expected) in indexed {
             self.tick(scan)?;
-            let before: Vec<(u64, usize)> = expected_tracks
+            let before: Vec<(u64, usize)> = expected
                 .iter()
-                .filter_map(|&t| scan.slots.iter().find(|s| s.track.track_number == t).map(|s| (t, s.blocks.len())))
+                .filter_map(|(t, _)| {
+                    scan.slots.iter().find(|s| s.track.track_number == *t).map(|s| (*t, s.blocks.len()))
+                })
                 .collect();
             self.cursor.skip_to(*cluster_pos).map_err(Stop::from_error)?;
             let (id, size) = self.cursor.read_header(self.segment_end).map_err(Stop::from_error)?;
             if id != ID_CLUSTER {
                 return Ok(false);
             }
+            let cluster_data_start = self.cursor.pos;
             let end = self.cursor.resolve_end(size, self.segment_end, true).map_err(Stop::from_error)?;
             self.current_cluster_ts = 0;
-            self.scan_cluster(scan, end, size.is_none())?;
+
+            let all_have_rel = expected.iter().all(|(_, rp)| rp.is_some());
+            if all_have_rel {
+                // Lit le ClusterTimestamp en début de cluster (souvent le 1er élément).
+                let (tid, tsz) = self.cursor.read_header(end).map_err(Stop::from_error)?;
+                if tid != ID_CLUSTER_TIMESTAMP {
+                    return Ok(false);
+                }
+                let tend = self.cursor.resolve_end(tsz, end, false).map_err(Stop::from_error)?;
+                self.current_cluster_ts =
+                    self.cursor.read_uint(tend.saturating_sub(self.cursor.pos), tend).map_err(Stop::from_error)?;
+                for (_, rel_opt) in expected {
+                    self.tick(scan)?;
+                    let Some(rel) = rel_opt else { return Ok(false) };
+                    let Some(block_abs) = cluster_data_start.checked_add(*rel) else { return Ok(false) };
+                    if block_abs >= end {
+                        return Ok(false);
+                    }
+                    self.cursor.skip_to(block_abs).map_err(Stop::from_error)?;
+                    let (bid, bsz) = self.cursor.read_header(end).map_err(Stop::from_error)?;
+                    let bend = self.cursor.resolve_end(bsz, end, false).map_err(Stop::from_error)?;
+                    match bid {
+                        ID_SIMPLE_BLOCK => self.scan_block(scan, bend, None)?,
+                        ID_BLOCK_GROUP => self.scan_group(scan, bend)?,
+                        _ => return Ok(false),
+                    }
+                }
+            } else {
+                self.scan_cluster(scan, end, size.is_none())?;
+            }
+
             for (track_num, count_before) in before {
                 if let Some(slot) = scan.slots.iter().find(|s| s.track.track_number == track_num)
                     && slot.blocks.len() == count_before
                 {
                     return Ok(false);
                 }
+            }
+        }
+        // Vérification finale de complétude contre NUMBER_OF_FRAMES dans Tags.
+        for slot in &scan.slots {
+            let expected =
+                self.subtitle_expected_frames.iter().find(|(t, _)| *t == slot.track.track_number).map(|(_, n)| *n);
+            if expected != Some(slot.blocks.len() as u64) {
+                return Ok(false);
             }
         }
         Ok(true)
