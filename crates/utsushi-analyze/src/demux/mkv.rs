@@ -527,6 +527,8 @@ pub struct MkvDemuxer<R> {
     first_cluster_pos: Option<u64>,
     cluster_positions: Vec<u64>,
     cues: Vec<CueEntry>,
+    /// Positions de `Cluster` (validées, triées, dédupliquées) annoncées par `Cues` pour chaque piste de sous-titres.
+    subtitle_cue_clusters: Vec<(u64, Vec<u64>)>,
     scanned_end: u64,
     attachments_skipped: u32,
     current_cluster_end: Option<u64>,
@@ -618,6 +620,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     }
                     let end = cursor.resolve_end(Some(sz), segment_end, false)?;
                     cues_hook(true);
+                    cursor.begin_scan_buffer();
                     let parsed = parse_cues(
                         &mut cursor,
                         end,
@@ -626,6 +629,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                         &mut total_cue_points,
                         &mut raw_cues,
                     );
+                    cursor.end_scan_buffer();
                     cues_hook(false);
                     parsed?;
                     parsed_cues = true;
@@ -713,8 +717,10 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 }
                 let end = cursor.resolve_end(Some(sz), segment_end, false)?;
                 cues_hook(true);
+                cursor.begin_scan_buffer();
                 let parsed =
                     parse_cues(&mut cursor, end, segment_data_start, segment_end, &mut total_cue_points, &mut raw_cues);
+                cursor.end_scan_buffer();
                 cues_hook(false);
                 parsed?;
             }
@@ -756,6 +762,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         // Convertit les Cues de la piste vidéo sélectionnée en microsecondes et trie par PTS.
         // CF2c-3 : chaque offset de Cues doit être exactement le début d'un Cluster connu (aucune lecture).
         let mut cues = Vec::new();
+        let mut subtitle_cue_clusters: Vec<(u64, Vec<u64>)> = Vec::new();
         for rc in raw_cues {
             if seg_index.cluster_positions.binary_search(&rc.cluster_abs_pos).is_err() {
                 if is_unverifiable_offset(&seg_index, rc.cluster_abs_pos) {
@@ -766,9 +773,19 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             if rc.track == track.track_number {
                 let pts_us = ticks_to_us(i128::from(rc.cue_time), scale_ns)?;
                 cues.push(CueEntry { pts_us, cluster_abs_pos: rc.cluster_abs_pos });
+            } else if parsed_subtitles.iter().any(|s| !s.ambiguous && s.track_number == rc.track) {
+                if let Some((_, list)) = subtitle_cue_clusters.iter_mut().find(|(t, _)| *t == rc.track) {
+                    list.push(rc.cluster_abs_pos);
+                } else {
+                    subtitle_cue_clusters.push((rc.track, vec![rc.cluster_abs_pos]));
+                }
             }
         }
         cues.sort_by_key(|c| c.pts_us);
+        for (_, list) in &mut subtitle_cue_clusters {
+            list.sort_unstable();
+            list.dedup();
+        }
 
         // CF2c-2 : sondage borné du premier bloc vidéo dès l'ouverture (refus si lacé ou introuvable dans la borne).
         if let Some(cluster_pos) = first_cluster_pos {
@@ -793,6 +810,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             first_cluster_pos,
             cluster_positions: seg_index.cluster_positions,
             cues,
+            subtitle_cue_clusters,
             scanned_end: seg_index.scanned_end,
             attachments_skipped: seg_index.attachments_skipped,
             current_cluster_end: None,
@@ -2019,7 +2037,7 @@ fn parse_cues<R: Read + Seek>(
                                 }
                                 _ => {}
                             }
-                            cursor.seek_to(pend)?;
+                            cursor.skip_to(pend)?;
                         }
                         if let (Some(t), Some(rel)) = (track, cluster_pos) {
                             let abs = segment_data_start.checked_add(rel).ok_or(DemuxError::MalformedData)?;
@@ -2031,7 +2049,7 @@ fn parse_cues<R: Read + Seek>(
                     }
                     _ => {}
                 }
-                cursor.seek_to(cend)?;
+                cursor.skip_to(cend)?;
             }
             if let Some(ct) = cue_time {
                 for (t, abs) in positions {
@@ -2044,7 +2062,7 @@ fn parse_cues<R: Read + Seek>(
         } else {
             tick_budget(&mut non_cue_elems)?;
         }
-        cursor.seek_to(elem_end)?;
+        cursor.skip_to(elem_end)?;
     }
     Ok(())
 }

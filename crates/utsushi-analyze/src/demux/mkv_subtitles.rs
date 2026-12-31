@@ -322,7 +322,23 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let mut scan = Scan { slots, limits, elapsed, elements: 0 };
         self.cursor.grouped = true;
         self.cursor.begin_scan_buffer();
-        let outcome = self.scan_segment(&mut scan);
+        let outcome = if let Some(indexed) = self.collect_subtitle_cue_clusters(&scan.slots) {
+            match self.scan_indexed_clusters(&mut scan, &indexed) {
+                Ok(true) => Ok(()),
+                // Index incomplet ou mensonger : repli sur le parcours complet sans sous-titre perdu.
+                Ok(false) => {
+                    for slot in &mut scan.slots {
+                        slot.blocks.clear();
+                        slot.total_bytes = 0;
+                        slot.partial = false;
+                    }
+                    self.scan_segment(&mut scan)
+                }
+                Err(stop) => Err(stop),
+            }
+        } else {
+            self.scan_segment(&mut scan)
+        };
         self.cursor.end_scan_buffer();
         self.cursor.grouped = false;
         if scan.elements > scan.limits.max_elements {
@@ -365,6 +381,57 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             return Err(Stop::Fatal(DemuxError::LimitExceeded));
         }
         Ok(())
+    }
+
+    /// Construit la liste triée/dédupliquée des clusters indexés si **toutes** les pistes demandées ont des `Cues`.
+    fn collect_subtitle_cue_clusters(&self, slots: &[Slot]) -> Option<Vec<(u64, Vec<u64>)>> {
+        if slots.is_empty() {
+            return None;
+        }
+        let mut by_cluster: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
+        for slot in slots {
+            let list =
+                self.subtitle_cue_clusters.iter().find(|(t, _)| *t == slot.track.track_number).map(|(_, l)| l)?;
+            if list.is_empty() {
+                return None;
+            }
+            for &cluster_pos in list {
+                by_cluster.entry(cluster_pos).or_default().push(slot.track.track_number);
+            }
+        }
+        Some(by_cluster.into_iter().collect())
+    }
+
+    /// Parcourt uniquement les clusters annoncés par `Cues`. Renvoie `Ok(false)` dès qu'un cluster annoncé
+    /// n'est pas un `Cluster` valide ou ne contient aucun bloc de la piste promise (index mensonger).
+    fn scan_indexed_clusters(
+        &mut self,
+        scan: &mut Scan<impl FnMut() -> Duration>,
+        indexed: &[(u64, Vec<u64>)],
+    ) -> Flow<bool> {
+        for (cluster_pos, expected_tracks) in indexed {
+            self.tick(scan)?;
+            let before: Vec<(u64, usize)> = expected_tracks
+                .iter()
+                .filter_map(|&t| scan.slots.iter().find(|s| s.track.track_number == t).map(|s| (t, s.blocks.len())))
+                .collect();
+            self.cursor.skip_to(*cluster_pos).map_err(Stop::from_error)?;
+            let (id, size) = self.cursor.read_header(self.segment_end).map_err(Stop::from_error)?;
+            if id != ID_CLUSTER {
+                return Ok(false);
+            }
+            let end = self.cursor.resolve_end(size, self.segment_end, true).map_err(Stop::from_error)?;
+            self.current_cluster_ts = 0;
+            self.scan_cluster(scan, end, size.is_none())?;
+            for (track_num, count_before) in before {
+                if let Some(slot) = scan.slots.iter().find(|s| s.track.track_number == track_num)
+                    && slot.blocks.len() == count_before
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn scan_segment(&mut self, scan: &mut Scan<impl FnMut() -> Duration>) -> Flow<()> {

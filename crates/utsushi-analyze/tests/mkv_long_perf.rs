@@ -129,3 +129,99 @@ fn given_long_mkv_when_scanning_subtitles_then_blocks_are_skipped_without_per_bl
     assert!(s.seeks <= 10, "trop de seeks pendant le balayage sous-titres : {}", s.seeks);
     assert!(s.reads <= 200, "trop de reads pendant le balayage sous-titres : {}", s.reads);
 }
+
+fn build_zz_test_mkv_with_cues(clusters: u32, sub_clusters: &[u32], cue_clusters: &[u32]) -> Vec<u8> {
+    let head = build_mkv_subtitles(&[MkvSubtitleTrack::srt(2, "fra", "ZZ-TEST")]);
+    // Garde uniquement l'en-tete EBML + Segment + Metadata (avant le 1er Cluster).
+    let seg_pos = head.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment");
+    let seg_data_start = {
+        let at = seg_pos + 4;
+        let w = head[at].leading_zeros() as usize + 1;
+        at + w
+    };
+    let first_cluster = head[seg_data_start..].windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).expect("Cluster")
+        + seg_data_start;
+    let meta = head[seg_data_start..first_cluster].to_vec();
+    let ebml_hdr = head[..seg_pos].to_vec();
+
+    // Construit les clusters (chaque cluster a ~16 Kio de video factice pour > 64 Kio au total).
+    let mut video = vec![0u8; 4096];
+    video[..4].copy_from_slice(&(4096u32 - 4).to_be_bytes());
+    video[4] = 0x65;
+    let mut clusters_buf = Vec::new();
+    let mut rel_positions = Vec::new();
+    for c in 0..clusters {
+        rel_positions.push((meta.len() + clusters_buf.len()) as u64);
+        let mut body = element(&[0xE7], &(10_000 + c * 1000).to_be_bytes());
+        for b in 0..4i16 {
+            body.extend(simple_block(1, b * 20, &video));
+        }
+        if sub_clusters.contains(&c) {
+            let mut group = element(&[0xA1], &[0x82, 0, 0, 0, b'Z', b'Z', b'-', b'O', b'K']);
+            group.extend(element(&[0x9B], &500u32.to_be_bytes()));
+            body.extend(element(&[0xA0], &group));
+        }
+        clusters_buf.extend(element(&[0x1F, 0x43, 0xB6, 0x75], &body));
+    }
+
+    // Construit Cues avec une taille connue pour pouvoir le placer avant les clusters.
+    let cues_for = |offset: u64| {
+        let mut cues_body = Vec::new();
+        for &c in cue_clusters {
+            let mut pos_elem = Vec::new();
+            pos_elem.extend(element(&[0xF7], &[2]));
+            let rel = rel_positions[c as usize] + offset;
+            let be = rel.to_be_bytes();
+            let first = be.iter().position(|&b| b != 0).unwrap_or(7);
+            pos_elem.extend(element(&[0xF1], &be[first..]));
+
+            let mut cp = Vec::new();
+            let t = 10_000 + c * 1000;
+            let tbe = t.to_be_bytes();
+            let tfirst = tbe.iter().position(|&b| b != 0).unwrap_or(3);
+            cp.extend(element(&[0xB3], &tbe[tfirst..]));
+            cp.extend(element(&[0xB7], &pos_elem));
+            cues_body.extend(element(&[0xBB], &cp));
+        }
+        element(&[0x1C, 0x53, 0xBB, 0x6B], &cues_body)
+    };
+    let mut cues_len = cues_for(0).len() as u64;
+    let mut cues_elem = cues_for(cues_len);
+    if cues_elem.len() as u64 != cues_len {
+        cues_len = cues_elem.len() as u64;
+        cues_elem = cues_for(cues_len);
+    }
+
+    let mut seg_body = meta;
+    seg_body.extend(cues_elem);
+    seg_body.extend(clusters_buf);
+    let mut out = ebml_hdr;
+    out.extend(element(&[0x18, 0x53, 0x80, 0x67], &seg_body));
+    out
+}
+
+#[test]
+fn given_mkv_with_cues_covering_subtitles_when_scanned_then_only_indexed_clusters_are_visited() {
+    let bytes = build_zz_test_mkv_with_cues(50, &[5, 45], &[5, 45]);
+    let stats = Rc::new(Cell::new(IoStats::default()));
+    let mut demux = MkvDemuxer::open(CountingCursor::new(bytes, Rc::clone(&stats))).expect("open ok");
+    stats.set(IoStats::default());
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    let s = stats.get();
+    assert_eq!(scan.blocks.len(), 2);
+    assert!(!scan.partial);
+    // Sans Cues : parcourt les 50 clusters (~800+ Kio lus).
+    // Avec Cues : ne visite que 2 clusters (~10 reads, <= 5 seeks).
+    assert!(s.reads <= 20, "trop de reads alors que Cues couvre les 2 clusters : {}", s.reads);
+    assert!(s.seeks <= 10, "trop de seeks alors que Cues couvre les 2 clusters : {}", s.seeks);
+}
+
+#[test]
+fn given_mkv_with_lying_cues_when_scanned_then_falls_back_to_full_scan_without_losing_blocks() {
+    // Cues pointe vers le cluster 1 (vide de sous-titre), le vrai bloc est au cluster 40.
+    let bytes = build_zz_test_mkv_with_cues(50, &[40], &[1]);
+    let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("open ok");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert_eq!(scan.blocks.len(), 1, "repli sur parcours complet requis si Cues ment");
+    assert!(!scan.partial);
+}
