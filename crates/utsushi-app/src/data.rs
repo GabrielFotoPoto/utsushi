@@ -1664,15 +1664,65 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn given_a_position_when_the_intro_menu_is_built_then_only_0_05_to_5_00_can_be_retained() {
+    fn given_a_position_when_the_intro_menu_is_built_then_only_0_01_to_5_00_can_be_retained() {
         let dir = TempDir::new();
         let data = dir.data(NOW);
         let menu = |position_us| data.intro_menu(&film(), position_us);
         assert_eq!((menu(42 * SECOND + 900_000).position_secs, menu(42 * SECOND).retained), (42, None));
-        for (secs, settable) in [(3, false), (4, false), (5, true), (300, true), (301, false)] {
+        for (secs, settable) in [(0, false), (1, true), (2, true), (300, true), (301, false)] {
             assert_eq!(menu(secs * SECOND).settable, settable, "D8 : {secs} s");
         }
         assert!(!menu(-SECOND).settable);
+    }
+
+    /// GIVEN un début de 2 s retenu WHEN une autre vidéo du dossier s'ouvre THEN elle démarre à 2 s.
+    #[test]
+    fn given_a_2s_intro_retained_when_another_video_of_the_folder_opens_then_it_starts_at_2_seconds() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert_eq!(data.set_intro(&film(), 2, NOW), Some(true));
+        let reopened = dir.data(NOW + DAY);
+        let another = video("ZZ-TEST-episode-2.mp4");
+        assert_eq!(reopened.intro_start(&another), Some(2));
+        assert_eq!(intro_target_us(2, DURATION), Some(2 * SECOND));
+    }
+
+    /// GIVEN un début de 2 s et une vidéo quittée à 4 s THEN aucune reprise n'est gardée ; à la réouverture, départ à 2 s.
+    #[test]
+    fn given_a_2s_intro_when_the_video_is_left_at_4s_then_no_resume_is_kept_and_reopening_starts_at_2s() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert_eq!(data.set_intro(&film(), 2, NOW), Some(true));
+        let floor = IntroFloor::opened_at(2 * SECOND, true);
+        data.on_leave_from(&film(), 4 * SECOND, DURATION, false, floor, NOW + 1);
+        assert_eq!(data.saved_position(&film()), None);
+        let reopened = dir.data(NOW + 2);
+        assert_eq!(reopened.saved_position(&film()), None);
+        assert_eq!(reopened.intro_start(&film()), Some(2));
+        assert_eq!(intro_target_us(reopened.intro_start(&film()).expect("début"), DURATION), Some(2 * SECOND));
+    }
+
+    /// GIVEN le mode privé ou un dossier exclu WHEN le début change d'une seconde THEN rien n'est écrit sur le disque.
+    #[test]
+    fn given_private_mode_or_an_excluded_folder_when_the_intro_changes_by_one_second_then_nothing_is_written() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        assert_eq!(data.set_intro(&film(), 2, NOW), Some(true));
+        let before = (dir.names(), dir.read("intro.dat"));
+        data.apply(Change::Private(true));
+        assert_eq!(data.set_intro(&film(), 3, NOW + 1), Some(false), "privé : session seule");
+        data.note_intro_used(&film(), NOW + 2);
+        assert_eq!((dir.names(), dir.read("intro.dat")), before, "mode privé : rien d'écrit");
+
+        let excluded_dir = TempDir::new();
+        let (folder, file) = excluded_folder(&excluded_dir);
+        let mut data = excluded_dir.data(NOW);
+        assert_eq!(data.set_intro(&file, 2, NOW), Some(true));
+        assert_eq!(data.add_exclusion(&folder), ExclusionNote::Added);
+        let before = (excluded_dir.names(), excluded_dir.read("intro.dat"));
+        assert_eq!(data.set_intro(&file, 1, NOW + 1), Some(false), "exclu : session seule");
+        data.note_intro_used(&file, NOW + 2);
+        assert_eq!((excluded_dir.names(), excluded_dir.read("intro.dat")), before, "dossier exclu : rien d'écrit");
     }
 
     #[test]

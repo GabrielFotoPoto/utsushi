@@ -8,6 +8,9 @@ use crate::model::END_GUARD_US;
 /// Longueur maximale (en caractères) d'une saisie lue : au-delà, ce n'est pas un temps (et le texte ne sera jamais
 /// recopié tel quel dans un message).
 pub const MAX_INPUT_CHARS: usize = 32;
+/// Bornes du début des vidéos d'un dossier, en secondes (mêmes valeurs que `utsushi-store`).
+pub const INTRO_MIN_SECS: u32 = 1;
+pub const INTRO_MAX_SECS: u32 = 300;
 
 /// Pourquoi une saisie n'est pas acceptée (C79). Le genre seul est gardé ici : le message est traduit par l'interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,14 +31,18 @@ impl TimeError {
     }
 }
 
-/// Lit `text` comme un temps `mm:ss` ou `h:mm:ss` (chiffres ASCII seulement, espaces de bord ignorés) et rend la
-/// cible en microsecondes. Les minutes d'une saisie `mm:ss` ne sont pas bornées à 59 (« 99:00 » est un temps, hors
-/// bornes si le fichier est plus court) ; les secondes le sont toujours, les minutes d'une saisie `h:mm:ss` aussi.
-/// Un temps égal à la durée est accepté (le seek le ramène à la dernière image).
-pub fn parse_time(text: &str, duration_us: i64) -> Result<i64, TimeError> {
+/// Lit `text` comme un temps `mm:ss` ou `h:mm:ss` (chiffres ASCII seulement, espaces de bord ignorés). Avec
+/// `allow_bare`, des chiffres seuls sont aussi lus comme des secondes (« 2 » vaut 2 s pour le début du dossier).
+fn parse_clock_seconds(text: &str, allow_bare: bool) -> Result<u64, TimeError> {
     let text = text.trim();
     if text.chars().count() > MAX_INPUT_CHARS {
         return Err(TimeError::NotATime);
+    }
+    if allow_bare && !text.contains(':') {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(TimeError::NotATime);
+        }
+        return Ok(text.parse::<u64>().unwrap_or(u64::MAX));
     }
     let parts: Vec<&str> = text.split(':').collect();
     let well_formed =
@@ -55,9 +62,28 @@ pub fn parse_time(text: &str, duration_us: i64) -> Result<i64, TimeError> {
         return Err(TimeError::NotATime);
     }
     let total_seconds = u128::from(hours) * 3600 + u128::from(minutes) * 60 + u128::from(seconds);
-    let target_us = total_seconds * 1_000_000;
+    Ok(u64::try_from(total_seconds).unwrap_or(u64::MAX))
+}
+
+/// Lit `text` comme un temps `mm:ss` ou `h:mm:ss` (chiffres ASCII seulement, espaces de bord ignorés) et rend la
+/// cible en microsecondes. Les minutes d'une saisie `mm:ss` ne sont pas bornées à 59 (« 99:00 » est un temps, hors
+/// bornes si le fichier est plus court) ; les secondes le sont toujours, les minutes d'une saisie `h:mm:ss` aussi.
+/// Un temps égal à la durée est accepté (le seek le ramène à la dernière image).
+pub fn parse_time(text: &str, duration_us: i64) -> Result<i64, TimeError> {
+    let total_seconds = parse_clock_seconds(text, false)?;
+    let target_us = u128::from(total_seconds) * 1_000_000;
     match i64::try_from(target_us) {
         Ok(target) if target <= duration_us => Ok(target),
+        _ => Err(TimeError::OutOfRange),
+    }
+}
+
+/// Lit la saisie du début des vidéos d'un dossier : mêmes formes que [`parse_time`], plus des chiffres seuls lus
+/// comme des secondes (« 2 » vaut 2 s), dans les bornes de [`INTRO_MIN_SECS`] à [`INTRO_MAX_SECS`].
+pub fn parse_intro_seconds(text: &str) -> Result<u32, TimeError> {
+    let total_seconds = parse_clock_seconds(text, true)?;
+    match u32::try_from(total_seconds) {
+        Ok(secs) if (INTRO_MIN_SECS..=INTRO_MAX_SECS).contains(&secs) => Ok(secs),
         _ => Err(TimeError::OutOfRange),
     }
 }
