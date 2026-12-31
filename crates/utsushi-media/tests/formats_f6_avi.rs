@@ -20,7 +20,7 @@ use commun::{Outcome, Player, ProcessStats, Step, default_luid, run_to_outcome, 
 use utsushi_analyze::MovDemuxer;
 use utsushi_ipc::{Codec, ErrorCode};
 use utsushi_media::Runtime;
-use utsushi_media::annexb::{packet_to_annexb, parse_avcc};
+use utsushi_media::annexb::{avi_packet_to_annexb, packet_to_annexb, parse_avcc};
 use utsushi_media::gpu::Gpu;
 use utsushi_media::handle_stream::OwnedFile;
 use utsushi_media::mft::{
@@ -68,6 +68,18 @@ fn make_list(list_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
 
 /// Construit un conteneur RIFF/AVI minimal valide avec index `idx1` a partir de paquets video bruts.
 fn mux_avi(width: u32, height: u32, fps: u32, fourcc: &[u8; 4], frames: &[(Vec<u8>, bool)]) -> Vec<u8> {
+    mux_avi_with_private(width, height, fps, fourcc, &[], frames)
+}
+
+/// Comme `mux_avi`, avec les donnees privees du codec a la suite de l'en-tete `strf` (ex. `avcC`).
+fn mux_avi_with_private(
+    width: u32,
+    height: u32,
+    fps: u32,
+    fourcc: &[u8; 4],
+    codec_private: &[u8],
+    frames: &[(Vec<u8>, bool)],
+) -> Vec<u8> {
     let us_per_frame = 1_000_000 / fps;
     let total_frames = frames.len() as u32;
 
@@ -86,8 +98,10 @@ fn mux_avi(width: u32, height: u32, fps: u32, fourcc: &[u8; 4], frames: &[(Vec<u
     strh[24..28].copy_from_slice(&fps.to_le_bytes()); // rate
     strh[32..36].copy_from_slice(&total_frames.to_le_bytes());
 
-    let mut strf = [0u8; 40];
-    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    let mut strf = vec![0u8; 40];
+    strf.extend_from_slice(codec_private);
+    let strf_size = strf.len() as u32;
+    strf[0..4].copy_from_slice(&strf_size.to_le_bytes());
     strf[4..8].copy_from_slice(&(width as i32).to_le_bytes());
     strf[8..12].copy_from_slice(&(height as i32).to_le_bytes());
     strf[12..14].copy_from_slice(&1u16.to_le_bytes());
@@ -137,6 +151,29 @@ fn temp_avi_path(name: &str) -> PathBuf {
 }
 
 // --- Tests CI (sans GPU) : CF6-4 et CF6-5 ---------------------------------------------------------
+
+#[test]
+fn given_an_avi_with_avcc_when_its_packets_are_converted_then_both_layouts_are_accepted_and_garbage_refused() {
+    let config = parse_avcc(&utsushi_analyze::corpus_mkv::avcc_synthetic(100, 1, 0, 0)).expect("avcC");
+    assert_eq!(config.nal_length_size, 4);
+    let prefixed = vec![0, 0, 0, 2, 0x65, 0xAA];
+    assert_eq!(avi_packet_to_annexb(&config, prefixed.clone(), false).unwrap(), [0, 0, 0, 1, 0x65, 0xAA]);
+    let with_params = avi_packet_to_annexb(&config, prefixed, true).unwrap();
+    assert!(with_params.starts_with(&config.parameter_sets_annexb) && with_params.ends_with(&[0, 0, 0, 1, 0x65, 0xAA]));
+
+    // Longueur 0x000001xx : ressemble a un code de depart, mais c'est bien une longueur.
+    let mut long = vec![0, 0, 1, 0x10];
+    long.extend_from_slice(&[0x41; 0x110]);
+    let converted = avi_packet_to_annexb(&config, long, false).unwrap();
+    assert_eq!(converted[..5], [0, 0, 0, 1, 0x41]);
+    assert_eq!(converted.len(), 4 + 0x110);
+
+    for annexb in [vec![0, 0, 0, 1, 0x65, 0xAA, 0xBB], vec![0, 0, 1, 0x65, 0xAA, 0xBB]] {
+        assert_eq!(avi_packet_to_annexb(&config, annexb.clone(), true).unwrap(), annexb);
+    }
+    let garbage = avi_packet_to_annexb(&config, vec![0x7F, 0xFF, 0xFF, 0xFF, 1], false).unwrap_err();
+    assert_eq!(garbage.code, ErrorCode::CorruptMedia);
+}
 
 #[test]
 fn cf6_4_given_excluded_mpeg4_part2_fourccs_when_checked_then_refused() {
@@ -470,6 +507,49 @@ fn synth_h264_avi(name: &str) -> (PathBuf, Spec) {
     let avi_path = temp_avi_path(name);
     fs::write(&avi_path, &avi_bytes).expect("ecriture avi de test");
     (avi_path, spec)
+}
+
+/// Images lues jusqu'a la fin du flux.
+fn count_to_end(source: &mut Source, gpu: &Gpu) -> usize {
+    let mut frames = 0usize;
+    loop {
+        match source.read_next(gpu).expect("read_next AVI") {
+            Next::Frame(_) => frames += 1,
+            Next::Gap => {}
+            Next::EndOfStream => return frames,
+        }
+    }
+}
+
+/// `ffmpeg -c copy` d'un MP4 vers un AVI garde l'`avcC` (dans `strf`) et les paquets prefixes par leur longueur.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_an_avi_copied_from_an_mp4_when_read_then_every_image_until_the_end_and_after_a_seek() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_luid()).expect("GPU D3D11");
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 60);
+    let mut demux = MovDemuxer::open(File::open(video(spec)).expect("ouverture mp4 de synthese")).expect("demux mp4");
+    let avcc = demux.track().codec_private.clone();
+    let config = parse_avcc(&avcc).expect("parse avcC");
+    let (mut prefixed, mut annexb) = (Vec::new(), Vec::new());
+    while let Some(pkt) = demux.next_packet().expect("paquet mp4") {
+        annexb.push((packet_to_annexb(&config, &pkt.data, pkt.keyframe).expect("Annex B"), pkt.keyframe));
+        prefixed.push((pkt.data.to_vec(), pkt.keyframe));
+    }
+    // Le second cas porte un `avcC` mais des paquets deja en Annex B : lisible avant, il doit le rester.
+    for (name, packets) in [("ZZ-TEST-copie-mp4", &prefixed), ("ZZ-TEST-avcc-annexb", &annexb)] {
+        let avi = mux_avi_with_private(spec.width, spec.height, spec.fps, b"avc1", &avcc, packets);
+        let path = temp_avi_path(name);
+        fs::write(&path, avi).expect("ecriture avi de test");
+        let owned = OwnedFile::new(HANDLE(File::open(&path).expect("ouverture avi").into_raw_handle()));
+        let mut source = Source::open(&owned, &gpu, 0).expect("Source::open AVI");
+        assert_eq!(count_to_end(&mut source, &gpu), packets.len(), "{name} : toutes les images");
+        source.seek_in_place(&gpu, 1_000_000).expect("seek");
+        assert!(count_to_end(&mut source, &gpu) > 0, "{name} : des images apres un saut");
+        drop(source);
+        drop(owned);
+        let _ = fs::remove_file(&path);
+    }
 }
 
 #[test]

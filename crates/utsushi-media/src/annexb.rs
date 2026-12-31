@@ -496,6 +496,15 @@ pub fn packet_to_annexb(config: &CodecConfig, packet: &[u8], prepend_params: boo
     Ok(out)
 }
 
+/// Paquet d'un AVI dont l'en-tete porte un `avcC` : prefixe par ses longueurs (copie d'un MP4) ou deja en Annex B.
+/// Les longueurs sont essayees d'abord : `00 00 01 xx` est aussi une longueur valide (256 a 511 octets).
+pub fn avi_packet_to_annexb(config: &CodecConfig, packet: Vec<u8>, prepend_params: bool) -> Result<Vec<u8>, Fail> {
+    match packet_to_annexb(config, &packet, prepend_params) {
+        Err(_) if packet.starts_with(&START_CODE) || packet.starts_with(&START_CODE[1..]) => Ok(packet),
+        converted => converted,
+    }
+}
+
 fn read_nal_length(packet: &[u8], pos: usize, n: usize) -> Result<usize, Fail> {
     if packet.len().saturating_sub(pos) < n {
         return Err(Fail::new(ErrorCode::CorruptMedia, "truncated nal length prefix"));

@@ -2191,6 +2191,10 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             }
             self.seek_pending_present = false;
         }
+        // Lu depuis le début sans une seule image : fichier illisible, pas une fin de lecture.
+        if !self.started && self.resume_target_us == 0 {
+            return Err(Stop::Kind(ErrorKind::Corrupt));
+        }
         Ok(())
     }
 
@@ -3546,6 +3550,35 @@ mod recyclage_fils_tests {
         play.open_start_us = start_us;
         play.resume_target_us = start_us;
         play
+    }
+
+    #[test]
+    fn given_a_stream_without_any_image_when_it_ends_then_corrupt_and_never_a_silent_end() {
+        for start_us in [0, 8_000_000] {
+            let mut play = opened_at(start_us);
+            let (sink, events) = collecting_sink();
+            let mut renderer = FakeRenderer::new([], false);
+            play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+            if start_us > 0 {
+                // Rien après la position d'ouverture : on repart d'abord du début (D2).
+                play.on_message(Message::Eos { epoch: 1 }, &mut renderer, &sink, 1).expect("retour au début");
+            }
+            let end = play.on_message(Message::Eos { epoch: play.epoch }, &mut renderer, &sink, 1);
+            assert!(matches!(end, Err(Stop::Kind(ErrorKind::Corrupt))), "ouverture à {start_us}");
+            assert!(events.lock().expect("events").is_empty());
+        }
+    }
+
+    #[test]
+    fn given_a_seek_past_the_end_before_the_first_image_when_it_ends_then_ended_and_no_error() {
+        let mut play = opened_at(0);
+        let (sink, events) = collecting_sink();
+        let mut renderer = FakeRenderer::new([], false);
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+        play.request_seek(25_000_000, &mut renderer).expect("seek");
+        play.on_message(Message::Eos { epoch: 2 }, &mut renderer, &sink, 1).expect("Eos");
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present");
+        assert_eq!(*events.lock().expect("events"), vec![Event::Ended]);
     }
 
     #[test]
