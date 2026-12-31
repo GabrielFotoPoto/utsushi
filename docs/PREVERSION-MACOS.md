@@ -1,11 +1,11 @@
 # Notice macOS (Apple Silicon)
 
-Utsushi `0.5.0` pour les Mac Apple Silicon, version finale non signee par Apple. Les nouveautes du son de cette version visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le meme numero de version. Version minimale annoncee : macOS 15, **jamais essayee** ; essaye seulement sur macOS 27.
+Utsushi `0.5.0-rc.2` pour les Mac Apple Silicon, pre-version non signee par Apple. Les nouveautes du son de cette pre-version visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le meme numero de version. Version minimale annoncee : macOS 15, **jamais essayee** ; essaye seulement sur macOS 27.
 
 **A savoir**
 
-- **Preferences et retour en arriere vers `0.4.0`** : `preferences.toml` reste en version 4. La `0.4.0` le relit tant qu'aucun des nouveaux reglages son n'y est ecrit, et le refuse entierement (elle ne relit aucun reglage, mode prive compris, le laisse intact, demarre avec valeurs par defaut, mode prive desactive) si un fichier contenant ces cles est repris sous `0.4.0`. Gardez une copie de `preferences.toml` avant mise a jour si vous comptez revenir en `0.4.0`.
-- **Non verifie** : ecoute reelle, compilation et execution locales sur macOS pour cette version (verifiees par la CI macOS), changement de piste tres rapide, bref gel d'image, bip eventuel apres la derniere image, sortie Bluetooth, macOS 15.
+- **Preferences et retour en arriere vers `0.4.0`** : `preferences.toml` reste en version 4. La `0.4.0` le relit tant qu'aucun des nouveaux reglages son n'y est ecrit, et le refuse entierement (elle ne relit aucun reglage, mode prive compris, le laisse intact, demarre avec valeurs par defaut, mode prive desactive) si un fichier contenant ces cles est repris sous `0.4.0`. Gardez une copie de `preferences.toml` avant essai si vous comptez revenir en `0.4.0`.
+- **Non verifie** : ecoute reelle, compilation et execution locales sur macOS pour cette pre-version (verifiees par la CI macOS), changement de piste tres rapide, bref gel d'image, bip eventuel apres la derniere image, sortie Bluetooth, macOS 15.
 
 ## 1. Contenu
 
