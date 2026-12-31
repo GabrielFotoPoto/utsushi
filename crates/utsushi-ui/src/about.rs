@@ -1,7 +1,7 @@
 //! Fenêtre « À propos » (lot A1) : version, licence, composants, adresse du dépôt et engagement « aucun réseau ».
 //!
-//! Rien ici ne lance de programme ni n'ouvre de connexion : la fenêtre ne demande à son hôte que ce que [`AboutHost`]
-//! énumère. La version vient de la compilation, celles des composants du `Cargo.lock` embarqué : aucune n'est saisie
+//! Rien ici n'ouvre de connexion, et rien n'est ouvert sans un clic : la fenêtre ne demande à son hôte que ce que
+//! [`AboutHost`] énumère. La version vient de la compilation, celles des composants du `Cargo.lock` embarqué : aucune n'est saisie
 //! à la main.
 
 use std::path::{Path, PathBuf};
@@ -73,8 +73,9 @@ pub enum AboutNotice {
     None,
     Copied,
     CopyFailed,
-    LicensesPresent,
     LicensesMissing,
+    LicensesFailed,
+    RepositoryFailed,
 }
 
 impl AboutNotice {
@@ -83,8 +84,9 @@ impl AboutNotice {
             AboutNotice::None => 0,
             AboutNotice::Copied => 1,
             AboutNotice::CopyFailed => 2,
-            AboutNotice::LicensesPresent => 3,
-            AboutNotice::LicensesMissing => 4,
+            AboutNotice::LicensesMissing => 3,
+            AboutNotice::LicensesFailed => 4,
+            AboutNotice::RepositoryFailed => 5,
         }
     }
 }
@@ -95,6 +97,10 @@ pub trait AboutHost {
     fn copy(&self, text: &str) -> bool;
     /// Le fichier des licences installé, s'il est là.
     fn licenses(&self) -> Option<PathBuf>;
+    /// Confie l'adresse au navigateur ; faux si le système n'a pas pu.
+    fn open_url(&self, url: &str) -> bool;
+    /// Ouvre `file` comme un texte ; faux si le système n'a pas pu.
+    fn open_text_file(&self, file: &Path) -> bool;
 }
 
 /// Remplit la fenêtre et branche ses gestes ; `close` la ferme (bouton ou Échap).
@@ -128,11 +134,22 @@ pub fn wire(window: &AboutWindow, host: Rc<dyn AboutHost>, close: impl Fn() + 's
             }
         }
     });
+    window.on_open_repository_requested({
+        let (weak, host) = (window.as_weak(), Rc::clone(&host));
+        move || {
+            let opened = host.open_url(REPOSITORY_URL);
+            let notice = if opened { AboutNotice::None } else { AboutNotice::RepositoryFailed };
+            if let Some(window) = weak.upgrade() {
+                window.set_notice(notice.code());
+            }
+        }
+    });
     window.on_licenses_requested({
         let weak = window.as_weak();
         move || {
             let notice = match host.licenses() {
-                Some(_) => AboutNotice::LicensesPresent,
+                Some(file) if host.open_text_file(&file) => AboutNotice::None,
+                Some(_) => AboutNotice::LicensesFailed,
                 None => AboutNotice::LicensesMissing,
             };
             if let Some(window) = weak.upgrade() {
