@@ -150,10 +150,12 @@ pub enum ActionId {
     CopyImage,
     /// Annule l'ecran de choix du dossier de capture (Echap, sans quitter le plein ecran).
     CancelCapturePrompt,
+    /// Passe d'un bouton a l'autre de l'ecran de choix du dossier de capture (Tab et Maj+Tab).
+    CycleCapturePromptFocus,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 82] = [
+    pub const ALL: [ActionId; 83] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -236,6 +238,7 @@ impl ActionId {
         ActionId::CaptureImage,
         ActionId::CopyImage,
         ActionId::CancelCapturePrompt,
+        ActionId::CycleCapturePromptFocus,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -323,6 +326,7 @@ impl ActionId {
             ActionId::CaptureImage => "capture-image",
             ActionId::CopyImage => "copy-image",
             ActionId::CancelCapturePrompt => "cancel-capture-prompt",
+            ActionId::CycleCapturePromptFocus => "cycle-capture-prompt-focus",
         }
     }
 
@@ -644,12 +648,14 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 101] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 103] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+S", Context::Always, "capture-image"),
     ("Ctrl+C", Context::NoControlFocus, "copy-image"),
     ("Escape", Context::CapturePromptShown, "cancel-capture-prompt"),
+    ("Tab", Context::CapturePromptShown, "cycle-capture-prompt-focus"),
+    ("Shift+Tab", Context::CapturePromptShown, "cycle-capture-prompt-focus"),
     ("Ctrl+P", Context::Always, "properties"),
     ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
     ("Ctrl+Shift+S", Context::Always, "toggle-playlist-shuffle"),
@@ -752,7 +758,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 101] = [
 
 /// Liaisons de macOS (maquette M.7). « Ctrl » y est la touche ⌘ : Slint la livre ainsi. Le plein
 /// écran, ⌃⌘F, n'est que dans la barre des menus ([`MacShortcut::of`]).
-pub const MACOS_BINDINGS: [Entry<'static>; 79] = [
+pub const MACOS_BINDINGS: [Entry<'static>; 81] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+S", Context::Always, "capture-image"),
@@ -822,6 +828,8 @@ pub const MACOS_BINDINGS: [Entry<'static>; 79] = [
     ("Right", Context::EndChoiceShown, "end-choice-right"),
     ("Enter", Context::EndChoiceShown, "end-choice-confirm"),
     ("Escape", Context::CapturePromptShown, "cancel-capture-prompt"),
+    ("Tab", Context::CapturePromptShown, "cycle-capture-prompt-focus"),
+    ("Shift+Tab", Context::CapturePromptShown, "cycle-capture-prompt-focus"),
     ("Escape", Context::EndChoiceShown, "close-end-choice"),
     ("Escape", Context::ShortcutsShown, "close-shortcuts"),
     ("Escape", Context::PropertiesShown, "close-properties"),
@@ -1066,11 +1074,14 @@ pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
         (Key::Return, KeyCode::Enter),
         (Key::Escape, KeyCode::Escape),
         (Key::Tab, KeyCode::Tab),
+        (Key::Backtab, KeyCode::Tab),
         (Key::Backspace, KeyCode::Backspace),
         (Key::Menu, KeyCode::Menu),
     ];
-    if let Some((_, code)) = special.iter().find(|(key, _)| char::from(*key) == c) {
-        return Some(Input::Key(*code, modifiers));
+    if let Some((key, code)) = special.iter().find(|(key, _)| char::from(*key) == c) {
+        // Maj+Tab arrive sous son propre caractere : il reste Tab avec Maj.
+        let shift = modifiers.shift || char::from(*key) == char::from(Key::Backtab);
+        return Some(Input::Key(*code, Modifiers { shift, ..modifiers }));
     }
     let function =
         [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12];

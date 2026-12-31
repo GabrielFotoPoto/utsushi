@@ -1667,3 +1667,6 @@ msgstr "Choose another folder"
 
 msgid "Annuler la capture d'image"
 msgstr "Cancel image capture"
+
+msgid "Bouton suivant de l'écran de capture"
+msgstr "Next button of the capture prompt"

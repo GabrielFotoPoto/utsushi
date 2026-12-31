@@ -145,7 +145,8 @@ export component MainWindow inherits Window {
     property <int> keyboard-list: 0;
     function remember-list(list: int, has-focus: bool) {
         if (has-focus) { root.keyboard-list = list; }
-        else if (root.capture-prompt == 0) { root.keyboard-list = 0; }
+        // L'autre liste peut avoir deja pris le clavier : seule la liste memorisee efface le souvenir.
+        else if (root.capture-prompt == 0 && root.keyboard-list == list) { root.keyboard-list = 0; }
     }
     function restore-keyboard() {
         if (root.keyboard-list == 1 && root.playlist-open && !root.fullscreen && !root.minimal) {
@@ -284,6 +285,9 @@ export component MainWindow inherits Window {
     changed screen => { root.rates-open = false; root-focus.focus(); }
     changed fullscreen => { root-focus.focus(); }
     changed minimal => { root.rates-open = false; root-focus.focus(); }
+    // Tab sur l'ecran de capture : la table d'actions le demande, l'ecran deplace son focus.
+    property <int> prompt-focus-tick: 0;
+    public function cycle-capture-prompt-focus() { root.prompt-focus-tick += 1; }
     changed capture-prompt => {
         if (root.capture-prompt == 0 && !root.prefs-open) { root.restore-keyboard(); }
     }
@@ -576,6 +580,8 @@ export component MainWindow inherits Window {
             }
             if root.capture-prompt == 1 && !root.prefs-open : Notice {
                 auto-focus: true;
+                modal: true;
+                focus-tick: root.prompt-focus-tick;
                 text: Texts.capture-first-title;
                 detail: Texts.capture-first-detail(root.capture-prompt-sample);
                 primary-text: Texts.capture-first-choose;
@@ -587,6 +593,8 @@ export component MainWindow inherits Window {
             }
             if root.capture-prompt == 2 && !root.prefs-open : Notice {
                 auto-focus: true;
+                modal: true;
+                focus-tick: root.prompt-focus-tick;
                 text: Texts.capture-missing-title;
                 detail: Texts.capture-missing-detail;
                 primary-text: Texts.capture-missing-choose;

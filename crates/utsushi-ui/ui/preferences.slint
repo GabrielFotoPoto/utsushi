@@ -1220,6 +1220,15 @@ export component Notice inherits Rectangle {
     in property <string> secondary-text;
     in property <string> secondary-name;
     in property <bool> auto-focus: false;
+    // Ecran modal : chaque pas de `focus-tick` (Tab, Maj+Tab) passe d'un de ses deux boutons a l'autre, ou lui
+    // rend le clavier.
+    in property <bool> modal: false;
+    in property <int> focus-tick: 0;
+    property <int> secondary-tick: 0;
+    changed focus-tick => {
+        if (!root.modal) { return; }
+        if (primary-btn.has-focus) { root.secondary-tick += 1; } else { root.focus-primary(); }
+    }
     callback primary();
     callback secondary();
     public function focus-primary() {
@@ -1263,6 +1272,8 @@ export component Notice inherits Rectangle {
                 name: root.secondary-name;
                 text: root.secondary-text;
                 clicked => { root.secondary(); }
+                property <int> tick: root.secondary-tick;
+                changed tick => { self.take-focus(); }
             }
         }
     }

@@ -675,8 +675,8 @@ impl App {
     /// Une ligne de menu ou sa touche. ⌘W ferme d'abord ce qui est devant : un panneau, puis le fichier, puis la fenêtre.
     fn on_menu(&self, action: ActionId) {
         self.on_activity();
-        // Les raccourcis ⌘ ne passent pas par la table des touches : l'ecran de capture les arrete ici.
-        if self.model.borrow().is_capture_prompt_shown() {
+        // Les raccourcis ⌘ ne passent pas par la table des touches : l'ecran de capture les arrete ici, sauf ⌘W.
+        if self.model.borrow().is_capture_prompt_shown() && action != ActionId::CloseFile {
             return;
         }
         if action != ActionId::CloseFile {
@@ -701,6 +701,7 @@ impl App {
         let closing = {
             let model = self.model.borrow();
             match model.screen() {
+                _ if model.is_capture_prompt_shown() => Some(ActionId::CancelCapturePrompt),
                 _ if model.preferences_open() => Some(ActionId::ClosePreferences),
                 _ if model.error().is_some() => Some(ActionId::DismissError),
                 Screen::Empty => None,
@@ -835,6 +836,7 @@ impl App {
                 Effect::CaptureImage => self.capture_image_to_file(),
                 Effect::CopyImage => self.copy_image_to_clipboard(),
                 Effect::CancelCapturePrompt => self.cancel_pending_capture(),
+                Effect::CycleCapturePromptFocus => self.main.invoke_cycle_capture_prompt_focus(),
             }
         }
         self.resume_playback();
@@ -1172,6 +1174,7 @@ impl App {
     }
 
     fn on_failed(&self, error: UserError) {
+        self.cancel_pending_capture();
         if let Some(index) = self.playlist_opening.take()
             && !self.playlist.borrow().is_empty()
         {

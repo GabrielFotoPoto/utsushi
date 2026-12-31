@@ -1105,6 +1105,7 @@ impl App {
                 Effect::CaptureImage => self.capture_image_to_file(),
                 Effect::CopyImage => self.copy_image_to_clipboard(),
                 Effect::CancelCapturePrompt => self.cancel_pending_capture(),
+                Effect::CycleCapturePromptFocus => self.main.invoke_cycle_capture_prompt_focus(),
             }
         }
         self.refresh();
@@ -1492,6 +1493,7 @@ impl App {
                     return;
                 }
                 self.close_menu(true);
+                self.cancel_pending_capture();
                 if let Some(idx) = self.playlist_opening_index.take()
                     && !self.playlist_paths.borrow().is_empty()
                 {
@@ -5536,5 +5538,31 @@ mod tests {
         let guard = body.find("is_capture_prompt_shown()").expect("garde de l'écran de capture");
         let dispatch = body.find("model.perform(action)").expect("exécution de l'action");
         assert!(guard < dispatch, "la garde précède toute action");
+    }
+
+    /// ⌘W ferme ce qui est devant : avec l'écran de capture, il annule la capture et rien d'autre.
+    #[test]
+    fn macos_cmd_w_cancels_the_capture_prompt_only() {
+        let source = include_str!("macos/app.rs");
+        let body = &source[source.find("fn on_menu(&self, action: ActionId)").expect("on_menu")..];
+        let body = &body[..body.find("fn owns(").expect("fin de on_menu")];
+        assert!(body.contains("is_capture_prompt_shown() && action != ActionId::CloseFile"));
+        let panels = body.find("is_in_front(has_key_window)").expect("panneaux devant");
+        let cancel = body.find("Some(ActionId::CancelCapturePrompt)").expect("annulation de la capture");
+        let close = body.find("self.close_file()").expect("fermeture du fichier");
+        assert!(panels < cancel && cancel < close);
+    }
+
+    /// Un échec de lecture abandonne la capture en attente : ses pixels ne restent pas en mémoire.
+    #[test]
+    fn a_playback_failure_drops_the_pending_capture() {
+        let windows = include_str!("app.rs");
+        let arm = &windows[windows.find("Event::Failed { error, serial } => {").expect("bras Windows")..];
+        let arm = &arm[..arm.find("playlist_opening_index").expect("suite du bras")];
+        assert!(arm.contains("self.cancel_pending_capture();"), "Windows");
+        let mac = include_str!("macos/app.rs");
+        let handler = &mac[mac.find("fn on_failed(&self, error: UserError)").expect("on_failed")..];
+        let handler = &handler[..handler.find("playlist_opening").expect("suite de on_failed")];
+        assert!(handler.contains("self.cancel_pending_capture();"), "macOS");
     }
 }

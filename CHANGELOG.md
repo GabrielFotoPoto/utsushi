@@ -6,7 +6,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ### Corrigé
 
-- **Écran de capture** : tant qu'il est affiché, les touches, les raccourcis et les gestes sur la vidéo n'agissent plus derrière lui (liste des chapitres, liste de lecture, lecture). Échap annule la capture sans fermer la liste, qui retrouve ensuite le clavier.
+- **Écran de capture** : tant qu'il est affiché, les touches, les raccourcis et les gestes sur la vidéo n'agissent plus derrière lui (liste des chapitres, liste de lecture, lecture). Échap annule la capture sans fermer la liste, qui retrouve ensuite le clavier. Tab et Maj+Tab restent entre ses boutons, Cmd+W (macOS) annule la capture seulement, et un échec de lecture abandonne la capture en attente.
 
 ## [0.5.0] - 2026-12-31
 

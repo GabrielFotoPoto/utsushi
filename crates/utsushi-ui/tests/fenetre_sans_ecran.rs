@@ -82,6 +82,11 @@ impl Wiring {
                 {
                     window.invoke_capture_prompt_cancel();
                 }
+                if effects.contains(&utsushi_ui::Effect::CycleCapturePromptFocus)
+                    && let Some(window) = weak.upgrade()
+                {
+                    window.invoke_cycle_capture_prompt_focus();
+                }
             }
             bound
         }

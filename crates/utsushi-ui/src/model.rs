@@ -175,6 +175,8 @@ pub enum Effect {
     CopyImage,
     /// Annuler l'ecran de choix du dossier de capture (issue #75).
     CancelCapturePrompt,
+    /// Passer au bouton suivant de l'ecran de choix du dossier de capture.
+    CycleCapturePromptFocus,
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -1038,6 +1040,13 @@ impl Model {
                 if self.capture_prompt_open {
                     self.capture_prompt_open = false;
                     vec![Effect::CancelCapturePrompt]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::CycleCapturePromptFocus => {
+                if self.capture_prompt_open {
+                    vec![Effect::CycleCapturePromptFocus]
                 } else {
                     Vec::new()
                 }
