@@ -139,6 +139,37 @@ fn given_the_install_folder_when_the_license_file_is_looked_for_then_only_a_real
 }
 
 #[test]
+fn given_windows_attributes_when_the_reparse_point_bit_is_set_then_the_file_is_refused() {
+    const REPARSE_POINT: u32 = 0x400;
+    const ARCHIVE: u32 = 0x20;
+    assert!(about::plain_attributes(ARCHIVE));
+    assert!(!about::plain_attributes(REPARSE_POINT));
+    assert!(!about::plain_attributes(ARCHIVE | REPARSE_POINT));
+}
+
+#[test]
+fn given_the_license_file_is_a_link_when_looked_for_then_it_is_refused() {
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ZZ-TEST-a-propos-lien");
+    std::fs::create_dir_all(&folder).expect("dossier");
+    let target = folder.join("ZZ-TEST-cible.txt");
+    std::fs::write(&target, b"ZZ-TEST").expect("cible");
+    let link = folder.join(about::LICENSES_FILE);
+    if !link.is_symlink() {
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&target, &link);
+        if let Err(error) = created {
+            // Droit de créer un lien absent : la règle reste couverte par le test des attributs.
+            eprintln!("lien symbolique non créé, cas non joué : {error}");
+            return;
+        }
+    }
+
+    assert_eq!(about::licenses_beside(&folder.join("utsushi.exe")), None);
+}
+
+#[test]
 fn given_the_about_window_when_used_then_copy_licenses_and_escape_behave_and_opening_asks_nothing() {
     let stash: Stash = Rc::default();
     slint::platform::set_platform(Box::new(Headless(Rc::clone(&stash)))).expect("plate-forme hors écran");

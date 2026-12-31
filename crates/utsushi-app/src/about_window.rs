@@ -56,7 +56,7 @@ fn url_launch(url: &str) -> Option<Launch> {
 }
 
 fn text_launch(file: &Path) -> Option<Launch> {
-    if !file.is_file() {
+    if !about::is_plain_file(file) {
         return None;
     }
     Some(Launch { file: wide(file.as_os_str())?, class: Some(wide(OsStr::new(".txt"))?) })
@@ -202,6 +202,30 @@ mod tests {
         String::from_utf16(&wide[..wide.len() - 1]).expect("UTF-16")
     }
 
+    /// Dossier de test sous `target`, laissé en place.
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp").join(name);
+        fs::create_dir_all(&dir).expect("dossier");
+        dir
+    }
+
+    #[test]
+    fn given_the_license_file_is_a_link_when_launched_then_it_is_refused() {
+        let dir = test_dir("ZZ-TEST-utsushi-licences-lien");
+        let target = dir.join("ZZ-TEST-cible.txt");
+        fs::write(&target, b"ZZ-TEST").expect("cible");
+        let link = dir.join(about::LICENSES_FILE);
+        if !link.is_symlink()
+            && let Err(error) = std::os::windows::fs::symlink_file(&target, &link)
+        {
+            // Droit de créer un lien absent : la règle est couverte par `utsushi-ui/tests/a_propos.rs`.
+            eprintln!("lien symbolique non créé, cas non joué : {error}");
+            return;
+        }
+
+        assert!(text_launch(&link).is_none());
+    }
+
     #[test]
     fn given_the_repository_button_when_launched_then_only_the_fixed_address_is_passed() {
         let launch = url_launch(about::REPOSITORY_URL).expect("adresse");
@@ -224,8 +248,7 @@ mod tests {
 
     #[test]
     fn given_the_license_file_when_launched_then_it_is_forced_to_open_as_text() {
-        let dir = std::env::temp_dir().join("ZZ-TEST-utsushi-licences");
-        fs::create_dir_all(&dir).expect("dossier");
+        let dir = test_dir("ZZ-TEST-utsushi-licences");
         let file = dir.join(about::LICENSES_FILE);
         fs::write(&file, b"ZZ-TEST").expect("fichier");
         let launch = text_launch(&file).expect("fichier présent");
@@ -235,8 +258,7 @@ mod tests {
 
     #[test]
     fn given_no_file_or_a_folder_or_a_zero_in_the_path_when_launched_then_it_is_refused() {
-        let dir = std::env::temp_dir().join("ZZ-TEST-utsushi-licences-absentes");
-        fs::create_dir_all(&dir).expect("dossier");
+        let dir = test_dir("ZZ-TEST-utsushi-licences-absentes");
         assert!(text_launch(&dir.join(about::LICENSES_FILE)).is_none(), "absent");
         assert!(text_launch(&dir).is_none(), "dossier");
         assert!(text_launch(&PathBuf::from("ZZ-TEST\0")).is_none(), "zéro");

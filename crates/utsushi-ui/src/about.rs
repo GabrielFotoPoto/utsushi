@@ -64,7 +64,23 @@ pub fn components() -> Vec<Component> {
 /// Le fichier des licences à côté de `executable`, seulement s'il y est : aucun autre emplacement n'est essayé.
 pub fn licenses_beside(executable: &Path) -> Option<PathBuf> {
     let file = executable.parent()?.join(LICENSES_FILE);
-    file.is_file().then_some(file)
+    is_plain_file(&file).then_some(file)
+}
+
+/// Un fichier ordinaire, sans rien suivre : un lien (vers un autre fichier ou un partage réseau) est refusé.
+pub fn is_plain_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else { return false };
+    #[cfg(windows)]
+    if !plain_attributes(std::os::windows::fs::MetadataExt::file_attributes(&metadata)) {
+        return false;
+    }
+    metadata.is_file()
+}
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT` absent des attributs Windows : aucun point de réanalyse, quel qu'il soit.
+pub fn plain_attributes(attributes: u32) -> bool {
+    const REPARSE_POINT: u32 = 0x400;
+    attributes & REPARSE_POINT == 0
 }
 
 /// Le message montré en haut de la fenêtre (`ui/apropos.slint` lit le même code).
