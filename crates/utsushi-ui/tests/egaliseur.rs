@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType};
-use slint::platform::{Key, Platform, PlatformError, WindowAdapter, WindowEvent};
+use slint::platform::{Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, Model as _, PhysicalSize, SharedString};
 use utsushi_ui::actions::{ContextState, equalizer_step, input_from_slint};
 use utsushi_ui::menu::ContextMenu;
@@ -181,4 +181,54 @@ fn given_the_equalizer_window_when_driven_by_keyboard_then_bands_move_and_the_fo
         }
     }
     panic!("« Remettre à plat » jamais atteint au clavier");
+}
+
+/// Glisser à la souris : le curseur suit le pointeur, une demande par nouvelle valeur, bornée à ±12 dB. Aux deux
+/// tailles : la petite fenêtre défile, et le défilement ne doit pas voler le glissement.
+#[test]
+fn given_the_equalizer_window_when_a_band_is_dragged_with_the_mouse_then_it_follows_the_pointer() {
+    let stash: Stash = Rc::default();
+    slint::platform::set_platform(Box::new(Headless(Rc::clone(&stash)))).expect("plate-forme hors écran");
+    let window = EqualizerWindow::new().expect("fenêtre");
+    let bands: Rc<RefCell<Vec<(i32, i32)>>> = Rc::default();
+    window.on_band_changed({
+        let (bands, weak) = (Rc::clone(&bands), window.as_weak());
+        move |band, db| {
+            bands.borrow_mut().push((band, db));
+            // Comme le lecteur : le gain demandé revient dans la fenêtre.
+            let gains = (0..5).map(|i| if i == band { db } else { 0 }).collect::<Vec<i32>>();
+            weak.unwrap().set_gains(slint::ModelRc::new(slint::VecModel::from(gains)));
+        }
+    });
+    window.show().expect("affichage");
+
+    for height in [520, 340] {
+        bands.borrow_mut().clear();
+        window.set_gains(slint::ModelRc::new(slint::VecModel::from(vec![0; 5])));
+        let size = (600, height);
+        render(&stash, window.window(), size, None);
+        window.invoke_focus_band(2);
+        render(&stash, window.window(), size, None);
+        slint::platform::update_timers_and_animations();
+        // Le curseur focalisé est au centre de la fenêtre ; sa hauteur est publiée.
+        let (top, bottom) = (window.get_focused_top(), window.get_focused_bottom());
+        let at = |part: f32| slint::LogicalPosition::new(296.0, top + (bottom - top) * part);
+
+        let button = PointerEventButton::Left;
+        window.window().dispatch_event(WindowEvent::PointerMoved { position: at(0.5) });
+        window.window().dispatch_event(WindowEvent::PointerPressed { position: at(0.5), button });
+        for part in [0.4, 0.3, 0.25, 0.1, -0.5] {
+            std::thread::sleep(Duration::from_millis(60));
+            slint::platform::update_timers_and_animations();
+            window.window().dispatch_event(WindowEvent::PointerMoved { position: at(part) });
+            render(&stash, window.window(), size, None);
+        }
+        window.window().dispatch_event(WindowEvent::PointerReleased { position: at(-0.5), button });
+
+        let seen = bands.borrow().clone();
+        assert!(seen.len() >= 3, "{height} : le glissement n'est pas suivi : {seen:?}");
+        assert!(seen.iter().all(|(band, db)| *band == 2 && (-12..=12).contains(db)), "{height} : {seen:?}");
+        assert!(seen.windows(2).all(|pair| pair[0] != pair[1]), "{height} : demandes répétées : {seen:?}");
+        assert_eq!(seen.last(), Some(&(2, 12)), "{height} : borné en haut");
+    }
 }

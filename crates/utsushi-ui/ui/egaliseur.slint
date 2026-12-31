@@ -13,6 +13,8 @@ component Band inherits VerticalLayout {
     callback focused(length, length);
     out property <bool> has-focus: fs.has-focus;
     public function take-focus() { fs.focus(); }
+    // Pointeur sur le curseur : le défilement à la souris est suspendu, sinon il prend le glissement.
+    out property <bool> grabbing: pointer.has-hover || pointer.pressed;
     spacing: Theme.spacing * 0.5;
     alignment: start;
 
@@ -55,10 +57,16 @@ component Band inherits VerticalLayout {
             border-radius: 3px;
             background: Theme.accent;
         }
-        TouchArea {
+        // Clic et glissement : une demande seulement quand la valeur change, bornée aux extrémités du rail.
+        pointer := TouchArea {
             x: (parent.width - self.width) / 2;
             width: 30px;
-            clicked => { root.changed-to(round(12 - self.mouse-y / self.height * 24)); }
+            function pick() {
+                let db = round(max(-12, min(12, 12 - self.mouse-y / self.height * 24)));
+                if (db != root.value) { root.changed-to(db); }
+            }
+            moved => { self.pick(); }
+            clicked => { self.pick(); }
         }
         FocusRing { shown: fs.has-focus; }
     }
@@ -190,6 +198,7 @@ export component EqualizerWindow inherits Window {
 
                 scroll := Scroller {
                     vertical-stretch: 1;
+                    interactive: !(b0.grabbing || b1.grabbing || b2.grabbing || b3.grabbing || b4.grabbing);
                     content-height: body.preferred-height;
 
                     body := VerticalLayout {

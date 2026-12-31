@@ -3,14 +3,14 @@
 use std::rc::Weak;
 use std::time::Duration;
 
-use slint::{ComponentHandle, Model as _, ModelRc, Timer, VecModel};
+use slint::{ComponentHandle, Model as _, ModelRc, Timer, TimerMode, VecModel};
 use utsushi_ui::actions::{ActionId, ContextState, Modifiers, equalizer_step, input_from_slint};
 
 use super::equalizer_state::{chosen, margin_db, window_rect, with_band};
-use super::{APP, App, rect_of, work_area_near};
+use super::{APP, App, VOLUME_SAVE_DELAY, rect_of, work_area_near};
 use crate::app::EngineCommand;
 use crate::audio::{AudioProcessing, equalizer_db_of};
-use crate::data::{Change, ExclusionNote};
+use crate::data::{ExclusionNote, PanelNote};
 use crate::shortcuts_window::EqualizerPopup;
 
 /// Actions de la table que la fenêtre laisse au lecteur : le saut dans la vidéo, et ce qui la ferme.
@@ -111,16 +111,31 @@ impl App {
         window.set_no_audio(no_audio);
     }
 
-    /// Un réglage choisi dans la fenêtre : entendu tout de suite, enregistré si les règles le permettent.
+    /// Un réglage choisi dans la fenêtre : entendu tout de suite, écrit après le même délai de calme que le volume.
     fn set_equalizer(&self, setting: utsushi_store::prefs::EqualizerSetting) {
-        let change = Change::AudioEqualizer(setting);
-        let saved = self.file_choice.borrow_mut().apply_setting(&mut self.data.borrow_mut(), change);
-        self.note.set(saved.into());
+        self.data.borrow_mut().preview_equalizer(setting);
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(std::rc::Rc::downgrade));
+        self.equalizer_timer.start(TimerMode::SingleShot, VOLUME_SAVE_DELAY, move || {
+            if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                app.flush_equalizer();
+            }
+        });
+        self.note.set(PanelNote::None);
         self.excluded_note.set(ExclusionNote::None);
         let prefs = self.data.borrow().preferences();
         self.send(EngineCommand::SetAudioProcessing(AudioProcessing::from_prefs(&prefs)));
         self.sync_data();
         self.sync_equalizer();
+    }
+
+    /// Écrit le réglage en attente, si les règles le permettent ; sans attente, ne fait rien.
+    pub(super) fn flush_equalizer(&self) {
+        self.equalizer_timer.stop();
+        let saved = self.data.borrow_mut().save_equalizer();
+        if let Some(saved) = saved {
+            self.note.set(saved.into());
+            self.sync_data();
+        }
     }
 
     fn equalizer_action(&self, action: ActionId) {

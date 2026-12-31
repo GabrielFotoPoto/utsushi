@@ -452,6 +452,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         osd: RefCell::new(Osd::new()),
         osd_timer: Timer::default(),
         volume_timer: Timer::default(),
+        equalizer_timer: Timer::default(),
         volume_save: Cell::new(VolumeSaveSchedule::default()),
         bitrate_timer: Timer::default(),
         model: RefCell::new({
@@ -656,6 +657,7 @@ struct App {
     osd: RefCell<Osd>,
     osd_timer: Timer,
     volume_timer: Timer,
+    equalizer_timer: Timer,
     volume_save: Cell<VolumeSaveSchedule>,
     /// Sondage du débit vidéo, une fois par seconde tant que l'indicateur est actif (2.16, C74).
     bitrate_timer: Timer,
@@ -1739,6 +1741,7 @@ impl App {
             let weak = weak.clone();
             move || {
                 if let Some(app) = with(&weak) {
+                    app.flush_equalizer();
                     app.data.borrow_mut().replace_faulty_file(unix_now());
                     app.sync_data();
                 }
@@ -1794,6 +1797,8 @@ impl App {
     /// Un réglage du panneau : appliqué tout de suite, enregistré si les règles le permettent (C31).
     fn on_pref_set(&self, name: &str, value: i32) {
         let Some(change) = Change::from_panel(name, value) else { return };
+        // Avant : ce réglage-là peut changer les règles d'écriture (mode privé).
+        self.flush_equalizer();
         let saved = self.file_choice.borrow_mut().apply_setting(&mut self.data.borrow_mut(), change);
         self.note.set(saved.into());
         self.excluded_note.set(ExclusionNote::None);
@@ -3066,6 +3071,8 @@ impl App {
             unix_now(),
         );
         drop(file);
+        // La liste des pistes est arrivée avant la piste externe : le message « pas de son » doit disparaître.
+        self.sync_equalizer();
         if let Some(AudioTrackUiUpdate::External { label }) = update {
             self.main.set_audio_track_index(0);
             self.main.set_audio_notice_id("".into());
@@ -3594,6 +3601,7 @@ impl App {
     /// Arrête le moteur (fils tués, rendu libéré) **avant** de détruire la fenêtre fille de la vidéo.
     fn shutdown(&self) {
         self.flush_volume();
+        self.flush_equalizer();
         // Le fils de sous-titres s'arrête tout de suite, sans attendre la fin du moteur ni celle du processus.
         self.subtitle_jobs.cancel_all();
         // Le tube se ferme d'abord : plus aucune commande ne peut arriver pendant l'arrêt. Le drapeau libère d'abord le
@@ -3893,6 +3901,37 @@ mod tests {
         let body = &body[..end];
         assert!(body.contains(".set_intro(path, secs, unix_now())"), "même appel à set_intro");
         assert!(body.contains("OsdMessage::IntroSet { secs, session: !written }"), "même message à l'écran");
+    }
+
+    /// Égaliseur : une bande changée s'entend tout de suite et s'écrit après le délai du volume, au plus tard à la
+    /// fermeture. Garde de régression sur la source (`App` n'est pas constructible sans fenêtre).
+    #[test]
+    fn given_the_equalizer_when_read_then_saving_waits_like_the_volume_and_is_flushed_before_closing() {
+        fn body_of<'a>(source: &'a str, needle: &str) -> &'a str {
+            let rest = &source[source.find(needle).expect(needle)..];
+            &rest[..rest[needle.len()..].find("\n    fn ").map_or(rest.len(), |end| end + needle.len())]
+        }
+        let app = include_str!("app.rs");
+        let app = &app[..app.find("mod tests {").expect("module de tests")];
+        let set = body_of(include_str!("app/equalizer.rs"), "fn set_equalizer(&self");
+        assert!(set.contains("preview_equalizer(setting)") && set.contains("SetAudioProcessing"));
+        assert!(set.contains("equalizer_timer.start(TimerMode::SingleShot, VOLUME_SAVE_DELAY"));
+        assert!(!set.contains("apply_setting"), "une écriture par pas de bande");
+        assert!(body_of(app, "fn shutdown(&self)").contains("self.flush_equalizer();"));
+        let pref = body_of(app, "fn on_pref_set");
+        let flushed = pref.find("self.flush_equalizer();").expect("réglage en attente écrit");
+        assert!(flushed < pref.find(".apply_setting(").expect("autre réglage"));
+    }
+
+    /// Le moteur annonce la liste des pistes avant la piste externe : sans seconde recopie, la fenêtre Égaliseur
+    /// garderait « pas de son ». Garde de régression sur la source.
+    #[test]
+    fn given_an_external_track_when_it_starts_then_the_equalizer_window_is_refreshed() {
+        let source = include_str!("app.rs");
+        let from = source.find("fn dispatch_external_audio_track_event").expect("piste externe");
+        let body = &source[from..];
+        let body = &body[..body[1..].find("\n    fn ").map_or(body.len(), |i| i + 1)];
+        assert!(body.contains("self.sync_equalizer();"));
     }
 
     /// Lot Z3 : un menu ouvert décrit le fichier affiché ; il se ferme quand ce fichier part (suivant, fermeture,

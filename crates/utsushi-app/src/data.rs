@@ -437,6 +437,8 @@ pub struct Data {
     session_subtitles: Option<(Option<SubtitleLanguage>, Option<SubtitleChoice>)>,
     /// Langue audio retenue en mémoire seulement (mode privé, dossier exclu, préférences refusées).
     session_audio_language: Option<SubtitleLanguage>,
+    /// Réglage d'égaliseur entendu mais pas encore écrit (les bandes changent par rafales).
+    pending_equalizer: Option<EqualizerSetting>,
 }
 
 impl Data {
@@ -447,6 +449,7 @@ impl Data {
             is_held_elsewhere: false,
             session_subtitles: None,
             session_audio_language: None,
+            pending_equalizer: None,
         }
     }
 
@@ -458,6 +461,7 @@ impl Data {
             is_held_elsewhere: false,
             session_subtitles: None,
             session_audio_language: None,
+            pending_equalizer: None,
         }
     }
 
@@ -481,6 +485,7 @@ impl Data {
             is_held_elsewhere: true,
             session_subtitles: None,
             session_audio_language: None,
+            pending_equalizer: None,
         }
     }
 
@@ -498,7 +503,21 @@ impl Data {
         if let Some(language) = self.session_audio_language {
             prefs.audio_language = Some(language);
         }
+        if let Some(setting) = self.pending_equalizer {
+            prefs.audio_equalizer = setting;
+        }
         prefs
+    }
+
+    /// Le réglage vaut tout de suite pour la session ; [`Self::save_equalizer`] l'écrit.
+    pub fn preview_equalizer(&mut self, setting: EqualizerSetting) {
+        self.pending_equalizer = Some(setting.normalized());
+    }
+
+    /// Écrit le réglage en attente selon les règles des autres réglages ; `None` : rien n'attendait.
+    pub fn save_equalizer(&mut self) -> Option<Saved> {
+        let setting = self.pending_equalizer.take()?;
+        Some(self.apply(Change::AudioEqualizer(setting)))
     }
 
     /// La seule base de ce qui s'écrit.
@@ -643,6 +662,7 @@ impl Data {
     pub fn reset(&mut self, now: u64) -> bool {
         self.session_subtitles = None;
         self.session_audio_language = None;
+        self.pending_equalizer = None;
         match &mut self.store {
             Some(store) => store.reset_preferences(now).is_ok(),
             None => {
@@ -2347,6 +2367,49 @@ pub(crate) mod tests {
         assert_eq!(data.apply(Change::Private(false)), Saved::Written);
         drop(data);
         assert_eq!(dir.data(NOW + DAY).preferences().audio_equalizer, EqualizerSetting::Bass);
+    }
+
+    #[test]
+    fn given_bands_moved_in_a_row_when_previewed_then_the_sound_follows_and_the_file_is_written_only_on_save() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        let before = dir.read("preferences.toml");
+
+        data.preview_equalizer(EqualizerSetting::Custom([1, 0, 0, 0, 0]));
+        data.preview_equalizer(EqualizerSetting::Custom([2, 0, 0, 0, 40]));
+        assert_eq!(data.preferences().audio_equalizer, EqualizerSetting::Custom([2, 0, 0, 0, 12]));
+        assert_eq!(dir.read("preferences.toml"), before);
+
+        assert_eq!(data.save_equalizer(), Some(Saved::Written));
+        assert_eq!(data.save_equalizer(), None);
+        drop(data);
+        assert_eq!(dir.data(NOW + DAY).preferences().audio_equalizer, EqualizerSetting::Custom([2, 0, 0, 0, 12]));
+    }
+
+    #[test]
+    fn given_an_equalizer_waiting_to_be_saved_when_the_settings_are_reset_then_it_is_dropped() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        data.preview_equalizer(EqualizerSetting::Bass);
+
+        assert!(data.reset(NOW));
+        assert_eq!(data.preferences().audio_equalizer, EqualizerSetting::Flat);
+        assert_eq!(data.save_equalizer(), None);
+    }
+
+    #[test]
+    fn given_private_mode_when_a_previewed_equalizer_is_saved_then_nothing_is_written() {
+        let dir = TempDir::new();
+        let original = b"version = 4\nprivate_mode = true\n";
+        dir.put("preferences.toml", original);
+        let mut data = dir.data(NOW);
+        data.preview_equalizer(EqualizerSetting::Bass);
+
+        assert_eq!(data.save_equalizer(), Some(Saved::NotSaved(NotSaved::PrivateMode)));
+        assert_eq!(data.preferences().audio_equalizer, EqualizerSetting::Bass);
+        assert_eq!(dir.read("preferences.toml"), original);
     }
 
     #[test]
