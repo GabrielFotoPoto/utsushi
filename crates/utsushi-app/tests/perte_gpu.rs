@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use commun::*;
 use f2d4_commun::direct_children;
+use utsushi_app::audio::last_audio_block_telemetry;
 use utsushi_app::engine::{Command, Event};
 use utsushi_ui::ErrorKind;
 
@@ -73,9 +74,15 @@ fn given_an_mkv_with_sound_when_the_gpu_is_lost_then_it_resumes_with_its_sound_a
     play(&mut harness, &mkv_fixture());
     let before = position_after(&harness, Duration::from_millis(500));
     let children = direct_children().len();
+    let (blocks, epoch, _) = last_audio_block_telemetry();
+    assert!(blocks > 0, "le son doit jouer avant la perte");
     harness.engine.send(Command::LoseGpu);
     let events = harness.collect(Duration::from_millis(2500));
     assert_resumed(&events, before);
+    // Seul le saut de la reprise change l'époque : un bloc envoyé avant, même reçu après la perte, garde l'ancienne.
+    let (blocks_after, epoch_after, pts_us) = last_audio_block_telemetry();
+    assert!(blocks_after > blocks && epoch_after > epoch, "aucun nouveau bloc de son : {epoch} puis {epoch_after}");
+    assert!(pts_us >= before + 500_000, "le son n'avance plus : {pts_us}, perte vers {before}");
     assert!(!events.iter().any(|e| matches!(e, Event::AudioNotice { .. })), "{events:?}");
     assert_eq!(direct_children().len(), children, "{:?}", direct_children());
 }
