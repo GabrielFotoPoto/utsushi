@@ -1156,8 +1156,56 @@ fn given_second_track_uid_over_8_bytes_then_counts_as_duplicate_and_full_scan() 
 }
 
 #[test]
+fn given_first_track_uid_over_8_bytes_then_counts_as_duplicate_and_full_scan() {
+    // La piste 2 a un 1er TrackUID de 9 octets (> 8) suivi d'un 2e TrackUID valide (0x2222) :
+    // le 1er doit deja marquer la piste comme dupliquee -> aucune preuve Tags -> parcours complet (2 blocs).
+    let base = build_zz_test_mkv_with_cues_ext(50, &[5, 45], &[5], Some(1), false);
+    let (ts0, te0) = find_elem_range(&base, &[0x16, 0x54, 0xAE, 0x6B]);
+    let orig_tracks = base[ts0 as usize..te0 as usize].to_vec();
+    let orig_sz_w = orig_tracks[4].leading_zeros() as usize + 1;
+    let mut p = 4 + orig_sz_w;
+    let mut rebuilt = Vec::new();
+    while p < orig_tracks.len() {
+        let ew = orig_tracks[p + 1].leading_zeros() as usize + 1;
+        let mut esz = u64::from(orig_tracks[p + 1] & (0xFFu8.checked_shr(ew as u32).unwrap_or(0)));
+        for &b in &orig_tracks[p + 2..p + 1 + ew] {
+            esz = (esz << 8) | u64::from(b);
+        }
+        let bs = p + 1 + ew;
+        let be = bs + esz as usize;
+        let mut body = orig_tracks[bs..be].to_vec();
+        if body.windows(3).any(|x| x == [0xD7, 0x81, 0x02]) {
+            let mut prefixed = element(&[0x73, 0xC5], &[0x01; 9]);
+            prefixed.extend(body);
+            body = prefixed;
+        }
+        rebuilt.extend(element(&[0xAE], &body));
+        p = be;
+    }
+    let rebuilt_tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &rebuilt);
+    let extra = (rebuilt_tracks.len() - orig_tracks.len()) as u64;
+    let seg_pos = base.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment");
+    let seg_sw = base[seg_pos + 4].leading_zeros() as usize + 1;
+    let seg_data_start = seg_pos + 4 + seg_sw;
+    let ebml_hdr = base[..seg_pos].to_vec();
+    let mut seg_body = base[seg_data_start..].to_vec();
+    seg_body.splice(ts0 as usize - seg_data_start..te0 as usize - seg_data_start, rebuilt_tracks);
+    let f1 = seg_body.windows(2).position(|w| w == [0xF1, 0x83]).expect("F1 3-byte cue pos");
+    let old_pos = ((seg_body[f1 + 2] as u64) << 16) | ((seg_body[f1 + 3] as u64) << 8) | seg_body[f1 + 4] as u64;
+    let new_pos = old_pos + extra;
+    seg_body[f1 + 2..f1 + 5].copy_from_slice(&new_pos.to_be_bytes()[5..]);
+    let mut bytes = ebml_hdr;
+    bytes.extend(element(&[0x18, 0x53, 0x80, 0x67], &seg_body));
+
+    let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("open ok");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert!(!scan.partial);
+    assert_eq!(scan.blocks.len(), 2, "un 1er TrackUID > 8 octets doit desactiver la preuve Tags");
+}
+
+#[test]
 fn given_discarded_track_duplicate_uid_then_uid_remains_in_all_uids() {
-    // Une 3e piste (sous-titres numero 3, distincte de la piste 2) a deux fois le meme TrackUID (0x2222) :
+    // Une 3e piste "autre" (TrackType = 0x10) numero 3, distincte de la piste 2, a deux fois le meme TrackUID (0x2222) :
     // son UID est ecarte pour elle (duplicate_track_uid), mais DOIT rester dans all_uids pour que la piste 2
     // (UID 0x2222) ne paraisse pas unique.
     let base = build_zz_test_mkv_with_cues_ext(50, &[5, 45], &[5], Some(1), false);
