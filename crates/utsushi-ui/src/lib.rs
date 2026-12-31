@@ -7,6 +7,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod about;
 pub mod actions;
 pub mod cmdline;
 pub mod errors;
@@ -45,8 +46,8 @@ pub mod view {
 }
 
 pub use view::{
-    BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, Platform, PlaylistRow, PropertiesWindow, PropertyChapterRow,
-    PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow, SubtitleStyleView, Texts,
+    AboutWindow, BarWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, Platform, PlaylistRow, PropertiesWindow,
+    PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow, SubtitleStyleView, Texts,
 };
 
 use slint::{Color, ComponentHandle};
@@ -141,6 +142,11 @@ pub fn apply_theme_to_shortcuts(window: &ShortcutsWindow, theme: &Theme) {
 
 /// Applique `theme` à la fenêtre Propriétés (lot T2).
 pub fn apply_theme_to_properties(window: &PropertiesWindow, theme: &Theme) {
+    apply_theme_to!(window, theme);
+}
+
+/// Applique `theme` à la fenêtre « À propos » (lot A1).
+pub fn apply_theme_to_about(window: &AboutWindow, theme: &Theme) {
     apply_theme_to!(window, theme);
 }
 

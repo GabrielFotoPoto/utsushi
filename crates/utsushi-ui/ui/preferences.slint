@@ -352,6 +352,9 @@ export component PreferencesPanel inherits Rectangle {
     callback erase-history();
     callback reset-confirmed();
     callback close();
+    // « A propos » n'existe que sous Windows (macOS a son panneau systeme).
+    in property <bool> about-available: false;
+    callback open-about();
     // Premier controle : le focus y va a l'ouverture du panneau.
     public function focus-first() { language-system.take-focus(); }
 
@@ -1022,10 +1025,17 @@ export component PreferencesPanel inherits Rectangle {
                 }
             HorizontalLayout {
                 alignment: start;
+                spacing: Theme.spacing;
                 Button {
                     text: Texts.close-preferences;
                     primary: true;
                     clicked => { root.close(); }
+                }
+                if root.about-available : Button {
+                    text: Texts.about-title;
+                    name: "preferences-about";
+                    clicked => { root.open-about(); }
+                    changed has-focus => { if (self.has-focus) { scroller.reveal(self.absolute-position.y, self.height); } }
                 }
             }
         }

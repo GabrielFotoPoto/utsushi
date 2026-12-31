@@ -1,0 +1,1 @@
+- **Fenêtre « À propos »** (Windows) : dernière ligne du menu contextuel et bouton au bas des Préférences ; version, licence, composants principaux, lien du dépôt à copier, et l'engagement « aucun réseau ni télémétrie ». Ouvrir la fenêtre ne lance aucun programme ; rien n'est enregistré.
