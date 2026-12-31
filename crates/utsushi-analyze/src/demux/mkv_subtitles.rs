@@ -325,6 +325,16 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         self.scan_cap = None;
         let slots = tracks.into_iter().map(Slot::new).collect();
         let mut scan = Scan { slots, limits, elapsed, elements: 0 };
+        if scan.slots.iter().all(|slot| {
+            self.subtitle_meta.uids.iter().any(|(t, _)| *t == slot.track.track_number)
+                && self
+                    .subtitle_meta
+                    .cue_clusters
+                    .iter()
+                    .any(|(t, list)| *t == slot.track.track_number && !list.is_empty())
+        }) {
+            self.ensure_subtitle_expected_frames()?;
+        }
         self.cursor.grouped = true;
         self.cursor.begin_scan_buffer();
         let outcome = if let Some(indexed) = self.collect_subtitle_cue_clusters(&scan.slots) {
@@ -390,8 +400,8 @@ impl<R: Read + Seek> MkvDemuxer<R> {
     }
 
     fn is_track_cue_indexed(&self, track_number: u64) -> bool {
-        self.subtitle_expected_frames.iter().any(|(t, _)| *t == track_number)
-            && self.subtitle_cue_clusters.iter().any(|(t, list)| *t == track_number && !list.is_empty())
+        self.subtitle_meta.expected_frames.iter().any(|(t, _)| *t == track_number)
+            && self.subtitle_meta.cue_clusters.iter().any(|(t, list)| *t == track_number && !list.is_empty())
     }
 
     /// Construit la liste triée/dédupliquée des clusters indexés si **toutes** les pistes demandées ont des `Cues`
@@ -407,7 +417,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 return None;
             }
             let list =
-                self.subtitle_cue_clusters.iter().find(|(t, _)| *t == slot.track.track_number).map(|(_, l)| l)?;
+                self.subtitle_meta.cue_clusters.iter().find(|(t, _)| *t == slot.track.track_number).map(|(_, l)| l)?;
             for cue_ref in list {
                 by_cluster.entry(cue_ref.cluster_abs_pos).or_default().push((slot.track.track_number, cue_ref.rel_pos));
             }
@@ -454,7 +464,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             let end = self.cursor.resolve_end(size, self.segment_end, true).map_err(Stop::from_error)?;
             self.current_cluster_ts = 0;
 
-            let all_have_rel = expected.iter().all(|(_, rp)| rp.is_some());
+            let all_have_rel = size.is_some() && expected.iter().all(|(_, rp)| rp.is_some());
             if all_have_rel {
                 // Lit le ClusterTimestamp en début de cluster (souvent le 1er élément).
                 let (tid, tsz) = self.cursor.read_header(end).map_err(Stop::from_error)?;
@@ -464,8 +474,10 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 let tend = self.cursor.resolve_end(tsz, end, false).map_err(Stop::from_error)?;
                 self.current_cluster_ts =
                     self.cursor.read_uint(tend.saturating_sub(self.cursor.pos), tend).map_err(Stop::from_error)?;
-                for (_, rel_opt) in expected {
+                for (track_num, rel_opt) in expected {
                     self.tick(scan)?;
+                    let count_before =
+                        scan.slots.iter().find(|s| s.track.track_number == *track_num).map(|s| s.blocks.len());
                     let Some(rel) = rel_opt else { return Ok(false) };
                     let Some(block_abs) = cluster_data_start.checked_add(*rel) else { return Ok(false) };
                     if block_abs >= end {
@@ -480,6 +492,12 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                         _ => return Ok(false),
                     }
                     if scan.slots.iter().any(|slot| slot.partial) {
+                        return Ok(false);
+                    }
+                    let Some(before_len) = count_before else { return Ok(false) };
+                    let after_len =
+                        scan.slots.iter().find(|s| s.track.track_number == *track_num).map(|s| s.blocks.len());
+                    if after_len.is_none_or(|n| n <= before_len) {
                         return Ok(false);
                     }
                 }
@@ -501,7 +519,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         // Vérification finale de complétude contre NUMBER_OF_FRAMES dans Tags.
         for slot in &scan.slots {
             let expected =
-                self.subtitle_expected_frames.iter().find(|(t, _)| *t == slot.track.track_number).map(|(_, n)| *n);
+                self.subtitle_meta.expected_frames.iter().find(|(t, _)| *t == slot.track.track_number).map(|(_, n)| *n);
             if expected != Some(slot.blocks.len() as u64) {
                 return Ok(false);
             }
@@ -517,10 +535,12 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             let (id, size) = self.cursor.read_header(self.segment_end).map_err(Stop::from_error)?;
             let end = self.cursor.resolve_end(size, self.segment_end, id == ID_CLUSTER).map_err(Stop::from_error)?;
             if id == ID_CLUSTER {
+                self.cursor.resume_scan_buffer();
                 self.current_cluster_ts = 0;
                 self.scan_cluster(scan, end, size.is_none())?;
             } else {
-                self.cursor.skip_to(end).map_err(Stop::from_error)?;
+                self.cursor.pause_scan_buffer();
+                self.cursor.seek_to(end).map_err(Stop::from_error)?;
             }
         }
         Ok(())

@@ -123,6 +123,20 @@ struct SubtitleCueRef {
     rel_pos: Option<u64>,
 }
 
+/// Métadonnées d'index sous-titres (regroupées sur le tas pour garder `MkvDemuxer` compact).
+struct SubtitleCueMeta {
+    /// Positions de `Cluster` (validées, triées, dédupliquées) annoncées par `Cues` pour chaque piste de sous-titres.
+    cue_clusters: Vec<(u64, Vec<SubtitleCueRef>)>,
+    /// Couples `(track_number, track_uid)` des pistes de sous-titres dont l'`UID` est non nul et unique.
+    uids: Vec<(u64, u64)>,
+    /// Positions des éléments `Tags` de niveau 1 (connues dès `open()`, corps jamais lu à l'ouverture).
+    tags_positions: Vec<u64>,
+    /// Vrai une fois `Tags` lu (ou abandonné) au premier chargement de sous-titres par l'index.
+    tags_loaded: bool,
+    /// Nombre de blocs attendu d'après `Tags` (`NUMBER_OF_FRAMES`) pour chaque piste de sous-titres.
+    expected_frames: Vec<(u64, u64)>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CueEntry {
     pts_us: i64,
@@ -186,6 +200,7 @@ struct EbmlCursor<R> {
     ahead_to: usize,
     /// Tampon de balayage (sous-titres uniquement, 64 Kio) : absorbe les petits sauts entre blocs sans `seek`.
     scan_buf: Option<Box<[u8]>>,
+    scan_buf_paused: bool,
     scan_from: usize,
     scan_to: usize,
 }
@@ -217,6 +232,7 @@ impl<R: Read + Seek> EbmlCursor<R> {
             ahead_from: 0,
             ahead_to: 0,
             scan_buf: None,
+            scan_buf_paused: false,
             scan_from: 0,
             scan_to: 0,
         })
@@ -229,13 +245,23 @@ impl<R: Read + Seek> EbmlCursor<R> {
         self.ahead_from = 0;
         self.ahead_to = 0;
         self.scan_buf = Some(vec![0u8; SCAN_BUF_BYTES].into_boxed_slice());
+        self.scan_buf_paused = false;
         self.scan_from = 0;
         self.scan_to = 0;
+    }
+
+    fn pause_scan_buffer(&mut self) {
+        self.scan_buf_paused = true;
+    }
+
+    fn resume_scan_buffer(&mut self) {
+        self.scan_buf_paused = false;
     }
 
     fn end_scan_buffer(&mut self) -> Result<(), DemuxError> {
         let had_buffer = self.scan_buf.is_some() || self.ahead_to > self.ahead_from;
         self.scan_buf = None;
+        self.scan_buf_paused = false;
         self.scan_from = 0;
         self.scan_to = 0;
         self.ahead_from = 0;
@@ -356,7 +382,7 @@ impl<R: Read + Seek> EbmlCursor<R> {
                 if room == 0 {
                     return Err(DemuxError::Truncated);
                 }
-                if buf.len() >= SCAN_BUF_BYTES {
+                if buf.len() >= SCAN_BUF_BYTES || self.scan_buf_paused {
                     // Vide le tampon pour qu'un `skip_to` en arrière ne relise jamais d'anciens octets.
                     self.scan_from = 0;
                     self.scan_to = 0;
@@ -553,10 +579,7 @@ pub struct MkvDemuxer<R> {
     first_cluster_pos: Option<u64>,
     cluster_positions: Vec<u64>,
     cues: Vec<CueEntry>,
-    /// Positions de `Cluster` (validées, triées, dédupliquées) annoncées par `Cues` pour chaque piste de sous-titres.
-    subtitle_cue_clusters: Vec<(u64, Vec<SubtitleCueRef>)>,
-    /// Nombre de blocs attendu d'après `Tags` (`NUMBER_OF_FRAMES`) pour chaque piste de sous-titres.
-    subtitle_expected_frames: Vec<(u64, u64)>,
+    subtitle_meta: Box<SubtitleCueMeta>,
     scanned_end: u64,
     attachments_skipped: u32,
     current_cluster_end: Option<u64>,
@@ -602,7 +625,6 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let mut parsed_tracks: Vec<TrackInfo> = Vec::new();
         let mut parsed_subtitles: Vec<MkvSubtitleTrack> = Vec::new();
         let mut subtitle_uids: Vec<(u64, u64)> = Vec::new();
-        let mut tag_frame_counts: Vec<(u64, u64)> = Vec::new();
         let mut parsed_chapters: Vec<ChapterInfo> = Vec::new();
         let mut chapters_seen = false;
         let mut raw_cues: Vec<RawCue> = Vec::new();
@@ -672,9 +694,6 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     let end = cursor.resolve_end(size, segment_end, false)?;
                     parsed_chapters = parse_chapters(&mut cursor, end, &mut budget)?;
                     chapters_seen = true;
-                }
-                ID_TAGS => {
-                    tag_frame_counts.extend(try_read_tags_number_of_frames(&mut cursor, elem_start, segment_end)?);
                 }
                 _ => {}
             }
@@ -780,14 +799,8 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 parsed_chapters = parse_chapters(&mut cursor, end, &mut budget)?;
             }
         }
-        if tag_frame_counts.is_empty() {
-            for &(pos, id) in &seg_index.top_level {
-                if id != ID_TAGS {
-                    continue;
-                }
-                tag_frame_counts.extend(try_read_tags_number_of_frames(&mut cursor, pos, segment_end)?);
-            }
-        }
+        let tags_positions: Vec<u64> =
+            seg_index.top_level.iter().filter(|&&(_, id)| id == ID_TAGS).map(|&(pos, _)| pos).collect();
 
         let mut track = video_track.ok_or(DemuxError::NoVideoTrack)?;
         let scale_ns = timestamp_scale_ns.unwrap_or(DEFAULT_TIMESTAMP_SCALE_NS);
@@ -832,15 +845,8 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             list.sort_by_key(|r| (r.cluster_abs_pos, r.rel_pos));
             list.dedup_by_key(|r| (r.cluster_abs_pos, r.rel_pos));
         }
-        let mut subtitle_expected_frames = Vec::new();
-        for (track_num, uid) in subtitle_uids {
-            if parsed_subtitles.iter().any(|s| !s.ambiguous && s.track_number == track_num) {
-                let matches: Vec<u64> = tag_frame_counts.iter().filter(|(u, _)| *u == uid).map(|(_, n)| *n).collect();
-                if matches.len() == 1 {
-                    subtitle_expected_frames.push((track_num, matches[0]));
-                }
-            }
-        }
+        subtitle_uids
+            .retain(|(track_num, _)| parsed_subtitles.iter().any(|s| !s.ambiguous && s.track_number == *track_num));
 
         // CF2c-2 : sondage borné du premier bloc vidéo dès l'ouverture (refus si lacé ou introuvable dans la borne).
         if let Some(cluster_pos) = first_cluster_pos {
@@ -865,8 +871,13 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             first_cluster_pos,
             cluster_positions: seg_index.cluster_positions,
             cues,
-            subtitle_cue_clusters,
-            subtitle_expected_frames,
+            subtitle_meta: Box::new(SubtitleCueMeta {
+                cue_clusters: subtitle_cue_clusters,
+                uids: subtitle_uids,
+                tags_positions,
+                tags_loaded: false,
+                expected_frames: Vec::new(),
+            }),
             scanned_end: seg_index.scanned_end,
             attachments_skipped: seg_index.attachments_skipped,
             current_cluster_end: None,
@@ -1637,6 +1648,7 @@ fn parse_tracks<R: Read + Seek>(
     let mut tracks: Vec<TrackInfo> = Vec::new();
     let mut subtitles: Vec<MkvSubtitleTrack> = Vec::new();
     let mut subtitle_uids: Vec<(u64, u64)> = Vec::new();
+    let mut all_uids: Vec<u64> = Vec::new();
     let mut numbers: Vec<u64> = Vec::new();
     while cursor.pos < end {
         tick_budget(budget)?;
@@ -1649,6 +1661,9 @@ fn parse_tracks<R: Read + Seek>(
             }
             let entry = parse_track_entry(cursor, elem_end, budget)?;
             numbers.push(entry.number);
+            if let Some(uid) = entry.uid {
+                all_uids.push(uid);
+            }
             tracks.push(entry.info);
             if let Some(sub) = entry.subtitle {
                 if let Some(uid) = entry.uid {
@@ -1671,6 +1686,8 @@ fn parse_tracks<R: Read + Seek>(
             subtitle.ambiguous = true;
         }
     }
+    // TrackUID nul ou partagé par deux pistes quelconques : aucune preuve Tags possible.
+    subtitle_uids.retain(|&(_, uid)| uid != 0 && all_uids.iter().filter(|&&u| u == uid).count() == 1);
     Ok((selected.ok_or(DemuxError::NoVideoTrack)?, tracks, subtitles, subtitle_uids))
 }
 
@@ -1681,6 +1698,7 @@ fn parse_track_entry<R: Read + Seek>(
 ) -> Result<ParsedEntry, DemuxError> {
     let mut track_number: Option<u64> = None;
     let mut track_uid: Option<u64> = None;
+    let mut duplicate_track_uid = false;
     let mut duplicate_track_number = false;
     let mut track_type: Option<u64> = None;
     let mut codec_id: Option<Vec<u8>> = None;
@@ -1719,6 +1737,9 @@ fn parse_track_entry<R: Read + Seek>(
                 track_number = Some(n);
             }
             ID_TRACK_UID if elem_end - cursor.pos <= 8 => {
+                if track_uid.is_some() {
+                    duplicate_track_uid = true;
+                }
                 track_uid = Some(cursor.read_uint(elem_end - cursor.pos, elem_end)?);
             }
             ID_TRACK_TYPE => {
@@ -1820,14 +1841,20 @@ fn parse_track_entry<R: Read + Seek>(
         };
         return Ok(ParsedEntry {
             number: num,
-            uid: track_uid,
+            uid: if duplicate_track_uid { None } else { track_uid },
             info: track_info,
             video: None,
             subtitle: Some(subtitle),
         });
     }
     if track_type != Some(TRACK_TYPE_VIDEO) {
-        return Ok(ParsedEntry { number: num, uid: track_uid, info: track_info, video: None, subtitle: None });
+        return Ok(ParsedEntry {
+            number: num,
+            uid: if duplicate_track_uid { None } else { track_uid },
+            info: track_info,
+            video: None,
+            subtitle: None,
+        });
     }
     if let Some(err) = has_encoding_error {
         return Err(err);
@@ -2070,38 +2097,83 @@ fn parse_content_compression<R: Read + Seek>(
     Ok(settings)
 }
 
-/// Tente de lire `(TrackUID, NUMBER_OF_FRAMES)` dans un élément `Tags` avec son propre budget.
-/// Toute anomalie de structure ou dépassement de budget supprime simplement la preuve sans faire échouer l'ouverture ;
-/// seules les erreurs d'entrée-sortie et d'annulation remontent.
-fn try_read_tags_number_of_frames<R: Read + Seek>(
-    cursor: &mut EbmlCursor<R>,
-    elem_start: u64,
-    segment_end: u64,
-) -> Result<Vec<(u64, u64)>, DemuxError> {
-    let checkpoint = cursor.checkpoint()?;
-    let result = (|| {
-        cursor.seek_to(elem_start)?;
-        let (_, size) = cursor.read_header(segment_end)?;
-        let Some(sz) = size.filter(|&sz| sz <= MAX_TAGS_BYTES) else {
-            return Ok(Vec::new());
+impl<R: Read + Seek> MkvDemuxer<R> {
+    /// Lit les éléments `Tags` **une seule fois** au premier chargement de sous-titres par l'index,
+    /// avec un plafond **commun** à tous (`MAX_TAGS_BYTES` = 64 Kio et un seul budget d'éléments).
+    /// Tout dépassement, anomalie, ambiguïté ou erreur d'entrée-sortie supprime la preuve (repli sur le
+    /// parcours complet) ; seule l'annulation (`DemuxError::Cancelled`) remonte.
+    pub(super) fn ensure_subtitle_expected_frames(&mut self) -> Result<(), DemuxError> {
+        if self.subtitle_meta.tags_loaded {
+            return Ok(());
+        }
+        self.subtitle_meta.tags_loaded = true;
+        if self.subtitle_meta.tags_positions.is_empty() || self.subtitle_meta.uids.is_empty() {
+            return Ok(());
+        }
+        let checkpoint = match self.cursor.checkpoint() {
+            Ok(cp) => cp,
+            Err(DemuxError::Cancelled) => return Err(DemuxError::Cancelled),
+            Err(_) => return Ok(()),
         };
-        let end = cursor.resolve_end(Some(sz), segment_end, false)?;
-        let mut tags_budget = MAX_DEMUX_OPEN_ELEMENTS;
-        parse_tags_number_of_frames(cursor, end, &mut tags_budget)
-    })();
-    match result {
-        Ok(found) => Ok(found),
-        Err(err @ (DemuxError::Io(_) | DemuxError::Cancelled)) => Err(err),
-        Err(_) => {
-            if !cursor.pos_known || cursor.poisoned.is_some() {
-                cursor.restore(checkpoint)?;
+        let result = (|| -> Result<Vec<(u64, u64)>, DemuxError> {
+            let mut found = Vec::new();
+            let mut remaining_bytes = MAX_TAGS_BYTES;
+            let mut tags_budget = MAX_DEMUX_OPEN_ELEMENTS;
+            for &elem_start in &self.subtitle_meta.tags_positions {
+                if remaining_bytes == 0 {
+                    return Ok(Vec::new());
+                }
+                self.cursor.seek_to(elem_start)?;
+                let hdr_start = self.cursor.pos;
+                let (_, size) = self.cursor.read_header(self.segment_end)?;
+                let hdr_bytes = self.cursor.pos.saturating_sub(hdr_start);
+                let Some(sz) = size else {
+                    return Ok(Vec::new());
+                };
+                let Some(elem_total) = hdr_bytes.checked_add(sz) else {
+                    return Ok(Vec::new());
+                };
+                if elem_total > remaining_bytes {
+                    return Ok(Vec::new());
+                }
+                remaining_bytes -= elem_total;
+                let end = self.cursor.resolve_end(Some(sz), self.segment_end, false)?;
+                let max_len = usize::try_from(sz).map_err(|_| DemuxError::MalformedData)?;
+                let body = self.cursor.read_bytes_bounded(sz, max_len, end)?;
+                let mut mem = EbmlCursor::new(std::io::Cursor::new(body))?;
+                let mem_end = mem.len;
+                found.extend(parse_tags_number_of_frames(&mut mem, mem_end, &mut tags_budget)?);
             }
-            Ok(Vec::new())
+            Ok(found)
+        })();
+        match result {
+            Ok(tag_frame_counts) => {
+                for &(track_num, uid) in &self.subtitle_meta.uids {
+                    if self.subtitle_tracks.iter().any(|s| !s.ambiguous && s.track_number == track_num) {
+                        let matches: Vec<u64> =
+                            tag_frame_counts.iter().filter(|(u, _)| *u == uid).map(|(_, n)| *n).collect();
+                        if matches.len() == 1 {
+                            self.subtitle_meta.expected_frames.push((track_num, matches[0]));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Err(DemuxError::Cancelled) => Err(DemuxError::Cancelled),
+            Err(_) => {
+                self.subtitle_meta.expected_frames.clear();
+                if !self.cursor.pos_known || self.cursor.poisoned.is_some() {
+                    let _ = self.cursor.restore(checkpoint);
+                }
+                Ok(())
+            }
         }
     }
 }
 
-/// Lit les couples `(TrackUID, NUMBER_OF_FRAMES)` d'un élément `Tags` borné (`<= MAX_TAGS_BYTES`).
+/// Lit les couples `(TrackUID, NUMBER_OF_FRAMES)` d'un élément `Tags` borné.
+/// Plusieurs `TagTrackUID` ou plusieurs `NUMBER_OF_FRAMES` dans un même `Tag` sont ambigus :
+/// renvoie `Err(DemuxError::MalformedData)` pour annuler toute preuve (repli sur le parcours complet).
 fn parse_tags_number_of_frames<R: Read + Seek>(
     cursor: &mut EbmlCursor<R>,
     end: u64,
@@ -2114,7 +2186,9 @@ fn parse_tags_number_of_frames<R: Read + Seek>(
         let elem_end = cursor.resolve_end(size, end, false)?;
         if id == ID_TAG {
             let mut uid: Option<u64> = None;
+            let mut uid_count: u32 = 0;
             let mut frames: Option<u64> = None;
+            let mut frames_count: u32 = 0;
             while cursor.pos < elem_end {
                 tick_budget(budget)?;
                 let (cid, csz) = cursor.read_header(elem_end)?;
@@ -2125,8 +2199,11 @@ fn parse_tags_number_of_frames<R: Read + Seek>(
                             tick_budget(budget)?;
                             let (tid, tsz) = cursor.read_header(cend)?;
                             let tend = cursor.resolve_end(tsz, cend, false)?;
-                            if tid == ID_TAG_TRACK_UID && tend - cursor.pos <= 8 {
-                                uid = Some(cursor.read_uint(tend - cursor.pos, tend)?);
+                            if tid == ID_TAG_TRACK_UID {
+                                uid_count = uid_count.saturating_add(1);
+                                if tend - cursor.pos <= 8 {
+                                    uid = Some(cursor.read_uint(tend - cursor.pos, tend)?);
+                                }
                             }
                             cursor.seek_to(tend)?;
                         }
@@ -2134,6 +2211,7 @@ fn parse_tags_number_of_frames<R: Read + Seek>(
                     ID_SIMPLE_TAG => {
                         let mut name = Vec::new();
                         let mut val = Vec::new();
+                        let mut val_too_large = false;
                         while cursor.pos < cend {
                             tick_budget(budget)?;
                             let (sid, ssz) = cursor.read_header(cend)?;
@@ -2142,25 +2220,37 @@ fn parse_tags_number_of_frames<R: Read + Seek>(
                                 ID_TAG_NAME if send - cursor.pos <= 64 => {
                                     name = cursor.read_bytes_bounded(send - cursor.pos, 64, send)?;
                                 }
-                                ID_TAG_STRING if send - cursor.pos <= 32 => {
-                                    val = cursor.read_bytes_bounded(send - cursor.pos, 32, send)?;
+                                ID_TAG_STRING => {
+                                    if send - cursor.pos <= 32 {
+                                        val = cursor.read_bytes_bounded(send - cursor.pos, 32, send)?;
+                                    } else {
+                                        val_too_large = true;
+                                    }
                                 }
                                 _ => {}
                             }
                             cursor.seek_to(send)?;
                         }
-                        if name == b"NUMBER_OF_FRAMES"
-                            && let Ok(s) = std::str::from_utf8(&val)
-                            && let Ok(n) = s.trim().parse::<u64>()
-                        {
-                            frames = Some(n);
+                        if name == b"NUMBER_OF_FRAMES" {
+                            frames_count = frames_count.saturating_add(1);
+                            if !val_too_large
+                                && let Ok(s) = std::str::from_utf8(&val)
+                                && let Ok(n) = s.trim().parse::<u64>()
+                            {
+                                frames = Some(n);
+                            }
                         }
                     }
                     _ => {}
                 }
                 cursor.seek_to(cend)?;
             }
-            if let (Some(u), Some(n)) = (uid, frames) {
+            if uid_count > 1 || frames_count > 1 {
+                return Err(DemuxError::MalformedData);
+            }
+            if let (Some(u), Some(n)) = (uid, frames)
+                && u != 0
+            {
                 out.push((u, n));
             }
         }
