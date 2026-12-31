@@ -1,0 +1,1 @@
+- Les sous-titres des films MKV très longs s'affichent presque aussitôt, au lieu de plusieurs dizaines de secondes. Si l'index du fichier est absent ou faux, Utsushi relit tout le fichier pour ne perdre aucune réplique.
