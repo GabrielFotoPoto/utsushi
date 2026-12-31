@@ -167,7 +167,14 @@ struct EbmlCursor<R> {
     ahead: [u8; AHEAD_BYTES],
     ahead_from: usize,
     ahead_to: usize,
+    /// Tampon de balayage (sous-titres uniquement, 64 Kio) : absorbe les petits sauts entre blocs sans `seek`.
+    scan_buf: Option<Box<[u8]>>,
+    scan_from: usize,
+    scan_to: usize,
 }
+
+/// Taille du tampon de balayage sous-titres (libéré dès la fin de `scan_tracks`).
+const SCAN_BUF_BYTES: usize = 64 * 1024;
 
 /// Au plus la suite d'une taille EBML (7 octets) et le début d'un bloc (numéro de piste, décalage, drapeaux).
 const AHEAD_BYTES: usize = 16;
@@ -192,7 +199,50 @@ impl<R: Read + Seek> EbmlCursor<R> {
             ahead,
             ahead_from: 0,
             ahead_to: 0,
+            scan_buf: None,
+            scan_from: 0,
+            scan_to: 0,
         })
+    }
+
+    fn begin_scan_buffer(&mut self) {
+        if self.len <= SCAN_BUF_BYTES as u64 {
+            return;
+        }
+        self.ahead_from = 0;
+        self.ahead_to = 0;
+        self.scan_buf = Some(vec![0u8; SCAN_BUF_BYTES].into_boxed_slice());
+        self.scan_from = 0;
+        self.scan_to = 0;
+    }
+
+    fn end_scan_buffer(&mut self) {
+        self.scan_buf = None;
+        self.scan_from = 0;
+        self.scan_to = 0;
+        self.ahead_from = 0;
+        self.ahead_to = 0;
+    }
+
+    /// Avance jusqu'à `target` en réutilisant le tampon de balayage s'il couvre déjà la cible, sinon par `seek`.
+    fn skip_to(&mut self, target: u64) -> Result<(), DemuxError> {
+        self.check_usable()?;
+        if target > self.len {
+            return Err(DemuxError::Truncated);
+        }
+        if target == self.pos {
+            return Ok(());
+        }
+        if self.scan_buf.is_some() {
+            let buf_start = self.pos.saturating_sub(self.scan_from as u64);
+            let buf_end = buf_start.saturating_add(self.scan_to as u64);
+            if target >= buf_start && target <= buf_end {
+                self.scan_from = (target - buf_start) as usize;
+                self.pos = target;
+                return Ok(());
+            }
+        }
+        self.seek_raw(target)
     }
 
     fn check_usable(&self) -> Result<(), DemuxError> {
@@ -235,6 +285,7 @@ impl<R: Read + Seek> EbmlCursor<R> {
             return Err(err);
         }
         (self.ahead_from, self.ahead_to) = (0, 0);
+        (self.scan_from, self.scan_to) = (0, 0);
         // Le contrat de `std::io::Seek` ne garantit pas la position après une erreur :
         // tout échec invalide la position et marque le curseur inutilisable jusqu'à une
         // restauration réussie et prouvée via `restore`.
@@ -263,6 +314,50 @@ impl<R: Read + Seek> EbmlCursor<R> {
         if end > limit {
             return Err(DemuxError::Truncated);
         }
+        if self.scan_buf.is_some() {
+            while !buf.is_empty() {
+                let avail = self.scan_to - self.scan_from;
+                if avail > 0 {
+                    let take = avail.min(buf.len());
+                    if let (Some(to), Some(sb)) = (buf.get_mut(..take), self.scan_buf.as_deref())
+                        && let Some(from) = sb.get(self.scan_from..self.scan_from + take)
+                    {
+                        to.copy_from_slice(from);
+                    }
+                    self.scan_from += take;
+                    self.pos += take as u64;
+                    buf = &mut buf[take..];
+                    continue;
+                }
+                let room = usize::try_from(limit.min(self.len).saturating_sub(self.pos)).unwrap_or(usize::MAX);
+                if room == 0 {
+                    return Err(DemuxError::Truncated);
+                }
+                if buf.len() >= SCAN_BUF_BYTES {
+                    match self.reader.read(buf) {
+                        Ok(0) => return Err(DemuxError::Truncated),
+                        Ok(n) => {
+                            self.pos += n as u64;
+                            buf = &mut buf[n..];
+                        }
+                        Err(e) => return Err(DemuxError::from(e)),
+                    }
+                    continue;
+                }
+                let want = room.min(SCAN_BUF_BYTES);
+                self.scan_from = 0;
+                self.scan_to = 0;
+                let Some(sb) = self.scan_buf.as_deref_mut() else {
+                    return Err(DemuxError::Io(ErrorKind::Other));
+                };
+                match self.reader.read(&mut sb[..want]) {
+                    Ok(0) => return Err(DemuxError::Truncated),
+                    Ok(n) => self.scan_to = n,
+                    Err(e) => return Err(DemuxError::from(e)),
+                }
+            }
+            return Ok(());
+        }
         let held = self.ahead.get(self.ahead_from..self.ahead_to).unwrap_or_default();
         let taken = held.len().min(buf.len());
         if let (Some(to), Some(from)) = (buf.get_mut(..taken), held.get(..taken)) {
@@ -290,7 +385,7 @@ impl<R: Read + Seek> EbmlCursor<R> {
     /// `wanted` ne compte que des octets que l'appelant lira de toute façon ; une fin de fichier est signalée par la
     /// lecture qui les demande.
     fn prefetch(&mut self, wanted: usize, limit: u64) -> Result<(), DemuxError> {
-        if !self.grouped {
+        if !self.grouped || self.scan_buf.is_some() {
             return Ok(());
         }
         self.check_usable()?;
@@ -332,9 +427,13 @@ impl<R: Read + Seek> EbmlCursor<R> {
         } else {
             u64::from(first)
         };
-        for _ in 1..width {
-            let next = self.read_byte(limit)?;
-            val = (val << 8) | u64::from(next);
+        if width > 1 {
+            let mut rest = [0u8; 7];
+            let tail = &mut rest[..width - 1];
+            self.read_exact_bounded(tail, limit)?;
+            for &next in &*tail {
+                val = (val << 8) | u64::from(next);
+            }
         }
         if mask_marker {
             let all_ones = (1u64 << (7 * width)) - 1;

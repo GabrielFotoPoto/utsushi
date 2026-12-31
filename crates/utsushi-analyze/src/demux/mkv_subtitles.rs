@@ -321,7 +321,9 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         let slots = tracks.into_iter().map(Slot::new).collect();
         let mut scan = Scan { slots, limits, elapsed, elements: 0 };
         self.cursor.grouped = true;
+        self.cursor.begin_scan_buffer();
         let outcome = self.scan_segment(&mut scan);
+        self.cursor.end_scan_buffer();
         self.cursor.grouped = false;
         if scan.elements > scan.limits.max_elements {
             self.scan_cap = Some(ErrorCode::SubtitleElementLimit);
@@ -376,7 +378,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 self.current_cluster_ts = 0;
                 self.scan_cluster(scan, end, size.is_none())?;
             } else {
-                self.cursor.seek_to(end).map_err(Stop::from_error)?;
+                self.cursor.skip_to(end).map_err(Stop::from_error)?;
             }
         }
         Ok(())
@@ -398,7 +400,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     ID_CLUSTER | ID_CUES | ID_ATTACHMENTS | ID_CHAPTERS | ID_TAGS | ID_SEEK_HEAD | ID_INFO | ID_TRACKS
                 )
             {
-                return self.cursor.seek_to(elem_start).map_err(Stop::from_error);
+                return self.cursor.skip_to(elem_start).map_err(Stop::from_error);
             }
             let end = self.cursor.resolve_end(size, cluster_end, false).map_err(Stop::from_error)?;
             match id {
@@ -410,7 +412,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 ID_BLOCK_GROUP => self.scan_group(scan, end)?,
                 _ => {}
             }
-            self.cursor.seek_to(end).map_err(Stop::from_error)?;
+            self.cursor.skip_to(end).map_err(Stop::from_error)?;
         }
         Ok(())
     }
@@ -430,10 +432,10 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 }
                 _ => {}
             }
-            self.cursor.seek_to(end).map_err(Stop::from_error)?;
+            self.cursor.skip_to(end).map_err(Stop::from_error)?;
         }
         if let Some((start, end)) = block {
-            self.cursor.seek_to(start).map_err(Stop::from_error)?;
+            self.cursor.skip_to(start).map_err(Stop::from_error)?;
             self.scan_block(scan, end, Some(duration_ticks))?;
         }
         Ok(())
