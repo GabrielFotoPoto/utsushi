@@ -4,17 +4,17 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
-## [0.5.0-rc.2] - 2026-12-31
+## [0.5.0] - 2026-12-31
 
-Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non signés. Apports depuis la `0.4.0` : les nouveautés du son visent Windows seulement dans cette pré-version (la partie macOS suivra ; le paquet macOS suit le même numéro de version).
+Version finale pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 (minimum annoncé) jamais essayé. Elle reprend le code de la 0.5.0-rc.3 et regroupe ici, vus depuis la 0.4.0, les apports des pré-versions 0.5.0-rc.1, 0.5.0-rc.2 et 0.5.0-rc.3 ; le détail de chacune reste dans le journal de son tag.
 
 **À savoir**
 
-- **Windows seulement pour le son** : les nouveautés du son (Voix claires, Mode nuit, décalage audio/vidéo, piste audio externe) concernent Windows uniquement dans cette pré-version ; la partie macOS suivra.
+- **Windows seulement pour le son** : les nouveautés du son (Voix claires, Mode nuit, décalage audio/vidéo, piste audio externe) concernent Windows uniquement dans cette version ; la partie macOS suivra.
 - **Son en 5.1 et 7.1** : même réglages coupés, le son change un peu par rapport à la `0.4.0` : un limiteur remplace l'ancien écrêtage, avec des pics plus propres, les plus forts étant environ 1 dB plus bas.
-- **Sécurité** : une forme de chemin réseau (`\\.\UNC\...`) était contactée avant d'être refusée pour les sous-titres externes ; c'est corrigé dans cette pré-version (le défaut était présent dans la `0.4.0`).
-- **Retour à la `0.4.0` après avoir changé un réglage du son** : `preferences.toml` reste en version 4. Tant qu'aucun des cinq nouveaux réglages du son (Voix claires, renfort des voix, Mode nuit, force du mode nuit, pas du décalage) n'est enregistré hors valeur par défaut, la `0.4.0` relit le fichier normalement. Dès qu'un de ces réglages est enregistré hors valeur par défaut, la `0.4.0` refuse tout le fichier pour clé inconnue : elle ne relit aucun réglage, mode privé compris, démarre avec les valeurs par défaut (mode privé désactivé), laisse le fichier intact sans l'écraser et n'écrit rien tant que vous ne choisissez pas de le remplacer. Gardez une copie de `preferences.toml` avant essai si vous comptez revenir en `0.4.0`.
-- **Débuts de dossier sous 5 s et retour à une version antérieure** : une version antérieure qui relit un `intro.dat` contenant une valeur sous 5 s rejette le fichier entier et perd tous les débuts de dossier. Gardez une copie de `intro.dat` avant essai si vous comptez revenir en `0.4.0`.
+- **Sécurité** : une forme de chemin réseau (`\\.\UNC\...`) était contactée avant d'être refusée pour les sous-titres externes ; c'est corrigé dans cette version (le défaut était présent dans la `0.4.0`).
+- **Retour à la `0.4.0` après avoir changé un réglage du son** : `preferences.toml` reste en version 4. Tant qu'aucun des cinq nouveaux réglages du son (Voix claires, renfort des voix, Mode nuit, force du mode nuit, pas du décalage) n'est enregistré hors valeur par défaut, la `0.4.0` relit le fichier normalement. Dès qu'un de ces réglages est enregistré hors valeur par défaut, la `0.4.0` refuse tout le fichier pour clé inconnue : elle ne relit aucun réglage, mode privé compris, démarre avec les valeurs par défaut (mode privé désactivé), laisse le fichier intact sans l'écraser et n'écrit rien tant que vous ne choisissez pas de le remplacer. Gardez une copie de `preferences.toml` avant mise à jour si vous comptez revenir en `0.4.0`.
+- **Débuts de dossier sous 5 s et retour à une version antérieure** : une version antérieure qui relit un `intro.dat` contenant une valeur sous 5 s rejette le fichier entier et perd tous les débuts de dossier. Gardez une copie de `intro.dat` avant mise à jour si vous comptez revenir en `0.4.0`.
 - **Limites** : pendant la fin de son d'un décalage audio positif, un changement de vitesse ou un réglage de plus de 200 ms coupe cette fin de son ; un lien symbolique ou une jonction locale vers un partage réseau n'est refusé qu'après l'ouverture du fichier (fermé aussitôt).
 - **Non vérifié** : écoute réelle (dont 5.1 et 7.1, Voix claires, Mode nuit, transitions du limiteur et sortie Bluetooth), essai manuel audio/vidéo en lecture interactive, partage réseau SMB réel (lecteur monté et lien ou jonction locale vers un partage), retour en `0.4.0` sur un binaire réel (vérifié par lecture du code), prise de focus clavier au premier plan en session interactive Windows, suivi « Documents récents » de bout en bout, scripts d'installateur / nettoyage / release Windows, essais manuels ignorés de la suite, compilation et exécution sur macOS en local (vérifiées par la CI macOS), Windows 10, macOS 15.
 
@@ -40,6 +40,8 @@ Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non sign�
 - **Menu Audio après une panne du son (Windows)** : rechoisir dans le menu la piste audio déjà cochée lorsque le son s'est arrêté relance cette piste, ou signale que le son ne peut pas repartir au lieu de l'annoncer de nouveau sans son.
 - **Ouverture refusée pendant une lecture (Windows)** : lorsqu'un fichier est refusé avant l'ouverture, la lecture en cours s'arrête (plus d'image ni de son derrière l'écran d'erreur) et sa position de reprise est enregistrée normalement (hors mode privé et dossiers exclus).
 - Certains films MKV très longs étaient refusés dès l'ouverture avec le message « Fichier hors limites ».
+- Les sous-titres des films MKV très longs s'affichent presque aussitôt, au lieu de plusieurs dizaines de secondes. Si l'index du fichier est absent ou faux, Utsushi relit tout le fichier pour ne perdre aucune réplique.
+- Les films MKV volumineux s'ouvrent nettement plus vite sous Windows : environ trois fois plus vite sur un film de 12,2 Go, à la première ouverture.
 
 ## [0.4.0] - 2026-12-27
 
