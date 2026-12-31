@@ -4,16 +4,17 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
-## [0.5.0] - 2026-12-30
+## [0.5.0-rc.2] - 2026-12-31
 
-Version finale pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 (minimum annoncé) jamais essayé. Elle reprend le code de la 0.5.0-rc.1 (pré-version essayée par le mainteneur) ; les nouveautés du son visent Windows seulement (la partie macOS suivra ; le paquet macOS suit le même numéro de version).
+Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non signés. Apports depuis la `0.4.0` : les nouveautés du son visent Windows seulement dans cette pré-version (la partie macOS suivra ; le paquet macOS suit le même numéro de version).
 
 **À savoir**
 
-- **Windows seulement pour le son** : les nouveautés du son (Voix claires, Mode nuit, décalage audio/vidéo, piste audio externe) concernent Windows uniquement ; la partie macOS suivra.
+- **Windows seulement pour le son** : les nouveautés du son (Voix claires, Mode nuit, décalage audio/vidéo, piste audio externe) concernent Windows uniquement dans cette pré-version ; la partie macOS suivra.
 - **Son en 5.1 et 7.1** : même réglages coupés, le son change un peu par rapport à la `0.4.0` : un limiteur remplace l'ancien écrêtage, avec des pics plus propres, les plus forts étant environ 1 dB plus bas.
-- **Sécurité** : une forme de chemin réseau (`\\.\UNC\...`) était contactée avant d'être refusée pour les sous-titres externes ; c'est corrigé dans cette version (le défaut était présent dans la `0.4.0`).
-- **Retour à la `0.4.0` après avoir changé un réglage du son** : `preferences.toml` reste en version 4. Tant qu'aucun des cinq nouveaux réglages du son (Voix claires, renfort des voix, Mode nuit, force du mode nuit, pas du décalage) n'est enregistré hors valeur par défaut, la `0.4.0` relit le fichier normalement. Dès qu'un de ces réglages est enregistré hors valeur par défaut, la `0.4.0` refuse tout le fichier pour clé inconnue : elle ne relit aucun réglage, mode privé compris, démarre avec les valeurs par défaut (mode privé désactivé), laisse le fichier intact sans l'écraser et n'écrit rien tant que vous ne choisissez pas de le remplacer. Gardez une copie de `preferences.toml` avant mise à jour si vous comptez revenir en `0.4.0`.
+- **Sécurité** : une forme de chemin réseau (`\\.\UNC\...`) était contactée avant d'être refusée pour les sous-titres externes ; c'est corrigé dans cette pré-version (le défaut était présent dans la `0.4.0`).
+- **Retour à la `0.4.0` après avoir changé un réglage du son** : `preferences.toml` reste en version 4. Tant qu'aucun des cinq nouveaux réglages du son (Voix claires, renfort des voix, Mode nuit, force du mode nuit, pas du décalage) n'est enregistré hors valeur par défaut, la `0.4.0` relit le fichier normalement. Dès qu'un de ces réglages est enregistré hors valeur par défaut, la `0.4.0` refuse tout le fichier pour clé inconnue : elle ne relit aucun réglage, mode privé compris, démarre avec les valeurs par défaut (mode privé désactivé), laisse le fichier intact sans l'écraser et n'écrit rien tant que vous ne choisissez pas de le remplacer. Gardez une copie de `preferences.toml` avant essai si vous comptez revenir en `0.4.0`.
+- **Débuts de dossier sous 5 s et retour à une version antérieure** : une version antérieure qui relit un `intro.dat` contenant une valeur sous 5 s rejette le fichier entier et perd tous les débuts de dossier. Gardez une copie de `intro.dat` avant essai si vous comptez revenir en `0.4.0`.
 - **Limites** : pendant la fin de son d'un décalage audio positif, un changement de vitesse ou un réglage de plus de 200 ms coupe cette fin de son ; un lien symbolique ou une jonction locale vers un partage réseau n'est refusé qu'après l'ouverture du fichier (fermé aussitôt).
 - **Non vérifié** : écoute réelle (dont 5.1 et 7.1, Voix claires, Mode nuit, transitions du limiteur et sortie Bluetooth), essai manuel audio/vidéo en lecture interactive, partage réseau SMB réel (lecteur monté et lien ou jonction locale vers un partage), retour en `0.4.0` sur un binaire réel (vérifié par lecture du code), prise de focus clavier au premier plan en session interactive Windows, suivi « Documents récents » de bout en bout, scripts d'installateur / nettoyage / release Windows, essais manuels ignorés de la suite, compilation et exécution sur macOS en local (vérifiées par la CI macOS), Windows 10, macOS 15.
 
@@ -29,10 +30,16 @@ Version finale pour Windows (64 bits) et macOS (Apple Silicon). Binaires non sig
 - **Piste audio dans un fichier séparé (Windows)** : ouverture depuis le menu Audio (« Ouvrir un fichier audio... ») en lecture seule dans le module audio confiné. En cas de refus, le son en cours continue ; le décalage audio est conservé et ni la langue retenue ni la position de reprise ne sont modifiées.
 - **Préférences audio (Windows)** : les réglages de Voix claires, de Mode nuit et de pas du décalage sont retenus d'une session à l'autre, sauf en mode privé où rien n'est écrit sur disque.
 
+### Modifié
+
+- **Début des vidéos d'un dossier** : le début retenu peut descendre jusqu'à 1 s (au lieu de 5 s), jusqu'à 5:00 ; la reprise de lecture garde son minimum de 5 s.
+- **Choisir le début des vidéos d'un dossier** : le sous-menu gagne une ligne « Choisir le début... » entre les deux lignes existantes ; elle ouvre la boîte de saisie de « Aller à un temps » (préremplie du début retenu, aide de 0:01 à 5:00, chiffres seuls lus comme des secondes), avec erreur dans la boîte, Échap sans changement, et le même enregistrement et le même message que la ligne « ici ».
+
 ### Corrigé
 
 - **Menu Audio après une panne du son (Windows)** : rechoisir dans le menu la piste audio déjà cochée lorsque le son s'est arrêté relance cette piste, ou signale que le son ne peut pas repartir au lieu de l'annoncer de nouveau sans son.
 - **Ouverture refusée pendant une lecture (Windows)** : lorsqu'un fichier est refusé avant l'ouverture, la lecture en cours s'arrête (plus d'image ni de son derrière l'écran d'erreur) et sa position de reprise est enregistrée normalement (hors mode privé et dossiers exclus).
+- Certains films MKV très longs étaient refusés dès l'ouverture avec le message « Fichier hors limites ».
 
 ## [0.4.0] - 2026-12-27
 
