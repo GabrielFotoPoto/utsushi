@@ -646,6 +646,11 @@ impl Model {
         self.capture_prompt_open = open;
     }
 
+    /// Vrai quand l'ecran de choix est affiche : il est modal (les preferences le masquent).
+    pub fn is_capture_prompt_shown(&self) -> bool {
+        self.context().capture_prompt_shown
+    }
+
     /// Entrer ou sortir du plein écran : la barre n'a plus le focus (elle est masquée ou pas encore montrée).
     fn set_fullscreen(&mut self, on: bool) {
         if on {

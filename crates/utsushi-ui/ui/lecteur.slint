@@ -140,6 +140,22 @@ export component MainWindow inherits Window {
     callback playlist-pick(int);
     callback playlist-focus-changed(bool);
     public function focus-playlist() { root.playlist-focus-tick += 1; }
+    out property <bool> playlist-list-focused: false;
+    // Liste qui avait le clavier avant l'ecran de capture (1 : lecture, 2 : chapitres), pour le lui rendre.
+    property <int> keyboard-list: 0;
+    function remember-list(list: int, has-focus: bool) {
+        if (has-focus) { root.keyboard-list = list; }
+        else if (root.capture-prompt == 0) { root.keyboard-list = 0; }
+    }
+    function restore-keyboard() {
+        if (root.keyboard-list == 1 && root.playlist-open && !root.fullscreen && !root.minimal) {
+            root.focus-playlist();
+        } else if (root.keyboard-list == 2 && root.chapters-open && !root.minimal) {
+            root.focus-chapters();
+        } else {
+            root-focus.focus();
+        }
+    }
 
     // --- Preferences, recents et messages (sous-lot 1.9) ---
     in property <bool> prefs-open: false;
@@ -269,7 +285,7 @@ export component MainWindow inherits Window {
     changed fullscreen => { root-focus.focus(); }
     changed minimal => { root.rates-open = false; root-focus.focus(); }
     changed capture-prompt => {
-        if (root.capture-prompt == 0 && !root.prefs-open) { root-focus.focus(); }
+        if (root.capture-prompt == 0 && !root.prefs-open) { root.restore-keyboard(); }
     }
 
     root-focus := FocusScope {
@@ -453,7 +469,11 @@ export component MainWindow inherits Window {
                     focus-tick: root.playlist-focus-tick;
                     pick(index) => { root.playlist-pick(index); }
                     close => { root.action("close-playlist"); }
-                    focus-changed(has-focus) => { root.playlist-focus-changed(has-focus); }
+                    changed list-has-focus => { root.playlist-list-focused = self.list-has-focus; }
+                    focus-changed(has-focus) => {
+                        root.remember-list(1, has-focus);
+                        root.playlist-focus-changed(has-focus);
+                    }
                 }
 
                 if root.chapters-open && !root.prefs-open && !root.minimal : VerticalLayout {
@@ -469,6 +489,8 @@ export component MainWindow inherits Window {
                         focus-tick: root.chapters-focus-tick;
                         init => {
                             root.chapters-list-focused = self.list-has-focus;
+                            // Focus pris dans `init` : `focus-changed` ne le signale pas.
+                            if (self.list-has-focus) { root.remember-list(2, true); }
                             root.chapters-scroll-y = self.scroll-y;
                             root.chapters-list-top = self.list-top;
                             root.chapters-panel-bottom = self.panel-bottom;
@@ -479,7 +501,10 @@ export component MainWindow inherits Window {
                         changed panel-bottom => { root.chapters-panel-bottom = self.panel-bottom; }
                         pick(index) => { root.chapter-pick(index); }
                         close => { root.action("close-chapters"); }
-                        focus-changed(has-focus) => { root.chapters-focus-changed(has-focus); }
+                        focus-changed(has-focus) => {
+                            root.remember-list(2, has-focus);
+                            root.chapters-focus-changed(has-focus);
+                        }
                     }
                     if root.fullscreen && root.fullscreen-bar-height > 0px : Rectangle {
                         height: root.fullscreen-bar-height;

@@ -5526,4 +5526,15 @@ mod tests {
         let mac_show_bar = body_of(mac_source, "fn show_bar(&self)");
         assert!(mac_show_bar.contains("get_capture_prompt() != 0"));
     }
+
+    /// Sous macOS, les raccourcis ⌘ passent par la barre de menus sans la table des touches : `on_menu` doit lui aussi
+    /// ne rien faire derrière l'écran de choix du dossier de capture.
+    #[test]
+    fn macos_menu_does_nothing_behind_the_capture_prompt() {
+        let source = include_str!("macos/app.rs");
+        let body = &source[source.find("fn on_menu(&self, action: ActionId)").expect("on_menu")..];
+        let guard = body.find("is_capture_prompt_shown()").expect("garde de l'écran de capture");
+        let dispatch = body.find("model.perform(action)").expect("exécution de l'action");
+        assert!(guard < dispatch, "la garde précède toute action");
+    }
 }

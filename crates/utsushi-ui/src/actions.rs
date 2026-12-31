@@ -532,7 +532,7 @@ pub enum Context {
     ChaptersFocused,
     /// Le panneau des chapitres est ouvert (#76) : Échap le ferme avant le plein écran.
     ChaptersShown,
-    /// L'ecran de choix du dossier de capture est ouvert (issue #75) : Echap l'annule sans quitter le plein ecran.
+    /// L'ecran de choix du dossier de capture est ouvert (issue #75) : il est modal, seules ses liaisons agissent.
     CapturePromptShown,
     Fullscreen,
     /// Plein écran, focus clavier **hors** de la barre : Tab y entre (dans la barre, Tab parcourt ses contrôles).
@@ -574,6 +574,8 @@ pub struct ContextState {
 
 impl ContextState {
     fn active(self) -> impl Iterator<Item = Context> {
+        // Ecran modal : rien de ce qui est derriere lui ne recoit de touche ni de geste.
+        let is_modal = self.capture_prompt_shown;
         [
             self.shortcuts_shown.then_some(Context::ShortcutsShown),
             self.properties_shown.then_some(Context::PropertiesShown),
@@ -586,8 +588,7 @@ impl ContextState {
             self.capture_prompt_shown.then_some(Context::CapturePromptShown),
             (self.chapters_shown && self.chapters_focused).then_some(Context::ChaptersFocused),
             self.chapters_shown.then_some(Context::ChaptersShown),
-            (self.fullscreen && !self.bar_focused && !self.capture_prompt_shown)
-                .then_some(Context::FullscreenOutsideBar),
+            (self.fullscreen && !self.bar_focused).then_some(Context::FullscreenOutsideBar),
             self.fullscreen.then_some(Context::Fullscreen),
             self.minimal.then_some(Context::Minimal),
             (!self.control_focused
@@ -596,13 +597,13 @@ impl ContextState {
                 && !self.goto_shown
                 && !self.end_choice_shown
                 && !self.playlist_focused
-                && !self.chapters_focused
-                && !self.capture_prompt_shown)
+                && !self.chapters_focused)
                 .then_some(Context::NoControlFocus),
             Some(Context::Always),
         ]
         .into_iter()
         .flatten()
+        .filter(move |&context| !is_modal || context == Context::CapturePromptShown)
     }
 }
 

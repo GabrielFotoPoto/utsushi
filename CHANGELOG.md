@@ -4,6 +4,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+### Corrigé
+
+- **Écran de capture** : tant qu'il est affiché, les touches, les raccourcis et les gestes sur la vidéo n'agissent plus derrière lui (liste des chapitres, liste de lecture, lecture). Échap annule la capture sans fermer la liste, qui retrouve ensuite le clavier.
+
 ## [0.5.0] - 2026-12-31
 
 Version finale pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 (minimum annoncé) jamais essayé. Elle reprend le code de la 0.5.0-rc.3 et regroupe ici, vus depuis la 0.4.0, les apports des pré-versions 0.5.0-rc.1, 0.5.0-rc.2 et 0.5.0-rc.3 ; le détail de chacune reste dans le journal de son tag.

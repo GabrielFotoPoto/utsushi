@@ -675,6 +675,10 @@ impl App {
     /// Une ligne de menu ou sa touche. ⌘W ferme d'abord ce qui est devant : un panneau, puis le fichier, puis la fenêtre.
     fn on_menu(&self, action: ActionId) {
         self.on_activity();
+        // Les raccourcis ⌘ ne passent pas par la table des touches : l'ecran de capture les arrete ici.
+        if self.model.borrow().is_capture_prompt_shown() {
+            return;
+        }
         if action != ActionId::CloseFile {
             return self.change(|model| model.perform(action));
         }
