@@ -70,6 +70,26 @@ const POSITION_STEP_US: i64 = 250_000;
 /// Source unique dans `utsushi-process` pour être partagée sans copie avec les tests `utsushi-media`.
 pub use utsushi_process::DECODE_HANDLE_RECYCLE_THRESHOLD;
 
+#[cfg(windows)]
+enum ProbeHandle<'a> {
+    RandomAccess(File),
+    Normal(&'a File),
+}
+
+/// Envoie l'`Open` initial à la sonde avec une poignée `FILE_FLAG_RANDOM_ACCESS` indépendante,
+/// ou se replie sur la poignée normale si l'ouverture en accès aléatoire échoue.
+#[cfg(windows)]
+fn send_probe_open<E>(
+    file: &File,
+    open_random: impl FnOnce(&File) -> std::io::Result<File>,
+    send: impl FnOnce(ProbeHandle<'_>) -> Result<(), E>,
+) -> Result<(), E> {
+    match open_random(file) {
+        Ok(probe_file) => send(ProbeHandle::RandomAccess(probe_file)),
+        Err(_) => send(ProbeHandle::Normal(file)),
+    }
+}
+
 /// Moment du cycle de lecture où l'on évalue le recyclage du fils de décodage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecyclePoint {
@@ -1012,10 +1032,12 @@ impl Worker {
             // si `ReOpenFile` échoue) ; la lecture continue avec `analysis.file` inchangé.
             Some(ChildEvent::Message(Message::Hello { .. })) => {
                 #[cfg(windows)]
-                let sent = match utsushi_process::reopen_read_only_random_access(&analysis.file) {
-                    Ok(probe_file) => analysis.child.open_nowait(&probe_file, 1, 0),
-                    Err(_) => analysis.child.open(&analysis.file, 1, 0),
-                };
+                let sent = send_probe_open(&analysis.file, utsushi_process::reopen_read_only_random_access, |handle| {
+                    match handle {
+                        ProbeHandle::RandomAccess(probe_file) => analysis.child.open_nowait(&probe_file, 1, 0),
+                        ProbeHandle::Normal(normal_file) => analysis.child.open(normal_file, 1, 0),
+                    }
+                });
                 #[cfg(not(windows))]
                 let sent = analysis.child.open(&analysis.file, 1, 0);
                 if let Err(error) = sent {
@@ -2801,6 +2823,65 @@ fn coalesce_resizes(first: Command, inbox: &Receiver<Command>) -> (Command, Opti
         }
     }
     (current, None)
+}
+
+#[cfg(all(test, windows))]
+mod probe_open_tests {
+    use super::*;
+
+    #[test]
+    fn sonde_repli_sur_poignee_normale_si_acces_aleatoire_refuse() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("ZZ-TEST-probe-open-fallback-{}.bin", std::process::id()));
+        let _cleanup = RemoveOnDrop(path.clone());
+        std::fs::write(&path, b"donnees de test").expect("ecriture fichier test");
+        let normal = File::open(&path).expect("ouverture fichier test");
+
+        // Cas nominal : acces aleatoire reussi -> open_nowait appele avec la poignee reouverte.
+        let mut used_nowait = false;
+        let mut used_normal = false;
+        let res: Result<(), ()> =
+            send_probe_open(&normal, utsushi_process::reopen_read_only_random_access, |handle| match handle {
+                ProbeHandle::RandomAccess(_) => {
+                    used_nowait = true;
+                    Ok(())
+                }
+                ProbeHandle::Normal(_) => {
+                    used_normal = true;
+                    Ok(())
+                }
+            });
+        assert!(res.is_ok());
+        assert!(used_nowait, "open_nowait doit etre appele quand acces aleatoire reussit");
+        assert!(!used_normal, "open normal ne doit pas etre appele quand acces aleatoire reussit");
+
+        // Cas repli : acces aleatoire refuse -> open normal appele avec la poignee d'origine.
+        let mut used_nowait = false;
+        let mut used_normal = false;
+        let res: Result<(), ()> = send_probe_open(
+            &normal,
+            |_| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+            |handle| match handle {
+                ProbeHandle::RandomAccess(_) => {
+                    used_nowait = true;
+                    Ok(())
+                }
+                ProbeHandle::Normal(_) => {
+                    used_normal = true;
+                    Ok(())
+                }
+            },
+        );
+        assert!(res.is_ok());
+        assert!(!used_nowait, "open_nowait ne doit pas etre appele quand acces aleatoire echoue");
+        assert!(used_normal, "open normal doit etre appele en repli quand acces aleatoire echoue");
+    }
 }
 
 #[cfg(test)]

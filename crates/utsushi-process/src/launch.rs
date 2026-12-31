@@ -566,17 +566,6 @@ pub fn reopen_read_only_random_access(file: &File) -> io::Result<File> {
     reopen_read_only_with_flags(file, FILE_FLAG_RANDOM_ACCESS)
 }
 
-#[cfg(test)]
-fn reopen_read_only_random_access_or(
-    file: &File,
-    open_random: impl FnOnce(&File) -> io::Result<File>,
-) -> io::Result<File> {
-    match open_random(file) {
-        Ok(reopened) => Ok(reopened),
-        Err(_) => reopen_read_only(file),
-    }
-}
-
 fn reopen_read_only_with_flags(file: &File, flags: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<File> {
     ensure_disk_file(file)?;
     const ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -1226,28 +1215,5 @@ mod tests {
         let err = reopen_read_only_random_access(&pipe_as_file)
             .expect_err("reopen_read_only_random_access doit refuser un tube");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn reopen_read_only_random_access_refused_falls_back_cleanly_to_standard_reopen() {
-        struct RemoveOnDrop(std::path::PathBuf);
-        impl Drop for RemoveOnDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-
-        let path = std::env::temp_dir().join(format!("ZZ-TEST-reopen-fallback-{}.bin", std::process::id()));
-        let _cleanup = RemoveOnDrop(path.clone());
-        std::fs::write(&path, b"donnees de repli").expect("ecriture fichier test");
-        let normal = File::open(&path).expect("ouverture fichier test");
-
-        // Simule un refus de ReOpenFile(FILE_FLAG_RANDOM_ACCESS) -> repli sur reopen_read_only standard.
-        let fallback = reopen_read_only_random_access_or(&normal, |_| Err(io::Error::from(io::ErrorKind::Unsupported)))
-            .expect("repli vers poignee normale");
-        let mut buf = Vec::new();
-        let mut fallback = fallback;
-        std::io::Read::read_to_end(&mut fallback, &mut buf).expect("lecture repli ok");
-        assert_eq!(buf.as_slice(), b"donnees de repli");
     }
 }
