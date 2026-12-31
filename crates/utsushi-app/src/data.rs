@@ -11,9 +11,9 @@ use utsushi_ui::menu::IntroMenu;
 
 use utsushi_store::intro;
 use utsushi_store::prefs::{
-    AUDIO_DELAY_STEPS_MS, MAX_AUDIO_CLEAR_VOICES_DB, MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE, MIN_AUDIO_CLEAR_VOICES_DB,
-    MIN_SUBTITLE_SIZE, NightStrength, SubtitleBackColor, SubtitleChoice, SubtitleFill, SubtitleKind, SubtitleLanguage,
-    SubtitlePosition, SubtitleStyle, SubtitleTextColor,
+    AUDIO_DELAY_STEPS_MS, EqualizerSetting, MAX_AUDIO_CLEAR_VOICES_DB, MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE,
+    MIN_AUDIO_CLEAR_VOICES_DB, MIN_SUBTITLE_SIZE, NightStrength, SubtitleBackColor, SubtitleChoice, SubtitleFill,
+    SubtitleKind, SubtitleLanguage, SubtitlePosition, SubtitleStyle, SubtitleTextColor,
 };
 use utsushi_store::{
     ColorChoice, Event, ExclusionError, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError,
@@ -128,6 +128,7 @@ pub enum Change {
     AudioNightMode(bool),
     /// Force du mode nuit.
     AudioNightStrength(NightStrength),
+    AudioEqualizer(EqualizerSetting),
     /// Pas du décalage audio en ms (10, 25, 50 ou 100) ; le décalage lui-même n'est jamais retenu.
     AudioDelayStep(u16),
     /// « Réinitialiser le style » : le style revient au défaut (la langue préférée n'est pas touchée).
@@ -263,6 +264,7 @@ impl Change {
             Change::AudioClearVoicesDb(db) => prefs.audio_clear_voices_db = db,
             Change::AudioNightMode(on) => prefs.audio_night_mode = on,
             Change::AudioNightStrength(strength) => prefs.audio_night_strength = strength,
+            Change::AudioEqualizer(setting) => prefs.audio_equalizer = setting.normalized(),
             Change::AudioDelayStep(step) => prefs.audio_delay_step_ms = step,
             Change::SubtitleReset => prefs.subtitle = SubtitleStyle::default(),
         }
@@ -2320,6 +2322,36 @@ pub(crate) mod tests {
         assert_eq!(data.apply(Change::AudioDelayStep(100)), Saved::NotSaved(NotSaved::PrivateMode));
         assert_eq!(data.preferences().audio_delay_step_ms, 100);
         assert_eq!(dir.read("preferences.toml"), original);
+    }
+
+    #[test]
+    fn given_private_mode_when_the_equalizer_changes_then_the_sound_changes_and_nothing_is_written() {
+        let dir = TempDir::new();
+        let original = b"version = 4\nprivate_mode = true\ntheme = \"light\"\n";
+        dir.put("preferences.toml", original);
+        let mut data = dir.data(NOW);
+
+        assert_eq!(data.apply(Change::AudioEqualizer(EqualizerSetting::Bass)), Saved::NotSaved(NotSaved::PrivateMode));
+        let processing = crate::audio::AudioProcessing::from_prefs(&data.preferences());
+        assert_eq!(processing.equalizer_db, [5, 3, 0, 0, 0]);
+        assert_eq!(dir.read("preferences.toml"), original);
+    }
+
+    #[test]
+    fn given_an_equalizer_setting_when_reopened_then_identical_and_flat_leaves_no_key() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        let custom = EqualizerSetting::Custom([1, -2, 0, 12, -12]);
+        assert_eq!(data.apply(Change::AudioEqualizer(EqualizerSetting::Custom([1, -2, 0, 40, -40]))), Saved::Written);
+        assert_eq!(data.preferences().audio_equalizer, custom);
+        drop(data);
+
+        let mut data = dir.data(NOW + DAY);
+        assert_eq!(data.preferences().audio_equalizer, custom);
+        data.apply(Change::AudioEqualizer(EqualizerSetting::Custom([0; 5])));
+        let text = String::from_utf8(dir.read("preferences.toml")).expect("texte");
+        assert!(!text.contains("audio_eq"), "{text}");
     }
 
     #[test]

@@ -1,0 +1,1 @@
+- Égaliseur 5 bandes, lot E2 : réglage mémorisé dans `preferences.toml` (clés `audio_eq_*`, écrites seulement s'il n'est pas plat, rien en mode privé, valeur abîmée ramenée à « Plat ») et branché au moteur avant le Mode nuit, avec le limiteur dès qu'il n'est pas plat. Pas encore de fenêtre pour le régler (lot E3).
