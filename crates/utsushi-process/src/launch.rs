@@ -22,8 +22,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_PIPE,
-    GetFileType, ReOpenFile,
+    FILE_FLAG_RANDOM_ACCESS, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, ReOpenFile,
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
@@ -557,6 +557,27 @@ fn ensure_disk_file(file: &File) -> io::Result<()> {
 /// A appeler **avant** toute barriere courte (par exemple sur le fil pilote audio) pour preparer une
 /// poignee independante transmise ensuite sans I/O synchrone via [`crate::Child::open_nowait`].
 pub fn reopen_read_only(file: &File) -> io::Result<File> {
+    reopen_read_only_with_flags(file, FILE_FLAGS_AND_ATTRIBUTES(0))
+}
+
+/// Comme [`reopen_read_only`], avec `FILE_FLAG_RANDOM_ACCESS` en indice de cache pour la sonde uniquement.
+/// En cas d'echec de `ReOpenFile` avec cet indicateur, l'appelant peut se replier sur [`reopen_read_only`].
+pub fn reopen_read_only_random_access(file: &File) -> io::Result<File> {
+    reopen_read_only_with_flags(file, FILE_FLAG_RANDOM_ACCESS)
+}
+
+#[cfg(test)]
+fn reopen_read_only_random_access_or(
+    file: &File,
+    open_random: impl FnOnce(&File) -> io::Result<File>,
+) -> io::Result<File> {
+    match open_random(file) {
+        Ok(reopened) => Ok(reopened),
+        Err(_) => reopen_read_only(file),
+    }
+}
+
+fn reopen_read_only_with_flags(file: &File, flags: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<File> {
     ensure_disk_file(file)?;
     const ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -582,8 +603,8 @@ pub fn reopen_read_only(file: &File) -> io::Result<File> {
 
     // SAFETY : `ro_probe` est une poignee valide en lecture seule ; `ReOpenFile` ouvre un nouveau
     // `FILE_OBJECT` independant avec les memes droits strictement en lecture seule (C14), sans chemin.
-    let reopened = unsafe { ReOpenFile(HANDLE(ro_probe.as_raw_handle()), ACCESS, share, FILE_FLAGS_AND_ATTRIBUTES(0)) }
-        .map_err(io::Error::from)?;
+    let reopened =
+        unsafe { ReOpenFile(HANDLE(ro_probe.as_raw_handle()), ACCESS, share, flags) }.map_err(io::Error::from)?;
     // SAFETY : poignee valide ouverte ci-dessus, confiee aussitot a `File` qui la fermera au `Drop`.
     Ok(unsafe { File::from_raw_handle(reopened.0) })
 }
@@ -1155,5 +1176,78 @@ mod tests {
         let err = duplicate_existing_read_only(&pipe_as_file, &proc_owned)
             .expect_err("duplicate_existing_read_only doit refuser un tube");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "InvalidInput attendu : {err:?}");
+    }
+
+    #[test]
+    fn reopen_read_only_random_access_keeps_ro_independent_offset_and_rejects_pipe() {
+        use std::io::{Read, Seek};
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows::Win32::Storage::FileSystem::WriteFile;
+
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("ZZ-TEST-reopen-random-access-{}.bin", std::process::id()));
+        let _cleanup = RemoveOnDrop(path.clone());
+        let data: Vec<u8> = (0..(64 * 1024usize)).map(|i| ((i / 1024) ^ (i & 0xff)) as u8).collect();
+        std::fs::write(&path, &data).expect("ecriture fichier test");
+
+        let mut normal = File::open(&path).expect("ouverture fichier test");
+        let mut head = [0u8; 16];
+        normal.read_exact(&mut head).expect("lecture initiale normal");
+        assert_eq!(head, data[0..16]);
+
+        let mut random = reopen_read_only_random_access(&normal).expect("reopen_read_only_random_access ok");
+        let mut far = [0u8; 32];
+        random.seek(io::SeekFrom::Start(40_000)).expect("seek random ok");
+        random.read_exact(&mut far).expect("read random ok");
+        assert_eq!(far.as_slice(), &data[40_000..40_032]);
+
+        // La poignee normale reste exactement a la position 16 (FILE_OBJECT independant).
+        assert_eq!(normal.stream_position().expect("pos normal"), 16);
+        let mut next = [0u8; 16];
+        normal.read_exact(&mut next).expect("lecture suivante normal");
+        assert_eq!(next, data[16..32]);
+
+        // Lecture seule stricte (C14) : l'ecriture est refusee.
+        let mut written = 0u32;
+        // SAFETY : tentative d'ecriture sur une poignee RO.
+        let write_res = unsafe { WriteFile(HANDLE(random.as_raw_handle()), Some(b"X"), Some(&mut written), None) };
+        let err = write_res.expect_err("ecriture doit etre refusee (C14)");
+        assert_eq!(err.code(), ERROR_ACCESS_DENIED.to_hresult());
+
+        // Refuse un tube.
+        let (pipe_reader, _pipe_writer) = std::io::pipe().expect("creation tube anonyme");
+        let pipe_as_file = File::from(OwnedHandle::from(pipe_reader));
+        let err = reopen_read_only_random_access(&pipe_as_file)
+            .expect_err("reopen_read_only_random_access doit refuser un tube");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn reopen_read_only_random_access_refused_falls_back_cleanly_to_standard_reopen() {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("ZZ-TEST-reopen-fallback-{}.bin", std::process::id()));
+        let _cleanup = RemoveOnDrop(path.clone());
+        std::fs::write(&path, b"donnees de repli").expect("ecriture fichier test");
+        let normal = File::open(&path).expect("ouverture fichier test");
+
+        // Simule un refus de ReOpenFile(FILE_FLAG_RANDOM_ACCESS) -> repli sur reopen_read_only standard.
+        let fallback = reopen_read_only_random_access_or(&normal, |_| Err(io::Error::from(io::ErrorKind::Unsupported)))
+            .expect("repli vers poignee normale");
+        let mut buf = Vec::new();
+        let mut fallback = fallback;
+        std::io::Read::read_to_end(&mut fallback, &mut buf).expect("lecture repli ok");
+        assert_eq!(buf.as_slice(), b"donnees de repli");
     }
 }

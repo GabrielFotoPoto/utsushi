@@ -1008,8 +1008,17 @@ impl Worker {
         let outcome = match analysis.child.next_event(POLL) {
             None => return,
             // Poignée de main du fils : seulement alors le principal peut lui envoyer l'`Open` (sinon hors séquence).
+            // La sonde reçoit une poignée `FILE_FLAG_RANDOM_ACCESS` indépendante (repli vers la poignée normale
+            // si `ReOpenFile` échoue) ; la lecture continue avec `analysis.file` inchangé.
             Some(ChildEvent::Message(Message::Hello { .. })) => {
-                if let Err(error) = analysis.child.open(&analysis.file, 1, 0) {
+                #[cfg(windows)]
+                let sent = match utsushi_process::reopen_read_only_random_access(&analysis.file) {
+                    Ok(probe_file) => analysis.child.open_nowait(&probe_file, 1, 0),
+                    Err(_) => analysis.child.open(&analysis.file, 1, 0),
+                };
+                #[cfg(not(windows))]
+                let sent = analysis.child.open(&analysis.file, 1, 0);
+                if let Err(error) = sent {
                     Err(map::kind_of_send(&error))
                 } else {
                     return;
