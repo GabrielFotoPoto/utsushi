@@ -674,7 +674,7 @@ impl Play {
 
     fn prepare(&mut self, pool: &PoolInit, renderer: &mut Renderer) -> Result<(), Stop> {
         let info = self.info.take().ok_or(ErrorKind::DecoderFault)?;
-        map::check_pool(pool, info.video.as_ref().ok_or(ErrorKind::DecoderFault)?)?;
+        map::check_pool(pool, info.container, info.video.as_ref().ok_or(ErrorKind::DecoderFault)?)?;
         let report = renderer.import_pool(pool)?;
         let sar = info.video.and_then(|video| video.sar).map(|sar| (u32::from(sar.num), u32::from(sar.den)));
         let aspect = display_aspect(report.width, report.height, sar);

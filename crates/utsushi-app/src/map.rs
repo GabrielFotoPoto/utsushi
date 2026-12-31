@@ -148,11 +148,14 @@ pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
     }
 }
 
-/// Le principal revalide l'annonce du pool avant de l'importer : profondeur et dimensions doivent suivre la sonde
-/// (#215). Une sonde sans format (`Unknown`) décrit une image sur 8 bits.
-pub fn check_pool(pool: &PoolInit, video: &VideoInfo) -> Result<(), ErrorKind> {
+/// Le principal revalide l'annonce du pool avant de l'importer (#215). La profondeur doit suivre la sonde : sans
+/// format (`Unknown`), elle décrit une image sur 8 bits, car le HEVC 10 bits donne toujours `P010`. Une image plus
+/// grande que déclarée n'est refusée que là où elle serait rognée : MKV et MOV sous Windows, dont le pool suit le
+/// conteneur. Ailleurs il suit le vrai flux, et un fichier mal étiqueté se lit.
+pub fn check_pool(pool: &PoolInit, container: Container, video: &VideoInfo) -> Result<(), ErrorKind> {
     let expected = if video.pixel_format == PixelFormat::P010 { PixelFormat::P010 } else { PixelFormat::Nv12 };
-    let fits = fits_declared_size((pool.width, pool.height), (video.width, video.height));
+    let is_cropped = cfg!(windows) && matches!(container, Container::Mkv | Container::Mov);
+    let fits = !is_cropped || fits_declared_size((pool.width, pool.height), (video.width, video.height));
     if pool.pixel_format == expected && fits { Ok(()) } else { Err(ErrorKind::Unsupported) }
 }
 
@@ -437,23 +440,25 @@ mod tests {
     fn given_a_pool_whose_depth_contradicts_the_probe_when_checked_then_it_is_refused() {
         let eight_bits = video(Codec::Hevc, PixelFormat::Unknown, 64, 64);
         let ten_bits = video(Codec::Hevc, PixelFormat::P010, 64, 64);
-        assert_eq!(check_pool(&pool(PixelFormat::Nv12), &eight_bits), Ok(()));
-        assert_eq!(check_pool(&pool(PixelFormat::P010), &ten_bits), Ok(()));
-        assert_eq!(check_pool(&pool(PixelFormat::P010), &eight_bits), Err(ErrorKind::Unsupported));
-        assert_eq!(check_pool(&pool(PixelFormat::Nv12), &ten_bits), Err(ErrorKind::Unsupported));
+        let check = |format, video: &VideoInfo| check_pool(&pool(format), Container::Mkv, video);
+        assert_eq!(check(PixelFormat::Nv12, &eight_bits), Ok(()));
+        assert_eq!(check(PixelFormat::P010, &ten_bits), Ok(()));
+        assert_eq!(check(PixelFormat::P010, &eight_bits), Err(ErrorKind::Unsupported));
+        assert_eq!(check(PixelFormat::Nv12, &ten_bits), Err(ErrorKind::Unsupported));
         for probed in [&eight_bits, &ten_bits] {
-            assert_eq!(check_pool(&pool(PixelFormat::Unknown), probed), Err(ErrorKind::Unsupported));
+            assert_eq!(check(PixelFormat::Unknown, probed), Err(ErrorKind::Unsupported));
         }
         assert_eq!(Message::PoolInit(pool(PixelFormat::P010)).validate(), Ok(()), "le contrat porte P010");
     }
 
     /// #215. GIVEN un pool plus grand que l'image sondée, au-delà de l'alignement d'un décodeur WHEN le principal le
-    /// revalide THEN refus ; l'alignement et le recadrage d'un fichier valide passent.
+    /// revalide THEN refus pour MKV et MOV sous Windows, où elle serait rognée ; ailleurs le pool suit le vrai flux et
+    /// un fichier mal étiqueté se lit. L'alignement et le recadrage d'un fichier valide passent partout.
     #[test]
     fn given_a_pool_larger_than_the_probed_image_when_checked_then_only_decoder_alignment_is_accepted() {
-        let check = |probed: (u32, u32), pooled: (u32, u32)| {
+        let check = |container, probed: (u32, u32), pooled: (u32, u32)| {
             let pool = PoolInit { width: pooled.0, height: pooled.1, ..pool(PixelFormat::Nv12) };
-            check_pool(&pool, &video(Codec::H264, PixelFormat::Unknown, probed.0, probed.1))
+            check_pool(&pool, container, &video(Codec::H264, PixelFormat::Unknown, probed.0, probed.1))
         };
         for (probed, pooled) in [
             ((1920, 1080), (1920, 1080)),
@@ -463,7 +468,9 @@ mod tests {
             ((1920, 1088), (1920, 800)),
             ((1920, 1080), (1440, 1080)),
         ] {
-            assert_eq!(check(probed, pooled), Ok(()), "{probed:?} puis {pooled:?}");
+            for container in [Container::Mkv, Container::Mov, Container::Mp4, Container::Avi] {
+                assert_eq!(check(container, probed, pooled), Ok(()), "{container:?} {probed:?} puis {pooled:?}");
+            }
         }
         for (probed, pooled) in [
             ((320, 180), (640, 360)),
@@ -472,7 +479,13 @@ mod tests {
             ((640, 360), (640, 720)),
             ((u32::MAX, 180), (640, 360)),
         ] {
-            assert_eq!(check(probed, pooled), Err(ErrorKind::Unsupported), "{probed:?} puis {pooled:?}");
+            let cropped = if cfg!(windows) { Err(ErrorKind::Unsupported) } else { Ok(()) };
+            for container in [Container::Mkv, Container::Mov] {
+                assert_eq!(check(container, probed, pooled), cropped, "{container:?} {probed:?} puis {pooled:?}");
+            }
+            for container in [Container::Mp4, Container::Avi] {
+                assert_eq!(check(container, probed, pooled), Ok(()), "{container:?} {probed:?} puis {pooled:?}");
+            }
         }
     }
 

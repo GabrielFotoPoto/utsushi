@@ -328,19 +328,29 @@ fn mp4_declaring(scratch: &Scratch, spec: Spec, (width, height): (u16, u16)) -> 
     scratch.write("ZZ-TEST-dimensions.mp4", &bytes)
 }
 
-/// #215. GIVEN un fichier qui annonce 320 x 180 pour un flux de 640 x 360 WHEN la lecture démarre THEN aucune image
-/// n'est montrée, l'erreur est lisible, et le lecteur ouvre le fichier suivant.
+/// #215. GIVEN un MKV qui annonce 320 x 180 pour un flux de 640 x 360 WHEN la lecture démarre THEN l'image, qui serait
+/// rognée, n'est pas montrée, l'erreur est lisible, et le lecteur ouvre le fichier suivant.
 #[test]
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
-fn given_a_stream_larger_than_its_container_says_when_opened_then_it_is_refused_and_the_next_file_plays() {
-    let scratch = Scratch::new("dimensions");
+fn given_an_mkv_stream_larger_than_its_container_says_when_opened_then_it_is_refused_and_the_next_file_plays() {
+    let scratch = Scratch::new("dimensions-mkv");
     let mut harness = Harness::new();
-    for path in [synthetic_mkv(&scratch, SHORT, Some((320, 180))), mp4_declaring(&scratch, SHORT, (320, 180))] {
-        harness.open(&path);
-        let events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
-        assert_eq!(failure_kind(&events), Some(ErrorKind::Unsupported), "{path:?} : {events:?}");
-        play(&mut harness, SHORT);
-    }
+    harness.open(&synthetic_mkv(&scratch, SHORT, Some((320, 180))));
+    let events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert_eq!(failure_kind(&events), Some(ErrorKind::Unsupported), "{events:?}");
+    play(&mut harness, SHORT);
+}
+
+/// #215. GIVEN un MP4 qui annonce 320 x 180 pour un flux de 640 x 360 WHEN il s'ouvre THEN il se lit en entier : son
+/// pool suit le vrai flux.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_an_mp4_stream_larger_than_its_container_says_when_opened_then_the_whole_image_plays() {
+    let scratch = Scratch::new("dimensions-mp4");
+    let mut harness = Harness::new();
+    harness.open(&mp4_declaring(&scratch, SHORT, (320, 180)));
+    let events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(matches!(events.last(), Some(Event::Started(s)) if (s.width, s.height) == (640, 360)), "{events:?}");
 }
 
 /// #215. GIVEN un fichier dont les dimensions ne s'écartent que de l'alignement du décodeur WHEN il s'ouvre THEN il

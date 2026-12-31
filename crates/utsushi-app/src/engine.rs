@@ -656,7 +656,8 @@ fn external_audio_error_kind(kind: ErrorKind) -> ErrorKind {
 
 struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     child: C,
-    /// Ce que la sonde a dit de l'image : référence des contrôles du pool annoncé par le décodeur.
+    /// Ce que la sonde a dit du fichier et de l'image : référence des contrôles du pool annoncé par le décodeur.
+    container: Container,
     video: VideoInfo,
     packet_channel: Option<PacketPair<D>>,
     audio: Option<S>,
@@ -1134,6 +1135,7 @@ impl Worker {
         let initial_multichannel = audio_tracks.active_is_multichannel();
         self.phase = Phase::Playing(Box::new(Play {
             child,
+            container: info.container,
             video,
             packet_channel,
             audio,
@@ -2142,7 +2144,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     }
 
     fn on_pool(&mut self, pool: &PoolInit, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
-        map::check_pool(pool, &self.video).map_err(Stop::Kind)?;
+        map::check_pool(pool, self.container, &self.video).map_err(Stop::Kind)?;
         let report = renderer.import_pool(pool, self.child.source_process())?;
         self.matrix = Some((report.width, report.height, report.matrix.matrix, report.matrix.must_be_reported()));
         self.aspect = display_aspect(report.width, report.height, self.sar);
@@ -3194,6 +3196,7 @@ mod recyclage_fils_tests {
         });
         Play {
             child,
+            container: Container::Mkv,
             video: test_video(),
             packet_channel: None,
             audio: None,
@@ -3715,6 +3718,7 @@ mod recyclage_fils_tests {
         let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
         Play {
             child: FakeChild { signaled: Vec::new(), sent: Vec::new(), events: decode_events.into_iter().collect() },
+            container: Container::Mkv,
             video: test_video(),
             packet_channel: Some(PacketPair { demux, decode_pipe: None, hevc_store_dir: None }),
             audio: None,
@@ -4483,6 +4487,7 @@ mod son_s3_tests {
         let _ = seek.on_pool_ready();
         Play {
             child: ScriptedChild::default(),
+            container: Container::Mkv,
             video: test_video(),
             packet_channel: None,
             audio: Some(audio),
@@ -5848,6 +5853,7 @@ mod son_s3_tests {
         let _ = seek.on_pool_ready();
         Play {
             child: SimpleVideoChild { events: video_events.into_iter().collect() },
+            container: Container::Mkv,
             video: test_video(),
             packet_channel: None,
             audio: Some(audio),
@@ -6064,6 +6070,7 @@ mod son_s3_tests {
                     ChildEvent::Message(Message::FrameReady { epoch: 2, slot: 1, fence_val: 2, pts_us: 1_500_000 }),
                 ]),
             },
+            container: Container::Mkv,
             video: test_video(),
             packet_channel: None,
             audio: None,
@@ -6155,6 +6162,7 @@ mod son_s3_tests {
                     ChildEvent::Message(Message::FrameReady { epoch: 1, slot: 1, fence_val: 2, pts_us: 33_333 }),
                 ]),
             },
+            container: Container::Mkv,
             video: test_video(),
             packet_channel: None,
             audio: None,
@@ -7342,6 +7350,7 @@ mod son_s3_tests {
     ) -> Play<ScriptedChild, DemuxChild, TrackedAudio> {
         Play {
             child: ScriptedChild::default(),
+            container: Container::Mkv,
             video: test_video(),
             packet_channel: None,
             audio: initial_audio,
