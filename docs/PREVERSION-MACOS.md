@@ -1,6 +1,6 @@
 # Notice macOS (Apple Silicon)
 
-Utsushi `0.5.0-rc.2` pour les Mac Apple Silicon, pre-version non signee par Apple. Les nouveautes du son de cette pre-version visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le meme numero de version. Version minimale annoncee : macOS 15, **jamais essayee** ; essaye seulement sur macOS 27.
+Utsushi `0.5.0-rc.3` pour les Mac Apple Silicon, pre-version non signee par Apple. Les nouveautes du son de cette pre-version visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le meme numero de version. Version minimale annoncee : macOS 15, **jamais essayee** ; essaye seulement sur macOS 27.
 
 **A savoir**
 

@@ -4,6 +4,15 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.5.0-rc.3] - 2026-12-31
+
+Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non signés. Apports depuis la `0.5.0-rc.2` : ouverture nettement plus rapide des films MKV volumineux sous Windows et affichage quasi immédiat des sous-titres sur les films MKV très longs.
+
+### Corrigé
+
+- Les sous-titres des films MKV très longs s'affichent presque aussitôt, au lieu de plusieurs dizaines de secondes. Si l'index du fichier est absent ou faux, Utsushi relit tout le fichier pour ne perdre aucune réplique.
+- Les films MKV volumineux s'ouvrent nettement plus vite sous Windows : environ trois fois plus vite sur un film de 12,2 Go, à la première ouverture.
+
 ## [0.5.0-rc.2] - 2026-12-31
 
 Pré-version pour Windows (64 bits) et macOS (Apple Silicon), binaires non signés. Apports depuis la `0.4.0` : les nouveautés du son visent Windows seulement dans cette pré-version (la partie macOS suivra ; le paquet macOS suit le même numéro de version).
