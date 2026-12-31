@@ -776,29 +776,6 @@ fn given_zero_or_shared_track_uid_when_scanned_then_no_proof_and_full_scan() {
         }
         if let Some(vid_uid) = uid_video {
             // Reconstruit Tracks avec TrackUID partage sur piste 1 (video).
-            let (tr_start, tr_end) = find_elem_range(&bytes, &[0x16, 0x54, 0xAE, 0x6B]);
-            let tracks_elem = bytes[tr_start as usize..tr_end as usize].to_vec();
-            let sz_w = tracks_elem[4].leading_zeros() as usize + 1;
-            let mut pos = 4 + sz_w;
-            let mut new_tracks_body = Vec::new();
-            while pos < tracks_elem.len() {
-                assert_eq!(tracks_elem[pos], 0xAE);
-                let ew = tracks_elem[pos + 1].leading_zeros() as usize + 1;
-                let mut esz = u64::from(tracks_elem[pos + 1] & (0xFFu8.checked_shr(ew as u32).unwrap_or(0)));
-                for &b in &tracks_elem[pos + 2..pos + 1 + ew] {
-                    esz = (esz << 8) | u64::from(b);
-                }
-                let bs = pos + 1 + ew;
-                let be = bs + esz as usize;
-                let mut body = tracks_elem[bs..be].to_vec();
-                if body.windows(3).any(|x| x == [0xD7, 0x81, 0x01]) {
-                    body.extend(element(&[0x73, 0xC5], &vid_uid.to_be_bytes()[6..]));
-                }
-                new_tracks_body.extend(element(&[0xAE], &body));
-                pos = be;
-            }
-            let orig_tracks_len = (tr_end - tr_start) as usize;
-            let _ = orig_tracks_len;
             let mut base = build_zz_test_mkv_with_cues_ext(50, &[5, 45], &[5], Some(1), false);
             // Ajoute un TagTrackUID vide/duplique dans la piste 1 ? Non, testons le chemin par construction propre.
             let (ts0, te0) = find_elem_range(&base, &[0x16, 0x54, 0xAE, 0x6B]);
