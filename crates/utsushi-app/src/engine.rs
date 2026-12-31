@@ -70,6 +70,40 @@ const POSITION_STEP_US: i64 = 250_000;
 /// Source unique dans `utsushi-process` pour être partagée sans copie avec les tests `utsushi-media`.
 pub use utsushi_process::DECODE_HANDLE_RECYCLE_THRESHOLD;
 
+/// Reprises permises après une perte du GPU, par fenêtre de [`GPU_RECOVERY_WINDOW`] (#26). Windows arrête la machine
+/// au-delà de 5 réinitialisations du pilote en 60 s (`TdrLimitCount`, `TdrLimitTime`) : une vidéo qui fait tomber le
+/// pilote à chaque lecture ne doit pas y mener.
+const GPU_RECOVERIES: usize = 2;
+const GPU_RECOVERY_WINDOW: Duration = Duration::from_secs(60);
+/// Attente après un essai manqué : la carte peut ne pas être revenue tout de suite.
+const GPU_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Borne les reprises après une perte du GPU, essais manqués compris.
+#[derive(Default)]
+struct GpuRecovery(Vec<Instant>);
+
+impl GpuRecovery {
+    fn allow(&mut self, now: Instant) -> bool {
+        self.0.retain(|tried| now.saturating_duration_since(*tried) < GPU_RECOVERY_WINDOW);
+        let allowed = self.0.len() < GPU_RECOVERIES;
+        if allowed {
+            self.0.push(now);
+        }
+        allowed
+    }
+
+    /// Répète `attempt` jusqu'à ce qu'il réussisse, dans la limite permise. `false` : limite atteinte.
+    fn run(&mut self, mut attempt: impl FnMut() -> bool) -> bool {
+        while self.allow(Instant::now()) {
+            if attempt() {
+                return true;
+            }
+            std::thread::sleep(GPU_RETRY_DELAY);
+        }
+        false
+    }
+}
+
 /// Moment du cycle de lecture où l'on évalue le recyclage du fils de décodage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecyclePoint {
@@ -165,6 +199,9 @@ pub enum Command {
     },
     /// Réactive la piste audio externe déjà chargée pour la vidéo en cours (lot Son 0.5).
     SelectExternalAudio,
+    /// Simule la perte du GPU dans ce processus (#26).
+    #[cfg(feature = "test-hooks")]
+    LoseGpu,
     Shutdown,
 }
 
@@ -204,6 +241,8 @@ impl std::fmt::Debug for Command {
                 .field("session_serial", session_serial)
                 .finish_non_exhaustive(),
             Self::SelectExternalAudio => f.write_str("SelectExternalAudio"),
+            #[cfg(feature = "test-hooks")]
+            Self::LoseGpu => f.write_str("LoseGpu"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -420,6 +459,11 @@ impl SeekState {
             return None;
         }
         self.gate.request(target_us)
+    }
+
+    /// Saut demandé et pas encore envoyé au fils : le dernier l'emporte.
+    fn waiting(&self) -> Option<i64> {
+        self.pending_seek.or(self.gate.pending())
     }
 
     fn on_pool_ready(&mut self) -> Option<i64> {
@@ -788,6 +832,7 @@ struct Worker {
     sink: Sink,
     supervisor: std::sync::Arc<Supervisor>,
     renderer: Option<Renderer>,
+    gpu_recovery: GpuRecovery,
     size: (u32, u32),
     phase: Phase,
     serial: u32,
@@ -814,6 +859,7 @@ impl Worker {
             sink,
             supervisor,
             renderer: None,
+            gpu_recovery: GpuRecovery::default(),
             size,
             phase: Phase::Idle,
             serial: 0,
@@ -972,6 +1018,12 @@ impl Worker {
             Command::Stats => {
                 if let Err(kind) = self.request_stats() {
                     self.fail(kind);
+                }
+            }
+            #[cfg(feature = "test-hooks")]
+            Command::LoseGpu => {
+                if let Some(renderer) = &self.renderer {
+                    renderer.remove_device_for_test();
                 }
             }
             Command::Shutdown => return false,
@@ -1217,6 +1269,10 @@ impl Worker {
 
     #[allow(unsafe_code)]
     fn ensure_renderer(&mut self) -> Result<&mut Renderer, ErrorKind> {
+        if self.gpu_lost() {
+            // À détruire avant d'en créer un autre : tant qu'une référence reste, D3D12 rend le même périphérique perdu.
+            self.renderer = None;
+        }
         if self.renderer.is_none() {
             // SAFETY : la fenêtre fille de la vidéo vit sur le fil de l'interface et survit au moteur : l'interface
             // arrête le moteur (jointure) avant de la détruire.
@@ -1272,9 +1328,10 @@ impl Worker {
         let luid = self.ensure_renderer()?.luid();
         let packet_hevc_dir = if let Phase::Playing(play) = &mut self.phase {
             play.child.stop();
-            play.packet_channel.take().map(|mut pair| {
+            // La paire reste en place jusqu'à son remplacement : un nouvel essai après un échec en a besoin.
+            play.packet_channel.as_mut().map(|pair| {
                 pair.demux.stop();
-                pair.hevc_store_dir
+                pair.hevc_store_dir.clone()
             })
         } else {
             None
@@ -1348,21 +1405,55 @@ impl Worker {
         }
     }
 
-    fn fail(&mut self, kind: ErrorKind) {
+    fn gpu_lost(&self) -> bool {
+        self.renderer.as_ref().is_some_and(Renderer::is_device_lost)
+    }
+
+    /// Recrée le rendu et relance le décodage au même endroit (#26). Le fils de décodage repart aussi : ses textures
+    /// partagées et son décodeur matériel dépendaient du GPU perdu. `false` : limite d'essais atteinte.
+    fn recover_gpu(&mut self) -> bool {
+        let mut recovery = std::mem::take(&mut self.gpu_recovery);
+        let recovered = recovery.run(|| {
+            let Phase::Playing(play) = &self.phase else { return false };
+            let (target_us, paused) = (play.restart_target_us(), play.paused);
+            if self.recycle_decode_child().is_err() {
+                return false;
+            }
+            if let Phase::Playing(play) = &mut self.phase {
+                play.restart_at(target_us, paused);
+            }
+            true
+        });
+        self.gpu_recovery = recovery;
+        recovered
+    }
+
+    /// La perte du GPU se manifeste par n'importe quelle erreur (rendu, décodeur, délai) : c'est l'état du
+    /// périphérique qui la fait reconnaître, pas `kind`.
+    fn fail(&mut self, mut kind: ErrorKind) {
+        if matches!(self.phase, Phase::Playing(_)) && self.gpu_lost() {
+            if self.recover_gpu() {
+                return;
+            }
+            kind = ErrorKind::DisplayFault;
+        }
         self.close_session();
         (self.sink)(Event::Failed { error: UserError::new(kind), serial: self.serial });
     }
 
     fn fail_render(&mut self, error: &RenderError) {
-        let kind = map::kind_of_render(error);
-        if matches!(error, RenderError::DeviceLost(_) | RenderError::Gpu(_)) {
-            // Le périphérique est perdu : le prochain fichier recrée le rendu.
+        if self.gpu_lost() {
+            if !matches!(self.phase, Phase::Playing(_)) {
+                // Rien ne joue : le prochain fichier recrée le rendu.
+                self.renderer = None;
+                return;
+            }
+        } else if matches!(error, RenderError::Gpu(_)) {
+            // Rendu inutilisable : le prochain fichier le recrée.
             self.retire_session_audio();
             self.renderer = None;
-            (self.sink)(Event::Failed { error: UserError::new(kind), serial: self.serial });
-        } else {
-            self.fail(kind);
         }
+        self.fail(map::kind_of_render(error));
     }
 
     fn fail_play(&mut self, stop: Stop) {
@@ -2091,6 +2182,21 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.confirmed_fence = 0;
     }
 
+    /// Où reprendre après une perte du GPU : le dernier saut demandé, sinon la dernière image montrée.
+    fn restart_target_us(&self) -> i64 {
+        self.seek.waiting().unwrap_or(self.resume_target_us)
+    }
+
+    /// Après [`Self::recycle_with`] : reprend à `target_us`, en pause ou non. Le saut part dès que le nouveau fils est
+    /// prêt et ramène le son, qui a continué pendant la relance, au même endroit que l'image.
+    fn restart_at(&mut self, target_us: i64, paused: bool) {
+        self.paused = paused;
+        self.open_start_us = target_us;
+        self.resume_target_us = target_us;
+        self.seek = SeekState::new();
+        self.seek.pending_seek = Some(target_us);
+    }
+
     fn on_message(
         &mut self,
         message: Message,
@@ -2533,6 +2639,8 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// Abandonne les textures tenues puis demande la nouvelle position au décodeur (C3 : il jette ses images
     /// antérieures à la cible, et le principal jette celles de l'époque précédente).
     fn begin_seek(&mut self, target_us: i64, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
+        // Avant tout échec possible : une perte du GPU ici reprend à la cible demandée.
+        self.resume_target_us = target_us.max(0);
         renderer.quiesce_for_seek()?;
         self.epoch = self.epoch.wrapping_add(1);
         // Un seek de l'utilisateur est précis (C3) ; le mode image clé servira aux grands sauts (lots suivants).
@@ -2569,7 +2677,6 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.pending_steps = 0;
         self.child_stepping = false;
         self.last_shown_pts = None;
-        self.resume_target_us = target_us.max(0);
         self.announce_position = true;
         Ok(())
     }
@@ -3355,6 +3462,80 @@ mod recyclage_fils_tests {
         play.present(&mut renderer, &sink, 9, Instant::now()).expect("present");
         assert!(!renderer.preserved);
         assert_eq!(*events.lock().expect("events"), vec![Event::Position { us: 25_000_000, serial: 9 }]);
+    }
+
+    // --- #26 : perte du GPU --------------------------------------------------------------------------------------------
+
+    #[test]
+    fn given_a_gpu_that_never_comes_back_when_recovering_then_the_attempts_stop_at_the_limit() {
+        let mut recovery = GpuRecovery::default();
+        let mut attempts = 0;
+        assert!(!recovery.run(|| {
+            attempts += 1;
+            false
+        }));
+        assert_eq!(attempts, GPU_RECOVERIES);
+        assert!(!recovery.run(|| panic!("aucun essai de plus dans la même minute")));
+    }
+
+    #[test]
+    fn given_the_limit_reached_when_the_window_has_passed_then_a_new_loss_can_be_recovered() {
+        let mut recovery = GpuRecovery::default();
+        let start = Instant::now();
+        for _ in 0..GPU_RECOVERIES {
+            assert!(recovery.allow(start));
+        }
+        assert!(!recovery.allow(start + GPU_RECOVERY_WINDOW - Duration::from_millis(1)));
+        assert!(recovery.allow(start + GPU_RECOVERY_WINDOW));
+    }
+
+    #[test]
+    fn given_a_gpu_that_comes_back_at_the_second_attempt_when_recovering_then_it_succeeds() {
+        let mut results = [false, true].into_iter();
+        assert!(GpuRecovery::default().run(|| results.next().expect("deux essais au plus")));
+    }
+
+    /// Perte pendant la lecture : le nouveau fils reçoit la position de la dernière image montrée et la lecture n'est pas
+    /// mise en pause (contrairement au recyclage, qui n'arrive qu'en pause).
+    #[test]
+    fn given_a_playing_video_when_restarted_after_a_loss_then_the_new_child_starts_at_the_last_shown_image() {
+        let mut play = test_play(FakeChild::default(), false);
+        play.seek.on_pool_ready();
+        play.epoch = 4;
+        play.resume_target_us = 9_000_000;
+        play.queue.push_back(Frame { slot: 0, fence_val: 9, pts_us: 9_040_000 });
+
+        let target = play.restart_target_us();
+        play.recycle_with(FakeChild::default());
+        play.restart_at(target, false);
+        assert!(!play.paused && play.queue.is_empty());
+        assert_eq!(play.open_start_us, 9_000_000);
+
+        // Perte suivante avant la première image : même position.
+        assert_eq!(play.restart_target_us(), 9_000_000);
+
+        let mut renderer = FakeRenderer::new([Presented::Yes], false);
+        let sink: Sink = Box::new(|_| {});
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+        assert_eq!(play.child.sent, vec![Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 9_000_000 }]);
+        assert_eq!(play.restart_target_us(), 9_000_000);
+    }
+
+    #[test]
+    fn given_seeks_in_flight_when_the_gpu_is_lost_then_the_last_requested_target_is_kept() {
+        let mut play = test_play(FakeChild::default(), true);
+        let mut renderer = FakeRenderer::new([], false);
+        play.seek.on_pool_ready();
+        play.request_seek(5_000_000, &mut renderer).expect("saut envoyé");
+        play.request_seek(20_000_000, &mut renderer).expect("saut en attente");
+        let target = play.restart_target_us();
+        assert_eq!(target, 20_000_000);
+        play.recycle_with(FakeChild::default());
+        play.restart_at(target, true);
+        assert!(play.paused);
+        // Un saut demandé pendant la relance remplace le précédent.
+        play.request_seek(30_000_000, &mut renderer).expect("saut mémorisé");
+        assert_eq!(play.restart_target_us(), 30_000_000);
     }
 
     #[test]

@@ -628,8 +628,20 @@ impl Renderer {
         self.gpu.device.destroy();
     }
 
+    /// Retire le périphérique D3D12 de ce processus, comme après une réinitialisation du pilote (tests) : le pilote
+    /// et les autres programmes ne sont pas touchés.
+    #[doc(hidden)]
+    pub fn remove_device_for_test(&self) {
+        self.gpu.remove_for_test();
+    }
+
+    /// Vrai si le périphérique est perdu : ce rendu ne montrera plus rien, il faut le détruire puis en créer un autre.
+    pub fn is_device_lost(&self) -> bool {
+        self.gpu.lost().is_some()
+    }
+
     fn check_device(&self) -> Result<(), RenderError> {
-        match self.gpu.faults.lost() {
+        match self.gpu.lost() {
             Some(why) => Err(RenderError::DeviceLost(why)),
             None => self.take_gpu_error(),
         }
