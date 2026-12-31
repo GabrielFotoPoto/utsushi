@@ -1,1 +1,1 @@
-- Les AVI H.264 copiés depuis un MP4 sans réencodage (par exemple avec `ffmpeg -c copy`) se lisent, au lieu de se terminer aussitôt sans image. Une vidéo dont aucune image n'est lisible affiche « Ce fichier est abîmé » au lieu d'une fin silencieuse.
+- Les AVI H.264 copiés depuis un MP4 sans réencodage (par exemple avec `ffmpeg -c copy`) se lisent, au lieu de se terminer aussitôt sans image ; un paquet abîmé y est sauté. Une vidéo dont ni l'image ni le son ne sont lisibles affiche « Ce fichier est abîmé » au lieu d'une fin silencieuse.

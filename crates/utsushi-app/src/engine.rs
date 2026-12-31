@@ -1465,6 +1465,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     ) -> Result<(), Stop> {
         self.poll_demux()?;
         self.poll_audio(sink, serial);
+        self.check_something_plays()?;
         match self.child.next_event(wait) {
             None => {}
             Some(ChildEvent::Failed(failure)) => return Err(self.attribute_decode_failure(&failure)),
@@ -2191,11 +2192,15 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             }
             self.seek_pending_present = false;
         }
-        // Lu depuis le début sans une seule image : fichier illisible, pas une fin de lecture.
-        if !self.started && self.resume_target_us == 0 {
-            return Err(Stop::Kind(ErrorKind::Corrupt));
-        }
-        Ok(())
+        self.check_something_plays()
+    }
+
+    /// Lu depuis le début sans une seule image, et sans son : fichier illisible, pas une fin de lecture. Relu à
+    /// chaque pas : le son peut être refusé ou perdu après la fin de l'image.
+    fn check_something_plays(&self) -> Result<(), Stop> {
+        let no_image = self.eos && !self.started && self.resume_target_us == 0;
+        let no_sound = self.audio.is_none() && self.pending_audio_swap.is_none() && self.queued_audio_swap.is_none();
+        if no_image && no_sound { Err(Stop::Kind(ErrorKind::Corrupt)) } else { Ok(()) }
     }
 
     fn request_seek(&mut self, target_us: i64, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
@@ -4545,6 +4550,25 @@ mod son_s3_tests {
             Box::new(move |event| events.lock().expect("events").push(event))
         };
         (sink, events)
+    }
+
+    #[test]
+    fn given_a_stream_without_any_image_but_a_sound_when_it_ends_then_the_sound_goes_on_until_it_is_lost() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { blocks: 5, ..Default::default() });
+        play.started = false;
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let origin = Instant::now();
+        play.on_message(Message::Eos { epoch: 1 }, &mut renderer, &sink, 1).expect("le son reste");
+        for _ in 0..50 {
+            play.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO).expect("le son continue");
+        }
+        assert_eq!(play.audio.as_ref().expect("son").calls, Vec::<String>::new(), "ni pause, ni saut");
+        assert_eq!(*events.lock().expect("events"), vec![Event::Ended]);
+
+        play.audio.as_mut().expect("son").fail_poll = true;
+        let end = play.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO);
+        assert!(matches!(end, Err(Stop::Kind(ErrorKind::Corrupt))), "ni image ni son");
     }
 
     #[test]

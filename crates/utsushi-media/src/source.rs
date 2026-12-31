@@ -21,7 +21,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, Interface, w};
 
-use crate::annexb::{CodecConfig, avi_packet_to_annexb, parse_avcc};
+use crate::annexb::{AviPackets, CodecConfig, parse_avcc};
 use crate::error::{Fail, Stage};
 use crate::gpu::{Gpu, Pool, Region};
 use crate::handle_stream::{HandleStream, OwnedFile};
@@ -107,10 +107,7 @@ pub struct Source {
     aperture: Option<Region>,
     draining: bool,
     pending_packet: Option<(Vec<u8>, i64)>,
-    /// `avcC` trouve dans l'en-tete d'un AVI : ses paquets sont a convertir en Annex B.
-    avi_config: Option<CodecConfig>,
-    /// Les jeux de parametres de `avi_config` restent a donner au decodeur (ouverture, saut).
-    need_params: bool,
+    avi_packets: AviPackets,
     info: StreamInfo,
     /// Le seek demande tombe apres la fin : aucune image, et `info` n'est que celle d'avant la premiere image.
     past_end: bool,
@@ -137,7 +134,7 @@ impl Source {
     /// `IMFSourceReader` en demultiplexage pur (sortie compressee native, `MF_READWRITE_DISABLE_CONVERTERS = 1`, sans
     /// aucun decodeur ni gestionnaire D3D), couple a `MftDecoder` (CF6-5, issue #165). AVI : H.264 seulement ; MP4 :
     /// H.264 ou HEVC. Le lecteur livre du flux Annex B avec les jeux de parametres en ligne : poussee telle quelle,
-    /// sauf un AVI portant un `avcC` (`avi_config`).
+    /// sauf un AVI portant un `avcC` (`AviPackets`).
     unsafe fn open_direct(
         bytes: &windows::Win32::Media::MediaFoundation::IMFByteStream,
         gpu: &Gpu,
@@ -180,8 +177,7 @@ impl Source {
             aperture,
             draining: false,
             pending_packet: None,
-            avi_config,
-            need_params: true,
+            avi_packets: AviPackets::new(avi_config),
             info,
             past_end: false,
         };
@@ -225,7 +221,7 @@ impl Source {
         self.past_end = false;
         self.draining = false;
         self.pending_packet = None;
-        self.need_params = true;
+        self.avi_packets.restart();
 
         self.decoder.reset_for_seek_fixed_pool(gpu)?;
         let pos_hns = target_us.max(0).saturating_mul(10);
@@ -328,14 +324,11 @@ impl Source {
                 return Ok(Next::Gap);
             };
             // SAFETY : lecture du tampon compresse retourne par `ReadSample`.
-            let mut data = unsafe { copy_sample_bytes(&sample)? };
+            let data = unsafe { copy_sample_bytes(&sample)? };
             if data.is_empty() {
                 return Ok(Next::Gap);
             }
-            if let Some(config) = &self.avi_config {
-                data = avi_packet_to_annexb(config, data, self.need_params)?;
-                self.need_params = false;
-            }
+            let Some(data) = self.avi_packets.convert(data)? else { continue };
             let pts_us = timestamp / 10;
             if !self.decoder.try_push_input(&data, pts_us)? {
                 self.pending_packet = Some((data, pts_us));
