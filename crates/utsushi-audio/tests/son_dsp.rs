@@ -12,7 +12,8 @@ use std::time::Instant;
 use utsushi_audio::downmix::M3DB;
 use utsushi_audio::{
     CENTER_BOOST_DEFAULT_DB, CENTER_BOOST_MAX_DB, CENTER_BOOST_MIN_DB, DEFAULT_CEILING_DBTP, DEFAULT_LOOKAHEAD_MS,
-    Downmixer, MAX_MAKEUP_DB, NightCompressor, NightStrength, PcmError, TruePeakLimiter, downmix_to_stereo, soft_clip,
+    Downmixer, EQ_BAND_FREQUENCIES_HZ, EQ_MAX_GAIN_DB, Equalizer, EqualizerPreset, MAX_MAKEUP_DB, NightCompressor,
+    NightStrength, PcmError, TruePeakLimiter, downmix_to_stereo, soft_clip,
 };
 
 const RATE_48K: u32 = 48_000;
@@ -683,4 +684,286 @@ fn limiteur_passage_court_circuit_sans_claquement_ni_trame_perdue() {
         max_delta < 0.05,
         "claquement détecté lors du passage court-circuit <-> limiteur : max_delta = {max_delta:.4}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Égaliseur 5 bandes (lot E1)
+// ---------------------------------------------------------------------------------------------
+
+/// Sinus stéréo identique sur les deux canaux.
+fn eq_sine(freq: f32, rate: u32, frames: usize, amp: f32) -> Vec<f32> {
+    (0..frames)
+        .flat_map(|i| {
+            let s = amp * (2.0 * PI * freq * i as f32 / rate as f32).sin();
+            [s, s]
+        })
+        .collect()
+}
+
+/// Fondu de 10 ms aux deux bords : un signal coupé net fausserait la mesure de vraie crête.
+fn eq_fade(stereo: &mut [f32]) {
+    let frames = stereo.len() / 2;
+    for (i, frame) in stereo.chunks_mut(2).enumerate() {
+        let gain = (i.min(frames - 1 - i) as f32 / 480.0).min(1.0);
+        frame.iter_mut().for_each(|s| *s *= gain);
+    }
+}
+
+/// Vraie crête en sortie du limiteur, avec ou sans égaliseur devant.
+fn eq_limited_peak(mut input: Vec<f32>, gains: Option<[f32; 5]>) -> f32 {
+    eq_fade(&mut input);
+    let block = match gains {
+        Some(g) => eq_run(&mut eq_with(RATE_48K, g), &input),
+        None => input,
+    };
+    let mut limiter = TruePeakLimiter::new(RATE_48K, 2).expect("limiteur");
+    let (mut limited, mut tail) = (Vec::new(), Vec::new());
+    limiter.process_interleaved(&block, &mut limited).expect("limiteur");
+    limiter.flush_interleaved(&mut tail);
+    limited.extend_from_slice(&tail);
+    assert!(limited.iter().all(|s| s.is_finite()));
+    measure_true_peak_dbtp(&limited, 2)
+}
+
+fn eq_run(eq: &mut Equalizer, input: &[f32]) -> Vec<f32> {
+    let mut buf = input.to_vec();
+    eq.process_in_place(&mut buf).expect("bloc valide");
+    buf
+}
+
+fn eq_with(rate: u32, gains: [f32; 5]) -> Equalizer {
+    let mut eq = Equalizer::new(rate, 2).expect("format valide");
+    eq.set_gains(gains);
+    eq
+}
+
+/// Gain mesuré (dB) sur la seconde moitié, une fois le filtre établi.
+fn eq_gain_db(gains: [f32; 5], freq: f32) -> f32 {
+    let input = eq_sine(freq, RATE_48K, 48_000, 0.1);
+    let out = eq_run(&mut eq_with(RATE_48K, gains), &input);
+    let rms = |v: &[f32]| (v[v.len() / 2..].iter().map(|s| s * s).sum::<f32>() / (v.len() / 2) as f32).sqrt();
+    lin_to_db(rms(&out) / rms(&input))
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|s| s.to_bits()).collect()
+}
+
+#[test]
+fn eq_plat_est_identique_au_bit_pres() {
+    let input: Vec<f32> = (0..4096)
+        .map(|i| match i % 8 {
+            0 => -0.0,
+            1 => 1.7,
+            2 => -2.5,
+            3 => 1.0e-40,
+            _ => ((i as f32) * 0.37).sin(),
+        })
+        .collect();
+    let mut eq = Equalizer::new(RATE_48K, 2).expect("format valide");
+    assert!(eq.is_bypassed());
+    assert_eq!(bits(&eq_run(&mut eq, &input)), bits(&input));
+    eq.set_gains([0.0; 5]);
+    assert!(eq.is_bypassed());
+    assert_eq!(bits(&eq_run(&mut eq, &input)), bits(&input));
+    assert_eq!(eq.margin_db(), 0.0);
+}
+
+#[test]
+fn eq_chaque_bande_agit_a_sa_frequence_avec_marge() {
+    for (i, freq) in EQ_BAND_FREQUENCIES_HZ.into_iter().enumerate() {
+        let mut gains = [0.0; 5];
+        gains[i] = 6.0;
+        // +6 dB demandés, marge -6 dB : le centre revient à 0 dB, le reste baisse de 6 dB.
+        assert!(eq_gain_db(gains, freq).abs() < 0.3, "bande {freq} Hz : {}", eq_gain_db(gains, freq));
+        let loin = if freq < 1_000.0 { 8_000.0 } else { 120.0 };
+        if freq != 1_000.0 {
+            assert!((eq_gain_db(gains, loin) + 6.0).abs() < 0.6, "bande {freq} Hz, loin : {}", eq_gain_db(gains, loin));
+        }
+        gains[i] = -6.0;
+        assert!((eq_gain_db(gains, freq) + 6.0).abs() < 0.3, "coupe {freq} Hz : {}", eq_gain_db(gains, freq));
+    }
+}
+
+#[test]
+fn eq_marge_automatique_egale_au_plus_fort_gain_positif() {
+    assert_eq!(eq_with(RATE_48K, [5.0, 3.0, 0.0, 0.0, 0.0]).margin_db(), -5.0);
+    assert_eq!(eq_with(RATE_48K, [-6.0, -1.0, 0.0, -2.0, 0.0]).margin_db(), 0.0);
+    assert_eq!(eq_with(RATE_48K, [12.0; 5]).margin_db(), -12.0);
+}
+
+#[test]
+fn eq_plus_12_partout_puis_limiteur_tient_la_vraie_crete() {
+    let mut square = Vec::new();
+    for i in 0..48_000 {
+        let s = if (i / 400) % 2 == 0 { 1.0 } else { -1.0 };
+        square.extend([s, s]);
+    }
+    let noise: Vec<f32> = {
+        let mut x = 0x1234_5678u32;
+        (0..96_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x as f32 / u32::MAX as f32) * 2.0 - 1.0
+            })
+            .collect()
+    };
+    let sines: Vec<Vec<f32>> = EQ_BAND_FREQUENCIES_HZ.iter().map(|&f| eq_sine(f, RATE_48K, 48_000, 1.0)).collect();
+    for input in sines.into_iter().chain([square]) {
+        let tp = eq_limited_peak(input, Some([12.0; 5]));
+        assert!(tp <= DEFAULT_CEILING_DBTP + 0.05, "vraie crête {tp}");
+    }
+    // Bruit blanc pleine échelle : le limiteur seul, sans égaliseur, dépasse déjà -1 dBTP à la mesure
+    // 48 coefficients (détecteur à 16). L'égaliseur ne doit pas aggraver ce cas.
+    let sans = eq_limited_peak(noise.clone(), None);
+    let avec = eq_limited_peak(noise, Some([12.0; 5]));
+    assert!(avec <= sans.max(DEFAULT_CEILING_DBTP), "avec égaliseur {avec}, limiteur seul {sans}");
+}
+
+#[test]
+fn eq_gains_hors_bornes_ou_non_finis_sont_bornes() {
+    let eq = eq_with(RATE_48K, [40.0, -40.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+    assert_eq!(eq.gains(), [EQ_MAX_GAIN_DB, -EQ_MAX_GAIN_DB, 0.0, 0.0, 0.0]);
+    let mut eq = eq;
+    let out = eq_run(&mut eq, &eq_sine(440.0, RATE_48K, 4_800, 0.9));
+    assert!(out.iter().all(|s| s.is_finite()));
+}
+
+#[test]
+fn eq_changement_de_gain_en_cours_de_route_sans_claquement() {
+    let input = eq_sine(100.0, RATE_48K, 48_000, 0.5);
+    let pas_max = |v: &[f32]| {
+        v.chunks(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max)
+    };
+    let mut eq = Equalizer::new(RATE_48K, 2).expect("format valide");
+    let mut out = Vec::new();
+    for (i, block) in input.chunks(960).enumerate() {
+        match i {
+            10 => eq.set_gains([12.0; 5]),
+            20 => eq.set_gains([-12.0; 5]),
+            30 => eq.set_gains([0.0; 5]),
+            _ => {}
+        }
+        out.extend(eq_run(&mut eq, block));
+    }
+    // Pas d'un sinus 100 Hz à 0,5 : 0,0066 ; une transition brutale de 12 dB donnerait plus de 0,1.
+    assert!(pas_max(&out) < 0.02, "saut maximal {}", pas_max(&out));
+    assert!(eq.is_bypassed(), "retour à plat : de nouveau court-circuité");
+    let tail = eq_sine(100.0, RATE_48K, 480, 0.5);
+    assert_eq!(bits(&eq_run(&mut eq, &tail)), bits(&tail));
+}
+
+#[test]
+fn eq_reglage_applique_des_le_premier_bloc_apres_reset() {
+    let input = eq_sine(1_000.0, RATE_48K, 9_600, 0.2);
+    let reference = eq_run(&mut eq_with(RATE_48K, [-6.0; 5]), &input);
+    let mut eq = Equalizer::new(RATE_48K, 2).expect("format valide");
+    eq_run(&mut eq, &input);
+    eq.set_gains([-6.0; 5]);
+    eq.reset();
+    assert_eq!(bits(&eq_run(&mut eq, &input)), bits(&reference));
+}
+
+#[test]
+fn eq_decoupage_en_blocs_sans_effet() {
+    let input = eq_sine(250.0, RATE_48K, 4_800, 0.5);
+    let build = || {
+        let mut eq = Equalizer::new(RATE_48K, 2).expect("format valide");
+        eq_run(&mut eq, &[0.0; 64]);
+        eq.set_gains([5.0, -3.0, 2.0, 0.0, 1.0]);
+        eq
+    };
+    let entier = eq_run(&mut build(), &input);
+    let mut eq = build();
+    let morceaux: Vec<f32> = input.chunks(14).flat_map(|b| eq_run(&mut eq, b)).collect();
+    assert_eq!(bits(&entier), bits(&morceaux));
+}
+
+#[test]
+fn eq_bande_au_dessus_de_45_pour_cent_ignoree() {
+    let input = eq_sine(1_000.0, 8_000, 8_000, 0.5);
+    let mut eq = eq_with(8_000, [0.0, 0.0, 0.0, 0.0, 6.0]);
+    assert!(eq.is_bypassed());
+    assert_eq!(eq.margin_db(), 0.0);
+    assert_eq!(bits(&eq_run(&mut eq, &input)), bits(&input));
+    let out = eq_run(&mut eq_with(8_000, [3.0, 0.0, 0.0, 12.0, 12.0]), &input);
+    assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    // La piste à 48 kHz suivante retrouve les cinq bandes.
+    eq.set_format(RATE_48K, 2).expect("format valide");
+    assert!(!eq.is_bypassed());
+    assert_eq!(eq.margin_db(), -6.0);
+}
+
+#[test]
+fn eq_formats_et_blocs_invalides_refuses_sans_changer_l_etat() {
+    assert!(matches!(Equalizer::new(48_000, 6), Err(PcmError::InvalidChannels(6))));
+    assert!(matches!(Equalizer::new(1_000, 2), Err(PcmError::InvalidSampleRate(1_000))));
+    let input = eq_sine(60.0, RATE_48K, 960, 0.4);
+    let mut temoin = eq_with(RATE_48K, [6.0; 5]);
+    let mut eq = eq_with(RATE_48K, [6.0; 5]);
+    for (bad, err) in [(vec![f32::NAN, 0.0], PcmError::NonFiniteSample), (vec![0.1], PcmError::UnalignedBlock)] {
+        let mut buf = bad.clone();
+        assert_eq!(eq.process_in_place(&mut buf), Err(err));
+        assert_eq!(bits(&buf), bits(&bad));
+    }
+    assert_eq!(bits(&eq_run(&mut eq, &input)), bits(&eq_run(&mut temoin, &input)));
+    let out = eq_run(&mut eq, &[f32::MAX, f32::MAX, -f32::MAX, -f32::MAX]);
+    assert!(out.iter().all(|s| s.is_finite()));
+}
+
+#[test]
+fn eq_mono_traite_comme_le_stereo() {
+    let stereo = eq_sine(1_000.0, RATE_48K, 2_000, 0.3);
+    let mono: Vec<f32> = stereo.chunks(2).map(|f| f[0]).collect();
+    let mut eq = Equalizer::new(RATE_48K, 1).expect("format valide");
+    eq.set_gains([0.0, 0.0, -6.0, 0.0, 0.0]);
+    let out_mono = eq_run(&mut eq, &mono);
+    let out_stereo = eq_run(&mut eq_with(RATE_48K, [0.0, 0.0, -6.0, 0.0, 0.0]), &stereo);
+    assert_eq!(bits(&out_mono), bits(&out_stereo.chunks(2).map(|f| f[0]).collect::<Vec<_>>()));
+}
+
+#[test]
+fn eq_prereglages_de_la_maquette() {
+    assert_eq!(EqualizerPreset::default(), EqualizerPreset::Flat);
+    let attendu = [
+        (EqualizerPreset::Flat, [0.0, 0.0, 0.0, 0.0, 0.0]),
+        (EqualizerPreset::Voice, [-3.0, -2.0, 2.0, 3.0, 0.0]),
+        (EqualizerPreset::Bass, [5.0, 3.0, 0.0, 0.0, 0.0]),
+        (EqualizerPreset::SoftTreble, [0.0, 0.0, 0.0, -2.0, -4.0]),
+        (EqualizerPreset::SmallSpeakers, [-6.0, 3.0, 1.0, 2.0, 1.0]),
+    ];
+    for (preset, gains) in attendu {
+        assert_eq!(preset.gains(), gains);
+    }
+}
+
+/// Ordre du moteur : mixage (Voix claires au maximum) → égaliseur → Mode nuit → limiteur.
+#[test]
+fn eq_cumule_avec_voix_claires_et_mode_nuit_sans_saturation() {
+    let frames = 48_000;
+    let surround: Vec<f32> = (0..frames)
+        .flat_map(|i| {
+            let s = (2.0 * PI * 1_000.0 * i as f32 / 48_000.0).sin();
+            [s; 6]
+        })
+        .collect();
+    let mut stereo = Vec::new();
+    Downmixer::with_center_boost_db(6, 9.0)
+        .expect("downmix")
+        .process_interleaved_unclipped(&surround, &mut stereo)
+        .expect("mixage");
+    for gains in [EqualizerPreset::Voice.gains(), [12.0; 5]] {
+        let mut block = eq_run(&mut eq_with(RATE_48K, gains), &stereo);
+        let mut night = NightCompressor::new(RATE_48K, 2).expect("nuit");
+        night.set_strength(NightStrength::Strong);
+        night.set_enabled(true);
+        night.process_in_place(&mut block).expect("nuit");
+        let mut limiter = TruePeakLimiter::new(RATE_48K, 2).expect("limiteur");
+        let mut out = Vec::new();
+        limiter.process_interleaved(&block, &mut out).expect("limiteur");
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(measure_true_peak_dbtp(&out, 2) <= DEFAULT_CEILING_DBTP + 0.05);
+    }
 }

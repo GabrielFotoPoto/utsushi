@@ -1,0 +1,1 @@
+- Égaliseur 5 bandes, lot E1 : traitement du son (`utsushi-audio`, module `equalizer`), sans dépendance nouvelle : filtres en cloche 60 Hz, 250 Hz, 1 kHz, 4 kHz et 12 kHz (-12 à +12 dB, valeurs hors bornes ou non finies bornées), marge automatique, préréglages de départ (à ajuster à l'écoute), court-circuit au bit près à plat. Pas encore branché au lecteur (lots E2 et E3).
