@@ -233,12 +233,18 @@ impl<R: Read + Seek> EbmlCursor<R> {
         self.scan_to = 0;
     }
 
-    fn end_scan_buffer(&mut self) {
+    fn end_scan_buffer(&mut self) -> Result<(), DemuxError> {
+        let had_buffer = self.scan_buf.is_some() || self.ahead_to > self.ahead_from;
         self.scan_buf = None;
         self.scan_from = 0;
         self.scan_to = 0;
         self.ahead_from = 0;
         self.ahead_to = 0;
+        // Garantis que la position réelle du lecteur est alignée sur `self.pos` même après une erreur.
+        if had_buffer && self.pos_known && self.poisoned.is_none() {
+            self.seek_raw(self.pos)?;
+        }
+        Ok(())
     }
 
     /// Avance jusqu'à `target` en réutilisant le tampon de balayage s'il couvre déjà la cible, sinon par `seek`.
@@ -351,6 +357,9 @@ impl<R: Read + Seek> EbmlCursor<R> {
                     return Err(DemuxError::Truncated);
                 }
                 if buf.len() >= SCAN_BUF_BYTES {
+                    // Vide le tampon pour qu'un `skip_to` en arrière ne relise jamais d'anciens octets.
+                    self.scan_from = 0;
+                    self.scan_to = 0;
                     match self.reader.read(buf) {
                         Ok(0) => return Err(DemuxError::Truncated),
                         Ok(n) => {
@@ -651,9 +660,10 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                         &mut total_cue_points,
                         &mut raw_cues,
                     );
-                    cursor.end_scan_buffer();
+                    let ended = cursor.end_scan_buffer();
                     cues_hook(false);
                     parsed?;
+                    ended?;
                     parsed_cues = true;
                 }
                 ID_CHAPTERS if !chapters_seen => {
@@ -664,16 +674,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     chapters_seen = true;
                 }
                 ID_TAGS => {
-                    cursor.seek_to(elem_start)?;
-                    let (_, size) = cursor.read_header(segment_end)?;
-                    if let Some(sz) = size
-                        && sz <= MAX_TAGS_BYTES
-                    {
-                        let end = cursor.resolve_end(Some(sz), segment_end, false)?;
-                        if let Ok(found) = parse_tags_number_of_frames(&mut cursor, end, &mut budget) {
-                            tag_frame_counts.extend(found);
-                        }
-                    }
+                    tag_frame_counts.extend(try_read_tags_number_of_frames(&mut cursor, elem_start, segment_end)?);
                 }
                 _ => {}
             }
@@ -755,9 +756,10 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 cursor.begin_scan_buffer();
                 let parsed =
                     parse_cues(&mut cursor, end, segment_data_start, segment_end, &mut total_cue_points, &mut raw_cues);
-                cursor.end_scan_buffer();
+                let ended = cursor.end_scan_buffer();
                 cues_hook(false);
                 parsed?;
+                ended?;
             }
         }
         if !chapters_seen {
@@ -783,16 +785,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                 if id != ID_TAGS {
                     continue;
                 }
-                cursor.seek_to(pos)?;
-                let (_, size) = cursor.read_header(segment_end)?;
-                if let Some(sz) = size
-                    && sz <= MAX_TAGS_BYTES
-                {
-                    let end = cursor.resolve_end(Some(sz), segment_end, false)?;
-                    if let Ok(found) = parse_tags_number_of_frames(&mut cursor, end, &mut budget) {
-                        tag_frame_counts.extend(found);
-                    }
-                }
+                tag_frame_counts.extend(try_read_tags_number_of_frames(&mut cursor, pos, segment_end)?);
             }
         }
 
@@ -2077,6 +2070,37 @@ fn parse_content_compression<R: Read + Seek>(
     Ok(settings)
 }
 
+/// Tente de lire `(TrackUID, NUMBER_OF_FRAMES)` dans un élément `Tags` avec son propre budget.
+/// Toute anomalie de structure ou dépassement de budget supprime simplement la preuve sans faire échouer l'ouverture ;
+/// seules les erreurs d'entrée-sortie et d'annulation remontent.
+fn try_read_tags_number_of_frames<R: Read + Seek>(
+    cursor: &mut EbmlCursor<R>,
+    elem_start: u64,
+    segment_end: u64,
+) -> Result<Vec<(u64, u64)>, DemuxError> {
+    let checkpoint = cursor.checkpoint()?;
+    let result = (|| {
+        cursor.seek_to(elem_start)?;
+        let (_, size) = cursor.read_header(segment_end)?;
+        let Some(sz) = size.filter(|&sz| sz <= MAX_TAGS_BYTES) else {
+            return Ok(Vec::new());
+        };
+        let end = cursor.resolve_end(Some(sz), segment_end, false)?;
+        let mut tags_budget = MAX_DEMUX_OPEN_ELEMENTS;
+        parse_tags_number_of_frames(cursor, end, &mut tags_budget)
+    })();
+    match result {
+        Ok(found) => Ok(found),
+        Err(err @ (DemuxError::Io(_) | DemuxError::Cancelled)) => Err(err),
+        Err(_) => {
+            if !cursor.pos_known || cursor.poisoned.is_some() {
+                cursor.restore(checkpoint)?;
+            }
+            Ok(Vec::new())
+        }
+    }
+}
+
 /// Lit les couples `(TrackUID, NUMBER_OF_FRAMES)` d'un élément `Tags` borné (`<= MAX_TAGS_BYTES`).
 fn parse_tags_number_of_frames<R: Read + Seek>(
     cursor: &mut EbmlCursor<R>,
@@ -2187,7 +2211,8 @@ fn parse_cues<R: Read + Seek>(
                                     cluster_pos = Some(cursor.read_uint(pend - cursor.pos, pend)?);
                                 }
                                 ID_CUE_RELATIVE_POSITION => {
-                                    rel_pos = Some(cursor.read_uint(pend - cursor.pos, pend)?);
+                                    let len = pend - cursor.pos;
+                                    rel_pos = if len <= 8 { Some(cursor.read_uint(len, pend)?) } else { None };
                                 }
                                 _ => {}
                             }
@@ -2219,4 +2244,59 @@ fn parse_cues<R: Read + Seek>(
         cursor.skip_to(elem_end)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn given_direct_read_with_scan_buffer_when_skip_to_backwards_then_reads_real_bytes() {
+        let mut data = vec![0xAAu8; SCAN_BUF_BYTES];
+        data.extend(std::iter::repeat_n(0xBBu8, SCAN_BUF_BYTES));
+        data.extend(std::iter::repeat_n(0xCCu8, SCAN_BUF_BYTES));
+        let len = data.len() as u64;
+        let mut cursor = EbmlCursor::new(Cursor::new(data)).expect("cursor ok");
+        cursor.begin_scan_buffer();
+
+        let mut head = [0u8; 16];
+        cursor.read_exact_bounded(&mut head, len).expect("read head ok");
+        assert_eq!(head, [0xAAu8; 16]);
+
+        cursor.skip_to(SCAN_BUF_BYTES as u64).expect("skip to second chunk ok");
+        let mut big = vec![0u8; SCAN_BUF_BYTES];
+        cursor.read_exact_bounded(&mut big, len).expect("direct read ok");
+        assert!(big.iter().all(|&b| b == 0xBB));
+
+        // Retour en arriere juste avant pos : doit relire 0xBB, jamais les vieux octets 0xAA du tampon.
+        cursor.skip_to(2 * SCAN_BUF_BYTES as u64 - 100).expect("skip backwards ok");
+        let mut tail = [0u8; 16];
+        cursor.read_exact_bounded(&mut tail, len).expect("read tail ok");
+        assert_eq!(tail, [0xBBu8; 16]);
+    }
+
+    #[test]
+    fn given_scan_buffer_read_ahead_when_end_scan_buffer_then_reader_position_matches_cursor_pos() {
+        let mut data = vec![0u8; 2 * SCAN_BUF_BYTES];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let expected = data[100..116].to_vec();
+        let len = data.len() as u64;
+        let mut cursor = EbmlCursor::new(Cursor::new(data)).expect("cursor ok");
+        cursor.begin_scan_buffer();
+
+        let mut head = [0u8; 100];
+        cursor.read_exact_bounded(&mut head, len).expect("read head ok");
+        assert_eq!(cursor.pos, 100);
+
+        cursor.end_scan_buffer().expect("end_scan_buffer ok");
+        cursor.seek_to(100).expect("seek_to same pos ok");
+        let mut after = [0u8; 16];
+        cursor.read_exact_bounded(&mut after, len).expect("read after end_scan_buffer ok");
+        assert_eq!(after.as_slice(), expected.as_slice());
+        assert_eq!(cursor.reader.stream_position().expect("stream_position ok"), 116);
+    }
 }

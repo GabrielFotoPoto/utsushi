@@ -344,7 +344,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
         } else {
             self.scan_segment(&mut scan)
         };
-        self.cursor.end_scan_buffer();
+        let ended = self.cursor.end_scan_buffer();
         self.cursor.grouped = false;
         if scan.elements > scan.limits.max_elements {
             self.scan_cap = Some(ErrorCode::SubtitleElementLimit);
@@ -355,6 +355,7 @@ impl<R: Read + Seek> MkvDemuxer<R> {
             Err(Stop::Partial) => scan.slots.iter_mut().for_each(|slot| slot.partial = true),
             Err(Stop::Fatal(error)) => return Err(error),
         }
+        ended?;
         restored?;
         if (scan.elapsed)() >= scan.limits.max_duration {
             return Err(DemuxError::LimitExceeded);
@@ -416,9 +417,22 @@ impl<R: Read + Seek> MkvDemuxer<R> {
 
     /// Parcourt uniquement les clusters annoncés par `Cues` (en sautant directement via `CueRelativePosition`
     /// lorsqu'il est présent pour toutes les pistes attendues dans le cluster). Renvoie `Ok(false)` dès qu'un
-    /// cluster/bloc annoncé est invalide, ne contient pas la piste promise, ou si le total final ne correspond
-    /// pas au `NUMBER_OF_FRAMES` des `Tags` (index incomplet ou mensonger).
+    /// cluster/bloc annoncé présente une anomalie de fichier, marque une piste `partial`, ne contient pas la piste
+    /// promise, ou si le total final ne correspond pas au `NUMBER_OF_FRAMES` des `Tags` (index incomplet ou
+    /// mensonger). Seuls entrée-sortie, annulation et plafonds arrêtent en `Err(Stop::Fatal(_))`.
     fn scan_indexed_clusters(
+        &mut self,
+        scan: &mut Scan<impl FnMut() -> Duration>,
+        indexed: &[IndexedCluster],
+    ) -> Flow<bool> {
+        match self.scan_indexed_clusters_inner(scan, indexed) {
+            Ok(true) if scan.slots.iter().all(|slot| !slot.partial) => Ok(true),
+            Ok(_) | Err(Stop::Partial) => Ok(false),
+            Err(Stop::Fatal(error)) => Err(Stop::Fatal(error)),
+        }
+    }
+
+    fn scan_indexed_clusters_inner(
         &mut self,
         scan: &mut Scan<impl FnMut() -> Duration>,
         indexed: &[IndexedCluster],
@@ -465,9 +479,15 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                         ID_BLOCK_GROUP => self.scan_group(scan, bend)?,
                         _ => return Ok(false),
                     }
+                    if scan.slots.iter().any(|slot| slot.partial) {
+                        return Ok(false);
+                    }
                 }
             } else {
                 self.scan_cluster(scan, end, size.is_none())?;
+                if scan.slots.iter().any(|slot| slot.partial) {
+                    return Ok(false);
+                }
             }
 
             for (track_num, count_before) in before {

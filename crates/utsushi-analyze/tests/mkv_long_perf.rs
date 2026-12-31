@@ -323,3 +323,264 @@ fn given_mkv_with_cues_and_relative_position_when_scanned_then_reads_blocks_dire
     assert_eq!(scan.blocks.len(), 2);
     assert!(!scan.partial);
 }
+
+/// Construit un MKV avec un seul sous-titre dans le cluster 45, un `NUMBER_OF_FRAMES=1` dans `Tags`,
+/// et un `CueRelativePosition` surchargeable (valeur brute en octets) dans `Cues`.
+fn build_zz_test_mkv_with_custom_rel_pos(
+    sub_cluster: u32,
+    video_patch: impl FnOnce(&mut [u8]) -> u64,
+    rel_pos_override: impl FnOnce(u64, u64) -> Vec<u8>,
+) -> Vec<u8> {
+    let head = build_mkv_subtitles(&[MkvSubtitleTrack::srt(2, "fra", "ZZ-TEST")]);
+    let seg_pos = head.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment");
+    let seg_data_start = {
+        let at = seg_pos + 4;
+        let w = head[at].leading_zeros() as usize + 1;
+        at + w
+    };
+    let first_cluster = head[seg_data_start..].windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).expect("Cluster")
+        + seg_data_start;
+    let mut meta = head[seg_data_start..first_cluster].to_vec();
+    let ebml_hdr = head[..seg_pos].to_vec();
+
+    let track_uid = 0x2222u64;
+    if let Some(tracks_off) = meta.windows(4).position(|w| w == [0x16, 0x54, 0xAE, 0x6B]) {
+        let sz_off = tracks_off + 4;
+        let w = meta[sz_off].leading_zeros() as usize + 1;
+        let tracks_end = sz_off + w + {
+            let mut val = u64::from(meta[sz_off] & (0xFFu8.checked_shr(w as u32).unwrap_or(0)));
+            for &b in &meta[sz_off + 1..sz_off + w] {
+                val = (val << 8) | u64::from(b);
+            }
+            val as usize
+        };
+        let mut tpos = sz_off + w;
+        let mut new_tracks_body = Vec::new();
+        while tpos < tracks_end {
+            let id = meta[tpos];
+            if id != 0xAE {
+                break;
+            }
+            let sw = meta[tpos + 1].leading_zeros() as usize + 1;
+            let mut sz = u64::from(meta[tpos + 1] & (0xFFu8.checked_shr(sw as u32).unwrap_or(0)));
+            for &b in &meta[tpos + 2..tpos + 1 + sw] {
+                sz = (sz << 8) | u64::from(b);
+            }
+            let body_start = tpos + 1 + sw;
+            let body_end = body_start + sz as usize;
+            let mut entry_body = meta[body_start..body_end].to_vec();
+            if entry_body.windows(3).any(|x| x == [0xD7, 0x81, 0x02]) {
+                entry_body.extend(element(&[0x73, 0xC5], &track_uid.to_be_bytes()[6..]));
+            }
+            new_tracks_body.extend(element(&[0xAE], &entry_body));
+            tpos = body_end;
+        }
+        let new_tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &new_tracks_body);
+        meta.splice(tracks_off..tracks_end, new_tracks);
+    }
+
+    let mut video_patch = Some(video_patch);
+    let clusters = 50u32;
+    let mut clusters_buf = Vec::new();
+    let mut cluster_rel = 0u64;
+    let mut video_block_rel = 0u64;
+    let mut patch_rel_in_video = 0u64;
+    for c in 0..clusters {
+        if c == sub_cluster {
+            cluster_rel = (meta.len() + clusters_buf.len()) as u64;
+        }
+        let mut body = element(&[0xE7], &(10_000 + c * 1000).to_be_bytes());
+        let mut video = vec![0u8; 4096];
+        video[..4].copy_from_slice(&(4096u32 - 4).to_be_bytes());
+        video[4] = 0x65;
+        if c == sub_cluster {
+            video_block_rel = body.len() as u64;
+            if let Some(patch) = video_patch.take() {
+                patch_rel_in_video = patch(&mut video);
+            }
+        }
+        body.extend(simple_block(1, 0, &video));
+        for b in 1..4i16 {
+            body.extend(simple_block(1, b * 20, &video));
+        }
+        if c == sub_cluster {
+            let mut group = element(&[0xA1], &[0x82, 0, 0, 0, b'Z', b'Z', b'-', b'O', b'K']);
+            group.extend(element(&[0x9B], &500u32.to_be_bytes()));
+            body.extend(element(&[0xA0], &group));
+        }
+        clusters_buf.extend(element(&[0x1F, 0x43, 0xB6, 0x75], &body));
+    }
+
+    // Offset du payload video a l'interieur du SimpleBlock (1 octet id + 2 octets size + 4 octets entete).
+    let patched_rel_in_cluster = video_block_rel + 1 + 2 + 4 + patch_rel_in_video;
+    let rel_pos_bytes = rel_pos_override(video_block_rel, patched_rel_in_cluster);
+
+    let targets = element(&[0x63, 0xC0], &element(&[0x63, 0xC5], &track_uid.to_be_bytes()[6..]));
+    let mut st = element(&[0x45, 0xA3], b"NUMBER_OF_FRAMES");
+    st.extend(element(&[0x44, 0x87], b"1"));
+    let mut tag = targets;
+    tag.extend(element(&[0x67, 0xC8], &st));
+    let tags_elem = element(&[0x12, 0x54, 0xC3, 0x67], &element(&[0x73, 0x73], &tag));
+
+    let cues_for = |offset: u64| {
+        let mut pos_elem = Vec::new();
+        pos_elem.extend(element(&[0xF7], &[2]));
+        let rel = cluster_rel + offset;
+        let be = rel.to_be_bytes();
+        let first = be.iter().position(|&b| b != 0).unwrap_or(7);
+        pos_elem.extend(element(&[0xF1], &be[first..]));
+        pos_elem.extend(element(&[0xF0], &rel_pos_bytes));
+
+        let mut cp = Vec::new();
+        let t = 10_000 + sub_cluster * 1000;
+        let tbe = t.to_be_bytes();
+        let tfirst = tbe.iter().position(|&b| b != 0).unwrap_or(3);
+        cp.extend(element(&[0xB3], &tbe[tfirst..]));
+        cp.extend(element(&[0xB7], &pos_elem));
+        element(&[0x1C, 0x53, 0xBB, 0x6B], &element(&[0xBB], &cp))
+    };
+    let base_off = tags_elem.len() as u64;
+    let mut cues_len = cues_for(base_off).len() as u64;
+    let mut cues_elem = cues_for(base_off + cues_len);
+    if cues_elem.len() as u64 != cues_len {
+        cues_len = cues_elem.len() as u64;
+        cues_elem = cues_for(base_off + cues_len);
+    }
+
+    let mut seg_body = meta;
+    seg_body.extend(tags_elem);
+    seg_body.extend(cues_elem);
+    seg_body.extend(clusters_buf);
+    let mut out = ebml_hdr;
+    out.extend(element(&[0x18, 0x53, 0x80, 0x67], &seg_body));
+    out
+}
+
+fn uint_bytes(v: u64) -> Vec<u8> {
+    let be = v.to_be_bytes();
+    let first = be.iter().position(|&b| b != 0).unwrap_or(7);
+    be[first..].to_vec()
+}
+
+#[test]
+fn given_cue_relative_position_to_arbitrary_bytes_when_scanned_then_falls_back_to_full_scan() {
+    // Pointage sur des octets 0x00 (ID EBML invalide -> MalformedData).
+    let bytes = build_zz_test_mkv_with_custom_rel_pos(
+        45,
+        |video| {
+            video[64..72].fill(0x00);
+            64
+        },
+        |_video_block_rel, patched_rel| uint_bytes(patched_rel),
+    );
+    let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("open ok");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert_eq!(scan.blocks.len(), 1, "repli sur parcours complet requis si CueRelativePosition vise du bruit");
+    assert!(!scan.partial);
+}
+
+#[test]
+fn given_cue_relative_position_to_overflowing_size_when_scanned_then_falls_back_to_full_scan() {
+    // Pointage sur un faux SimpleBlock dont la taille deborde largement du Cluster.
+    let bytes = build_zz_test_mkv_with_custom_rel_pos(
+        45,
+        |video| {
+            video[64] = 0xA3;
+            // Taille 0x0F_FF_FF_FF sur 4 octets.
+            video[65..69].copy_from_slice(&[0x1F, 0xFF, 0xFF, 0xFF]);
+            64
+        },
+        |_video_block_rel, patched_rel| uint_bytes(patched_rel),
+    );
+    let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("open ok");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert_eq!(
+        scan.blocks.len(),
+        1,
+        "repli sur parcours complet requis si la taille du bloc indexe deborde du cluster"
+    );
+    assert!(!scan.partial);
+}
+
+#[test]
+fn given_cue_relative_position_to_other_track_block_when_scanned_then_falls_back_to_full_scan() {
+    // Pointage sur le bloc video (piste 1) du meme cluster au lieu du sous-titre (piste 2).
+    let bytes =
+        build_zz_test_mkv_with_custom_rel_pos(45, |_video| 0, |video_block_rel, _patched| uint_bytes(video_block_rel));
+    let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("open ok");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert_eq!(scan.blocks.len(), 1, "repli sur parcours complet requis si CueRelativePosition vise une autre piste");
+    assert!(!scan.partial);
+}
+
+#[test]
+fn given_tags_under_64k_with_thousands_of_small_elements_when_opened_then_opens_successfully() {
+    // Tags de ~34 Kio (< 64 Kio) contenant 17 000 petits elements Void (2 octets chacun),
+    // place AVANT Tracks pour verifier qu'il ne consomme pas le budget de l'ouverture.
+    let head = build_mkv_subtitles(&[MkvSubtitleTrack::srt(2, "fra", "ZZ-TEST")]);
+    let seg_pos = head.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment");
+    let seg_data_start = {
+        let at = seg_pos + 4;
+        let w = head[at].leading_zeros() as usize + 1;
+        at + w
+    };
+    let ebml_hdr = head[..seg_pos].to_vec();
+    let rest = head[seg_data_start..].to_vec();
+
+    let mut tags_body = Vec::with_capacity(17_000 * 2);
+    for _ in 0..17_000 {
+        tags_body.extend_from_slice(&[0xEC, 0x80]);
+    }
+    assert!(tags_body.len() < 64 * 1024);
+    let tags_elem = element(&[0x12, 0x54, 0xC3, 0x67], &tags_body);
+
+    let mut seg_body = tags_elem;
+    seg_body.extend(rest);
+    let mut out = ebml_hdr;
+    out.extend(element(&[0x18, 0x53, 0x80, 0x67], &seg_body));
+
+    let mut demux = MkvDemuxer::open(Cursor::new(out)).expect("Tags volumineux ne doit pas faire refuser l'ouverture");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert!(!scan.partial);
+    assert_eq!(scan.blocks.len(), 2);
+}
+
+#[test]
+fn given_corrupted_tags_when_opened_then_opens_without_proof() {
+    let head = build_mkv_subtitles(&[MkvSubtitleTrack::srt(2, "fra", "ZZ-TEST")]);
+    let seg_pos = head.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment");
+    let seg_data_start = {
+        let at = seg_pos + 4;
+        let w = head[at].leading_zeros() as usize + 1;
+        at + w
+    };
+    let ebml_hdr = head[..seg_pos].to_vec();
+    let rest = head[seg_data_start..].to_vec();
+
+    // Tags abime : taille interne d'un Tag qui deborde et octets invalides.
+    let corrupted_tags = element(&[0x12, 0x54, 0xC3, 0x67], &[0x73, 0x73, 0x40, 0xFF, 0x00, 0x00]);
+    let mut seg_body = corrupted_tags;
+    seg_body.extend(rest);
+    let mut out = ebml_hdr;
+    out.extend(element(&[0x18, 0x53, 0x80, 0x67], &seg_body));
+
+    let mut demux = MkvDemuxer::open(Cursor::new(out)).expect("Tags abime ne doit pas faire refuser l'ouverture");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert!(!scan.partial);
+    assert_eq!(scan.blocks.len(), 2);
+}
+
+#[test]
+fn given_cue_relative_position_of_9_bytes_when_opened_then_opens_and_ignores_rel_pos() {
+    // CueRelativePosition de 9 octets (> 8) : doit etre ignore (None), jamais une erreur d'ouverture.
+    let bytes = build_zz_test_mkv_with_custom_rel_pos(
+        45,
+        |_video| 0,
+        |_video_block_rel, _patched| vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
+    );
+    let mut demux = MkvDemuxer::open(Cursor::new(bytes))
+        .expect("CueRelativePosition de 9 octets ne doit pas faire refuser l'ouverture");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert_eq!(scan.blocks.len(), 1);
+    assert!(!scan.partial);
+}

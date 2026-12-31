@@ -1,0 +1,1 @@
+- Corrige l'ouverture et le chargement des sous-titres sur les MKV longs : un index `Cues` ou une position relative invalide renvoie vers le parcours complet sans perte de répliques, un élément `Tags` trop détaillé ou abîmé ainsi qu'une position relative de plus de 8 octets ne font plus refuser l'ouverture, et le tampon de balayage reste aligné avec la position du fichier.
