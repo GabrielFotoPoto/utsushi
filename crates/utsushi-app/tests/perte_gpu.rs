@@ -7,7 +7,7 @@ mod commun;
 mod f2d4_commun;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use commun::*;
 use f2d4_commun::direct_children;
@@ -33,6 +33,21 @@ fn assert_resumed(events: &[Event], before: i64) {
     // La position n'est annoncée que tous les 250 ms de vidéo.
     assert!((before..=before + 700_000).contains(&first), "reprise à {first}, perte vers {before}");
     assert!(*positions.last().expect("position") >= first + 500_000, "la lecture n'avance plus : {positions:?}");
+}
+
+fn decoders() -> Vec<u32> {
+    direct_children().into_iter().filter(|(_, name)| name.starts_with("utsushi-decode")).map(|(pid, _)| pid).collect()
+}
+
+/// Perd le GPU et attend le nouveau fils de décodage : le rendu est alors recréé et la perte suivante sera distincte.
+fn lose_gpu_and_wait_for_the_new_decoder(harness: &Harness) {
+    let before = decoders();
+    harness.engine.send(Command::LoseGpu);
+    let end = Instant::now() + WAIT;
+    while !decoders().iter().any(|pid| !before.contains(pid)) {
+        assert!(Instant::now() < end, "le décodage n'est pas relancé : {:?}", direct_children());
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn mkv_fixture() -> PathBuf {
@@ -109,8 +124,7 @@ fn given_repeated_losses_when_the_limit_is_reached_then_a_readable_error_comes_a
     let mut harness = Harness::new();
     play(&mut harness, &video(LONG));
     let before = position_after(&harness, Duration::from_millis(1500));
-    harness.engine.send(Command::LoseGpu);
-    std::thread::sleep(Duration::from_millis(100));
+    lose_gpu_and_wait_for_the_new_decoder(&harness);
     harness.engine.send(Command::LoseGpu);
     assert_resumed(&harness.collect(Duration::from_secs(4)), before);
 
@@ -118,10 +132,30 @@ fn given_repeated_losses_when_the_limit_is_reached_then_a_readable_error_comes_a
     let events = harness.wait_for(WAIT, is_failed);
     assert_eq!(failure_kind(&events), Some(ErrorKind::DisplayFault), "{events:?}");
     assert!(harness.collect(Duration::from_secs(1)).is_empty(), "une seule erreur, puis plus rien");
-    assert!(direct_children().iter().all(|(_, name)| !name.starts_with("utsushi-decode")), "{:?}", direct_children());
+    assert!(decoders().is_empty(), "{:?}", direct_children());
 
     play(&mut harness, &video(LONG));
     position_after(&harness, Duration::from_secs(1));
+}
+
+/// Une flèche n'envoie qu'un saut ; Espace, après la fin, envoie un saut à 0 puis la reprise.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_an_ended_video_when_the_gpu_is_lost_then_it_stays_ended_and_a_seek_or_space_plays_again() {
+    let mut harness = Harness::new();
+    play(&mut harness, &video(SHORT));
+    for (target_us, resumes) in [(5_000_000, false), (0, true)] {
+        harness.seek(9_500_000);
+        harness.wait_for(WAIT, |e| matches!(e, Event::Ended));
+        lose_gpu_and_wait_for_the_new_decoder(&harness);
+        let events = harness.collect(Duration::from_secs(2));
+        assert!(!events.iter().any(|e| matches!(e, Event::Ended) || is_failed(e) || is_started(e)), "{events:?}");
+        harness.seek(target_us);
+        if resumes {
+            harness.engine.send(Command::Resume);
+        }
+        assert_resumed(&harness.collect(Duration::from_millis(1500)), target_us);
+    }
 }
 
 #[test]

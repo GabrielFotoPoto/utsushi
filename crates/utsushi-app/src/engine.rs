@@ -98,7 +98,9 @@ impl GpuRecovery {
             if attempt() {
                 return true;
             }
-            std::thread::sleep(GPU_RETRY_DELAY);
+            if self.0.len() < GPU_RECOVERIES {
+                std::thread::sleep(GPU_RETRY_DELAY);
+            }
         }
         false
     }
@@ -433,11 +435,13 @@ struct SeekState {
     pool_ready: bool,
     gate: SeekGate,
     pending_seek: Option<i64>,
+    /// `pending_seek` ne fait que rendre la dernière image d'une vidéo finie, après une perte du GPU (#26).
+    stays_ended: bool,
 }
 
 impl SeekState {
     fn new() -> Self {
-        Self { pool_ready: false, gate: SeekGate::new(), pending_seek: None }
+        Self { pool_ready: false, gate: SeekGate::new(), pending_seek: None, stays_ended: false }
     }
 
     fn is_pool_ready(&self) -> bool {
@@ -454,6 +458,7 @@ impl SeekState {
     }
 
     fn request_seek(&mut self, target_us: i64) -> Option<i64> {
+        self.stays_ended = false;
         if !self.pool_ready {
             self.pending_seek = Some(target_us);
             return None;
@@ -1431,13 +1436,18 @@ impl Worker {
     /// La perte du GPU se manifeste par n'importe quelle erreur (rendu, décodeur, délai) : c'est l'état du
     /// périphérique qui la fait reconnaître, pas `kind`.
     fn fail(&mut self, mut kind: ErrorKind) {
-        if matches!(self.phase, Phase::Playing(_)) && self.gpu_lost() {
+        let gave_up = matches!(self.phase, Phase::Playing(_)) && self.gpu_lost();
+        if gave_up {
             if self.recover_gpu() {
                 return;
             }
             kind = ErrorKind::DisplayFault;
         }
         self.close_session();
+        if gave_up {
+            // Un rendu perdu ne sert plus : le prochain fichier le recrée.
+            self.renderer = None;
+        }
         (self.sink)(Event::Failed { error: UserError::new(kind), serial: self.serial });
     }
 
@@ -2188,13 +2198,21 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     }
 
     /// Après [`Self::recycle_with`] : reprend à `target_us`, en pause ou non. Le saut part dès que le nouveau fils est
-    /// prêt et ramène le son, qui a continué pendant la relance, au même endroit que l'image.
+    /// prêt et ramène le son, qui a continué pendant la relance, au même endroit que l'image. Une vidéo finie le reste,
+    /// sans son, sauf si un saut était demandé.
     fn restart_at(&mut self, target_us: i64, paused: bool) {
         self.paused = paused;
         self.open_start_us = target_us;
         self.resume_target_us = target_us;
         self.seek = SeekState::new();
         self.seek.pending_seek = Some(target_us);
+        self.seek.stays_ended = self.ended_sent;
+        if self.ended_sent {
+            self.held_after_end = true;
+            if let Some(audio) = self.audio.as_mut() {
+                audio.set_paused(true);
+            }
+        }
     }
 
     fn on_message(
@@ -2301,6 +2319,8 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     }
 
     fn request_seek(&mut self, target_us: i64, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
+        // Même mémorisé jusqu'au pool : une perte du GPU d'ici là ne doit pas ramener à la fin.
+        self.ended_sent = false;
         if let Some(target) = self.seek.request_seek(target_us) {
             return self.begin_seek(target, renderer);
         }
@@ -2648,16 +2668,17 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if let Some(pair) = self.packet_channel.as_mut() {
             pair.demux.seek(self.epoch, SeekMode::Precise, target_us)?;
         }
-        let was_held = std::mem::take(&mut self.held_after_end);
+        let stays_ended = std::mem::take(&mut self.seek.stays_ended);
+        let was_held = std::mem::replace(&mut self.held_after_end, stays_ended);
+        let paused = self.paused || stays_ended;
         let percent = self.pacer.rate_percent();
-        match self.speed_mute.seek_with_delay(percent, target_us, self.paused, self.audio.as_mut(), self.audio_delay_us)
-        {
+        match self.speed_mute.seek_with_delay(percent, target_us, paused, self.audio.as_mut(), self.audio_delay_us) {
             Ok(was_rejoining) => {
                 if !was_rejoining
                     && was_held
                     && let Some(audio) = self.audio.as_mut()
                 {
-                    audio.set_paused(self.speed_mute.paused(self.paused));
+                    audio.set_paused(self.speed_mute.paused(paused));
                 }
             }
             Err(kind) => self.drop_audio(kind),
@@ -2667,7 +2688,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
         self.queue.clear();
         self.eos = false;
-        self.ended_sent = false;
+        self.ended_sent = stays_ended;
         self.pacer.reset();
         self.audio_sync.reset();
         self.audio_tail.reset();
@@ -3340,7 +3361,7 @@ mod recyclage_fils_tests {
         }
     }
 
-    fn test_pool_init() -> PoolInit {
+    pub(super) fn test_pool_init() -> PoolInit {
         PoolInit {
             epoch: 1,
             luid: 1,
@@ -3470,11 +3491,14 @@ mod recyclage_fils_tests {
     fn given_a_gpu_that_never_comes_back_when_recovering_then_the_attempts_stop_at_the_limit() {
         let mut recovery = GpuRecovery::default();
         let mut attempts = 0;
+        let mut last_attempt = Instant::now();
         assert!(!recovery.run(|| {
             attempts += 1;
+            last_attempt = Instant::now();
             false
         }));
         assert_eq!(attempts, GPU_RECOVERIES);
+        assert!(last_attempt.elapsed() < GPU_RETRY_DELAY, "aucune attente après le dernier essai manqué");
         assert!(!recovery.run(|| panic!("aucun essai de plus dans la même minute")));
     }
 
@@ -4869,6 +4893,54 @@ mod son_s3_tests {
     fn seek_back(play: &mut Play<ScriptedChild, DemuxChild, ScriptedAudio>) {
         let mut renderer = super::recyclage_fils_tests::FakeRenderer::new([], true);
         play.begin_seek(10_000_000, &mut renderer).expect("saut");
+    }
+
+    /// #26. GIVEN une vidéo terminée WHEN le GPU est perdu, même deux fois THEN la dernière image revient sans second
+    /// `Ended` ni son ; un saut demandé avant ou après la reprise relance la lecture, qui se termine normalement.
+    #[test]
+    fn given_the_picture_ended_when_the_gpu_is_lost_then_it_stays_ended_and_silent_until_the_next_seek() {
+        const LAST_US: i64 = 59_960_000;
+        for (losses, seeks_while_restarting) in [(1, false), (2, false), (1, true), (2, true)] {
+            let context = format!("{losses} perte(s), saut pendant la reprise : {seeks_while_restarting}");
+            let mut play = play_ended_with_three_tracks();
+            play.resume_target_us = LAST_US;
+            let (sink, events) = test_sink();
+            let ended = |events: &Mutex<Vec<Event>>| {
+                events.lock().expect("events").iter().filter(|e| matches!(e, Event::Ended)).count()
+            };
+            let mut renderer =
+                super::recyclage_fils_tests::FakeRenderer::new([Presented::Yes, Presented::Yes, Presented::Yes], true);
+            // Une image puis la fin du flux, pour l'époque du dernier saut envoyé.
+            let last_image = |play: &mut Play<_, _, _>, renderer: &mut _, pts_us| {
+                let epoch = play.epoch;
+                let frame = Message::FrameReady { epoch, slot: 0, fence_val: 1, pts_us };
+                play.on_message(frame, renderer, &sink, 1).expect("image");
+                play.present(renderer, &sink, 1, Instant::now()).expect("affichage");
+                play.on_message(Message::Eos { epoch }, renderer, &sink, 1).expect("fin");
+                play.present(renderer, &sink, 1, Instant::now()).expect("fin affichée");
+            };
+            for loss in 1..=losses {
+                let (target_us, paused) = (play.restart_target_us(), play.paused);
+                play.recycle_with(ScriptedChild::default());
+                play.restart_at(target_us, paused);
+                if loss == 1 && seeks_while_restarting {
+                    play.request_seek(10_000_000, &mut renderer).expect("saut mémorisé");
+                }
+            }
+            let pool = super::recyclage_fils_tests::test_pool_init();
+            play.on_message(Message::PoolInit(pool), &mut renderer, &sink, 1).expect("PoolInit");
+            if !seeks_while_restarting {
+                last_image(&mut play, &mut renderer, LAST_US);
+                assert_eq!(ended(&events), 0, "{context} : second Ended");
+                let silent = calls(&mut play);
+                assert!(!silent.contains(&"pause false".to_owned()), "{context} : {silent:?}");
+                assert!(silent.contains(&"pause true".to_owned()), "{context} : {silent:?}");
+                play.request_seek(10_000_000, &mut renderer).expect("saut");
+            }
+            assert_eq!(calls(&mut play).last().map(String::as_str), Some("pause false"), "{context}");
+            last_image(&mut play, &mut renderer, 10_000_000);
+            assert_eq!(ended(&events), 1, "{context} : la lecture relancée se termine");
+        }
     }
 
     #[test]
