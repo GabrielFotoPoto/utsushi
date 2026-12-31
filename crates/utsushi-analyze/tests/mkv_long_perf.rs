@@ -797,14 +797,8 @@ fn given_zero_or_shared_track_uid_when_scanned_then_no_proof_and_full_scan() {
                 new_tracks_body.extend(element(&[0xAE], &body));
                 pos = be;
             }
-            let new_tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &new_tracks_body);
-            // Pour garder les offsets Cues valides, on verifie avec un fichier construit sans decalage :
-            // on ne modifie que les clusters/tags via Void compensation.
-            let old_len = (tr_end - tr_start) as usize;
-            let delta = new_tracks.len() - old_len;
-            // Retire `delta` octets dans la video du 1er cluster ? Plus simple : construit sans Cues si besoin.
-            // Ici on ajuste le Void/Segment directement en reconstruisant depuis build_mkv_subtitles.
-            let _ = (new_tracks, delta);
+            let orig_tracks_len = (tr_end - tr_start) as usize;
+            let _ = orig_tracks_len;
             let mut base = build_zz_test_mkv_with_cues_ext(50, &[5, 45], &[5], Some(1), false);
             // Ajoute un TagTrackUID vide/duplique dans la piste 1 ? Non, testons le chemin par construction propre.
             let (ts0, te0) = find_elem_range(&base, &[0x16, 0x54, 0xAE, 0x6B]);
@@ -865,8 +859,9 @@ fn given_zero_or_shared_track_uid_when_scanned_then_no_proof_and_full_scan() {
 fn given_ambiguous_tag_with_multiple_uids_or_frames_when_scanned_then_no_proof_and_full_scan() {
     for (label, extra_tag_body) in [
         ("two_track_uids", {
-            let mut targets = element(&[0x63, 0xC5], &[0x22, 0x22]);
-            targets.extend(element(&[0x63, 0xC5], &[0x33, 0x33]));
+            // La bonne valeur (0x2222) vient EN DERNIER : un ecrasement donnerait une fausse preuve.
+            let mut targets = element(&[0x63, 0xC5], &[0x33, 0x33]);
+            targets.extend(element(&[0x63, 0xC5], &[0x22, 0x22]));
             let mut st = element(&[0x45, 0xA3], b"NUMBER_OF_FRAMES");
             st.extend(element(&[0x44, 0x87], b"1"));
             let mut tag = element(&[0x63, 0xC0], &targets);
@@ -874,11 +869,13 @@ fn given_ambiguous_tag_with_multiple_uids_or_frames_when_scanned_then_no_proof_a
             element(&[0x12, 0x54, 0xC3, 0x67], &element(&[0x73, 0x73], &tag))
         }),
         ("two_number_of_frames", {
+            // La bonne valeur ("1", qui correspond au seul bloc indexe) vient EN DERNIER :
+            // un ecrasement donnerait une fausse preuve et manquerait le 2e bloc.
             let targets = element(&[0x63, 0xC0], &element(&[0x63, 0xC5], &[0x22, 0x22]));
             let mut st1 = element(&[0x45, 0xA3], b"NUMBER_OF_FRAMES");
-            st1.extend(element(&[0x44, 0x87], b"1"));
+            st1.extend(element(&[0x44, 0x87], b"2"));
             let mut st2 = element(&[0x45, 0xA3], b"NUMBER_OF_FRAMES");
-            st2.extend(element(&[0x44, 0x87], b"2"));
+            st2.extend(element(&[0x44, 0x87], b"1"));
             let mut tag = targets;
             tag.extend(element(&[0x67, 0xC8], &st1));
             tag.extend(element(&[0x67, 0xC8], &st2));
@@ -917,37 +914,105 @@ fn given_ambiguous_tag_with_multiple_uids_or_frames_when_scanned_then_no_proof_a
 
 #[test]
 fn given_cue_relative_position_on_unknown_size_cluster_when_scanned_then_scans_cluster_without_direct_jump() {
-    // Cluster de taille inconnue avec CueRelativePosition pointant volontairement sur la video (bloc 1) :
-    // si le code ne saute PAS directement, scan_cluster trouve bien le sous-titre (bloc 2) dans ce cluster.
-    let mut bytes =
-        build_zz_test_mkv_with_custom_rel_pos(45, |_video| 0, |video_block_rel, _patched| uint_bytes(video_block_rel));
-    // Remplace la taille du cluster 45 (qui est a la position du F1) par une taille inconnue EBML.
-    // On trouve le dernier Cluster (celui qui contient le sous-titre).
-    let last_c = bytes
-        .windows(4)
-        .enumerate()
-        .filter(|(_, w)| *w == [0x1F, 0x43, 0xB6, 0x75])
-        .map(|(i, _)| i)
-        .next_back()
-        .expect("last cluster");
-    let sz_off = last_c + 4;
-    let w = bytes[sz_off].leading_zeros() as usize + 1;
-    let delta = 8i64 - w as i64;
-    bytes.splice(sz_off..sz_off + w, [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
-    // Adjust Segment size.
-    let seg_pos = bytes.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment");
-    let seg_sw = bytes[seg_pos + 4].leading_zeros() as usize + 1;
-    let mut seg_sz = u64::from(bytes[seg_pos + 4] & (0xFFu8.checked_shr(seg_sw as u32).unwrap_or(0)));
-    for &b in &bytes[seg_pos + 5..seg_pos + 4 + seg_sw] {
-        seg_sz = (seg_sz << 8) | u64::from(b);
+    // Cluster de taille inconnue contenant 2 sous-titres (A avant B), NUMBER_OF_FRAMES = 1,
+    // et CueRelativePosition pointant sur B :
+    // - sans controle size.is_some(), un saut direct vers B trouve 1 bloc == 1 et rate A ;
+    // - avec size.is_some(), scan_cluster parcourt tout le cluster et trouve A et B (2 blocs).
+    let head = build_mkv_subtitles(&[MkvSubtitleTrack::srt(2, "fra", "ZZ-TEST")]);
+    let seg_pos = head.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment");
+    let seg_data_start = {
+        let at = seg_pos + 4;
+        let w = head[at].leading_zeros() as usize + 1;
+        at + w
+    };
+    let first_cluster = head[seg_data_start..].windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).expect("Cluster")
+        + seg_data_start;
+    let mut meta = head[seg_data_start..first_cluster].to_vec();
+    let ebml_hdr = head[..seg_pos].to_vec();
+
+    let track_uid = 0x2222u64;
+    if let Some(tracks_off) = meta.windows(4).position(|w| w == [0x16, 0x54, 0xAE, 0x6B]) {
+        let sz_off = tracks_off + 4;
+        let w = meta[sz_off].leading_zeros() as usize + 1;
+        let tracks_end = sz_off + w + {
+            let mut val = u64::from(meta[sz_off] & (0xFFu8.checked_shr(w as u32).unwrap_or(0)));
+            for &b in &meta[sz_off + 1..sz_off + w] {
+                val = (val << 8) | u64::from(b);
+            }
+            val as usize
+        };
+        let mut tpos = sz_off + w;
+        let mut new_tracks_body = Vec::new();
+        while tpos < tracks_end {
+            if meta[tpos] != 0xAE {
+                break;
+            }
+            let sw = meta[tpos + 1].leading_zeros() as usize + 1;
+            let mut sz = u64::from(meta[tpos + 1] & (0xFFu8.checked_shr(sw as u32).unwrap_or(0)));
+            for &b in &meta[tpos + 2..tpos + 1 + sw] {
+                sz = (sz << 8) | u64::from(b);
+            }
+            let bs = tpos + 1 + sw;
+            let be = bs + sz as usize;
+            let mut body = meta[bs..be].to_vec();
+            if body.windows(3).any(|x| x == [0xD7, 0x81, 0x02]) {
+                body.extend(element(&[0x73, 0xC5], &track_uid.to_be_bytes()[6..]));
+            }
+            new_tracks_body.extend(element(&[0xAE], &body));
+            tpos = be;
+        }
+        let new_tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &new_tracks_body);
+        meta.splice(tracks_off..tracks_end, new_tracks);
     }
-    let new_seg_sz = (seg_sz as i64 + delta) as u64;
-    let seg_sz_bytes = (0x0100_0000_0000_0000u64 | new_seg_sz).to_be_bytes();
-    bytes.splice(seg_pos + 4..seg_pos + 4 + seg_sw, seg_sz_bytes);
+
+    let mut video = vec![0u8; 4096];
+    video[..4].copy_from_slice(&(4096u32 - 4).to_be_bytes());
+    video[4] = 0x65;
+    let mut cbody = element(&[0xE7], &10_000u32.to_be_bytes());
+    cbody.extend(simple_block(1, 0, &video));
+    let mut group_a = element(&[0xA1], &[0x82, 0, 0, 0, b'Z', b'Z', b'-', b'A']);
+    group_a.extend(element(&[0x9B], &500u32.to_be_bytes()));
+    cbody.extend(element(&[0xA0], &group_a));
+    let sub_b_rel = cbody.len() as u64;
+    let mut group_b = element(&[0xA1], &[0x82, 0, 1, 0, b'Z', b'Z', b'-', b'B']);
+    group_b.extend(element(&[0x9B], &500u32.to_be_bytes()));
+    cbody.extend(element(&[0xA0], &group_b));
+    let mut cluster = vec![0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    cluster.extend(cbody);
+
+    let targets = element(&[0x63, 0xC0], &element(&[0x63, 0xC5], &track_uid.to_be_bytes()[6..]));
+    let mut st = element(&[0x45, 0xA3], b"NUMBER_OF_FRAMES");
+    st.extend(element(&[0x44, 0x87], b"1"));
+    let mut tag = targets;
+    tag.extend(element(&[0x67, 0xC8], &st));
+    let tags_elem = element(&[0x12, 0x54, 0xC3, 0x67], &element(&[0x73, 0x73], &tag));
+
+    let base_off = (meta.len() + tags_elem.len()) as u64;
+    let build_cues = |offset: u64| {
+        let mut pe = element(&[0xF7], &[2]);
+        pe.extend(element(&[0xF1], &uint_bytes(base_off + offset)));
+        pe.extend(element(&[0xF0], &uint_bytes(sub_b_rel)));
+        let mut cp = element(&[0xB3], &uint_bytes(10_000));
+        cp.extend(element(&[0xB7], &pe));
+        element(&[0x1C, 0x53, 0xBB, 0x6B], &element(&[0xBB], &cp))
+    };
+    let mut clen = build_cues(0).len() as u64;
+    let mut cues_elem = build_cues(clen);
+    if cues_elem.len() as u64 != clen {
+        clen = cues_elem.len() as u64;
+        cues_elem = build_cues(clen);
+    }
+
+    let mut seg_body = meta;
+    seg_body.extend(tags_elem);
+    seg_body.extend(cues_elem);
+    seg_body.extend(cluster);
+    let mut bytes = ebml_hdr;
+    bytes.extend(element(&[0x18, 0x53, 0x80, 0x67], &seg_body));
 
     let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("open ok");
     let scan = demux.read_subtitle_blocks(2).expect("scan ok");
-    assert_eq!(scan.blocks.len(), 1);
+    assert_eq!(scan.blocks.len(), 2, "sans saut direct, les deux blocs du cluster doivent etre lus");
     assert!(!scan.partial);
 }
 
@@ -1043,16 +1108,188 @@ fn given_two_cues_in_same_cluster_where_one_misses_track_when_scanned_then_falls
         cues_elem = build_cues(clen);
     }
 
+    // Un 2e cluster non indexe contient un 2e bloc de sous-titres :
+    // sans le controle par entree Cue (after_len <= before_len), NUMBER_OF_FRAMES=1 est satisfait
+    // par la 2e entree du cluster 1 et le bloc non indexe est rate.
+    let mut cbody2 = element(&[0xE7], &20_000u32.to_be_bytes());
+    let mut group2 = element(&[0xA1], &[0x82, 0, 0, 0, b'Z', b'Z', b'-', b'U', b'N']);
+    group2.extend(element(&[0x9B], &500u32.to_be_bytes()));
+    cbody2.extend(element(&[0xA0], &group2));
+    let cluster2 = element(&[0x1F, 0x43, 0xB6, 0x75], &cbody2);
+
     let mut seg_body = meta;
     seg_body.extend(tags_elem);
     seg_body.extend(cues_elem);
     seg_body.extend(cluster);
+    seg_body.extend(cluster2);
     let mut out = ebml_hdr;
     out.extend(element(&[0x18, 0x53, 0x80, 0x67], &seg_body));
 
-    // Verifie que la 1ere position (video) ne satisfait pas la piste 2 -> repli sur scan_segment -> 1 bloc ok.
+    // Verifie que la 1ere position (video) ne satisfait pas la piste 2 -> repli sur scan_segment -> 2 blocs ok.
     let mut demux = MkvDemuxer::open(Cursor::new(out)).expect("open ok");
     let scan = demux.read_subtitle_blocks(2).expect("scan ok");
-    assert_eq!(scan.blocks.len(), 1);
+    assert_eq!(scan.blocks.len(), 2, "le repli doit trouver aussi le bloc non indexe");
     assert!(!scan.partial);
+}
+
+#[test]
+fn given_second_track_uid_over_8_bytes_then_counts_as_duplicate_and_full_scan() {
+    // La piste 2 a un 1er TrackUID valide (0x2222) puis un 2e TrackUID de 9 octets (> 8) :
+    // le 2e doit aussi marquer la piste comme dupliquee -> aucune preuve Tags -> parcours complet (2 blocs).
+    let base = build_zz_test_mkv_with_cues_ext(50, &[5, 45], &[5], Some(1), false);
+    let (ts0, te0) = find_elem_range(&base, &[0x16, 0x54, 0xAE, 0x6B]);
+    let orig_tracks = base[ts0 as usize..te0 as usize].to_vec();
+    let orig_sz_w = orig_tracks[4].leading_zeros() as usize + 1;
+    let mut p = 4 + orig_sz_w;
+    let mut rebuilt = Vec::new();
+    while p < orig_tracks.len() {
+        let ew = orig_tracks[p + 1].leading_zeros() as usize + 1;
+        let mut esz = u64::from(orig_tracks[p + 1] & (0xFFu8.checked_shr(ew as u32).unwrap_or(0)));
+        for &b in &orig_tracks[p + 2..p + 1 + ew] {
+            esz = (esz << 8) | u64::from(b);
+        }
+        let bs = p + 1 + ew;
+        let be = bs + esz as usize;
+        let mut body = orig_tracks[bs..be].to_vec();
+        if body.windows(3).any(|x| x == [0xD7, 0x81, 0x02]) {
+            body.extend(element(&[0x73, 0xC5], &[0x01; 9]));
+        }
+        rebuilt.extend(element(&[0xAE], &body));
+        p = be;
+    }
+    let rebuilt_tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &rebuilt);
+    let extra = (rebuilt_tracks.len() - orig_tracks.len()) as u64;
+    let seg_pos = base.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment");
+    let seg_sw = base[seg_pos + 4].leading_zeros() as usize + 1;
+    let seg_data_start = seg_pos + 4 + seg_sw;
+    let ebml_hdr = base[..seg_pos].to_vec();
+    let mut seg_body = base[seg_data_start..].to_vec();
+    seg_body.splice(ts0 as usize - seg_data_start..te0 as usize - seg_data_start, rebuilt_tracks);
+    let f1 = seg_body.windows(2).position(|w| w == [0xF1, 0x83]).expect("F1 3-byte cue pos");
+    let old_pos = ((seg_body[f1 + 2] as u64) << 16) | ((seg_body[f1 + 3] as u64) << 8) | seg_body[f1 + 4] as u64;
+    let new_pos = old_pos + extra;
+    seg_body[f1 + 2..f1 + 5].copy_from_slice(&new_pos.to_be_bytes()[5..]);
+    let mut bytes = ebml_hdr;
+    bytes.extend(element(&[0x18, 0x53, 0x80, 0x67], &seg_body));
+
+    let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("open ok");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert!(!scan.partial);
+    assert_eq!(scan.blocks.len(), 2, "un 2e TrackUID > 8 octets doit desactiver la preuve Tags");
+}
+
+#[test]
+fn given_discarded_track_duplicate_uid_then_uid_remains_in_all_uids() {
+    // Une 3e piste (sous-titres numero 3, distincte de la piste 2) a deux fois le meme TrackUID (0x2222) :
+    // son UID est ecarte pour elle (duplicate_track_uid), mais DOIT rester dans all_uids pour que la piste 2
+    // (UID 0x2222) ne paraisse pas unique.
+    let base = build_zz_test_mkv_with_cues_ext(50, &[5, 45], &[5], Some(1), false);
+    let (ts0, te0) = find_elem_range(&base, &[0x16, 0x54, 0xAE, 0x6B]);
+    let orig_tracks = base[ts0 as usize..te0 as usize].to_vec();
+    let orig_sz_w = orig_tracks[4].leading_zeros() as usize + 1;
+    let mut p = 4 + orig_sz_w;
+    let mut rebuilt = Vec::new();
+    while p < orig_tracks.len() {
+        let ew = orig_tracks[p + 1].leading_zeros() as usize + 1;
+        let mut esz = u64::from(orig_tracks[p + 1] & (0xFFu8.checked_shr(ew as u32).unwrap_or(0)));
+        for &b in &orig_tracks[p + 2..p + 1 + ew] {
+            esz = (esz << 8) | u64::from(b);
+        }
+        let bs = p + 1 + ew;
+        let be = bs + esz as usize;
+        rebuilt.extend_from_slice(&orig_tracks[p..be]);
+        p = be;
+    }
+    // Ajoute une piste "autre" (TrackType = 0x10) numero 3 avec TrackUID 0x2222 repete deux fois.
+    let mut extra_entry = element(&[0xD7], &[3]);
+    extra_entry.extend(element(&[0x83], &[0x10]));
+    extra_entry.extend(element(&[0x73, 0xC5], &[0x22, 0x22]));
+    extra_entry.extend(element(&[0x73, 0xC5], &[0x22, 0x22]));
+    rebuilt.extend(element(&[0xAE], &extra_entry));
+
+    let rebuilt_tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &rebuilt);
+    let extra = (rebuilt_tracks.len() - orig_tracks.len()) as u64;
+    let seg_pos = base.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment");
+    let seg_sw = base[seg_pos + 4].leading_zeros() as usize + 1;
+    let seg_data_start = seg_pos + 4 + seg_sw;
+    let ebml_hdr = base[..seg_pos].to_vec();
+    let mut seg_body = base[seg_data_start..].to_vec();
+    seg_body.splice(ts0 as usize - seg_data_start..te0 as usize - seg_data_start, rebuilt_tracks);
+    let f1 = seg_body.windows(2).position(|w| w == [0xF1, 0x83]).expect("F1 3-byte cue pos");
+    let old_pos = ((seg_body[f1 + 2] as u64) << 16) | ((seg_body[f1 + 3] as u64) << 8) | seg_body[f1 + 4] as u64;
+    let new_pos = old_pos + extra;
+    seg_body[f1 + 2..f1 + 5].copy_from_slice(&new_pos.to_be_bytes()[5..]);
+    let mut bytes = ebml_hdr;
+    bytes.extend(element(&[0x18, 0x53, 0x80, 0x67], &seg_body));
+
+    let mut demux = MkvDemuxer::open(Cursor::new(bytes)).expect("open ok");
+    let scan = demux.read_subtitle_blocks(2).expect("scan ok");
+    assert!(!scan.partial);
+    assert_eq!(scan.blocks.len(), 2, "l'UID d'une piste ecartee doit rester dans all_uids");
+}
+
+#[test]
+fn given_cancelled_during_ensure_subtitle_expected_frames_then_rewinds_to_first_cluster() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let base = build_zz_test_mkv_with_cues(10, &[2, 8], &[2, 8]);
+    let (ts, te) = find_elem_range(&base, &[0x12, 0x54, 0xC3, 0x67]);
+    let first_cluster_pos = base.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).expect("first cluster") as u64;
+    let armed = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let rewound = Arc::new(AtomicBool::new(false));
+
+    struct TrackingCancelReader {
+        inner: Cursor<Vec<u8>>,
+        tags_range: (u64, u64),
+        first_cluster_pos: u64,
+        armed: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+        rewound: Arc<AtomicBool>,
+    }
+
+    impl Read for TrackingCancelReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let pos = self.inner.position();
+            if self.armed.load(Ordering::SeqCst)
+                && !self.cancelled.load(Ordering::SeqCst)
+                && pos >= self.tags_range.0
+                && pos < self.tags_range.1
+            {
+                self.cancelled.store(true, Ordering::SeqCst);
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for TrackingCancelReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            let new_pos = self.inner.seek(pos)?;
+            if self.cancelled.load(Ordering::SeqCst) && new_pos == self.first_cluster_pos {
+                self.rewound.store(true, Ordering::SeqCst);
+            }
+            Ok(new_pos)
+        }
+    }
+
+    let reader = TrackingCancelReader {
+        inner: Cursor::new(base),
+        tags_range: (ts, te),
+        first_cluster_pos,
+        armed: Arc::clone(&armed),
+        cancelled: Arc::clone(&cancelled),
+        rewound: Arc::clone(&rewound),
+    };
+    let mut demux = MkvDemuxer::open(reader).expect("open ok");
+    armed.store(true, Ordering::SeqCst);
+
+    // io::ErrorKind::Interrupted -> DemuxError::Cancelled dans ensure_subtitle_expected_frames.
+    let err = demux.read_subtitle_blocks(2).expect_err("doit propager DemuxError::Cancelled");
+    assert_eq!(err, utsushi_analyze::demux::DemuxError::Cancelled);
+    assert!(cancelled.load(Ordering::SeqCst), "la lecture Tags doit avoir ete atteinte");
+    assert!(rewound.load(Ordering::SeqCst), "rewind_to_first_cluster doit etre appele avant de sortir");
+    let pkt = demux.next_packet().expect("next_packet apres annulation Tags ne doit pas echouer");
+    assert!(pkt.is_some(), "le curseur doit etre rembobine au premier cluster");
 }
