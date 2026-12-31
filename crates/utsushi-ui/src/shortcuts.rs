@@ -94,6 +94,11 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
         | ActionId::ToggleMute
         | ActionId::Equalizer
         | ActionId::CloseEqualizer
+        | ActionId::EqualizerBandUp
+        | ActionId::EqualizerBandDown
+        | ActionId::EqualizerBandUpMore
+        | ActionId::EqualizerBandDownMore
+        | ActionId::EqualizerBandZero
         | ActionId::NextAudioTrack
         | ActionId::AudioDelayMinus
         | ActionId::AudioDelayPlus

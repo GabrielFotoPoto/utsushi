@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType};
 use slint::platform::{Key, Platform, PlatformError, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, PhysicalSize, SharedString};
+use slint::{ComponentHandle, Model as _, PhysicalSize, SharedString};
+use utsushi_ui::actions::{ContextState, equalizer_step, input_from_slint};
 use utsushi_ui::menu::ContextMenu;
 use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::{
@@ -102,6 +103,8 @@ fn given_the_equalizer_window_when_driven_by_keyboard_then_bands_move_and_the_fo
     apply_theme_to_equalizer(&window, &Theme::builtin(ThemeId::Dark).expect("thème sombre"));
     window.set_gains(slint::ModelRc::new(slint::VecModel::from(vec![-3, -2, 2, 3, 0])));
     window.set_preset("voice".into());
+    window.set_margin_db(3);
+    window.set_neutral(false);
 
     let bands: Rc<RefCell<Vec<(i32, i32)>>> = Rc::default();
     let unhandled: Rc<RefCell<Vec<String>>> = Rc::default();
@@ -110,10 +113,26 @@ fn given_the_equalizer_window_when_driven_by_keyboard_then_bands_move_and_the_fo
         move |band, db| bands.borrow_mut().push((band, db))
     });
     window.on_key_event({
-        let unhandled = Rc::clone(&unhandled);
-        move |text, _, _, _| {
-            unhandled.borrow_mut().push(text.to_string());
-            false
+        let (unhandled, bands, weak) = (Rc::clone(&unhandled), Rc::clone(&bands), window.as_weak());
+        let table = ActionTable::standard().expect("table");
+        move |text, ctrl, alt, shift| {
+            // Comme le lecteur : la table décide, la bande focalisée reçoit le pas.
+            let band = weak.unwrap().get_focused_band();
+            let context = ContextState {
+                equalizer_shown: true,
+                equalizer_band_focused: band >= 0,
+                control_focused: true,
+                ..ContextState::default()
+            };
+            let gain = usize::try_from(band).ok().and_then(|band| weak.unwrap().get_gains().row_data(band));
+            let step = input_from_slint(&text, Modifiers { ctrl, alt, shift })
+                .and_then(|input| table.resolve(input, context))
+                .and_then(|action| equalizer_step(action, gain?));
+            match step {
+                Some(db) => bands.borrow_mut().push((band, db)),
+                None => unhandled.borrow_mut().push(text.to_string()),
+            }
+            step.is_some()
         }
     });
     window.show().expect("affichage");

@@ -18,7 +18,7 @@ Tout est dans `%LOCALAPPDATA%\Utsushi\` (`default_dir()` ; refus si la variable 
 
 Les écritures sont atomiques : fichier `.tmp` du même dossier, `sync_all`, puis renommage par-dessus ; un échec laisse l'ancien contenu et retire le temporaire. Les lectures sont bornées (taille contrôlée avant et pendant la lecture) et un fichier de données illisible est jeté en entier (un cache se reconstruit), signalé par `Store::discarded()`.
 
-**Égaliseur** : `audio_eq_preset` vaut `flat`, `voice`, `bass`, `soft-treble`, `small-speakers` ou `custom` ; avec `custom`, les cinq gains en dB, de -12 à 12, sont `audio_eq_60`, `audio_eq_250`, `audio_eq_1000`, `audio_eq_4000` et `audio_eq_12000`. Une valeur inconnue, illisible ou hors bornes remet l'égaliseur à « Plat » sans toucher aux autres réglages. Le réglage est commun à tous les fichiers, sans nom ni chemin ; rien n'est écrit en mode privé. Comme les autres clés audio, ces clés font refuser le fichier par une version qui ne les connaît pas, d'où leur absence tant que l'égaliseur est plat.
+**Égaliseur** : `audio_eq_preset` vaut `flat`, `voice`, `bass`, `soft-treble`, `small-speakers` ou `custom` ; avec `custom`, les cinq gains en dB, de -12 à 12, sont `audio_eq_60`, `audio_eq_250`, `audio_eq_1000`, `audio_eq_4000` et `audio_eq_12000`. Une valeur inconnue, illisible ou hors bornes remet l'égaliseur à « Plat » sans toucher aux autres réglages. Le réglage est commun à tous les fichiers, sans nom ni chemin ; rien n'est écrit en mode privé, et le réglage en cours est enregistré à la sortie de ce mode, comme les autres préférences. Comme les autres clés audio, ces clés font refuser le fichier par une version qui ne les connaît pas, d'où leur absence tant que l'égaliseur est plat.
 
 ## Règles
 

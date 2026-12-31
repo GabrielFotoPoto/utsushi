@@ -1588,3 +1588,18 @@ msgstr "Lower {}"
 
 msgid "Monter {}"
 msgstr "Raise {}"
+
+msgid "Égaliseur : monter la bande de 1 dB"
+msgstr "Equalizer: raise the band by 1 dB"
+
+msgid "Égaliseur : baisser la bande de 1 dB"
+msgstr "Equalizer: lower the band by 1 dB"
+
+msgid "Égaliseur : monter la bande de 3 dB"
+msgstr "Equalizer: raise the band by 3 dB"
+
+msgid "Égaliseur : baisser la bande de 3 dB"
+msgstr "Equalizer: lower the band by 3 dB"
+
+msgid "Égaliseur : remettre la bande à 0"
+msgstr "Equalizer: set the band back to 0"

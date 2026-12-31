@@ -128,6 +128,12 @@ pub enum ActionId {
     Equalizer,
     /// Ferme la fenêtre Égaliseur (Échap).
     CloseEqualizer,
+    /// Réglage de la bande de l'égaliseur qui a le focus : Haut, Bas, Page préc., Page suiv. et Suppr.
+    EqualizerBandUp,
+    EqualizerBandDown,
+    EqualizerBandUpMore,
+    EqualizerBandDownMore,
+    EqualizerBandZero,
     /// Ouvre la fenêtre Propriétés du fichier (lot T2, Ctrl+P).
     Properties,
     /// Ferme la fenêtre Propriétés (Échap, lot T2).
@@ -141,7 +147,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 74] = [
+    pub const ALL: [ActionId; 79] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -209,6 +215,11 @@ impl ActionId {
         ActionId::CloseShortcuts,
         ActionId::Equalizer,
         ActionId::CloseEqualizer,
+        ActionId::EqualizerBandUp,
+        ActionId::EqualizerBandDown,
+        ActionId::EqualizerBandUpMore,
+        ActionId::EqualizerBandDownMore,
+        ActionId::EqualizerBandZero,
         ActionId::Properties,
         ActionId::CloseProperties,
         ActionId::WindowScale25,
@@ -279,6 +290,11 @@ impl ActionId {
             ActionId::OpenContextMenu => "context-menu",
             ActionId::Equalizer => "equalizer",
             ActionId::CloseEqualizer => "close-equalizer",
+            ActionId::EqualizerBandUp => "eq-band-up",
+            ActionId::EqualizerBandDown => "eq-band-down",
+            ActionId::EqualizerBandUpMore => "eq-band-up-more",
+            ActionId::EqualizerBandDownMore => "eq-band-down-more",
+            ActionId::EqualizerBandZero => "eq-band-zero",
             ActionId::NextAudioTrack => "next-audio-track",
             ActionId::AudioDelayMinus => "audio-delay-minus",
             ActionId::AudioDelayPlus => "audio-delay-plus",
@@ -320,6 +336,8 @@ pub enum KeyCode {
     Tab,
     /// Retour arrière (2.5 : l'effacement des repères A-B, avec Ctrl).
     Backspace,
+    /// Suppr (lot E3 : remet à 0 la bande de l'égaliseur qui a le focus).
+    Delete,
     /// Touche Menu (applications) du clavier.
     Menu,
     /// Touche de fonction, de 1 à 24.
@@ -434,6 +452,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
         "escape" => KeyCode::Escape,
         "tab" => KeyCode::Tab,
         "backspace" => KeyCode::Backspace,
+        "delete" => KeyCode::Delete,
         "menu" => KeyCode::Menu,
         "comma" => KeyCode::Char(','),
         "plus" => KeyCode::Char('+'),
@@ -488,6 +507,8 @@ pub enum Context {
     Always,
     /// Le panneau « Raccourcis clavier » est ouvert : Échap et F1 le ferment en priorité.
     ShortcutsShown,
+    /// Une bande de l'égaliseur a le focus : ses touches passent avant celles de la liste et du volume.
+    EqualizerBand,
     /// La fenêtre Égaliseur est ouverte (lot E3) : Échap la ferme.
     EqualizerShown,
     /// La fenêtre Propriétés est ouverte (lot T2) : Échap la ferme.
@@ -516,6 +537,8 @@ pub enum Context {
 pub struct ContextState {
     pub shortcuts_shown: bool,
     pub equalizer_shown: bool,
+    /// Une bande de la fenêtre Égaliseur a le focus clavier.
+    pub equalizer_band_focused: bool,
     pub properties_shown: bool,
     pub preferences_shown: bool,
     pub error_shown: bool,
@@ -539,6 +562,7 @@ impl ContextState {
     fn active(self) -> impl Iterator<Item = Context> {
         [
             self.shortcuts_shown.then_some(Context::ShortcutsShown),
+            self.equalizer_band_focused.then_some(Context::EqualizerBand),
             self.equalizer_shown.then_some(Context::EqualizerShown),
             self.properties_shown.then_some(Context::PropertiesShown),
             self.preferences_shown.then_some(Context::PreferencesShown),
@@ -600,8 +624,20 @@ pub struct ActionTable {
     bindings: HashMap<(Input, Context), ActionId>,
 }
 
+/// Nouveau gain (dB, non borné) de la bande focalisée pour une action de réglage ; `None` pour une autre action.
+pub fn equalizer_step(action: ActionId, gain: i32) -> Option<i32> {
+    match action {
+        ActionId::EqualizerBandUp => Some(gain + 1),
+        ActionId::EqualizerBandDown => Some(gain - 1),
+        ActionId::EqualizerBandUpMore => Some(gain + 3),
+        ActionId::EqualizerBandDownMore => Some(gain - 3),
+        ActionId::EqualizerBandZero => Some(0),
+        _ => None,
+    }
+}
+
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 93] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 98] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+P", Context::Always, "properties"),
@@ -686,6 +722,11 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 93] = [
     ("F1", Context::ShortcutsShown, "close-shortcuts"),
     ("Ctrl+Shift+E", Context::Always, "equalizer"),
     ("Escape", Context::EqualizerShown, "close-equalizer"),
+    ("Up", Context::EqualizerBand, "eq-band-up"),
+    ("Down", Context::EqualizerBand, "eq-band-down"),
+    ("PageUp", Context::EqualizerBand, "eq-band-up-more"),
+    ("PageDown", Context::EqualizerBand, "eq-band-down-more"),
+    ("Delete", Context::EqualizerBand, "eq-band-zero"),
     // Lot Z : le chiffre, ou le caractère que la même touche produit sans Maj sur un clavier AZERTY.
     ("Alt+1", Context::Always, "window-scale-quarter"),
     ("Alt+&", Context::Always, "window-scale-quarter"),
@@ -882,6 +923,7 @@ impl MacShortcut {
             KeyCode::Escape => '\u{1b}',
             KeyCode::Tab => '\t',
             KeyCode::Backspace => '\u{8}',
+            KeyCode::Delete => '\u{f728}',
             KeyCode::Up => '\u{f700}',
             KeyCode::Down => '\u{f701}',
             KeyCode::Left => '\u{f702}',
@@ -928,6 +970,7 @@ impl fmt::Display for MacShortcut {
             KeyCode::Escape => "⎋",
             KeyCode::Tab => "⇥",
             KeyCode::Backspace => "⌫",
+            KeyCode::Delete => "⌦",
             KeyCode::Space => "␣",
             KeyCode::Char(c) => return write!(f, "{}", c.to_uppercase()),
             KeyCode::Menu | KeyCode::F(_) => return f.write_str(&key_name(self.code)),
@@ -1006,6 +1049,7 @@ pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
         (Key::Escape, KeyCode::Escape),
         (Key::Tab, KeyCode::Tab),
         (Key::Backspace, KeyCode::Backspace),
+        (Key::Delete, KeyCode::Delete),
         (Key::Menu, KeyCode::Menu),
     ];
     if let Some((_, code)) = special.iter().find(|(key, _)| char::from(*key) == c) {

@@ -5,7 +5,7 @@ import { Texts } from "texts.slint";
 import { Button, FocusRing } from "controles.slint";
 import { Scroller } from "preferences.slint";
 
-// Une bande : curseur vertical de -12 a +12 dB. Haut / Bas : 1 dB, Page : 3 dB, Suppr : 0.
+// Une bande : curseur vertical de -12 a +12 dB. Ses touches (Haut, Bas, Page, Suppr) sont dans la table des actions.
 component Band inherits VerticalLayout {
     in property <string> label;
     in property <int> value;
@@ -34,15 +34,6 @@ component Band inherits VerticalLayout {
             accessible-action-increment => { root.changed-to(root.value + 1); }
             accessible-action-decrement => { root.changed-to(root.value - 1); }
             changed has-focus => { if (self.has-focus) { root.focused(rail.absolute-position.y, rail.height); } }
-            key-pressed(event) => {
-                if (event.modifiers.control || event.modifiers.alt || event.modifiers.shift) { return reject; }
-                if (event.text == Key.UpArrow) { root.changed-to(root.value + 1); return accept; }
-                if (event.text == Key.DownArrow) { root.changed-to(root.value - 1); return accept; }
-                if (event.text == Key.PageUp) { root.changed-to(root.value + 3); return accept; }
-                if (event.text == Key.PageDown) { root.changed-to(root.value - 3); return accept; }
-                if (event.text == Key.Delete) { root.changed-to(0); return accept; }
-                reject
-            }
         }
         Rectangle {
             x: (parent.width - self.width) / 2;
@@ -82,13 +73,13 @@ component Band inherits VerticalLayout {
         alignment: center;
         spacing: 2px;
         lower := Button {
-            text: "-";
+            text: Texts.stepper-minus;
             label: Texts.eq-lower(root.label);
             clicked => { root.changed-to(root.value - 1); }
             changed has-focus => { if (self.has-focus) { root.focused(self.absolute-position.y, self.height); } }
         }
         raise := Button {
-            text: "+";
+            text: Texts.stepper-plus;
             label: Texts.eq-raise(root.label);
             clicked => { root.changed-to(root.value + 1); }
             changed has-focus => { if (self.has-focus) { root.focused(self.absolute-position.y, self.height); } }
@@ -133,6 +124,8 @@ export component EqualizerWindow inherits Window {
     out property <string> focused-control;
     out property <float> focused-top;
     out property <float> focused-bottom;
+    // Bande dont le curseur a le focus clavier (-1 : aucune) : les touches de reglage ne valent que la.
+    out property <int> focused-band: b0.has-focus ? 0 : b1.has-focus ? 1 : b2.has-focus ? 2 : b3.has-focus ? 3 : b4.has-focus ? 4 : -1;
 
     function reveal(name: string, y: length, height: length) {
         root.focused-control = name;
@@ -229,11 +222,11 @@ export component EqualizerWindow inherits Window {
 
                         HorizontalLayout {
                             spacing: Theme.spacing;
-                            b0 := Band { label: "60 Hz"; value: root.gains[0]; changed-to(db) => { root.band-changed(0, db); } focused(y, h) => { root.reveal("band-0", y, h); } }
-                            b1 := Band { label: "250 Hz"; value: root.gains[1]; changed-to(db) => { root.band-changed(1, db); } focused(y, h) => { root.reveal("band-1", y, h); } }
-                            b2 := Band { label: "1 kHz"; value: root.gains[2]; changed-to(db) => { root.band-changed(2, db); } focused(y, h) => { root.reveal("band-2", y, h); } }
-                            b3 := Band { label: "4 kHz"; value: root.gains[3]; changed-to(db) => { root.band-changed(3, db); } focused(y, h) => { root.reveal("band-3", y, h); } }
-                            b4 := Band { label: "12 kHz"; value: root.gains[4]; changed-to(db) => { root.band-changed(4, db); } focused(y, h) => { root.reveal("band-4", y, h); } }
+                            b0 := Band { label: Texts.eq-band(0); value: root.gains[0]; changed-to(db) => { root.band-changed(0, db); } focused(y, h) => { root.reveal("band-0", y, h); } }
+                            b1 := Band { label: Texts.eq-band(1); value: root.gains[1]; changed-to(db) => { root.band-changed(1, db); } focused(y, h) => { root.reveal("band-1", y, h); } }
+                            b2 := Band { label: Texts.eq-band(2); value: root.gains[2]; changed-to(db) => { root.band-changed(2, db); } focused(y, h) => { root.reveal("band-2", y, h); } }
+                            b3 := Band { label: Texts.eq-band(3); value: root.gains[3]; changed-to(db) => { root.band-changed(3, db); } focused(y, h) => { root.reveal("band-3", y, h); } }
+                            b4 := Band { label: Texts.eq-band(4); value: root.gains[4]; changed-to(db) => { root.band-changed(4, db); } focused(y, h) => { root.reveal("band-4", y, h); } }
                         }
 
                         HorizontalLayout {

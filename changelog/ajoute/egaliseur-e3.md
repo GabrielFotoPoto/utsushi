@@ -1,0 +1,1 @@
+- Égaliseur 5 bandes (Windows) : fenêtre ouverte par Ctrl+Maj+E ou le menu contextuel, lecture continue, préréglages Plat, Voix, Graves, Aigus doux et Petits haut-parleurs, réglage par bande de -12 à +12 dB au clavier et à la souris, textes en français et en anglais.

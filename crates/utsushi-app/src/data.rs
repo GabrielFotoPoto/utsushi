@@ -2338,6 +2338,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn given_an_equalizer_changed_in_private_mode_when_leaving_it_then_the_setting_is_saved_like_the_others() {
+        let dir = TempDir::new();
+        dir.put("preferences.toml", b"version = 4\nprivate_mode = true\n");
+        let mut data = dir.data(NOW);
+        data.apply(Change::AudioEqualizer(EqualizerSetting::Bass));
+
+        assert_eq!(data.apply(Change::Private(false)), Saved::Written);
+        drop(data);
+        assert_eq!(dir.data(NOW + DAY).preferences().audio_equalizer, EqualizerSetting::Bass);
+    }
+
+    #[test]
     fn given_an_equalizer_setting_when_reopened_then_identical_and_flat_leaves_no_key() {
         let dir = TempDir::new();
         let mut data = dir.data(NOW);

@@ -3,14 +3,14 @@
 use std::rc::Weak;
 use std::time::Duration;
 
-use slint::{ComponentHandle, ModelRc, Timer, VecModel};
-use utsushi_ui::actions::{ActionId, ContextState, Modifiers, input_from_slint};
+use slint::{ComponentHandle, Model as _, ModelRc, Timer, VecModel};
+use utsushi_ui::actions::{ActionId, ContextState, Modifiers, equalizer_step, input_from_slint};
 
 use super::equalizer_state::{chosen, margin_db, window_rect, with_band};
 use super::{APP, App, rect_of, work_area_near};
+use crate::app::EngineCommand;
 use crate::audio::{AudioProcessing, equalizer_db_of};
 use crate::data::{Change, ExclusionNote};
-use crate::engine::EngineCommand;
 use crate::shortcuts_window::EqualizerPopup;
 
 /// Actions de la table que la fenêtre laisse au lecteur : le saut dans la vidéo, et ce qui la ferme.
@@ -167,11 +167,24 @@ fn wire(popup: &EqualizerPopup, weak: Option<Weak<App>>) {
             }
         }
     });
+    let weak_window = window.as_weak();
     window.on_key_event(move |text, ctrl, alt, shift| {
-        let Some(app) = app() else { return false };
+        let (Some(app), Some(window)) = (app(), weak_window.upgrade()) else { return false };
+        let band = window.get_focused_band();
         let Some(input) = input_from_slint(text.as_str(), Modifiers { ctrl, alt, shift }) else { return false };
-        let context = ContextState { equalizer_shown: true, control_focused: true, ..ContextState::default() };
+        let context = ContextState {
+            equalizer_shown: true,
+            equalizer_band_focused: band >= 0,
+            control_focused: true,
+            ..ContextState::default()
+        };
         let action = app.model.borrow().table().resolve(input, context);
+        let gain = usize::try_from(band).ok().and_then(|band| window.get_gains().row_data(band));
+        if let Some(db) = action.zip(gain).and_then(|(action, gain)| equalizer_step(action, gain)) {
+            let current = app.data.borrow().preferences().audio_equalizer;
+            app.set_equalizer(with_band(current, band, db));
+            return true;
+        }
         match action.filter(|action| KEPT.contains(action)) {
             Some(action) => {
                 app.equalizer_action(action);

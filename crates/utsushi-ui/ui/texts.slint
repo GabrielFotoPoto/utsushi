@@ -578,6 +578,14 @@ export global Texts {
     out property <string> eq-no-margin: @tr("" => "Aucune marge nécessaire");
     out property <string> eq-no-audio: @tr("" => "Ce fichier n'a pas de son. Les réglages sont gardés et s'appliqueront au prochain fichier avec du son.");
 
+    // Fréquences des bandes : des unités, sans traduction.
+    public pure function eq-band(band: int) -> string {
+        if (band == 0) { return "60 Hz"; }
+        if (band == 1) { return "250 Hz"; }
+        if (band == 2) { return "1 kHz"; }
+        if (band == 3) { return "4 kHz"; }
+        return "12 kHz";
+    }
     public pure function eq-margin(db: int) -> string {
         return @tr("" => "Marge automatique : -{} dB (évite la saturation)", db);
     }
@@ -683,6 +691,11 @@ export global Texts {
         if (kind == "close-shortcuts") { return @tr("" => "Fermer les raccourcis clavier"); }
         if (kind == "equalizer") { return @tr("" => "Égaliseur"); }
         if (kind == "close-equalizer") { return @tr("" => "Fermer l'égaliseur"); }
+        if (kind == "eq-band-up") { return @tr("" => "Égaliseur : monter la bande de 1 dB"); }
+        if (kind == "eq-band-down") { return @tr("" => "Égaliseur : baisser la bande de 1 dB"); }
+        if (kind == "eq-band-up-more") { return @tr("" => "Égaliseur : monter la bande de 3 dB"); }
+        if (kind == "eq-band-down-more") { return @tr("" => "Égaliseur : baisser la bande de 3 dB"); }
+        if (kind == "eq-band-zero") { return @tr("" => "Égaliseur : remettre la bande à 0"); }
         if (kind == "window-scale-quarter") { return @tr("" => "Fenêtre à 25 % de la vidéo"); }
         if (kind == "window-scale-half") { return @tr("" => "Fenêtre à 50 % de la vidéo"); }
         if (kind == "window-scale-original") { return @tr("" => "Fenêtre à 100 % de la vidéo"); }

@@ -615,6 +615,7 @@ impl Model {
         ContextState {
             shortcuts_shown: self.shortcuts_open,
             equalizer_shown: self.equalizer_open,
+            equalizer_band_focused: false,
             properties_shown: false,
             preferences_shown: self.preferences_open,
             error_shown: self.error().is_some(),
@@ -885,6 +886,12 @@ impl Model {
                 self.equalizer_open = !self.equalizer_open;
                 vec![Effect::SetEqualizerOpen(self.equalizer_open)]
             }
+            // La fenêtre Égaliseur les applique elle-même à la bande qui a le focus.
+            ActionId::EqualizerBandUp
+            | ActionId::EqualizerBandDown
+            | ActionId::EqualizerBandUpMore
+            | ActionId::EqualizerBandDownMore
+            | ActionId::EqualizerBandZero => Vec::new(),
             ActionId::CloseEqualizer => {
                 if std::mem::take(&mut self.equalizer_open) {
                     vec![Effect::SetEqualizerOpen(false)]
@@ -1774,6 +1781,8 @@ mod tests {
                 ActionId::Shortcuts => assert_eq!(effects, [Effect::SetShortcutsOpen(true)]),
                 ActionId::CloseShortcuts => assert_eq!(effects, [Effect::SetShortcutsOpen(false)]),
                 ActionId::Properties => assert_eq!(effects, [Effect::OpenProperties]),
+                ActionId::Equalizer => assert_eq!(effects, [Effect::SetEqualizerOpen(true)]),
+                ActionId::CloseEqualizer => assert_eq!(effects, [Effect::SetEqualizerOpen(false)]),
                 other => assert!(effects.is_empty(), "{other:?} : {effects:?}"),
             }
         }
