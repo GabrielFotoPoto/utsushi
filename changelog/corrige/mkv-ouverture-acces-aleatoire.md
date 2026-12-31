@@ -1,1 +1,0 @@
-- L'ouverture des films MKV volumineux sous Windows est nettement plus rapide au premier lancement (environ trois fois plus rapide lors de la mesure sur un fichier de 12,2 Gio).
