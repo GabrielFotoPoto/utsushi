@@ -477,7 +477,7 @@ mod tests {
             ((1920, 1080), (1922, 1080)),
             ((1920, 1080), (1920, 1090)),
             ((640, 360), (640, 720)),
-            ((u32::MAX, 180), (640, 360)),
+            ((640, 360), (u32::MAX, 360)),
         ] {
             let cropped = if cfg!(windows) { Err(ErrorKind::Unsupported) } else { Ok(()) };
             for container in [Container::Mkv, Container::Mov] {

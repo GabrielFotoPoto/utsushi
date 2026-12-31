@@ -1283,8 +1283,13 @@ impl MftDecoder {
                             }
                             // Le pool annoncé suit le conteneur : une image bien plus grande y serait rognée sans
                             // erreur (#215). La zone affichée prime, car un SPS recadre légitimement l'image codée.
-                            let shown = self.output_display_aperture().map_or((new_w, new_h), |a| (a.width, a.height));
-                            if !self.has_output && !fits_declared_size(shown, (self.width, self.height)) {
+                            if !self.has_output
+                                && !shown_fits(
+                                    (new_w, new_h),
+                                    self.output_display_aperture(),
+                                    (self.width, self.height),
+                                )?
+                            {
                                 return Err(Fail::new(ErrorCode::UnsupportedFormat, "stream larger than container"));
                             }
                         } else {
@@ -1877,9 +1882,30 @@ unsafe fn read_friendly_name(act: &IMFActivate) -> String {
     unsafe { read_string_attr(act, &MFT_FRIENDLY_NAME_Attribute) }.unwrap_or_default()
 }
 
+/// Vrai si la zone réellement affichée d'une image de taille `frame` tient dans la taille déclarée.
+fn shown_fits(frame: (u32, u32), aperture: Option<Region>, declared: (u32, u32)) -> Result<bool, Fail> {
+    let shown = crate::source::display_region(frame, aperture)?;
+    Ok(fits_declared_size((shown.width, shown.height), declared))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #215. GIVEN une ouverture d'affichage qui sort de l'image WHEN le flux est comparé au conteneur THEN elle est
+    /// ignorée, comme à la copie, et l'image entière compte ; un recadrage valide passe.
+    #[test]
+    fn given_an_aperture_outside_the_frame_when_compared_to_the_container_then_the_whole_frame_counts() {
+        let fits = |x, width| {
+            let aperture = Region { x, y: 0, width, height: 180 };
+            shown_fits((640, 360), Some(aperture), (320, 180)).expect("zone affichée")
+        };
+        assert!(fits(0, 320));
+        assert!(fits(320, 320));
+        assert!(!fits(400, 320), "l'ouverture dépasse le bord droit");
+        assert!(!fits(u32::MAX, 320));
+        assert!(!shown_fits((640, 360), None, (320, 180)).expect("image entière"));
+    }
 
     #[test]
     fn verify_prechecked_store_dir_rejects_writable_relative_or_unknown_family() {
