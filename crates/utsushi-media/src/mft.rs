@@ -15,7 +15,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use utsushi_ipc::{Codec, ErrorCode, PixelFormat};
+use utsushi_ipc::{Codec, ErrorCode, PixelFormat, fits_declared_size};
 pub use utsushi_process::{
     ALLOWED_HEVC_APPX_FAMILIES, ALLOWED_MICROSOFT_PUBLISHER, ALLOWED_MICROSOFT_PUBLISHER_ID, AppxSignatureKind,
     ComMtaGuard, VerifiedAppxPackage, is_package_dir_protected_dacl, is_sddl_protected_dacl, is_trusted_microsoft_appx,
@@ -828,6 +828,8 @@ pub struct MftDecoder {
     pool: Pool,
     fence_val: u64,
     slot: usize,
+    /// Une première image est sortie : la taille réelle du flux a été comparée à celle du conteneur.
+    has_output: bool,
     hevc_store_dir: Option<PathBuf>,
 }
 
@@ -875,6 +877,7 @@ impl MftDecoder {
                 pool,
                 fence_val: 0,
                 slot: 0,
+                has_output: false,
                 hevc_store_dir: None,
             });
         }
@@ -901,6 +904,7 @@ impl MftDecoder {
             pool,
             fence_val: 0,
             slot: 0,
+            has_output: false,
             hevc_store_dir: hevc_store_dir.map(Path::to_path_buf),
         })
     }
@@ -1250,6 +1254,7 @@ impl MftDecoder {
                 Ok(()) => {
                     if let Some(sample) = sample {
                         let frame = unsafe { self.verify_gpu_sample(sample)? };
+                        self.has_output = true;
                         return Ok(Some(frame));
                     }
                 }
@@ -1275,6 +1280,12 @@ impl MftDecoder {
                         if !allow_resize {
                             if new_w < self.width || new_h < self.height {
                                 return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed"));
+                            }
+                            // Le pool annoncé suit le conteneur : une image bien plus grande y serait rognée sans
+                            // erreur (#215). La zone affichée prime, car un SPS recadre légitimement l'image codée.
+                            let shown = self.output_display_aperture().map_or((new_w, new_h), |a| (a.width, a.height));
+                            if !self.has_output && !fits_declared_size(shown, (self.width, self.height)) {
+                                return Err(Fail::new(ErrorCode::UnsupportedFormat, "stream larger than container"));
                             }
                         } else {
                             self.pool = gpu.create_pool_with_format(new_w, new_h, POOL_SLOTS, self.pixel_format)?;

@@ -221,8 +221,12 @@ fn given_20_seeks_in_a_burst_when_they_settle_then_the_last_target_is_the_one_sh
 }
 
 /// Remuxe une vidéo de synthèse MP4 en MKV (clusters d'environ 1 s, un `CuePoint` par cluster) : le moteur ne passe
-/// par le pont de paquets que pour MKV et MOV, pas pour MP4.
-fn synthetic_mkv(scratch: &Scratch, spec: utsushi_media::synth::Spec) -> std::path::PathBuf {
+/// par le pont de paquets que pour MKV et MOV, pas pour MP4. `declared` : dimensions écrites à la place des vraies.
+fn synthetic_mkv(
+    scratch: &Scratch,
+    spec: utsushi_media::synth::Spec,
+    declared: Option<(u16, u16)>,
+) -> std::path::PathBuf {
     use utsushi_analyze::MovDemuxer;
     use utsushi_analyze::corpus_mkv::{
         SynthVideoTrack, ebml_elem, ebml_header, ebml_uint, make_block_payload, make_info, make_video_track_entry,
@@ -230,6 +234,7 @@ fn synthetic_mkv(scratch: &Scratch, spec: utsushi_media::synth::Spec) -> std::pa
 
     let mut demuxer = MovDemuxer::open(std::fs::File::open(video(spec)).expect("vidéo de synthèse")).expect("MP4");
     let track = demuxer.track().clone();
+    let (width, height) = declared.map_or((track.width, track.height), |(w, h)| (w.into(), h.into()));
     let mut packets = Vec::new();
     while let Some(packet) = demuxer.next_packet().expect("paquet") {
         packets.push(packet);
@@ -267,8 +272,8 @@ fn synthetic_mkv(scratch: &Scratch, spec: utsushi_media::synth::Spec) -> std::pa
             track_num: 1,
             codec_id: "V_MPEG4/ISO/AVC",
             codec_private: &track.codec_private,
-            width: u64::from(track.width),
-            height: u64::from(track.height),
+            width: u64::from(width),
+            height: u64::from(height),
             content_encodings: None,
         }),
     );
@@ -310,6 +315,50 @@ fn synthetic_mkv(scratch: &Scratch, spec: utsushi_media::synth::Spec) -> std::pa
     scratch.write("ZZ-TEST-sauts.mkv", &file)
 }
 
+/// Copie d'un MP4 de synthèse dont la description d'image (`avc1` de `stsd`) annonce d'autres dimensions.
+fn mp4_declaring(scratch: &Scratch, spec: Spec, (width, height): (u16, u16)) -> std::path::PathBuf {
+    let mut bytes = std::fs::read(video(spec)).expect("vidéo de synthèse");
+    let find = |bytes: &[u8], from: usize, tag: &[u8]| {
+        from + bytes[from..].windows(tag.len()).position(|w| w == tag).expect("boîte MP4")
+    };
+    let stsd = find(&bytes, 0, b"stsd");
+    let size = find(&bytes, stsd, b"avc1") + 28;
+    bytes[size..size + 2].copy_from_slice(&width.to_be_bytes());
+    bytes[size + 2..size + 4].copy_from_slice(&height.to_be_bytes());
+    scratch.write("ZZ-TEST-dimensions.mp4", &bytes)
+}
+
+/// #215. GIVEN un fichier qui annonce 320 x 180 pour un flux de 640 x 360 WHEN la lecture démarre THEN aucune image
+/// n'est montrée, l'erreur est lisible, et le lecteur ouvre le fichier suivant.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_stream_larger_than_its_container_says_when_opened_then_it_is_refused_and_the_next_file_plays() {
+    let scratch = Scratch::new("dimensions");
+    let mut harness = Harness::new();
+    for path in [synthetic_mkv(&scratch, SHORT, Some((320, 180))), mp4_declaring(&scratch, SHORT, (320, 180))] {
+        harness.open(&path);
+        let events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+        assert_eq!(failure_kind(&events), Some(ErrorKind::Unsupported), "{path:?} : {events:?}");
+        play(&mut harness, SHORT);
+    }
+}
+
+/// #215. GIVEN un fichier dont les dimensions ne s'écartent que de l'alignement du décodeur WHEN il s'ouvre THEN il
+/// se lit comme avant.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_container_within_decoder_alignment_when_opened_then_it_plays() {
+    let scratch = Scratch::new("alignement");
+    let mut harness = Harness::new();
+    for size in [(640, 360), (640, 352), (640, 368)] {
+        for path in [synthetic_mkv(&scratch, SHORT, Some(size)), mp4_declaring(&scratch, SHORT, size)] {
+            harness.open(&path);
+            let events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+            assert!(matches!(events.last(), Some(Event::Started(_))), "{path:?} {size:?} : {events:?}");
+        }
+    }
+}
+
 /// Sauts de 5 s enchaînés sans arrêt (touche flèche maintenue) sur un MKV : aucune erreur ne doit apparaître, et la
 /// lecture reprend après le dernier. Le défaut vivait dans le crédit du canal de paquets : un `Seek` pris alors que
 /// la file du décodeur était pleine de paquets de l'époque précédente ne rendait au producteur que les octets de ces
@@ -318,7 +367,7 @@ fn synthetic_mkv(scratch: &Scratch, spec: utsushi_media::synth::Spec) -> std::pa
 #[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
 fn given_300_successive_seeks_in_an_mkv_when_they_follow_each_other_then_no_error_comes_and_playback_resumes() {
     let scratch = Scratch::new("sauts-mkv");
-    let path = synthetic_mkv(&scratch, LONG);
+    let path = synthetic_mkv(&scratch, LONG, None);
     let mut harness = Harness::new();
     harness.open(&path);
     let events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));

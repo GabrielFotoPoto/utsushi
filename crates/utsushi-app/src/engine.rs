@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode};
+use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode, VideoInfo};
 use utsushi_process::{
     AppContainerProfile, Child, ChildSpec, Confinement, DemuxChild, DuplexPipeEnd, Event as ChildEvent, Failure,
     Policies, Supervisor, Timeouts, create_duplex_pipe, query_verified_hevc_appx_package,
@@ -656,7 +656,8 @@ fn external_audio_error_kind(kind: ErrorKind) -> ErrorKind {
 
 struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     child: C,
-    video_codec: Option<Codec>,
+    /// Ce que la sonde a dit de l'image : référence des contrôles du pool annoncé par le décodeur.
+    video: VideoInfo,
     packet_channel: Option<PacketPair<D>>,
     audio: Option<S>,
     /// Bascule automatique vers la piste audio suivante tant que rien n'a joué (R4).
@@ -1040,6 +1041,7 @@ impl Worker {
 
     fn begin_decode(&mut self, analysis: Analysis, info: &ProbeInfo) -> Result<(), ErrorKind> {
         drop(analysis.child);
+        let video = info.video.clone().ok_or(ErrorKind::Unsupported)?;
         let luid = self.ensure_renderer()?.luid();
         let (child, packet_channel) = if uses_packet_channel(info) {
             let hevc_store_dir = if info.video.as_ref().is_some_and(|v| v.codec == Codec::Hevc) {
@@ -1132,7 +1134,7 @@ impl Worker {
         let initial_multichannel = audio_tracks.active_is_multichannel();
         self.phase = Phase::Playing(Box::new(Play {
             child,
-            video_codec: info.video.as_ref().map(|v| v.codec),
+            video,
             packet_channel,
             audio,
             audio_retry,
@@ -2024,13 +2026,13 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// `DecoderStopped`), même si l'EOF arrive avant que Windows ne signale la fin du processus (CF2d.3-3).
     fn attribute_decode_failure(&mut self, decode_failure: &utsushi_process::Failure) -> Stop {
         let Some(pair) = self.packet_channel.as_mut() else {
-            return Stop::Kind(map::kind_of_failure_for_codec(decode_failure, self.video_codec));
+            return Stop::Kind(map::kind_of_failure_for_codec(decode_failure, Some(self.video.codec)));
         };
         while let Some(ev) = pair.demux.next_event(Duration::ZERO) {
             match ev {
                 ChildEvent::Failed(utsushi_process::Failure::Exited(0)) => self.demux_finished = true,
                 ChildEvent::Failed(demux_failure) => {
-                    return Stop::Kind(map::kind_of_failure_for_codec(&demux_failure, self.video_codec));
+                    return Stop::Kind(map::kind_of_failure_for_codec(&demux_failure, Some(self.video.codec)));
                 }
                 ChildEvent::Message(Message::Probe(_)) => {}
                 ChildEvent::Message(_) => return Stop::Kind(ErrorKind::DecoderFault),
@@ -2039,7 +2041,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if pair.demux.has_exited() && !self.demux_finished && pair.demux.exit_code() != Some(0) {
             return Stop::Kind(ErrorKind::DecoderStopped);
         }
-        Stop::Kind(map::kind_of_failure_for_codec(decode_failure, self.video_codec))
+        Stop::Kind(map::kind_of_failure_for_codec(decode_failure, Some(self.video.codec)))
     }
 
     /// Supervise le fils `utsushi-analyze-child --demux-stream` en mode canal de paquets v1 :
@@ -2059,7 +2061,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 ChildEvent::Message(Message::Probe(_)) => {}
                 ChildEvent::Failed(utsushi_process::Failure::Exited(0)) => self.demux_finished = true,
                 ChildEvent::Failed(failure) => {
-                    return Err(Stop::Kind(map::kind_of_failure_for_codec(&failure, self.video_codec)));
+                    return Err(Stop::Kind(map::kind_of_failure_for_codec(&failure, Some(self.video.codec))));
                 }
                 ChildEvent::Message(_) => return Err(Stop::Kind(ErrorKind::DecoderFault)),
             }
@@ -2140,7 +2142,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     }
 
     fn on_pool(&mut self, pool: &PoolInit, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
-        map::check_pool(pool).map_err(Stop::Kind)?;
+        map::check_pool(pool, &self.video).map_err(Stop::Kind)?;
         let report = renderer.import_pool(pool, self.child.source_process())?;
         self.matrix = Some((report.width, report.height, report.matrix.matrix, report.matrix.must_be_reported()));
         self.aspect = display_aspect(report.width, report.height, self.sar);
@@ -2795,6 +2797,18 @@ fn coalesce_resizes(first: Command, inbox: &Receiver<Command>) -> (Command, Opti
 }
 
 #[cfg(test)]
+fn test_video() -> VideoInfo {
+    VideoInfo {
+        width: 640,
+        height: 360,
+        codec: Codec::H264,
+        pixel_format: utsushi_ipc::PixelFormat::Unknown,
+        sar: None,
+        rotation: utsushi_ipc::Rotation::Deg0,
+    }
+}
+
+#[cfg(test)]
 mod debug_tests {
     use super::*;
 
@@ -3180,7 +3194,7 @@ mod recyclage_fils_tests {
         });
         Play {
             child,
-            video_codec: None,
+            video: test_video(),
             packet_channel: None,
             audio: None,
             audio_retry: None,
@@ -3230,6 +3244,23 @@ mod recyclage_fils_tests {
             queued_audio_swap: None,
             stopping_audio: StoppingAudio::default(),
             audio_swap_timeout: EXTERNAL_AUDIO_OPEN_TIMEOUT,
+        }
+    }
+
+    /// #215 : le pool contredit la sonde ; il est refusé avant que le rendu n'ouvre la moindre poignée.
+    #[test]
+    fn given_a_pool_that_contradicts_the_probe_when_announced_then_it_is_refused_before_any_import() {
+        let sink: Sink = Box::new(|_| {});
+        for pool in [
+            PoolInit { pixel_format: PixelFormat::P010, ..test_pool_init() },
+            PoolInit { width: 1280, height: 720, ..test_pool_init() },
+        ] {
+            let mut play = test_play(FakeChild::default(), false);
+            // Un import tenté donnerait une autre erreur (`HandleRejected`).
+            let mut renderer = FakeRenderer::new([], false);
+            renderer.reject_handles = true;
+            let refused = play.on_message(Message::PoolInit(pool), &mut renderer, &sink, 1);
+            assert!(matches!(refused, Err(Stop::Kind(ErrorKind::Unsupported))), "pool importé malgré la sonde");
         }
     }
 
@@ -3684,7 +3715,7 @@ mod recyclage_fils_tests {
         let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
         Play {
             child: FakeChild { signaled: Vec::new(), sent: Vec::new(), events: decode_events.into_iter().collect() },
-            video_codec: None,
+            video: test_video(),
             packet_channel: Some(PacketPair { demux, decode_pipe: None, hevc_store_dir: None }),
             audio: None,
             audio_retry: None,
@@ -4452,7 +4483,7 @@ mod son_s3_tests {
         let _ = seek.on_pool_ready();
         Play {
             child: ScriptedChild::default(),
-            video_codec: None,
+            video: test_video(),
             packet_channel: None,
             audio: Some(audio),
             audio_retry: None,
@@ -5817,7 +5848,7 @@ mod son_s3_tests {
         let _ = seek.on_pool_ready();
         Play {
             child: SimpleVideoChild { events: video_events.into_iter().collect() },
-            video_codec: None,
+            video: test_video(),
             packet_channel: None,
             audio: Some(audio),
             audio_retry: None,
@@ -6033,7 +6064,7 @@ mod son_s3_tests {
                     ChildEvent::Message(Message::FrameReady { epoch: 2, slot: 1, fence_val: 2, pts_us: 1_500_000 }),
                 ]),
             },
-            video_codec: None,
+            video: test_video(),
             packet_channel: None,
             audio: None,
             audio_retry: None,
@@ -6124,7 +6155,7 @@ mod son_s3_tests {
                     ChildEvent::Message(Message::FrameReady { epoch: 1, slot: 1, fence_val: 2, pts_us: 33_333 }),
                 ]),
             },
-            video_codec: None,
+            video: test_video(),
             packet_channel: None,
             audio: None,
             audio_retry: None,
@@ -7311,7 +7342,7 @@ mod son_s3_tests {
     ) -> Play<ScriptedChild, DemuxChild, TrackedAudio> {
         Play {
             child: ScriptedChild::default(),
-            video_codec: None,
+            video: test_video(),
             packet_channel: None,
             audio: initial_audio,
             audio_retry: None,

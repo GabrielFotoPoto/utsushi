@@ -271,7 +271,7 @@ fn a1_a2_a7_given_main10_1916x1080_mkv_when_played_on_each_gpu_then_p010_pool_co
         let (mut demux, mut decode, pool) = spawn_confined_pair(&sup, *luid, &sample.path);
         assert_eq!(pool.pixel_format, PixelFormat::P010, "{name}: PoolInit doit annoncer P010");
         assert_eq!((pool.width, pool.height), (1916, 1080), "{name}: dimensions pool");
-        assert_eq!(utsushi_app::map::check_pool(&pool), Ok(()));
+        assert_eq!(utsushi_app::map::check_pool(&pool, video), Ok(()));
 
         renderer.import_pool(&pool, SourceProcess::Child(&decode)).expect("import_pool P010");
 

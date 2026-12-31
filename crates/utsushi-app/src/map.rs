@@ -7,7 +7,7 @@
 #[cfg(any(windows, test))]
 use std::io;
 
-use utsushi_ipc::{Codec, Container, ErrorCode, PixelFormat, PoolInit, ProbeInfo};
+use utsushi_ipc::{Codec, Container, ErrorCode, PixelFormat, PoolInit, ProbeInfo, VideoInfo, fits_declared_size};
 #[cfg(windows)]
 use utsushi_process::SpawnError;
 use utsushi_process::{Failure, SendError};
@@ -148,20 +148,19 @@ pub fn check_probe(info: &ProbeInfo) -> Result<(), ErrorKind> {
     }
 }
 
-/// Le principal revalide l'annonce du pool avant de l'importer (C49 levé pour P010 au lot A) : NV12 (8 bits) et
-/// P010 (HEVC Main 10 4:2:0) sont acceptés ; `Unknown` reste refusé sans plantage.
-pub fn check_pool(pool: &PoolInit) -> Result<(), ErrorKind> {
-    match pool.pixel_format {
-        PixelFormat::Nv12 | PixelFormat::P010 => Ok(()),
-        PixelFormat::Unknown => Err(ErrorKind::Unsupported),
-    }
+/// Le principal revalide l'annonce du pool avant de l'importer : profondeur et dimensions doivent suivre la sonde
+/// (#215). Une sonde sans format (`Unknown`) décrit une image sur 8 bits.
+pub fn check_pool(pool: &PoolInit, video: &VideoInfo) -> Result<(), ErrorKind> {
+    let expected = if video.pixel_format == PixelFormat::P010 { PixelFormat::P010 } else { PixelFormat::Nv12 };
+    let fits = fits_declared_size((pool.width, pool.height), (video.width, video.height));
+    if pool.pixel_format == expected && fits { Ok(()) } else { Err(ErrorKind::Unsupported) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
-    use utsushi_ipc::{IpcError, Message, Rotation, Title, TrackInfo, TrackKind, VideoInfo};
+    use utsushi_ipc::{IpcError, Message, Rotation, Title, TrackInfo, TrackKind};
 
     /// Une sonde à `tracks` pistes ; sans vidéo si `width` est nul.
     fn probe(codec: Codec, width: u32, height: u32, tracks: u8) -> ProbeInfo {
@@ -428,13 +427,53 @@ mod tests {
         assert_eq!(oob_kind.texts().0, "Fichier hors limites");
     }
 
-    /// C49. GIVEN un format de pixel P010 déclaré WHEN le principal revalide le pool THEN `Unsupported`, sans plantage.
+    fn video(codec: Codec, pixel_format: PixelFormat, width: u32, height: u32) -> VideoInfo {
+        VideoInfo { width, height, codec, pixel_format, sar: None, rotation: Rotation::Deg0 }
+    }
+
+    /// #215. GIVEN un pool dont la profondeur contredit la sonde WHEN le principal le revalide THEN refus, dans les
+    /// deux sens ; un pool sans format reste refusé.
     #[test]
-    fn given_a_p010_pool_when_checked_then_unsupported_and_nv12_is_accepted() {
-        assert_eq!(check_pool(&pool(PixelFormat::Nv12)), Ok(()));
-        assert_eq!(check_pool(&pool(PixelFormat::P010)), Ok(()));
-        assert_eq!(check_pool(&pool(PixelFormat::Unknown)), Err(ErrorKind::Unsupported));
+    fn given_a_pool_whose_depth_contradicts_the_probe_when_checked_then_it_is_refused() {
+        let eight_bits = video(Codec::Hevc, PixelFormat::Unknown, 64, 64);
+        let ten_bits = video(Codec::Hevc, PixelFormat::P010, 64, 64);
+        assert_eq!(check_pool(&pool(PixelFormat::Nv12), &eight_bits), Ok(()));
+        assert_eq!(check_pool(&pool(PixelFormat::P010), &ten_bits), Ok(()));
+        assert_eq!(check_pool(&pool(PixelFormat::P010), &eight_bits), Err(ErrorKind::Unsupported));
+        assert_eq!(check_pool(&pool(PixelFormat::Nv12), &ten_bits), Err(ErrorKind::Unsupported));
+        for probed in [&eight_bits, &ten_bits] {
+            assert_eq!(check_pool(&pool(PixelFormat::Unknown), probed), Err(ErrorKind::Unsupported));
+        }
         assert_eq!(Message::PoolInit(pool(PixelFormat::P010)).validate(), Ok(()), "le contrat porte P010");
+    }
+
+    /// #215. GIVEN un pool plus grand que l'image sondée, au-delà de l'alignement d'un décodeur WHEN le principal le
+    /// revalide THEN refus ; l'alignement et le recadrage d'un fichier valide passent.
+    #[test]
+    fn given_a_pool_larger_than_the_probed_image_when_checked_then_only_decoder_alignment_is_accepted() {
+        let check = |probed: (u32, u32), pooled: (u32, u32)| {
+            let pool = PoolInit { width: pooled.0, height: pooled.1, ..pool(PixelFormat::Nv12) };
+            check_pool(&pool, &video(Codec::H264, PixelFormat::Unknown, probed.0, probed.1))
+        };
+        for (probed, pooled) in [
+            ((1920, 1080), (1920, 1080)),
+            ((1920, 1080), (1920, 1088)),
+            ((1916, 1080), (1920, 1088)),
+            ((853, 480), (854, 480)),
+            ((1920, 1088), (1920, 800)),
+            ((1920, 1080), (1440, 1080)),
+        ] {
+            assert_eq!(check(probed, pooled), Ok(()), "{probed:?} puis {pooled:?}");
+        }
+        for (probed, pooled) in [
+            ((320, 180), (640, 360)),
+            ((1920, 1080), (1922, 1080)),
+            ((1920, 1080), (1920, 1090)),
+            ((640, 360), (640, 720)),
+            ((u32::MAX, 180), (640, 360)),
+        ] {
+            assert_eq!(check(probed, pooled), Err(ErrorKind::Unsupported), "{probed:?} puis {pooled:?}");
+        }
     }
 
     #[test]
