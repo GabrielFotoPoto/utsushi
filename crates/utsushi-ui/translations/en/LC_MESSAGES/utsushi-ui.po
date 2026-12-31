@@ -1537,3 +1537,54 @@ msgstr "Open an audio file"
 
 msgid "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
 msgstr "Audio files (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
+
+msgid "Égaliseur..."
+msgstr "Equalizer..."
+
+msgid "Égaliseur"
+msgstr "Equalizer"
+
+msgid "Fermer l'égaliseur"
+msgstr "Close the equalizer"
+
+msgid "Remettre à plat"
+msgstr "Reset to flat"
+
+msgid "Neutre : le son n'est pas modifié"
+msgstr "Neutral: the sound is not changed"
+
+msgid "Aucune marge nécessaire"
+msgstr "No headroom needed"
+
+msgid "Ce fichier n'a pas de son. Les réglages sont gardés et s'appliqueront au prochain fichier avec du son."
+msgstr "This file has no sound. The settings are kept and will apply to the next file with sound."
+
+msgid "Marge automatique : -{} dB (évite la saturation)"
+msgstr "Automatic headroom: -{} dB (avoids clipping)"
+
+msgid "Plat"
+msgstr "Flat"
+
+msgid "Voix"
+msgstr "Voice"
+
+msgid "Graves"
+msgstr "Bass"
+
+msgid "Aigus doux"
+msgstr "Soft treble"
+
+msgid "Petits haut-parleurs"
+msgstr "Small speakers"
+
+msgid "Personnalisé"
+msgstr "Custom"
+
+msgid "{} (sélectionné)"
+msgstr "{} (selected)"
+
+msgid "Baisser {}"
+msgstr "Lower {}"
+
+msgid "Monter {}"
+msgstr "Raise {}"

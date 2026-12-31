@@ -65,7 +65,7 @@ use crate::piste_soustitres::{
 use crate::placement::{self, WindowState};
 use crate::properties_window::{PropertiesPopup, copy_text_to_clipboard};
 use crate::scaling::{self, Shape};
-use crate::shortcuts_window::{ShortcutsPopup, centered_rect};
+use crate::shortcuts_window::{EqualizerPopup, ShortcutsPopup, centered_rect};
 use crate::single::handoff::hand_over;
 use crate::single::{Commit, Listener, Server};
 use crate::sizing;
@@ -182,6 +182,9 @@ impl std::fmt::Display for StartError {
 }
 
 impl std::error::Error for StartError {}
+
+mod equalizer;
+mod equalizer_state;
 
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
@@ -411,6 +414,9 @@ fn build(setup: Setup) -> Result<(), StartError> {
         menu_unavailable: Cell::new(false),
         shortcuts: RefCell::new(None),
         shortcuts_unavailable: Cell::new(false),
+        equalizer: RefCell::new(None),
+        equalizer_unavailable: Cell::new(false),
+        equalizer_custom: Cell::new(None),
         menu_state: RefCell::new(None),
         audio_entries: RefCell::new(Vec::new()),
         audio_multichannel: Cell::new(false),
@@ -584,6 +590,10 @@ struct App {
     /// Fenêtre flottante des raccourcis clavier : créée à la première ouverture, cachée entre deux ouvertures.
     shortcuts: RefCell<Option<ShortcutsPopup>>,
     shortcuts_unavailable: Cell<bool>,
+    /// Fenêtre de l'égaliseur (lot E3) et dernier réglage fait à la main, rappelé par « Personnalisé ».
+    equalizer: RefCell<Option<EqualizerPopup>>,
+    equalizer_unavailable: Cell<bool>,
+    equalizer_custom: Cell<Option<[i8; 5]>>,
     /// Le menu ouvert : son contenu et sa ligne sélectionnée (`None` : fermé).
     menu_state: RefCell<Option<ContextMenu>>,
     /// Pistes audio du fichier pour la section Audio du menu (M.2), tenues à jour par le moteur.
@@ -1045,6 +1055,7 @@ impl App {
                 Effect::OpenExternalAudioDialog => self.open_external_audio_dialog(),
                 Effect::OpenContextMenu => self.open_context_menu(),
                 Effect::SetShortcutsOpen(open) => self.set_shortcuts_open(open),
+                Effect::SetEqualizerOpen(open) => self.set_equalizer_open(open),
                 Effect::OpenProperties => self.open_properties(),
                 Effect::OpenSubtitleDialog => self.open_subtitle_dialog(),
                 Effect::SelectSubtitleTrack(track_id) => self.choose_subtitle_track(track_id),
@@ -1517,6 +1528,7 @@ impl App {
                 if self.opening.borrow().accepts_failure(serial) {
                     *self.audio_entries.borrow_mut() = entries;
                     self.audio_multichannel.set(multichannel);
+                    self.sync_equalizer();
                 }
             }
             Event::AudioDelay { ms, bounded, serial } => {
@@ -1896,6 +1908,9 @@ impl App {
             }
             if let Some(shortcuts) = self.shortcuts.borrow().as_ref() {
                 shortcuts.set_theme(&theme);
+            }
+            if let Some(equalizer) = self.equalizer.borrow().as_ref() {
+                equalizer.set_theme(&theme);
             }
             if let Some(properties) = self.properties.borrow().as_ref() {
                 properties.set_theme(&theme);
@@ -2312,6 +2327,12 @@ impl App {
             self.shortcuts.borrow_mut().take();
             self.shortcuts_unavailable.set(true);
             self.model.borrow_mut().close_shortcuts();
+        }
+        let equalizer_failed = self.equalizer.borrow().as_ref().is_some_and(EqualizerPopup::has_failed);
+        if equalizer_failed {
+            self.equalizer.borrow_mut().take();
+            self.equalizer_unavailable.set(true);
+            self.model.borrow_mut().close_equalizer();
         }
         let properties_failed = self.properties.borrow().as_ref().is_some_and(PropertiesPopup::has_failed);
         if properties_failed {
@@ -3592,6 +3613,7 @@ impl App {
         self.menu_state.borrow_mut().take();
         self.menu.borrow_mut().take();
         self.shortcuts.borrow_mut().take();
+        self.equalizer.borrow_mut().take();
         self.properties_pending.set(false);
         self.properties.borrow_mut().take();
         if let Some(bar) = self.bar.borrow_mut().take() {

@@ -110,6 +110,7 @@ export component MenuWindow inherits Window {
         : kind == "window-scale-quarter" || kind == "window-scale-half" || kind == "window-scale-original" || kind == "window-scale-larger" || kind == "window-scale-double" ? Texts.menu-scale-size(kind)
         : kind == "toggle-playlist" ? Texts.menu-show-playlist
         : kind == "properties" ? Texts.menu-properties
+        : kind == "equalizer" ? Texts.menu-equalizer
         : Texts.menu-shortcuts
     }
 

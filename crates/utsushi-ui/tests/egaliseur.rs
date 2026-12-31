@@ -1,0 +1,165 @@
+//! Lot E3 de l'égaliseur : raccourci, menu et fenêtre (rendue hors écran). Données fictives `ZZ-TEST-*` uniquement ;
+//! ne touche jamais à `%LOCALAPPDATA%\Utsushi`. Écrit des images BMP dans `UTSUSHI_RENDU` s'il est défini.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType};
+use slint::platform::{Key, Platform, PlatformError, WindowAdapter, WindowEvent};
+use slint::{ComponentHandle, PhysicalSize, SharedString};
+use utsushi_ui::menu::ContextMenu;
+use utsushi_ui::theme::{Theme, ThemeId};
+use utsushi_ui::{
+    ActionId, ActionTable, Effect, EqualizerWindow, Input, KeyCode, Language, Model, Modifiers,
+    apply_theme_to_equalizer,
+};
+
+const T0: Duration = Duration::ZERO;
+const SHIFT_CTRL: Modifiers = Modifiers { ctrl: true, alt: false, shift: true };
+
+fn playing_model() -> Model {
+    let mut m = Model::new(ActionTable::standard().expect("table"));
+    m.opening();
+    m.started(90_000_000);
+    m
+}
+
+#[test]
+fn given_a_playing_video_when_ctrl_shift_e_then_the_window_opens_and_playback_continues() {
+    let mut m = playing_model();
+    let open = m.handle(Input::Key(KeyCode::Char('e'), SHIFT_CTRL), T0);
+    assert_eq!(open, [Effect::SetEqualizerOpen(true)]);
+    assert!(m.equalizer_open() && m.is_playing());
+    let close = m.handle(Input::Key(KeyCode::Escape, Modifiers::NONE), T0);
+    assert_eq!(close, [Effect::SetEqualizerOpen(false)]);
+    assert!(!m.equalizer_open() && m.is_playing());
+}
+
+#[test]
+fn given_the_context_menu_when_opened_then_it_offers_the_equalizer_with_its_shortcut() {
+    let m = playing_model();
+    let menu = ContextMenu::open(m.playlist(), m.table());
+    let row = menu.items().iter().find(|item| item.kind() == ActionId::Equalizer.name()).expect("ligne Égaliseur");
+    assert_eq!(row.shortcut, "Ctrl+Maj+E");
+}
+
+type Stash = Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>>;
+
+struct Headless(Stash);
+
+impl Platform for Headless {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        *self.0.borrow_mut() = Some(window.clone());
+        Ok(window)
+    }
+}
+
+fn render(stash: &Stash, window: &slint::Window, (width, height): (u32, u32), name: Option<&str>) {
+    window.set_size(PhysicalSize::new(width, height));
+    window.request_redraw();
+    let software = stash.borrow().clone().expect("fenêtre créée");
+    let mut pixels = vec![PremultipliedRgbaColor { red: 0, green: 0, blue: 0, alpha: 255 }; (width * height) as usize];
+    software.draw_if_needed(|renderer| {
+        renderer.render(&mut pixels, width as usize);
+    });
+    if let (Some(name), Ok(folder)) = (name, std::env::var("UTSUSHI_RENDU")) {
+        std::fs::create_dir_all(&folder).expect("dossier de captures");
+        let stride = (width * 3).div_ceil(4) * 4;
+        let mut bmp = b"BM".to_vec();
+        for value in [54 + stride * height, 0, 54, 40, width, height] {
+            bmp.extend_from_slice(&value.to_le_bytes());
+        }
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        for value in [0, stride * height, 2835, 2835, 0, 0] {
+            bmp.extend_from_slice(&u32::to_le_bytes(value));
+        }
+        for y in (0..height).rev() {
+            let start = bmp.len();
+            for x in 0..width {
+                let pixel = pixels[(y * width + x) as usize];
+                bmp.extend_from_slice(&[pixel.blue, pixel.green, pixel.red]);
+            }
+            bmp.resize(start + stride as usize, 0);
+        }
+        std::fs::write(std::path::Path::new(&folder).join(name), bmp).expect("image");
+    }
+}
+
+fn press(window: &slint::Window, key: impl Into<SharedString>) {
+    let text = key.into();
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+#[test]
+fn given_the_equalizer_window_when_driven_by_keyboard_then_bands_move_and_the_focus_stays_visible() {
+    let stash: Stash = Rc::default();
+    slint::platform::set_platform(Box::new(Headless(Rc::clone(&stash)))).expect("plate-forme hors écran");
+    let window = EqualizerWindow::new().expect("fenêtre");
+    apply_theme_to_equalizer(&window, &Theme::builtin(ThemeId::Dark).expect("thème sombre"));
+    window.set_gains(slint::ModelRc::new(slint::VecModel::from(vec![-3, -2, 2, 3, 0])));
+    window.set_preset("voice".into());
+
+    let bands: Rc<RefCell<Vec<(i32, i32)>>> = Rc::default();
+    let unhandled: Rc<RefCell<Vec<String>>> = Rc::default();
+    window.on_band_changed({
+        let bands = Rc::clone(&bands);
+        move |band, db| bands.borrow_mut().push((band, db))
+    });
+    window.on_key_event({
+        let unhandled = Rc::clone(&unhandled);
+        move |text, _, _, _| {
+            unhandled.borrow_mut().push(text.to_string());
+            false
+        }
+    });
+    window.show().expect("affichage");
+
+    Language::French.apply().expect("FR");
+    render(&stash, window.window(), (600, 520), Some("egaliseur-fr.bmp"));
+    window.invoke_take_focus();
+    render(&stash, window.window(), (600, 520), None);
+    slint::platform::update_timers_and_animations();
+    assert_eq!(window.get_focused_control(), "preset-voice", "focus sur le préréglage actif");
+
+    // Haut règle la bande qui a le focus, et la touche ne remonte pas (le volume ne bouge pas).
+    window.invoke_focus_band(2);
+    press(window.window(), Key::UpArrow);
+    press(window.window(), Key::DownArrow);
+    press(window.window(), Key::PageUp);
+    press(window.window(), Key::Delete);
+    assert_eq!(*bands.borrow(), [(2, 3), (2, 1), (2, 5), (2, 0)]);
+    assert!(unhandled.borrow().is_empty(), "{:?}", unhandled.borrow());
+    // Gauche et Droite restent au lecteur.
+    press(window.window(), Key::RightArrow);
+    assert_eq!(unhandled.borrow().len(), 1);
+
+    Language::English.apply().expect("EN");
+    render(&stash, window.window(), (600, 520), Some("egaliseur-en.bmp"));
+    Language::French.apply().expect("FR");
+
+    // Fichier sans son : message, rien ne plante.
+    assert_eq!(window.get_notice(), "");
+    window.set_no_audio(true);
+    render(&stash, window.window(), (600, 520), Some("egaliseur-sans-son.bmp"));
+    assert!(window.get_notice().contains("pas de son"), "{}", window.get_notice());
+
+    // 640 × 420 : la fenêtre défile et le contrôle focalisé reste visible.
+    render(&stash, window.window(), (600, 340), None);
+    window.invoke_take_focus();
+    for _ in 0..40 {
+        press(window.window(), Key::Tab);
+        render(&stash, window.window(), (600, 340), None);
+        slint::platform::update_timers_and_animations();
+        let (top, bottom) = (window.get_focused_top(), window.get_focused_bottom());
+        assert!(top >= 0.0 && bottom <= 340.0, "{} hors de la fenêtre : {top}..{bottom}", window.get_focused_control());
+        if window.get_focused_control() == "eq-reset" {
+            render(&stash, window.window(), (600, 340), Some("egaliseur-640x420.bmp"));
+            return;
+        }
+    }
+    panic!("« Remettre à plat » jamais atteint au clavier");
+}

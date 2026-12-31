@@ -68,7 +68,7 @@ impl AudioProcessing {
     }
 }
 /// Gains d'un réglage enregistré : ceux du préréglage, ou ceux choisis.
-fn equalizer_db_of(setting: utsushi_store::prefs::EqualizerSetting) -> [i8; EQ_BANDS] {
+pub(crate) fn equalizer_db_of(setting: utsushi_store::prefs::EqualizerSetting) -> [i8; EQ_BANDS] {
     use utsushi_store::prefs::EqualizerSetting as Setting;
     let preset = match setting {
         Setting::Custom(gains) => return gains,

@@ -44,7 +44,14 @@ fn given_the_home_screen_when_the_menu_opens_then_it_has_the_five_entries_with_t
     let menu = menu_of(&m);
     assert_eq!(
         actions(&menu),
-        [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist, ActionId::Properties, ActionId::Shortcuts]
+        [
+            ActionId::Open,
+            ActionId::OpenFolder,
+            ActionId::TogglePlaylist,
+            ActionId::Equalizer,
+            ActionId::Properties,
+            ActionId::Shortcuts,
+        ]
     );
     let shortcuts: Vec<&str> = menu.items().iter().map(|item| item.shortcut.as_str()).collect();
     assert_eq!(shortcuts, ["Ctrl+O", "Ctrl+Maj+O", "Ctrl+Maj+P", "Ctrl+P", "F1"]);

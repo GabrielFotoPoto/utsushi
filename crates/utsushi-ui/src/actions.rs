@@ -124,6 +124,10 @@ pub enum ActionId {
     Shortcuts,
     /// Ferme l'écran « Raccourcis clavier » : Échap, F1.
     CloseShortcuts,
+    /// Ouvre ou ferme la fenêtre Égaliseur (lot E3, Ctrl+Maj+E).
+    Equalizer,
+    /// Ferme la fenêtre Égaliseur (Échap).
+    CloseEqualizer,
     /// Ouvre la fenêtre Propriétés du fichier (lot T2, Ctrl+P).
     Properties,
     /// Ferme la fenêtre Propriétés (Échap, lot T2).
@@ -137,7 +141,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 72] = [
+    pub const ALL: [ActionId; 74] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -203,6 +207,8 @@ impl ActionId {
         ActionId::OpenSubtitles,
         ActionId::Shortcuts,
         ActionId::CloseShortcuts,
+        ActionId::Equalizer,
+        ActionId::CloseEqualizer,
         ActionId::Properties,
         ActionId::CloseProperties,
         ActionId::WindowScale25,
@@ -271,6 +277,8 @@ impl ActionId {
             ActionId::PlaylistLast => "playlist-last",
             ActionId::PlaylistPlay => "playlist-play",
             ActionId::OpenContextMenu => "context-menu",
+            ActionId::Equalizer => "equalizer",
+            ActionId::CloseEqualizer => "close-equalizer",
             ActionId::NextAudioTrack => "next-audio-track",
             ActionId::AudioDelayMinus => "audio-delay-minus",
             ActionId::AudioDelayPlus => "audio-delay-plus",
@@ -480,6 +488,8 @@ pub enum Context {
     Always,
     /// Le panneau « Raccourcis clavier » est ouvert : Échap et F1 le ferment en priorité.
     ShortcutsShown,
+    /// La fenêtre Égaliseur est ouverte (lot E3) : Échap la ferme.
+    EqualizerShown,
     /// La fenêtre Propriétés est ouverte (lot T2) : Échap la ferme.
     PropertiesShown,
     PreferencesShown,
@@ -505,6 +515,7 @@ pub enum Context {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ContextState {
     pub shortcuts_shown: bool,
+    pub equalizer_shown: bool,
     pub properties_shown: bool,
     pub preferences_shown: bool,
     pub error_shown: bool,
@@ -528,6 +539,7 @@ impl ContextState {
     fn active(self) -> impl Iterator<Item = Context> {
         [
             self.shortcuts_shown.then_some(Context::ShortcutsShown),
+            self.equalizer_shown.then_some(Context::EqualizerShown),
             self.properties_shown.then_some(Context::PropertiesShown),
             self.preferences_shown.then_some(Context::PreferencesShown),
             self.error_shown.then_some(Context::ErrorShown),
@@ -589,7 +601,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 91] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 93] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+P", Context::Always, "properties"),
@@ -672,6 +684,8 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 91] = [
     ("Shift+?", Context::Always, "shortcuts"),
     ("Escape", Context::ShortcutsShown, "close-shortcuts"),
     ("F1", Context::ShortcutsShown, "close-shortcuts"),
+    ("Ctrl+Shift+E", Context::Always, "equalizer"),
+    ("Escape", Context::EqualizerShown, "close-equalizer"),
     // Lot Z : le chiffre, ou le caractère que la même touche produit sans Maj sur un clavier AZERTY.
     ("Alt+1", Context::Always, "window-scale-quarter"),
     ("Alt+&", Context::Always, "window-scale-quarter"),

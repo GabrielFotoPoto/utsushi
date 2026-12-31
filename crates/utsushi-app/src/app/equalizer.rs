@@ -1,0 +1,183 @@
+//! La fenêtre « Égaliseur » du lecteur (lot E3) : ouverture, commandes et recopie du réglage.
+
+use std::rc::Weak;
+use std::time::Duration;
+
+use slint::{ComponentHandle, ModelRc, Timer, VecModel};
+use utsushi_ui::actions::{ActionId, ContextState, Modifiers, input_from_slint};
+
+use super::equalizer_state::{chosen, margin_db, window_rect, with_band};
+use super::{APP, App, rect_of, work_area_near};
+use crate::audio::{AudioProcessing, equalizer_db_of};
+use crate::data::{Change, ExclusionNote};
+use crate::engine::EngineCommand;
+use crate::shortcuts_window::EqualizerPopup;
+
+/// Actions de la table que la fenêtre laisse au lecteur : le saut dans la vidéo, et ce qui la ferme.
+const KEPT: [ActionId; 8] = [
+    ActionId::Back,
+    ActionId::Forward,
+    ActionId::BackMedium,
+    ActionId::ForwardMedium,
+    ActionId::BackLong,
+    ActionId::ForwardLong,
+    ActionId::Equalizer,
+    ActionId::CloseEqualizer,
+];
+
+impl App {
+    pub(super) fn set_equalizer_open(&self, open: bool) {
+        if !open {
+            if let Some(popup) = self.equalizer.borrow().as_ref() {
+                popup.hide();
+            }
+            // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur vient d'agir dans ce processus.
+            #[allow(unsafe_code)]
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.main_hwnd) };
+            self.main.invoke_focus_window();
+            return;
+        }
+        if self.equalizer_unavailable.get() || (self.equalizer.borrow().is_none() && !self.create_equalizer()) {
+            self.model.borrow_mut().close_equalizer();
+            return;
+        }
+        self.sync_equalizer();
+        self.settle_equalizer(0);
+    }
+
+    fn create_equalizer(&self) -> bool {
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(std::rc::Rc::downgrade));
+        match EqualizerPopup::create_equalizer(self.main_hwnd, &self.theme.borrow()) {
+            Ok(popup) => {
+                wire(&popup, weak);
+                *self.equalizer.borrow_mut() = Some(popup);
+                true
+            }
+            Err(_) => {
+                self.equalizer_unavailable.set(true);
+                false
+            }
+        }
+    }
+
+    /// Pose la fenêtre et lui donne le clavier ; recommence tant que Windows ne l'a pas créée.
+    fn settle_equalizer(&self, tries: u32) {
+        if !self.model.borrow().equalizer_open() {
+            return;
+        }
+        let owner = rect_of(self.main_hwnd);
+        let work = work_area_near(owner).unwrap_or((
+            owner.0,
+            owner.1,
+            owner.0.saturating_add(i32::try_from(owner.2).unwrap_or(800)),
+            owner.1.saturating_add(i32::try_from(owner.3).unwrap_or(600)),
+        ));
+        let rect = window_rect(owner, work, self.main.window().scale_factor());
+        if let Some(popup) = self.equalizer.borrow().as_ref()
+            && popup.hwnd().is_some()
+            && popup.place(rect, true)
+        {
+            popup.take_foreground();
+            return;
+        }
+        if tries < 200 {
+            let weak = APP.with(|slot| slot.borrow().as_ref().map(std::rc::Rc::downgrade));
+            Timer::single_shot(Duration::from_millis(u64::from(tries.clamp(1, 10))), move || {
+                if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                    app.settle_equalizer(tries + 1);
+                }
+            });
+        }
+    }
+
+    /// Recopie le réglage et l'état du fichier dans la fenêtre, si elle existe.
+    pub(super) fn sync_equalizer(&self) {
+        let popup = self.equalizer.borrow();
+        let Some(popup) = popup.as_ref() else { return };
+        let setting = self.data.borrow().preferences().audio_equalizer;
+        let gains = equalizer_db_of(setting);
+        if let utsushi_store::prefs::EqualizerSetting::Custom(custom) = setting {
+            self.equalizer_custom.set(Some(custom));
+        }
+        let no_audio = self.model.borrow().has_video()
+            && self.audio_entries.borrow().is_empty()
+            && self.external_audio_entry.borrow().is_none();
+        let window = popup.window();
+        window.set_gains(ModelRc::new(VecModel::from(gains.map(i32::from).to_vec())));
+        window.set_preset(setting.name().into());
+        window.set_has_custom(self.equalizer_custom.get().is_some());
+        window.set_margin_db(margin_db(gains));
+        window.set_neutral(gains == [0; 5]);
+        window.set_no_audio(no_audio);
+    }
+
+    /// Un réglage choisi dans la fenêtre : entendu tout de suite, enregistré si les règles le permettent.
+    fn set_equalizer(&self, setting: utsushi_store::prefs::EqualizerSetting) {
+        let change = Change::AudioEqualizer(setting);
+        let saved = self.file_choice.borrow_mut().apply_setting(&mut self.data.borrow_mut(), change);
+        self.note.set(saved.into());
+        self.excluded_note.set(ExclusionNote::None);
+        let prefs = self.data.borrow().preferences();
+        self.send(EngineCommand::SetAudioProcessing(AudioProcessing::from_prefs(&prefs)));
+        self.sync_data();
+        self.sync_equalizer();
+    }
+
+    fn equalizer_action(&self, action: ActionId) {
+        let effects = self.model.borrow_mut().perform(action);
+        self.apply(effects);
+    }
+}
+
+fn wire(popup: &EqualizerPopup, weak: Option<Weak<App>>) {
+    let window = popup.window();
+    let app = move || weak.as_ref().and_then(Weak::upgrade);
+    window.on_close_requested({
+        let app = app.clone();
+        move || {
+            if let Some(app) = app() {
+                app.equalizer_action(ActionId::CloseEqualizer);
+            }
+        }
+    });
+    window.on_preset_chosen({
+        let app = app.clone();
+        move |id| {
+            if let Some(app) = app()
+                && let Some(setting) = chosen(&id, app.equalizer_custom.get())
+            {
+                app.set_equalizer(setting);
+            }
+        }
+    });
+    window.on_band_changed({
+        let app = app.clone();
+        move |band, db| {
+            if let Some(app) = app() {
+                let current = app.data.borrow().preferences().audio_equalizer;
+                app.set_equalizer(with_band(current, band, db));
+            }
+        }
+    });
+    window.on_reset_requested({
+        let app = app.clone();
+        move || {
+            if let Some(app) = app() {
+                app.set_equalizer(utsushi_store::prefs::EqualizerSetting::Flat);
+            }
+        }
+    });
+    window.on_key_event(move |text, ctrl, alt, shift| {
+        let Some(app) = app() else { return false };
+        let Some(input) = input_from_slint(text.as_str(), Modifiers { ctrl, alt, shift }) else { return false };
+        let context = ContextState { equalizer_shown: true, control_focused: true, ..ContextState::default() };
+        let action = app.model.borrow().table().resolve(input, context);
+        match action.filter(|action| KEPT.contains(action)) {
+            Some(action) => {
+                app.equalizer_action(action);
+                true
+            }
+            None => false,
+        }
+    });
+}

@@ -1,0 +1,261 @@
+// Fenetre flottante « Egaliseur » : possedee par la fenetre du lecteur, comme « Raccourcis clavier ». La lecture continue
+// derriere, pour entendre le reglage. Elle n'affiche que ce que le programme lui donne et demande les changements.
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Button, FocusRing } from "controles.slint";
+import { Scroller } from "preferences.slint";
+
+// Une bande : curseur vertical de -12 a +12 dB. Haut / Bas : 1 dB, Page : 3 dB, Suppr : 0.
+component Band inherits VerticalLayout {
+    in property <string> label;
+    in property <int> value;
+    callback changed-to(int);
+    callback focused(length, length);
+    out property <bool> has-focus: fs.has-focus;
+    public function take-focus() { fs.focus(); }
+    spacing: Theme.spacing * 0.5;
+    alignment: start;
+
+    Text {
+        text: root.label;
+        color: Theme.text;
+        font-size: Theme.font-size * 0.9;
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+    rail := Rectangle {
+        height: 150px;
+        fs := FocusScope {
+            accessible-role: slider;
+            accessible-label: root.label;
+            accessible-value: root.value + " dB";
+            accessible-value-minimum: -12;
+            accessible-value-maximum: 12;
+            accessible-action-increment => { root.changed-to(root.value + 1); }
+            accessible-action-decrement => { root.changed-to(root.value - 1); }
+            changed has-focus => { if (self.has-focus) { root.focused(rail.absolute-position.y, rail.height); } }
+            key-pressed(event) => {
+                if (event.modifiers.control || event.modifiers.alt || event.modifiers.shift) { return reject; }
+                if (event.text == Key.UpArrow) { root.changed-to(root.value + 1); return accept; }
+                if (event.text == Key.DownArrow) { root.changed-to(root.value - 1); return accept; }
+                if (event.text == Key.PageUp) { root.changed-to(root.value + 3); return accept; }
+                if (event.text == Key.PageDown) { root.changed-to(root.value - 3); return accept; }
+                if (event.text == Key.Delete) { root.changed-to(0); return accept; }
+                reject
+            }
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            width: 4px;
+            background: Theme.border;
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: parent.height / 2;
+            width: 22px;
+            height: 1px;
+            background: Theme.text-muted;
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (12 - root.value) / 24 * (parent.height - self.height);
+            width: 26px;
+            height: 12px;
+            border-radius: 3px;
+            background: Theme.accent;
+        }
+        TouchArea {
+            x: (parent.width - self.width) / 2;
+            width: 30px;
+            clicked => { root.changed-to(round(12 - self.mouse-y / self.height * 24)); }
+        }
+        FocusRing { shown: fs.has-focus; }
+    }
+    Text {
+        text: (root.value > 0 ? "+" : "") + root.value + " dB";
+        color: Theme.text;
+        font-size: Theme.font-size * 0.9;
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 2px;
+        lower := Button {
+            text: "-";
+            label: Texts.eq-lower(root.label);
+            clicked => { root.changed-to(root.value - 1); }
+            changed has-focus => { if (self.has-focus) { root.focused(self.absolute-position.y, self.height); } }
+        }
+        raise := Button {
+            text: "+";
+            label: Texts.eq-raise(root.label);
+            clicked => { root.changed-to(root.value + 1); }
+            changed has-focus => { if (self.has-focus) { root.focused(self.absolute-position.y, self.height); } }
+        }
+    }
+}
+
+component Preset inherits Button {
+    in property <string> id;
+    in property <string> current;
+    callback focused(length, length);
+    primary: root.current == root.id;
+    text: Texts.eq-preset(root.id);
+    label: root.primary ? Texts.eq-selected(root.text) : root.text;
+    name: "preset-" + root.id;
+    changed has-focus => { if (self.has-focus) { root.focused(self.absolute-position.y, self.height); } }
+}
+
+export component EqualizerWindow inherits Window {
+    no-frame: true;
+    background: Theme.surface-raised;
+    title: Texts.eq-title;
+    preferred-width: 600px;
+    preferred-height: 520px;
+
+    // Gains des 5 bandes en dB, preregle actif (« custom » si reglage a la main) et ce qui en decoule.
+    in property <[int]> gains: [0, 0, 0, 0, 0];
+    in property <string> preset: "flat";
+    in property <bool> has-custom;
+    in property <int> margin-db;
+    in property <bool> neutral: true;
+    in property <bool> no-audio;
+
+    callback close-requested();
+    callback preset-chosen(string);
+    callback band-changed(int, int);
+    callback reset-requested();
+    callback key-event(string, bool, bool, bool) -> bool;
+
+    // Lus par les tests : message affiche, controle focalise et sa place dans la fenetre.
+    out property <string> notice: root.no-audio ? Texts.eq-no-audio : "";
+    out property <string> focused-control;
+    out property <float> focused-top;
+    out property <float> focused-bottom;
+
+    function reveal(name: string, y: length, height: length) {
+        root.focused-control = name;
+        let before = scroll.content-y;
+        scroll.reveal(y, height);
+        root.focused-top = (y + scroll.content-y - before) / 1px;
+        root.focused-bottom = root.focused-top + height / 1px;
+    }
+
+    public function take-focus() {
+        if (root.preset == "voice") { voice.take-focus(); }
+        else if (root.preset == "bass") { bass.take-focus(); }
+        else if (root.preset == "soft-treble") { soft.take-focus(); }
+        else if (root.preset == "small-speakers") { small.take-focus(); }
+        else if (root.preset == "custom") { custom.take-focus(); }
+        else { flat.take-focus(); }
+    }
+    public function focus-band(band: int) {
+        if (band == 0) { b0.take-focus(); }
+        else if (band == 1) { b1.take-focus(); }
+        else if (band == 2) { b2.take-focus(); }
+        else if (band == 3) { b3.take-focus(); }
+        else { b4.take-focus(); }
+    }
+
+    FocusScope {
+        key-pressed(event) => {
+            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            border-width: 2px;
+            border-color: Theme.border;
+            border-radius: Theme.radius;
+            background: Theme.surface-raised;
+
+            VerticalLayout {
+                padding: Theme.spacing * 1.5;
+                spacing: Theme.spacing;
+
+                HorizontalLayout {
+                    spacing: Theme.spacing;
+                    Text {
+                        text: Texts.eq-title;
+                        color: Theme.text;
+                        font-size: Theme.font-size * 1.25;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: text;
+                    }
+                    Button {
+                        name: "eq-close";
+                        text: Texts.eq-close;
+                        clicked => { root.close-requested(); }
+                        changed has-focus => { if (self.has-focus) { root.focused-control = self.name; root.focused-top = self.absolute-position.y / 1px; root.focused-bottom = (self.absolute-position.y + self.height) / 1px; } }
+                    }
+                }
+
+                scroll := Scroller {
+                    vertical-stretch: 1;
+                    content-height: body.preferred-height;
+
+                    body := VerticalLayout {
+                        width: scroll.width;
+                        spacing: Theme.spacing;
+                        padding-right: Theme.spacing;
+                        padding-bottom: 4px;
+
+                        if root.no-audio : Text {
+                            text: root.notice;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: Theme.spacing * 0.5;
+                            flat := Preset { id: "flat"; current: root.preset; clicked => { root.preset-chosen(self.id); } focused(y, h) => { root.reveal(self.name, y, h); } }
+                            voice := Preset { id: "voice"; current: root.preset; clicked => { root.preset-chosen(self.id); } focused(y, h) => { root.reveal(self.name, y, h); } }
+                            bass := Preset { id: "bass"; current: root.preset; clicked => { root.preset-chosen(self.id); } focused(y, h) => { root.reveal(self.name, y, h); } }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: Theme.spacing * 0.5;
+                            soft := Preset { id: "soft-treble"; current: root.preset; clicked => { root.preset-chosen(self.id); } focused(y, h) => { root.reveal(self.name, y, h); } }
+                            small := Preset { id: "small-speakers"; current: root.preset; clicked => { root.preset-chosen(self.id); } focused(y, h) => { root.reveal(self.name, y, h); } }
+                            custom := Preset { id: "custom"; current: root.preset; visible: root.has-custom; enabled: root.has-custom; clicked => { root.preset-chosen(self.id); } focused(y, h) => { root.reveal(self.name, y, h); } }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            b0 := Band { label: "60 Hz"; value: root.gains[0]; changed-to(db) => { root.band-changed(0, db); } focused(y, h) => { root.reveal("band-0", y, h); } }
+                            b1 := Band { label: "250 Hz"; value: root.gains[1]; changed-to(db) => { root.band-changed(1, db); } focused(y, h) => { root.reveal("band-1", y, h); } }
+                            b2 := Band { label: "1 kHz"; value: root.gains[2]; changed-to(db) => { root.band-changed(2, db); } focused(y, h) => { root.reveal("band-2", y, h); } }
+                            b3 := Band { label: "4 kHz"; value: root.gains[3]; changed-to(db) => { root.band-changed(3, db); } focused(y, h) => { root.reveal("band-3", y, h); } }
+                            b4 := Band { label: "12 kHz"; value: root.gains[4]; changed-to(db) => { root.band-changed(4, db); } focused(y, h) => { root.reveal("band-4", y, h); } }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.spacing;
+                            Button {
+                                name: "eq-reset";
+                                text: Texts.eq-reset;
+                                clicked => { root.reset-requested(); }
+                                changed has-focus => { if (self.has-focus) { root.reveal(self.name, self.absolute-position.y, self.height); } }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.margin-db > 0 ? Texts.eq-margin(root.margin-db) : root.neutral ? Texts.eq-neutral : Texts.eq-no-margin;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

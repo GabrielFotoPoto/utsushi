@@ -161,6 +161,8 @@ pub enum Effect {
     SelectSubtitleTrack(u32),
     /// Ouvre ou ferme la fenêtre flottante des raccourcis clavier.
     SetShortcutsOpen(bool),
+    /// Ouvre ou ferme la fenêtre flottante de l'égaliseur (lot E3).
+    SetEqualizerOpen(bool),
     /// Ouvrir la fenêtre Propriétés (lot T2, Ctrl+P ou menu contextuel).
     OpenProperties,
     /// Mettre la fenêtre à ce pourcentage de la vidéo (lot Z) : le programme mesure la fenêtre et l'écran.
@@ -270,6 +272,7 @@ pub struct Model {
     bitrate_shown: bool,
     preferences_open: bool,
     shortcuts_open: bool,
+    equalizer_open: bool,
     bar_focused: bool,
     control_focused: bool,
     seek_serial: u32,
@@ -318,6 +321,7 @@ impl Model {
             bitrate_shown: false,
             preferences_open: false,
             shortcuts_open: false,
+            equalizer_open: false,
             bar_focused: false,
             control_focused: false,
             seek_serial: 0,
@@ -575,6 +579,15 @@ impl Model {
         self.shortcuts_open = false;
     }
 
+    pub fn equalizer_open(&self) -> bool {
+        self.equalizer_open
+    }
+
+    /// Marque la fenêtre de l'égaliseur comme fermée (bouton Fermer ou fenêtre indisponible).
+    pub fn close_equalizer(&mut self) {
+        self.equalizer_open = false;
+    }
+
     /// Un contrôle de la barre du plein écran a (ou n'a plus) le focus clavier : Tab y parcourt alors ses contrôles
     /// au lieu d'y entrer (C21, C37).
     pub fn set_bar_focused(&mut self, focused: bool) {
@@ -601,6 +614,7 @@ impl Model {
         let playlist_visible = self.playlist.is_open() && !self.fullscreen && !self.minimal && !self.preferences_open;
         ContextState {
             shortcuts_shown: self.shortcuts_open,
+            equalizer_shown: self.equalizer_open,
             properties_shown: false,
             preferences_shown: self.preferences_open,
             error_shown: self.error().is_some(),
@@ -863,6 +877,17 @@ impl Model {
                 if self.shortcuts_open {
                     self.shortcuts_open = false;
                     vec![Effect::SetShortcutsOpen(false)]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::Equalizer => {
+                self.equalizer_open = !self.equalizer_open;
+                vec![Effect::SetEqualizerOpen(self.equalizer_open)]
+            }
+            ActionId::CloseEqualizer => {
+                if std::mem::take(&mut self.equalizer_open) {
+                    vec![Effect::SetEqualizerOpen(false)]
                 } else {
                     Vec::new()
                 }
