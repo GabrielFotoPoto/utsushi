@@ -182,6 +182,8 @@ pub fn exemple(kind: Kind) -> Message {
         Kind::SubtitleWindowDone => Message::SubtitleWindowDone { epoch: 1, from_ms: 0 },
         Kind::SubtitleNextTrack => Message::SubtitleNextTrack { track_id: 4 },
         Kind::SubtitleTracksDone => Message::SubtitleTracksDone,
+        Kind::MeasureAudio => Message::MeasureAudio { epoch: 1, file_handle: 42, track_id: 0 },
+        Kind::AudioLoudness => Message::AudioLoudness { epoch: 1, integrated_lufs: -18.0, true_peak_dbtp: -1.2 },
     }
 }
 

@@ -52,7 +52,7 @@ pub const SUBTITLE_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 /// Le plafond mémoire du Job Object d'un fils, ou `None` quand il partage le job du principal sans plafond propre.
 pub fn memory_limit_of(peer: Peer) -> Option<usize> {
     match peer {
-        Peer::Audio => Some(AUDIO_MEMORY_LIMIT_BYTES),
+        Peer::Audio | Peer::AudioMeasure => Some(AUDIO_MEMORY_LIMIT_BYTES),
         Peer::Subtitles => Some(SUBTITLE_MEMORY_LIMIT_BYTES),
         Peer::Analyze | Peer::Decode => None,
     }
@@ -83,9 +83,11 @@ impl Supervisor {
     /// un événement ([`Child::next_event`]).
     pub fn spawn(&self, spec: &ChildSpec, peer: Peer, timeouts: Timeouts) -> Result<Child, SpawnError> {
         let memory_job = Self::maybe_memory_job(peer)?;
-        let launched = match &memory_job {
-            Some(audio_job) => launch::launch(audio_job, spec)?,
-            None => launch::launch(&self.job, spec)?,
+        let job = memory_job.as_ref().unwrap_or(&self.job);
+        let launched = if peer == Peer::AudioMeasure {
+            launch::launch_low_priority(job, spec)?
+        } else {
+            launch::launch(job, spec)?
         };
         Self::finish_spawn(launched, memory_job, peer, timeouts)
     }
@@ -526,7 +528,7 @@ impl Drop for PacketChild {
 }
 
 /// Ce qui sort d'un fils.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// Message valide, dans la séquence, à traiter.
     Message(Message),
@@ -678,6 +680,27 @@ impl Child {
     /// le fils n'ouvre jamais la piste par défaut avant de pouvoir en choisir une autre.
     pub fn open_audio(&mut self, file: &File, epoch: u32, start_us: i64, track_id: u32) -> Result<(), SendError> {
         self.open_inner(file, epoch, start_us, false, Some(track_id))
+    }
+
+    /// Comme [`Child::open`] pour le mode mesure de volume (#7) : duplique la poignée fichier en lecture seule
+    /// (`track_id` `None` = piste par défaut, sinon piste désignée) et envoie `MeasureAudio`.
+    pub fn open_measure(&mut self, file: &File, epoch: u32, track_id: Option<u32>) -> Result<(), SendError> {
+        self.check_running()?;
+        if self.remote_file.is_some() {
+            return Err(SendError::Refused(IpcError::DifferentFile));
+        }
+        let state = self.session.state();
+        if state != State::Idle || self.session.peer() != Peer::AudioMeasure {
+            return Err(SendError::Refused(IpcError::OutOfSequence { message: Kind::MeasureAudio, state }));
+        }
+        let track_id = track_id.unwrap_or(0);
+        Message::MeasureAudio { epoch, file_handle: 1, track_id }.validate().map_err(SendError::Refused)?;
+        let handle = launch::duplicate_read_only(file, &self.process).map_err(SendError::Handoff)?;
+        let sent = self.send(Message::MeasureAudio { epoch, file_handle: handle, track_id });
+        if sent.is_ok() {
+            self.remote_file = Some(handle);
+        }
+        sent
     }
 
     /// Comme [`Child::open`] pour le fils de sous-titres (v8, ST.9) : duplique `file` en lecture seule puis envoie
@@ -1137,6 +1160,7 @@ mod memory_tests {
     #[test]
     fn given_every_peer_when_its_memory_limit_is_read_then_audio_and_subtitles_are_capped_and_video_children_are_not() {
         assert_eq!(memory_limit_of(Peer::Audio), Some(32 * 1024 * 1024));
+        assert_eq!(memory_limit_of(Peer::AudioMeasure), Some(32 * 1024 * 1024));
         assert_eq!(memory_limit_of(Peer::Subtitles), Some(256 * 1024 * 1024));
         assert_eq!(memory_limit_of(Peer::Analyze), None);
         assert_eq!(memory_limit_of(Peer::Decode), None);

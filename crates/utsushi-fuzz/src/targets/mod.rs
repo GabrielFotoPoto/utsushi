@@ -59,6 +59,7 @@ pub const ALL: &[Target] = &[
     DECODE_MP3,
     DECODE_AC3,
     IPC,
+    IPC_LOUDNESS,
     PREFERENCES,
     RECENT,
     // Le module n'existe que là où le lecteur existe (le fuzzing guidé, sous Linux, ne l'a pas).
@@ -86,6 +87,8 @@ const DECODE_MP3: Target =
 const DECODE_AC3: Target =
     Target { name: "decode_ac3", seeds: decode_ac3_seeds, check: decode_ac3_check, skeleton: false };
 const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check, skeleton: false };
+const IPC_LOUDNESS: Target =
+    Target { name: "ipc_loudness", seeds: ipc_loudness_seeds, check: ipc_loudness_check, skeleton: false };
 const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check, skeleton: false };
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check, skeleton: false };
 #[cfg(any(windows, target_os = "macos"))]
@@ -1267,6 +1270,11 @@ fn ipc_seeds() -> Vec<Vec<u8>> {
         }],
         chapters: vec![],
     }));
+    // Mesure de volume EBU R128 (protocole v12, #7).
+    messages.push(Message::MeasureAudio { epoch: 1, file_handle: 12, track_id: 0 });
+    messages.push(Message::MeasureAudio { epoch: 2, file_handle: 34, track_id: 3 });
+    messages.push(Message::AudioLoudness { epoch: 1, integrated_lufs: -18.0, true_peak_dbtp: -1.2 });
+    messages.push(Message::AudioLoudness { epoch: 2, integrated_lufs: -70.0, true_peak_dbtp: 20.0 });
     messages
         .iter()
         .filter_map(|message| {
@@ -1288,6 +1296,96 @@ pub fn ipc_check(bytes: &[u8]) -> Result<(), String> {
         Ok(back) if back == message => Ok(()),
         _ => Err("la trame acceptée ne se relit pas à l'identique".to_owned()),
     }
+}
+
+// --- IPC mesure de volume EBU R128 (v12, #7) -------------------------------------------------------
+
+fn ipc_loudness_seeds() -> Vec<Vec<u8>> {
+    let valid = [
+        Message::MeasureAudio { epoch: 1, file_handle: 10, track_id: 0 },
+        Message::MeasureAudio { epoch: 4, file_handle: 99, track_id: 2 },
+        Message::AudioLoudness { epoch: 1, integrated_lufs: -18.0, true_peak_dbtp: -1.5 },
+        Message::AudioLoudness { epoch: 2, integrated_lufs: -70.0, true_peak_dbtp: -90.0 },
+        Message::AudioLoudness { epoch: 3, integrated_lufs: 0.0, true_peak_dbtp: 20.0 },
+    ];
+    let mut seeds: Vec<Vec<u8>> = valid
+        .iter()
+        .filter_map(|msg| {
+            let mut frame = Vec::new();
+            encode_frame(msg, &mut frame).ok()?;
+            Some(frame[4..].to_vec())
+        })
+        .collect();
+    // Graines hostiles (NaN, +/-Inf, hors bornes) pour guider les mutations sur les flottants IEEE 754.
+    let tag = utsushi_ipc::Kind::AudioLoudness as u8;
+    for (lufs, peak) in [
+        (f32::NAN, -1.0f32),
+        (f32::INFINITY, -1.0),
+        (f32::NEG_INFINITY, -1.0),
+        (-18.0, f32::NAN),
+        (-70.1, -1.0),
+        (0.1, -1.0),
+        (-18.0, -90.1),
+        (-18.0, 20.1),
+    ] {
+        let mut raw = Vec::with_capacity(13);
+        raw.push(tag);
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&lufs.to_le_bytes());
+        raw.extend_from_slice(&peak.to_le_bytes());
+        seeds.push(raw);
+    }
+    seeds
+}
+
+pub fn ipc_loudness_check(bytes: &[u8]) -> Result<(), String> {
+    ipc_check(bytes)?;
+
+    // Préfixe forcé sur `AudioLoudness` et `MeasureAudio` afin que toute entrée brute exerce les champs flottants et bornes.
+    let check_tagged = |tag: utsushi_ipc::Kind| -> Result<(), String> {
+        let mut buf = Vec::with_capacity(1 + bytes.len().min(64));
+        buf.push(tag as u8);
+        buf.extend_from_slice(&bytes[..bytes.len().min(64)]);
+        let Ok(msg) = decode_frame(&buf) else { return Ok(()) };
+        msg.validate().map_err(|e| format!("trame {tag:?} acceptée mais hors contrat : {e}"))?;
+        if let Message::AudioLoudness { epoch, integrated_lufs, true_peak_dbtp } = msg {
+            if !integrated_lufs.is_finite() || !(-70.0..=0.0).contains(&integrated_lufs) {
+                return Err(format!("sonie acceptée hors bornes : {integrated_lufs}"));
+            }
+            if !true_peak_dbtp.is_finite() || !(-90.0..=20.0).contains(&true_peak_dbtp) {
+                return Err(format!("crête acceptée hors bornes : {true_peak_dbtp}"));
+            }
+            let revalidated = utsushi_audio::revalidate_measure(integrated_lufs, true_peak_dbtp)
+                .ok_or_else(|| "revalidate_measure a refusé un AudioLoudness valide".to_owned())?;
+            let gain = utsushi_audio::normalization_gain_db(revalidated, utsushi_audio::DEFAULT_TARGET_LUFS);
+            if !gain.is_finite() || !(-15.0..=12.0).contains(&gain) {
+                return Err(format!("gain hors bornes : {gain}"));
+            }
+            let mut session = utsushi_ipc::Session::new(utsushi_ipc::Peer::AudioMeasure);
+            session.send(&Message::Hello { role: Role::Main }).map_err(|e| format!("hello main : {e}"))?;
+            session.receive(&Message::Hello { role: Role::Audio }).map_err(|e| format!("hello audio : {e}"))?;
+            session
+                .send(&Message::MeasureAudio { epoch, file_handle: 1, track_id: 0 })
+                .map_err(|e| format!("measure send : {e}"))?;
+            session.receive(&msg).map_err(|e| format!("measure receive : {e}"))?;
+            if session.state() != utsushi_ipc::State::Done {
+                return Err("la session AudioMeasure n'est pas Done après AudioLoudness".to_owned());
+            }
+            if session.receive(&msg).is_ok() {
+                return Err("doublon AudioLoudness accepté".to_owned());
+            }
+        }
+        let mut again = Vec::new();
+        encode_frame(&msg, &mut again).map_err(|e| format!("réencodage {tag:?} impossible : {e}"))?;
+        match decode_frame(&again[4..]) {
+            Ok(back) if back == msg => Ok(()),
+            _ => Err(format!("aller-retour {tag:?} non identique")),
+        }
+    };
+
+    check_tagged(utsushi_ipc::Kind::AudioLoudness)?;
+    check_tagged(utsushi_ipc::Kind::MeasureAudio)?;
+    Ok(())
 }
 
 // --- Préférences (fichier TOML de l'utilisateur) ---------------------------------------------------

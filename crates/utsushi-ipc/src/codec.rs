@@ -165,6 +165,16 @@ pub fn encode_frame(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
             out.extend_from_slice(&epoch.to_le_bytes());
             out.extend_from_slice(&from_ms.to_le_bytes());
         }
+        Message::MeasureAudio { epoch, file_handle, track_id } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&file_handle.to_le_bytes());
+            out.extend_from_slice(&track_id.to_le_bytes());
+        }
+        Message::AudioLoudness { epoch, integrated_lufs, true_peak_dbtp } => {
+            out.extend_from_slice(&epoch.to_le_bytes());
+            out.extend_from_slice(&integrated_lufs.to_le_bytes());
+            out.extend_from_slice(&true_peak_dbtp.to_le_bytes());
+        }
     }
     let len = out.len() - start - 4;
     // Les bornes de `validate()` garantissent la taille, sauf pour un lot de cues : sa taille dépend du texte.
@@ -348,6 +358,10 @@ pub fn decode_frame(frame: &[u8]) -> Result<Message, IpcError> {
             Message::SubtitleImageData { epoch, index, bytes: r.take(rest)?.to_vec() }
         }
         Kind::SubtitleWindowDone => Message::SubtitleWindowDone { epoch: r.u32()?, from_ms: r.i64()? },
+        Kind::MeasureAudio => Message::MeasureAudio { epoch: r.u32()?, file_handle: r.u64()?, track_id: r.u32()? },
+        Kind::AudioLoudness => {
+            Message::AudioLoudness { epoch: r.u32()?, integrated_lufs: r.f32()?, true_peak_dbtp: r.f32()? }
+        }
     };
     r.finish(kind)?;
     msg.validate()?;
@@ -657,6 +671,10 @@ impl<'a> Cursor<'a> {
 
     fn i64(&mut self) -> Result<i64, IpcError> {
         Ok(i64::from_le_bytes(self.array()?))
+    }
+
+    fn f32(&mut self) -> Result<f32, IpcError> {
+        Ok(f32::from_le_bytes(self.array()?))
     }
 
     fn finish(self, kind: Kind) -> Result<(), IpcError> {

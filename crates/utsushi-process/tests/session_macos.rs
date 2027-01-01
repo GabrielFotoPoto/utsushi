@@ -70,7 +70,14 @@ fn failure_after_open(mode: &str, timeouts: Timeouts) -> Failure {
 
 fn short() -> Timeouts {
     let quick = Duration::from_millis(400);
-    Timeouts { handshake: quick, probe: quick, frame: quick, fence: quick, subtitle_window: quick }
+    Timeouts {
+        handshake: quick,
+        probe: quick,
+        frame: quick,
+        fence: quick,
+        subtitle_window: quick,
+        audio_measure: quick,
+    }
 }
 
 #[test]

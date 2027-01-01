@@ -30,6 +30,8 @@ pub enum Failure {
     FenceTimeout,
     /// Aucune réponse à une fenêtre d'images de sous-titres dans le délai (v8, ST.0).
     SubtitleWindowTimeout,
+    /// La mesure de volume EBU R128 n'a pas répondu dans le délai imparti (30 s, #7).
+    AudioMeasureTimeout,
     /// Le fils ne lit plus ses commandes : la file d'envoi est pleine.
     Overloaded,
 }
@@ -57,6 +59,7 @@ impl Failure {
             Failure::NoFrame => "La lecture est bloquée : aucune image reçue depuis trop longtemps.",
             Failure::FenceTimeout => "La carte graphique ne termine pas une image : lecture arrêtée.",
             Failure::SubtitleWindowTimeout => "Les sous-titres en image ne répondent plus : ils sont arrêtés.",
+            Failure::AudioMeasureTimeout => "L'analyse du volume n'a pas abouti dans le délai imparti.",
             Failure::Overloaded => "Le processus de lecture ne répond plus aux commandes.",
         }
     }
@@ -118,6 +121,7 @@ mod tests {
             Failure::ProbeTimeout,
             Failure::NoFrame,
             Failure::FenceTimeout,
+            Failure::AudioMeasureTimeout,
             Failure::Overloaded,
         ];
         all.extend(ErrorCode::ALL.iter().map(|code| Failure::Reported(*code)));

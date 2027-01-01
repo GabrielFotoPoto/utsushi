@@ -21,7 +21,7 @@ use symphonia::core::codecs::audio::well_known::{
 use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackType};
+use symphonia::core::formats::{FormatOptions, FormatReader, MediaInfo, SeekMode, SeekTo, Track, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
@@ -64,6 +64,8 @@ pub struct AudioDecoderSession {
     decoder_name: String,
     sample_rate: u32,
     channels: u8,
+    duration_us: Option<i64>,
+    seekable: bool,
     /// Trames à écarter en début de flux (amorçage codec ou échantillons avant la cible d'un saut).
     priming_remaining: u64,
     /// Tampon FIFO d'échantillons f32 entrelacés prêts à être découpés en blocs fixes.
@@ -117,6 +119,35 @@ pub fn detect_unsupported_raw_header(head: &[u8]) -> Option<&'static str> {
     None
 }
 
+fn duration_from_time_base(
+    time_base: Option<TimeBase>,
+    duration: Option<symphonia::core::units::Duration>,
+) -> Option<i64> {
+    let (tb, dur) = (time_base?, duration?);
+    let time = tb.calc_duration(dur)?;
+    let us = time.as_nanos() / 1_000;
+    let us = i64::try_from(us).ok()?;
+    (us > 0).then(|| us.min(MAX_POSITION_US))
+}
+
+fn track_duration_us(track: &Track, media_info: &MediaInfo, sample_rate: u32) -> Option<i64> {
+    if let Some(us) = duration_from_time_base(track.time_base, track.duration) {
+        return Some(us);
+    }
+    if let Some(frames) = track.num_frames
+        && frames > 0
+    {
+        let us = (u128::from(frames) * 1_000_000) / u128::from(sample_rate.max(1));
+        if let Ok(us) = i64::try_from(us)
+            && us > 0
+        {
+            return Some(us.min(MAX_POSITION_US));
+        }
+    }
+    // Repli sur `media_info` : Symphonia 0.6.1 renseigne la durée globale MKV (et notre lecteur AVI) ici.
+    duration_from_time_base(media_info.time_base, media_info.duration)
+}
+
 impl AudioDecoderSession {
     /// Ouvre et sonde le flux audio depuis une poignée de fichier en lecture seule (C14, sans chemin).
     pub fn open(file: File, start_us: i64) -> Result<Self, ErrorCode> {
@@ -159,6 +190,15 @@ impl AudioDecoderSession {
         Self::open_source(Box::new(Cursor::new(bytes)), hint, 0, None, None, None)
     }
 
+    /// Ouvre un flux audio depuis une [`MediaSource`] quelconque (ex. source non repositionnable en test).
+    pub fn open_media_source(source: Box<dyn MediaSource>, hint_ext: Option<&str>) -> Result<Self, ErrorCode> {
+        let mut hint = Hint::new();
+        if let Some(ext) = hint_ext {
+            hint.with_extension(ext);
+        }
+        Self::open_source(source, hint, 0, None, None, None)
+    }
+
     fn open_source(
         source: Box<dyn MediaSource>,
         hint: Hint,
@@ -167,6 +207,7 @@ impl AudioDecoderSession {
         wanted_track: Option<u32>,
         cached_avi_index: Option<Arc<crate::avi::AviAudioIndex>>,
     ) -> Result<Self, ErrorCode> {
+        let seekable = source.is_seekable();
         let (format, avi_index) = open_format_reader(source, hint, wanted_track, cached_avi_index)?;
 
         let track = match wanted_track {
@@ -176,6 +217,7 @@ impl AudioDecoderSession {
         let track_id = track.id;
         let time_base = track.time_base;
         let (backend, decoder_name, actual_rate, actual_channels) = build_backend(track)?;
+        let duration_us = track_duration_us(track, format.media_info(), actual_rate);
         // Le délai d'amorçage (priming) est porté par `packet.trim_start` / `packet.trim_end` dans Symphonia 0.6.
         // Pour AAC raw via MFT, si aucun `trim_start` n'est indiqué, le décodeur MF retire déjà l'amorçage standard.
         let priming_remaining = 0u64;
@@ -188,6 +230,8 @@ impl AudioDecoderSession {
             decoder_name,
             sample_rate: actual_rate,
             channels: actual_channels,
+            duration_us,
+            seekable,
             priming_remaining,
             pending: VecDeque::with_capacity((STREAM_BLOCK_FRAMES as usize) * usize::from(actual_channels) * 2),
             emitted_frames: 0,
@@ -223,6 +267,16 @@ impl AudioDecoderSession {
 
     pub fn channels(&self) -> u8 {
         self.channels
+    }
+
+    /// Durée connue de la piste audio en microsecondes, ou `None` si le conteneur ne la renseigne pas.
+    pub fn duration_us(&self) -> Option<i64> {
+        self.duration_us
+    }
+
+    /// Indique si la source sous-jacente autorise les sauts (seek) aléatoires.
+    pub fn is_seekable(&self) -> bool {
+        self.seekable
     }
 
     pub fn decoder_name(&self) -> &str {
@@ -283,6 +337,20 @@ impl AudioDecoderSession {
 
     /// Positionne le flux au nouvel instant `target_us` (en microsecondes).
     pub fn seek(&mut self, target_us: i64) -> Result<(), ErrorCode> {
+        self.seek_with_mode(target_us, SeekMode::Accurate)
+    }
+
+    /// Positionne le flux pour la mesure de volume : `SeekMode::Coarse` pour AVI, `Accurate` pour les autres formats.
+    /// Sans repere de temps (`time_base == None`), l'atterrissage reel est inconnu : echec immediat.
+    pub(crate) fn seek_for_measure(&mut self, target_us: i64) -> Result<(), ErrorCode> {
+        if self.time_base.is_none() {
+            return Err(ErrorCode::CorruptMedia);
+        }
+        let mode = if self.avi_index.is_some() { SeekMode::Coarse } else { SeekMode::Accurate };
+        self.seek_with_mode(target_us, mode)
+    }
+
+    fn seek_with_mode(&mut self, target_us: i64, mode: SeekMode) -> Result<(), ErrorCode> {
         let cible_initiale = target_us.clamp(0, MAX_POSITION_US);
         if self.eof || self.reopen.is_some() {
             self.reopen_demuxer()?;
@@ -296,7 +364,7 @@ impl AudioDecoderSession {
             let time = Time::try_new(cible / 1_000_000, ((cible % 1_000_000) * 1_000) as u32)
                 .ok_or(ErrorCode::LimitExceeded)?;
             let format = self.format.as_mut().ok_or(ErrorCode::CorruptMedia)?;
-            let seeked = match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) }) {
+            let seeked = match format.seek(mode, SeekTo::Time { time, track_id: Some(self.track_id) }) {
                 Ok(seeked) => seeked,
                 Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)) => {
                     // Au plus une fois par saut, hors du compte des reculs : le saut est toujours refait.
@@ -1185,5 +1253,247 @@ mod tests {
             }
         }
         assert_eq!(err, Some(ErrorCode::CorruptMedia), "MP3 seul >= 8 erreurs consecutives -> CorruptMedia");
+    }
+
+    /// GIVEN un AVI MP3 (alternance silence / sinus sur 8 min), pour `dwSampleSize = 0` et
+    /// `dwSampleSize = 1` avec chunks de 1 000 octets coupant les trames de 384 octets,
+    /// WHEN on saute vers 6 cibles (silence du debut, zones actives, pauses, et trois cibles
+    /// a moins de 2 s d'une transition silence <-> sinus),
+    /// THEN `seek_for_measure` (`Coarse`) et `seek` (`Accurate`) donnent le meme horodatage
+    /// et la meme transition silence / sinus, a 100 ms pres.
+    #[test]
+    fn avi_mp3_seek_for_measure_aligne_avec_seek_a_100ms_pres() {
+        const TOLERANCE_US: i64 = 100_000;
+        const OBSERVE_US: i64 = 2_500_000;
+        const SUBWIN_FRAMES: usize = 480; // 10 ms a 48 kHz
+        const ACTIVE_PEAK: f32 = 0.02;
+
+        fn push_chunk(dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+            dst.extend_from_slice(id);
+            dst.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+            dst.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                dst.push(0);
+            }
+        }
+        fn make_list(list_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut payload = Vec::with_capacity(4 + body.len());
+            payload.extend_from_slice(list_type);
+            payload.extend_from_slice(body);
+            let mut out = Vec::new();
+            push_chunk(&mut out, b"LIST", &payload);
+            out
+        }
+        fn build_avi_mp3(scale: u32, rate: u32, sample_size: u32, chunks: &[Vec<u8>]) -> Vec<u8> {
+            let mut avih = [0u8; 56];
+            avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+            avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+            avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+
+            let mut aud_strh = [0u8; 56];
+            aud_strh[0..4].copy_from_slice(b"auds");
+            aud_strh[20..24].copy_from_slice(&scale.to_le_bytes());
+            aud_strh[24..28].copy_from_slice(&rate.to_le_bytes());
+            aud_strh[32..36].copy_from_slice(&u32::try_from(chunks.len()).unwrap().to_le_bytes());
+            aud_strh[44..48].copy_from_slice(&sample_size.to_le_bytes());
+
+            let mut aud_strf = [0u8; 30];
+            aud_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+            aud_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+            aud_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+            aud_strf[8..12].copy_from_slice(&16_000u32.to_le_bytes());
+            aud_strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+            aud_strf[16..18].copy_from_slice(&12u16.to_le_bytes());
+
+            let mut aud_strl = Vec::new();
+            push_chunk(&mut aud_strl, b"strh", &aud_strh);
+            push_chunk(&mut aud_strl, b"strf", &aud_strf);
+
+            let mut hdrl_body = Vec::new();
+            push_chunk(&mut hdrl_body, b"avih", &avih);
+            hdrl_body.extend_from_slice(&make_list(b"strl", &aud_strl));
+
+            let mut movi_body = Vec::new();
+            let mut idx1_body = Vec::new();
+            for chunk in chunks {
+                let off = 4u32 + u32::try_from(movi_body.len()).unwrap();
+                push_chunk(&mut movi_body, b"00wb", chunk);
+                idx1_body.extend_from_slice(b"00wb");
+                idx1_body.extend_from_slice(&0x10u32.to_le_bytes());
+                idx1_body.extend_from_slice(&off.to_le_bytes());
+                idx1_body.extend_from_slice(&u32::try_from(chunk.len()).unwrap().to_le_bytes());
+            }
+
+            let mut riff_payload = b"AVI ".to_vec();
+            riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+            riff_payload.extend_from_slice(&make_list(b"movi", &movi_body));
+            push_chunk(&mut riff_payload, b"idx1", &idx1_body);
+
+            let mut avi = b"RIFF".to_vec();
+            avi.extend_from_slice(&u32::try_from(riff_payload.len()).unwrap().to_le_bytes());
+            avi.extend_from_slice(&riff_payload);
+            avi
+        }
+
+        #[derive(Debug)]
+        struct Probe {
+            first_pts_us: i64,
+            initial_active: bool,
+            first_transition_us: Option<i64>,
+        }
+
+        fn probe_after_seek(session: &mut AudioDecoderSession) -> Probe {
+            let sr = i64::from(session.sample_rate());
+            let ch = usize::from(session.channels());
+            let mut buf = Vec::new();
+            let mut first_pts_us = None;
+            let mut initial_active = None;
+            let mut first_transition_us = None;
+            let mut frames_read = 0i64;
+            let max_frames = (OBSERVE_US * sr) / 1_000_000;
+
+            while frames_read < max_frames {
+                let Some((frames, pts_us)) = session.next_block(&mut buf).expect("next_block") else {
+                    break;
+                };
+                if first_pts_us.is_none() {
+                    first_pts_us = Some(pts_us);
+                }
+                let frames_usize = frames as usize;
+                let mut f = 0usize;
+                while f < frames_usize {
+                    let end = (f + SUBWIN_FRAMES).min(frames_usize);
+                    let peak = buf[f * ch..end * ch].iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+                    let active = peak >= ACTIVE_PEAK;
+                    match initial_active {
+                        None => initial_active = Some(active),
+                        Some(init) if active != init && first_transition_us.is_none() => {
+                            let win_pts = pts_us + ((f as i64) * 1_000_000) / sr;
+                            first_transition_us = Some(win_pts);
+                        }
+                        _ => {}
+                    }
+                    f = end;
+                }
+                frames_read += i64::from(frames);
+            }
+
+            Probe {
+                first_pts_us: first_pts_us.expect("au moins un bloc apres seek"),
+                initial_active: initial_active.expect("au moins une sous-fenetre"),
+                first_transition_us,
+            }
+        }
+
+        // Extrait les trames MP3 48 kHz stereo 128 kbps de la fixture de test.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("ZZ-TEST-s2-sine.mp3");
+        let fixture = std::fs::read(&path).unwrap_or_else(|e| panic!("lecture {} : {e}", path.display()));
+        let mut sine_frames = Vec::new();
+        let mut i = 0usize;
+        while i + 4 <= fixture.len() {
+            if fixture[i] == 0xFF && (fixture[i + 1] & 0xFE) == 0xFA && (fixture[i + 2] & 0xFC) == 0x94 {
+                let len = 384 + usize::from((fixture[i + 2] >> 1) & 0x01);
+                if i + len <= fixture.len() {
+                    sine_frames.push(fixture[i..i + len].to_vec());
+                    i += len;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        assert!(sine_frames.len() >= 4, "fixture MP3 trop courte");
+        let sine_pool = &sine_frames[1..sine_frames.len() - 1];
+
+        let mut silent = vec![0u8; 384];
+        silent[0] = 0xFF;
+        silent[1] = 0xFB;
+        silent[2] = 0x94;
+        silent[3] = 0x04;
+
+        // 8 min = 20 000 trames de 24 ms : silence jusqu'a 124,8 s, puis alternance ~15 s actif / ~5 s pause.
+        let total_frames = 20_000usize;
+        let mut frames = Vec::with_capacity(total_frames);
+        for idx in 0..total_frames {
+            let active = idx >= total_frames / 4 && ((idx / 208) % 4) != 0;
+            if active {
+                frames.push(sine_pool[idx % sine_pool.len()].clone());
+            } else {
+                frames.push(silent.clone());
+            }
+        }
+
+        // 6 cibles (label, cible_us, transition attendue dans les 2,5 s) :
+        // - 30 s : silence du debut
+        // - 123,8 s : 1,0 s avant la transition silence -> sinus (124,800 s)
+        // - 132 s : zone active (124,8..139,776 s)
+        // - 141 s : pause (139,776..144,768 s)
+        // - 298,5 s : 1,02 s avant la transition sinus -> silence (299,520 s)
+        // - 403,3 s : 1,05 s avant la transition silence -> sinus (404,352 s)
+        let targets: [(&str, i64, bool); 6] = [
+            ("silence_debut", 30_000_000, false),
+            ("avant_transition_silence_sinus_1", 123_800_000, true),
+            ("zone_active", 132_000_000, false),
+            ("pause", 141_000_000, false),
+            ("avant_transition_sinus_silence", 298_500_000, true),
+            ("avant_transition_silence_sinus_2", 403_300_000, true),
+        ];
+
+        let avi_zero = build_avi_mp3(1152, 48_000, 0, &frames);
+        let raw_stream: Vec<u8> = frames.into_iter().flatten().collect();
+        let split_chunks: Vec<Vec<u8>> = raw_stream.chunks(1_000).map(|c| c.to_vec()).collect();
+        let avi_split = build_avi_mp3(1, 16_000, 1, &split_chunks);
+
+        for (variant, avi) in [("dwSampleSize=0", avi_zero), ("dwSampleSize=1-coupe-1000o", avi_split)] {
+            let mut s_coarse = AudioDecoderSession::open_bytes(avi.clone(), Some("avi")).expect("open coarse");
+            let mut s_acc = AudioDecoderSession::open_bytes(avi, Some("avi")).expect("open accurate");
+
+            for (label, target_us, expect_transition) in targets {
+                s_coarse.seek_for_measure(target_us).expect("seek_for_measure");
+                let p_coarse = probe_after_seek(&mut s_coarse);
+
+                s_acc.seek(target_us).expect("seek accurate");
+                let p_acc = probe_after_seek(&mut s_acc);
+
+                let pts_diff = (p_coarse.first_pts_us - p_acc.first_pts_us).abs();
+                assert!(
+                    pts_diff <= TOLERANCE_US,
+                    "[{variant} / {label}] ecart horodatage {pts_diff} us > {TOLERANCE_US} us (coarse={p_coarse:?}, acc={p_acc:?})"
+                );
+                assert_eq!(
+                    p_coarse.initial_active, p_acc.initial_active,
+                    "[{variant} / {label}] etat initial silence/sinus different (coarse={p_coarse:?}, acc={p_acc:?})"
+                );
+                assert_eq!(
+                    p_acc.first_transition_us.is_some(),
+                    expect_transition,
+                    "[{variant} / {label}] reference accurate inattendue : {p_acc:?}"
+                );
+                match (p_coarse.first_transition_us, p_acc.first_transition_us) {
+                    (Some(tc), Some(ta)) => {
+                        let tr_diff = (tc - ta).abs();
+                        assert!(
+                            tr_diff <= TOLERANCE_US,
+                            "[{variant} / {label}] ecart transition {tr_diff} us > {TOLERANCE_US} us (coarse={p_coarse:?}, acc={p_acc:?})"
+                        );
+                    }
+                    (None, None) => {}
+                    _ => panic!(
+                        "[{variant} / {label}] transition presente d'un seul cote (coarse={p_coarse:?}, acc={p_acc:?})"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seek_for_measure_sans_time_base_echoue_sans_affecter_seek() {
+        let (mut session, _) = open_flac_with_seek_injector([]);
+        session.time_base = None;
+        assert_eq!(
+            session.seek_for_measure(100_000),
+            Err(ErrorCode::CorruptMedia),
+            "sans time_base, seek_for_measure doit refuser le saut"
+        );
+        assert!(session.seek(100_000).is_ok(), "seek de lecture normale ne doit pas etre bloque");
     }
 }

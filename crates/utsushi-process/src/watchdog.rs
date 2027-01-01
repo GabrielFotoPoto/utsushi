@@ -32,6 +32,8 @@ pub struct Timeouts {
     /// Entre une fenêtre d'images de sous-titres demandée et sa réponse complète (`SubtitleWindowDone`) : une échéance
     /// par fenêtre, qui part quand la fenêtre devient la première en attente.
     pub subtitle_window: Duration,
+    /// Entre l'envoi de `MeasureAudio` et la réception de `AudioLoudness` (30 s par défaut, #7).
+    pub audio_measure: Duration,
 }
 
 impl Default for Timeouts {
@@ -43,6 +45,7 @@ impl Default for Timeouts {
             frame: Duration::from_secs(20),
             fence: Duration::from_secs(2),
             subtitle_window: Duration::from_secs(2),
+            audio_measure: utsushi_ipc::limits::AUDIO_MEASURE_TIMEOUT,
         }
     }
 }
@@ -103,7 +106,11 @@ impl Watchdog {
                 match self.peer {
                     Peer::Analyze | Peer::Subtitles => self.arm(now, self.timeouts.probe, Failure::ProbeTimeout),
                     Peer::Decode | Peer::Audio => self.arm(now, self.timeouts.frame, Failure::NoFrame),
+                    Peer::AudioMeasure => self.arm(now, self.timeouts.audio_measure, Failure::AudioMeasureTimeout),
                 }
+            }
+            Trigger::Sent(Message::MeasureAudio { .. }) => {
+                self.arm(now, self.timeouts.audio_measure, Failure::AudioMeasureTimeout);
             }
             // Sous-titres en images (v8) : pas de sonde attendue, mais une échéance par fenêtre demandée.
             Trigger::Sent(Message::OpenSubtitles { format_hint, .. }) => {
@@ -181,7 +188,9 @@ impl Watchdog {
                     self.phase = None;
                 }
             }
-            Trigger::Received(Message::Hello { .. } | Message::Probe(_)) => self.phase = None,
+            Trigger::Received(Message::Hello { .. } | Message::Probe(_) | Message::AudioLoudness { .. }) => {
+                self.phase = None;
+            }
             // Lots de cues : l'échéance est **globale** (posée à l'`Open`, jamais réarmée par un lot : un fils qui envoie des
             // lots au compte-gouttes ne la prolonge pas) ; elle est levée au dernier lot.
             // v10 : pour une piste intégrée, les autres pistes suivent sous la même échéance, levée par
@@ -824,5 +833,18 @@ mod tests {
             secs(0),
         );
         assert_eq!(rig.failure_at(secs(3600)), Some(Failure::ProbeTimeout));
+    }
+
+    // GIVEN une mesure de volume envoyée WHEN 30 s passent sans réponse THEN AudioMeasureTimeout ; la réponse la lève.
+    #[test]
+    fn audio_measure_deadline_is_30s_and_cleared_by_reply() {
+        let mut rig = Rig::new(Peer::AudioMeasure);
+        rig.send(Message::Hello { role: Role::Main }, secs(0));
+        rig.receive(Message::Hello { role: Role::Audio }, secs(0));
+        rig.send(Message::MeasureAudio { epoch: 1, file_handle: 77, track_id: 0 }, secs(1));
+        assert_eq!(rig.failure_at(secs(30)), None);
+        assert_eq!(rig.failure_at(secs(31)), Some(Failure::AudioMeasureTimeout));
+        rig.receive(Message::AudioLoudness { epoch: 1, integrated_lufs: -18.0, true_peak_dbtp: -1.5 }, secs(5));
+        assert_eq!(rig.failure_at(secs(3600)), None);
     }
 }
