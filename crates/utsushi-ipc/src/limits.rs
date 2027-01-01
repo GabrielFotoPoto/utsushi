@@ -56,6 +56,14 @@ pub const MAX_AUDIO_BLOCK_FRAMES: u32 = 16_384;
 /// Nombre maximal de blocs PCM audio annoncés en attente de `AudioBlockRelease` simultanément.
 pub const MAX_AUDIO_PENDING_BLOCKS: usize = 16;
 
+/// Bornes de la mesure de volume (EBU R128, #7, contrat IPC v12) : toute valeur non finie ou hors bornes est refusée.
+pub const MIN_LOUDNESS_LUFS: f32 = -70.0;
+pub const MAX_LOUDNESS_LUFS: f32 = 0.0;
+pub const MIN_TRUE_PEAK_DBTP: f32 = -90.0;
+pub const MAX_TRUE_PEAK_DBTP: f32 = 20.0;
+/// Délai maximal accordé à une mesure de volume dans le second processus son confiné (#7).
+pub const AUDIO_MEASURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Bornes du transport des cues de sous-titres (contrat IPC v7, lot T.2a ; mêmes valeurs que l'analyseur SRT).
 /// Lignes de texte d'une cue.
 pub const MAX_CUE_LINES: usize = 10;

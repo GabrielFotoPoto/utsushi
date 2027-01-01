@@ -64,6 +64,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ipc_loudness"
+path = "fuzz_targets/ipc_loudness.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "preferences"
 path = "fuzz_targets/preferences.rs"
 test = false

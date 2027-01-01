@@ -59,6 +59,8 @@ wire_enum! {
         SubtitleWindowDone = 25,
         SubtitleNextTrack = 26,
         SubtitleTracksDone = 27,
+        MeasureAudio = 28,
+        AudioLoudness = 29,
     }
 }
 
@@ -453,7 +455,7 @@ pub struct AudioRingInit {
     pub decoder: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     /// Poignée de main. La version est toujours [`crate::PROTOCOL_VERSION`] : un autre numéro n'est
     /// pas représentable et est refusé au décodage.
@@ -600,6 +602,20 @@ pub enum Message {
     },
     /// Fils vers principal (v10) : plus aucune autre piste, la session d'une piste intégrée est finie.
     SubtitleTracksDone,
+    /// Principal vers fils audio en mode mesure (v12, #7) : poignée de fichier en lecture seule (`track_id` 0 = piste
+    /// par défaut, sinon identifiant de piste du conteneur).
+    MeasureAudio {
+        epoch: u32,
+        file_handle: u64,
+        track_id: u32,
+    },
+    /// Fils audio en mode mesure vers principal (v12, #7) : sonie intégrée (EBU R128) et vraie crête sur le downmix
+    /// neutre. Valeurs finies et strictement bornées (`-70..=0` LUFS, `-90..=+20` dBTP).
+    AudioLoudness {
+        epoch: u32,
+        integrated_lufs: f32,
+        true_peak_dbtp: f32,
+    },
 }
 
 impl Message {
@@ -632,6 +648,8 @@ impl Message {
             Message::SubtitleWindowDone { .. } => Kind::SubtitleWindowDone,
             Message::SubtitleNextTrack { .. } => Kind::SubtitleNextTrack,
             Message::SubtitleTracksDone => Kind::SubtitleTracksDone,
+            Message::MeasureAudio { .. } => Kind::MeasureAudio,
+            Message::AudioLoudness { .. } => Kind::AudioLoudness,
         }
     }
 
@@ -702,6 +720,18 @@ impl Message {
             Message::AudioBlockRelease { offset_bytes, frames, .. } => {
                 check(*offset_bytes < MAX_AUDIO_RING_BYTES && offset_bytes.is_multiple_of(4), "offset_bytes")?;
                 check((1..=MAX_AUDIO_BLOCK_FRAMES).contains(frames), "frames")
+            }
+            Message::MeasureAudio { file_handle, .. } => check(is_handle(*file_handle), "file_handle"),
+            Message::AudioLoudness { integrated_lufs, true_peak_dbtp, .. } => {
+                // `RangeInclusive::contains` rejette aussi `NaN`, `+inf` et `-inf`.
+                check(
+                    integrated_lufs.is_finite() && (MIN_LOUDNESS_LUFS..=MAX_LOUDNESS_LUFS).contains(integrated_lufs),
+                    "integrated_lufs",
+                )?;
+                check(
+                    true_peak_dbtp.is_finite() && (MIN_TRUE_PEAK_DBTP..=MAX_TRUE_PEAK_DBTP).contains(true_peak_dbtp),
+                    "true_peak_dbtp",
+                )
             }
         }
     }

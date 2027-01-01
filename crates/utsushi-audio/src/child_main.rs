@@ -107,6 +107,10 @@ fn take_inherited_ring_args() -> Option<(OwnedHandle, u32)> {
     Some((owned, bytes))
 }
 
+fn has_measure_arg() -> bool {
+    std::env::args().skip(1).any(|arg| arg == "--measure")
+}
+
 /// Sur macOS : le profil Seatbelt audio d'abord, puis le tampon et le fichier, reçus par le canal du principal.
 #[cfg(target_os = "macos")]
 pub fn run() -> ExitCode {
@@ -116,6 +120,14 @@ pub fn run() -> ExitCode {
     let Ok(channel) = confine(ChildRole::Audio) else {
         return ExitCode::from(EXIT_NOT_CONFINED);
     };
+    if has_measure_arg() {
+        // Priorité basse pour ne pas gêner la lecture en cours (sans élargir le confinement).
+        // SAFETY : abaisse la priorité du processus courant uniquement (`who = 0`, `prio = 10`).
+        unsafe {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        }
+        return serve_measure(|handle| channel.take_announced_file(handle).ok());
+    }
     let Ok(ring) = channel.take_ring() else {
         return ExitCode::from(3);
     };
@@ -138,6 +150,10 @@ pub fn run() -> ExitCode {
         return code;
     }
 
+    if has_measure_arg() {
+        return serve_measure(|file_handle| child_side::take_handed_file(file_handle).ok());
+    }
+
     serve(
         // Point de verite unique : refuse 0, usize::MAX, stdin/stdout/stderr, objets non disque et toute seconde prise.
         |file_handle| child_side::take_handed_file(file_handle).ok(),
@@ -146,6 +162,54 @@ pub fn run() -> ExitCode {
             PcmRingWriter::from_inherited(ring_handle, ring_bytes).ok()
         },
     )
+}
+
+/// Mode mesure de volume (#7) : aucun tampon PCM partagé, poignée en lecture seule, un seul message `AudioLoudness`.
+fn serve_measure(take_file: impl FnOnce(u64) -> Option<File>) -> ExitCode {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+
+    let Ok(Some(Message::Hello { role: Role::Main })) = read_message(&mut stdin) else {
+        return ExitCode::from(2);
+    };
+    if write_message(&mut stdout, &Message::Hello { role: Role::Audio }).is_err() {
+        return ExitCode::from(2);
+    }
+
+    let Ok(Some(Message::MeasureAudio { epoch, file_handle, track_id })) = read_message(&mut stdin) else {
+        return ExitCode::from(2);
+    };
+
+    let Some(file) = take_file(file_handle) else {
+        let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::OpenFailed });
+        return ExitCode::from(3);
+    };
+
+    #[cfg(windows)]
+    crate::watchdog::arm();
+
+    let wanted_track = (track_id != 0).then_some(track_id);
+    match crate::measure::measure_file(file, wanted_track) {
+        Ok(Some(measure)) => {
+            let reply = Message::AudioLoudness {
+                epoch,
+                integrated_lufs: measure.integrated_lufs,
+                true_peak_dbtp: measure.true_peak_dbtp,
+            };
+            if write_message(&mut stdout, &reply).is_err() {
+                return ExitCode::from(2);
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            let _ = write_message(&mut stdout, &Message::Error { code: ErrorCode::NotSupported });
+            ExitCode::SUCCESS
+        }
+        Err(code) => {
+            let _ = write_message(&mut stdout, &Message::Error { code });
+            ExitCode::from(3)
+        }
+    }
 }
 
 /// Dialogue avec le principal, une fois confiné : `take_file` rend le fichier annoncé par `Open`, `take_ring` le tampon

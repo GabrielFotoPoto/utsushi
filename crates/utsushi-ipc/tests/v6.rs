@@ -259,7 +259,7 @@ fn peer_role(peer: Peer) -> Role {
     match peer {
         Peer::Analyze => Role::Analyze,
         Peer::Decode => Role::Decode,
-        Peer::Audio => Role::Audio,
+        Peer::Audio | Peer::AudioMeasure => Role::Audio,
         Peer::Subtitles => Role::Analyze,
     }
 }

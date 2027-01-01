@@ -35,7 +35,7 @@ const EXIT_WAIT: Duration = Duration::from_millis(500);
 const GONE_CHECK: Duration = Duration::from_millis(250);
 
 /// Ce qui sort d'un fils.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// Message valide, dans la séquence, à traiter.
     Message(Message),
@@ -235,6 +235,12 @@ impl Child {
     pub fn open_audio(&mut self, file: &File, epoch: u32, start_us: i64, track_id: u32) -> Result<(), SendError> {
         let message = Message::OpenAudio { epoch, file_handle: FILE_FROM_CHANNEL, start_us, track_id };
         self.open_with(Source::File(file), message, Some(Peer::Audio))
+    }
+
+    /// Comme [`Child::open`] pour le mode mesure de volume (#7).
+    pub fn open_measure(&mut self, file: &File, epoch: u32, track_id: Option<u32>) -> Result<(), SendError> {
+        let message = Message::MeasureAudio { epoch, file_handle: FILE_FROM_CHANNEL, track_id: track_id.unwrap_or(0) };
+        self.open_with(Source::File(file), message, Some(Peer::AudioMeasure))
     }
 
     /// Comme [`Child::open`] pour le fils de sous-titres : piste `track_id` du conteneur, 0 pour un fichier externe.

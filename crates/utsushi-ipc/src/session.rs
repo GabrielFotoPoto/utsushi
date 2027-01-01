@@ -26,6 +26,8 @@ pub enum Peer {
     Analyze,
     Decode,
     Audio,
+    /// Mesure de volume EBU R128 dans un second processus son confiné (#7) : `MeasureAudio`, puis `AudioLoudness`.
+    AudioMeasure,
     /// Analyse d'un fichier de sous-titres (lot T.2a) : `Open`, puis des lots de cues jusqu'à `last`.
     Subtitles,
 }
@@ -35,7 +37,7 @@ impl Peer {
         match self {
             Peer::Analyze | Peer::Subtitles => Role::Analyze,
             Peer::Decode => Role::Decode,
-            Peer::Audio => Role::Audio,
+            Peer::Audio | Peer::AudioMeasure => Role::Audio,
         }
     }
 }
@@ -62,6 +64,8 @@ pub enum State {
     AwaitPoolInit,
     /// Décodage audio : `Open` envoyé, l'annonce du tampon circulaire PCM est attendue.
     AwaitAudioRingInit,
+    /// Mesure de volume : `MeasureAudio` envoyé, la mesure `AudioLoudness` est attendue.
+    AwaitAudioLoudness,
     Streaming,
     /// Décodage : `Eos` reçu pour l'époque courante (le principal peut encore rendre des emplacements).
     EndOfStream,
@@ -193,9 +197,16 @@ impl Session {
                 self.state = State::AwaitPeerHello;
                 Ok(())
             }
-            Message::Open { epoch, .. } => self.send_open(*epoch),
+            Message::Open { epoch, .. } if self.peer != Peer::AudioMeasure => self.send_open(*epoch),
+            Message::Open { .. } => Err(self.out_of_sequence(msg)),
             Message::OpenAudio { epoch, .. } if self.peer == Peer::Audio => self.send_open(*epoch),
             Message::OpenAudio { .. } => Err(self.out_of_sequence(msg)),
+            Message::MeasureAudio { epoch, .. } if self.peer == Peer::AudioMeasure && self.state == State::Idle => {
+                self.epoch = Some(*epoch);
+                self.state = State::AwaitAudioLoudness;
+                Ok(())
+            }
+            Message::MeasureAudio { .. } => Err(self.out_of_sequence(msg)),
             Message::OpenSubtitles { epoch, format_hint, track_id, .. } if self.peer == Peer::Subtitles => {
                 self.send_open_subtitles(*epoch, is_image_subtitle_codec(*format_hint))?;
                 self.primary_track = *track_id;
@@ -245,7 +256,8 @@ impl Session {
             | Message::SubtitleImageData { .. }
             | Message::SubtitleWindowDone { .. }
             | Message::SubtitleNextTrack { .. }
-            | Message::SubtitleTracksDone => Err(IpcError::WrongDirection(msg.kind())),
+            | Message::SubtitleTracksDone
+            | Message::AudioLoudness { .. } => Err(IpcError::WrongDirection(msg.kind())),
         }
     }
 
@@ -327,6 +339,16 @@ impl Session {
                 self.state = State::Streaming;
                 Ok(Verdict::Deliver)
             }
+            Message::AudioLoudness { epoch, .. }
+                if self.peer == Peer::AudioMeasure && self.state == State::AwaitAudioLoudness =>
+            {
+                let current = self.epoch.unwrap_or_default();
+                if *epoch != current {
+                    return Err(IpcError::EpochMismatch { expected: current, got: *epoch });
+                }
+                self.state = State::Done;
+                Ok(Verdict::Deliver)
+            }
             Message::FrameReady { epoch, slot, fence_val, .. } if self.peer == Peer::Decode && self.is_streaming() => {
                 if self.is_stale(*epoch)? {
                     return self.count_stale();
@@ -387,6 +409,7 @@ impl Session {
             }
             Message::Open { .. }
             | Message::OpenAudio { .. }
+            | Message::MeasureAudio { .. }
             | Message::OpenSubtitles { .. }
             | Message::SubtitleWindow { .. }
             | Message::FrameRelease { .. }
@@ -620,6 +643,7 @@ impl Session {
                     Peer::Analyze => State::AwaitProbe,
                     Peer::Decode => State::AwaitPoolInit,
                     Peer::Audio => State::AwaitAudioRingInit,
+                    Peer::AudioMeasure => State::AwaitAudioLoudness,
                     Peer::Subtitles => State::AwaitCues,
                 };
                 Ok(())

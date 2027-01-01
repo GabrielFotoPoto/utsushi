@@ -60,9 +60,11 @@ pub fn kind_of_failure_for_codec(failure: &Failure, codec: Option<Codec>) -> Err
         Failure::Ipc(_) => ErrorKind::DecoderFault,
         Failure::Reported(code) => kind_of_code_for_codec(*code, codec),
         Failure::Exited(_) | Failure::Lost | Failure::Overloaded => ErrorKind::DecoderStopped,
-        Failure::HandshakeTimeout | Failure::ProbeTimeout | Failure::NoFrame | Failure::SubtitleWindowTimeout => {
-            ErrorKind::Timeout
-        }
+        Failure::HandshakeTimeout
+        | Failure::ProbeTimeout
+        | Failure::NoFrame
+        | Failure::SubtitleWindowTimeout
+        | Failure::AudioMeasureTimeout => ErrorKind::Timeout,
         Failure::FenceTimeout => ErrorKind::DisplayFault,
     }
 }

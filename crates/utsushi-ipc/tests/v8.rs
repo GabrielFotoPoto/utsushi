@@ -165,7 +165,7 @@ fn ready(peer: Peer) -> Session {
     let role = match peer {
         Peer::Analyze | Peer::Subtitles => Role::Analyze,
         Peer::Decode => Role::Decode,
-        Peer::Audio => Role::Audio,
+        Peer::Audio | Peer::AudioMeasure => Role::Audio,
     };
     s.receive(&Message::Hello { role }).unwrap();
     s

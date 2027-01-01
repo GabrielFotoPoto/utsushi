@@ -27,12 +27,12 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessHandleCount,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
+    GetProcessHandleCount, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -227,7 +227,11 @@ pub fn with_confinement_fault<R>(fault: ConfinementFault, f: impl FnOnce() -> R)
 }
 
 pub(crate) fn launch(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError> {
-    launch_with_extra(job, spec, None)
+    launch_with_extra(job, spec, None, false)
+}
+
+pub(crate) fn launch_low_priority(job: &Job, spec: &ChildSpec) -> Result<Launched, SpawnError> {
+    launch_with_extra(job, spec, None, true)
 }
 
 pub(crate) fn launch_with_extra_pipe(
@@ -235,7 +239,7 @@ pub(crate) fn launch_with_extra_pipe(
     spec: &ChildSpec,
     extra_pipe: Option<&DuplexPipeEnd>,
 ) -> Result<Launched, SpawnError> {
-    launch_with_extra(job, spec, extra_pipe.map(ExtraHandle::Pipe))
+    launch_with_extra(job, spec, extra_pipe.map(ExtraHandle::Pipe), false)
 }
 
 pub(crate) fn launch_with_section(
@@ -244,18 +248,23 @@ pub(crate) fn launch_with_section(
     handle: BorrowedHandle<'_>,
     capacity_bytes: u32,
 ) -> Result<Launched, SpawnError> {
-    launch_with_extra(job, spec, Some(ExtraHandle::Section { handle, capacity_bytes }))
+    launch_with_extra(job, spec, Some(ExtraHandle::Section { handle, capacity_bytes }), false)
 }
 
-fn launch_with_extra(job: &Job, spec: &ChildSpec, extra: Option<ExtraHandle<'_>>) -> Result<Launched, SpawnError> {
+fn launch_with_extra(
+    job: &Job,
+    spec: &ChildSpec,
+    extra: Option<ExtraHandle<'_>>,
+    low_priority: bool,
+) -> Result<Launched, SpawnError> {
     #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
     {
         let fault = INJECTED_FAULT.with(std::cell::Cell::get);
-        launch_inner(job, spec, extra, fault)
+        launch_inner(job, spec, extra, low_priority, fault)
     }
     #[cfg(not(any(test, all(feature = "test-faults", debug_assertions))))]
     {
-        launch_inner(job, spec, extra)
+        launch_inner(job, spec, extra, low_priority)
     }
 }
 
@@ -263,6 +272,7 @@ fn launch_inner(
     job: &Job,
     spec: &ChildSpec,
     extra: Option<ExtraHandle<'_>>,
+    low_priority: bool,
     #[cfg(any(test, all(feature = "test-faults", debug_assertions)))] fault: ConfinementFault,
 ) -> Result<Launched, SpawnError> {
     if !spec.exe.is_absolute() {
@@ -467,6 +477,9 @@ fn launch_inner(
     startup.StartupInfo.hStdError = HANDLE::default();
 
     let mut creation_flags = EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS;
+    if low_priority {
+        creation_flags |= BELOW_NORMAL_PRIORITY_CLASS;
+    }
     let env_ptr = if let Some(block) = &env_block {
         creation_flags |= CREATE_UNICODE_ENVIRONMENT;
         Some(block.as_ptr().cast())

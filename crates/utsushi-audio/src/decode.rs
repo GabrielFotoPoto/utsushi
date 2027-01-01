@@ -64,6 +64,8 @@ pub struct AudioDecoderSession {
     decoder_name: String,
     sample_rate: u32,
     channels: u8,
+    duration_us: Option<i64>,
+    seekable: bool,
     /// Trames à écarter en début de flux (amorçage codec ou échantillons avant la cible d'un saut).
     priming_remaining: u64,
     /// Tampon FIFO d'échantillons f32 entrelacés prêts à être découpés en blocs fixes.
@@ -117,6 +119,30 @@ pub fn detect_unsupported_raw_header(head: &[u8]) -> Option<&'static str> {
     None
 }
 
+fn track_duration_us(track: &Track, sample_rate: u32) -> Option<i64> {
+    if let (Some(tb), Some(dur)) = (track.time_base, track.duration)
+        && let Some(time) = tb.calc_duration(dur)
+    {
+        let us = time.as_nanos() / 1_000;
+        if let Ok(us) = i64::try_from(us)
+            && us > 0
+        {
+            return Some(us.min(MAX_POSITION_US));
+        }
+    }
+    if let Some(frames) = track.num_frames
+        && frames > 0
+    {
+        let us = (u128::from(frames) * 1_000_000) / u128::from(sample_rate.max(1));
+        if let Ok(us) = i64::try_from(us)
+            && us > 0
+        {
+            return Some(us.min(MAX_POSITION_US));
+        }
+    }
+    None
+}
+
 impl AudioDecoderSession {
     /// Ouvre et sonde le flux audio depuis une poignée de fichier en lecture seule (C14, sans chemin).
     pub fn open(file: File, start_us: i64) -> Result<Self, ErrorCode> {
@@ -159,6 +185,15 @@ impl AudioDecoderSession {
         Self::open_source(Box::new(Cursor::new(bytes)), hint, 0, None, None, None)
     }
 
+    /// Ouvre un flux audio depuis une [`MediaSource`] quelconque (ex. source non repositionnable en test).
+    pub fn open_media_source(source: Box<dyn MediaSource>, hint_ext: Option<&str>) -> Result<Self, ErrorCode> {
+        let mut hint = Hint::new();
+        if let Some(ext) = hint_ext {
+            hint.with_extension(ext);
+        }
+        Self::open_source(source, hint, 0, None, None, None)
+    }
+
     fn open_source(
         source: Box<dyn MediaSource>,
         hint: Hint,
@@ -167,6 +202,7 @@ impl AudioDecoderSession {
         wanted_track: Option<u32>,
         cached_avi_index: Option<Arc<crate::avi::AviAudioIndex>>,
     ) -> Result<Self, ErrorCode> {
+        let seekable = source.is_seekable();
         let (format, avi_index) = open_format_reader(source, hint, wanted_track, cached_avi_index)?;
 
         let track = match wanted_track {
@@ -176,6 +212,7 @@ impl AudioDecoderSession {
         let track_id = track.id;
         let time_base = track.time_base;
         let (backend, decoder_name, actual_rate, actual_channels) = build_backend(track)?;
+        let duration_us = track_duration_us(track, actual_rate);
         // Le délai d'amorçage (priming) est porté par `packet.trim_start` / `packet.trim_end` dans Symphonia 0.6.
         // Pour AAC raw via MFT, si aucun `trim_start` n'est indiqué, le décodeur MF retire déjà l'amorçage standard.
         let priming_remaining = 0u64;
@@ -188,6 +225,8 @@ impl AudioDecoderSession {
             decoder_name,
             sample_rate: actual_rate,
             channels: actual_channels,
+            duration_us,
+            seekable,
             priming_remaining,
             pending: VecDeque::with_capacity((STREAM_BLOCK_FRAMES as usize) * usize::from(actual_channels) * 2),
             emitted_frames: 0,
@@ -223,6 +262,16 @@ impl AudioDecoderSession {
 
     pub fn channels(&self) -> u8 {
         self.channels
+    }
+
+    /// Durée connue de la piste audio en microsecondes, ou `None` si le conteneur ne la renseigne pas.
+    pub fn duration_us(&self) -> Option<i64> {
+        self.duration_us
+    }
+
+    /// Indique si la source sous-jacente autorise les sauts (seek) aléatoires.
+    pub fn is_seekable(&self) -> bool {
+        self.seekable
     }
 
     pub fn decoder_name(&self) -> &str {
