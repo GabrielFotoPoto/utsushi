@@ -394,13 +394,19 @@ fn ebml_element(id: &[u8], body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn build_mkv_tags_element(target_type: Option<&str>, simple_tags: &[(&str, &str)]) -> Vec<u8> {
+fn build_mkv_tag_block(target_type: Option<&str>, track_uid: Option<u64>, simple_tags: &[(&str, &str)]) -> Vec<u8> {
     let mut tag_body = Vec::new();
-    if let Some(tt) = target_type {
-        // Targets (0x63C0) -> TargetTypeValue (0x68CA) + TargetType (0x63CA)
-        let ttv: u8 = if tt.eq_ignore_ascii_case("TRACK") || tt.eq_ignore_ascii_case("SONG") { 30 } else { 50 };
-        let mut target_elem = ebml_element(&[0x68, 0xCA], &[ttv]);
-        target_elem.extend_from_slice(&ebml_element(&[0x63, 0xCA], tt.as_bytes()));
+    if target_type.is_some() || track_uid.is_some() {
+        // Targets (0x63C0) -> TargetTypeValue (0x68CA) + TargetType (0x63CA) + TagTrackUID (0x63C5)
+        let mut target_elem = Vec::new();
+        if let Some(tt) = target_type {
+            let ttv: u8 = if tt.eq_ignore_ascii_case("TRACK") || tt.eq_ignore_ascii_case("SONG") { 30 } else { 50 };
+            target_elem.extend_from_slice(&ebml_element(&[0x68, 0xCA], &[ttv]));
+            target_elem.extend_from_slice(&ebml_element(&[0x63, 0xCA], tt.as_bytes()));
+        }
+        if let Some(uid) = track_uid {
+            target_elem.extend_from_slice(&ebml_element(&[0x63, 0xC5], &uid.to_be_bytes()));
+        }
         tag_body.extend_from_slice(&ebml_element(&[0x63, 0xC0], &target_elem));
     }
     for (name, val) in simple_tags {
@@ -410,8 +416,102 @@ fn build_mkv_tags_element(target_type: Option<&str>, simple_tags: &[(&str, &str)
         st.extend_from_slice(&ebml_element(&[0x44, 0x87], val.as_bytes()));
         tag_body.extend_from_slice(&ebml_element(&[0x67, 0xC8], &st));
     }
-    let tag = ebml_element(&[0x73, 0x73], &tag_body);
+    ebml_element(&[0x73, 0x73], &tag_body)
+}
+
+fn build_mkv_tags_element(target_type: Option<&str>, simple_tags: &[(&str, &str)]) -> Vec<u8> {
+    let tag = build_mkv_tag_block(target_type, None, simple_tags);
     ebml_element(&[0x12, 0x54, 0xC3, 0x67], &tag)
+}
+
+/// Insere un element EBML `Tags` compose de plusieurs blocs `Tag` avant le premier `Cluster`.
+fn mkv_with_tag_blocks(base: &[u8], blocks: &[Vec<u8>]) -> Vec<u8> {
+    let mut tags_body = Vec::new();
+    for b in blocks {
+        tags_body.extend_from_slice(b);
+    }
+    let tags_elem = ebml_element(&[0x12, 0x54, 0xC3, 0x67], &tags_body);
+    let cluster_pos = base.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).expect("Cluster MKV introuvable");
+    let seg_pos = base.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment MKV introuvable");
+    let size_pos = seg_pos + 4;
+    let first = base[size_pos];
+    let vint_len = first.leading_zeros() as usize + 1;
+    let mask = (1u64 << (7 * vint_len)) - 1;
+    let first_mask = if vint_len >= 8 { 0 } else { 0xFFu8 >> vint_len };
+    let mut seg_size = u64::from(first & first_mask);
+    for &b in &base[size_pos + 1..size_pos + vint_len] {
+        seg_size = (seg_size << 8) | u64::from(b);
+    }
+    let mut out = Vec::with_capacity(base.len() + tags_elem.len());
+    out.extend_from_slice(&base[..cluster_pos]);
+    out.extend_from_slice(&tags_elem);
+    out.extend_from_slice(&base[cluster_pos..]);
+    neutralize_mkv_seek_heads(&mut out);
+    if seg_size != mask {
+        let new_size = seg_size + tags_elem.len() as u64;
+        for i in (0..vint_len).rev() {
+            let shift = 8 * (vint_len - 1 - i);
+            out[size_pos + i] = ((new_size >> shift) & 0xFF) as u8;
+        }
+        out[size_pos] |= 1u8 << (8 - vint_len);
+    }
+    out
+}
+
+/// Construit un MKA minimal valide a une seule piste audio MP3 (TrackUID = `track_uid`)
+/// contenant les trames MP3 `mp3_frames` et les blocs `Tag` fournis.
+fn build_single_track_mka(track_uid: u64, mp3_frames: &[&[u8]], tag_blocks: &[Vec<u8>]) -> Vec<u8> {
+    let mut ebml_body = Vec::new();
+    ebml_body.extend_from_slice(&ebml_element(&[0x42, 0x86], &[1])); // EBMLVersion
+    ebml_body.extend_from_slice(&ebml_element(&[0x42, 0xF7], &[1])); // EBMLReadVersion
+    ebml_body.extend_from_slice(&ebml_element(&[0x42, 0xF2], &[4])); // EBMLMaxIDLength
+    ebml_body.extend_from_slice(&ebml_element(&[0x42, 0xF3], &[8])); // EBMLMaxSizeLength
+    ebml_body.extend_from_slice(&ebml_element(&[0x42, 0x82], b"matroska")); // DocType
+    ebml_body.extend_from_slice(&ebml_element(&[0x42, 0x87], &[4])); // DocTypeVersion
+    ebml_body.extend_from_slice(&ebml_element(&[0x42, 0x85], &[2])); // DocTypeReadVersion
+    let ebml = ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body);
+
+    let mut info_body = ebml_element(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes());
+    info_body.extend_from_slice(&ebml_element(&[0x4D, 0x80], b"utsushi-test")); // MuxingApp
+    info_body.extend_from_slice(&ebml_element(&[0x57, 0x41], b"utsushi-test")); // WritingApp
+    let info = ebml_element(&[0x15, 0x49, 0xA9, 0x66], &info_body);
+
+    let mut te = Vec::new();
+    te.extend_from_slice(&ebml_element(&[0xD7], &[1])); // TrackNumber = 1
+    te.extend_from_slice(&ebml_element(&[0x73, 0xC5], &track_uid.to_be_bytes())); // TrackUID
+    te.extend_from_slice(&ebml_element(&[0x83], &[2])); // TrackType = Audio
+    te.extend_from_slice(&ebml_element(&[0x86], b"A_MPEG/L3"));
+    let mut audio = Vec::new();
+    audio.extend_from_slice(&ebml_element(&[0xB5], &48_000.0f32.to_be_bytes()));
+    audio.extend_from_slice(&ebml_element(&[0x9F], &[2]));
+    te.extend_from_slice(&ebml_element(&[0xE1], &audio));
+    let tracks = ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &ebml_element(&[0xAE], &te));
+
+    let mut tags_body = Vec::new();
+    for b in tag_blocks {
+        tags_body.extend_from_slice(b);
+    }
+    let tags = ebml_element(&[0x12, 0x54, 0xC3, 0x67], &tags_body);
+
+    let mut cluster_body = ebml_element(&[0xE7], &[0]); // Timestamp = 0
+    for (idx, frame) in mp3_frames.iter().enumerate() {
+        let mut block = Vec::with_capacity(4 + frame.len());
+        block.push(0x81); // TrackNumber = 1 (VINT)
+        block.extend_from_slice(&((idx as u16) * 24).to_be_bytes()); // relative timestamp (ms)
+        block.push(0x80); // keyframe flag
+        block.extend_from_slice(frame);
+        cluster_body.extend_from_slice(&ebml_element(&[0xA3], &block));
+    }
+    let cluster = ebml_element(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+
+    let mut seg_body = Vec::new();
+    seg_body.extend_from_slice(&info);
+    seg_body.extend_from_slice(&tracks);
+    seg_body.extend_from_slice(&tags);
+    seg_body.extend_from_slice(&cluster);
+    let segment = ebml_element(&[0x18, 0x53, 0x80, 0x67], &seg_body);
+
+    [ebml, segment].concat()
 }
 
 /// Remplace tout élément `SeekHead` (0x114D9B74) par un élément `Void` (0xEC) de même longueur totale,
@@ -812,7 +912,8 @@ fn ogg_vorbis_balises_replaygain_et_r128() {
 
 #[test]
 fn mp3_id3v2_plus_id3v1_apev2_inter_revisions_et_txxx_r128_ignore() {
-    let raw_mp3 = mp3_strip_id3v2(&fixture("ZZ-TEST-s2-sine.mp3")).to_vec();
+    // Fixture CBR 32 kbps (~1,5 s) : assez longue pour produire une mesure ebur128 effective en cas de rejet.
+    let raw_mp3 = mp3_strip_id3v2(&fixture("ZZ-TEST-f6b1-32k.mp3")).to_vec();
 
     // Test obligatoire : MP3 avec ID3v2 portant la balise ET ID3v1 en fin de fichier (2 révisions).
     let mut mp3_v2_v1 = build_id3v23_txxx(&[("REPLAYGAIN_TRACK_GAIN", "-6.00 dB"), ("REPLAYGAIN_TRACK_PEAK", "0.80")]);
@@ -857,14 +958,20 @@ fn mp3_id3v2_plus_id3v1_apev2_inter_revisions_et_txxx_r128_ignore() {
     ]));
     let mut s = AudioDecoderSession::open_bytes_for_measure(mp3_conflict, Some("mp3")).expect("open mp3 conflict");
     let res = measure_session_with_source(&mut s).expect("measure");
-    assert!(!matches!(res, Some((_, MeasureSource::Tags))), "doublon contradictoire entre revisions -> ebur128");
+    assert!(
+        matches!(res, Some((_, MeasureSource::EbuR128))),
+        "doublon contradictoire entre revisions -> ebur128 effectif : {res:?}"
+    );
 
     // R128_TRACK_GAIN en TXXX ID3v2 doit etre ignore -> EbuR128.
     let mut mp3_txxx_r128 = build_id3v23_txxx(&[("R128_TRACK_GAIN", "-2560")]);
     mp3_txxx_r128.extend_from_slice(&raw_mp3);
     let mut s = AudioDecoderSession::open_bytes_for_measure(mp3_txxx_r128, Some("mp3")).expect("open mp3 txxx r128");
     let res = measure_session_with_source(&mut s).expect("measure");
-    assert!(!matches!(res, Some((_, MeasureSource::Tags))), "R128_TRACK_GAIN en TXXX doit etre ignore");
+    assert!(
+        matches!(res, Some((_, MeasureSource::EbuR128))),
+        "R128_TRACK_GAIN en TXXX doit etre ignore -> ebur128 effectif : {res:?}"
+    );
 }
 
 #[test]
@@ -1006,6 +1113,94 @@ fn mkv_balises_track_brut_album_et_multipiste() {
     let mut s = AudioDecoderSession::open_bytes(mkv_undecodable_2nd, Some("mkv")).expect("open mkv 2nd opus");
     let (_m, src) = measure_session_with_source(&mut s).expect("measure").expect("some");
     assert_eq!(src, MeasureSource::EbuR128, "piste audio non decodable compte -> jamais de balises");
+}
+
+// Dans ZZ-TEST-son-court.mkv : piste 1 video (UID 0x0e343a267b4aa58d), piste 2 audio (UID 0x53ac47180ebe5098).
+const MKV_VIDEO_UID: u64 = 0x0e34_3a26_7b4a_a58d;
+const MKV_AUDIO_UID: u64 = 0x53ac_4718_0ebe_5098;
+
+#[test]
+fn mkv_per_track_balise_visant_video_est_ignoree() {
+    let base_av = fixture("ZZ-TEST-son-court.mkv");
+    let mkv_video_tag = mkv_with_tag_blocks(
+        &base_av,
+        &[build_mkv_tag_block(
+            Some("TRACK"),
+            Some(MKV_VIDEO_UID),
+            &[("REPLAYGAIN_TRACK_GAIN", "-5.0 dB"), ("REPLAYGAIN_TRACK_PEAK", "0.70")],
+        )],
+    );
+    let mut s = AudioDecoderSession::open_bytes(mkv_video_tag, Some("mkv")).expect("open mkv video tag");
+    let (_m, src) = measure_session_with_source(&mut s).expect("measure").expect("some");
+    assert_eq!(src, MeasureSource::EbuR128, "balise per_track visant la video ne doit jamais etre utilisee");
+}
+
+#[test]
+fn mkv_per_track_balise_visant_audio_force_analyse() {
+    let base_av = fixture("ZZ-TEST-son-court.mkv");
+    let mkv_audio_tag = mkv_with_tag_blocks(
+        &base_av,
+        &[build_mkv_tag_block(
+            Some("TRACK"),
+            Some(MKV_AUDIO_UID),
+            &[("REPLAYGAIN_TRACK_GAIN", "-5.0 dB"), ("REPLAYGAIN_TRACK_PEAK", "0.70")],
+        )],
+    );
+    let mut s = AudioDecoderSession::open_bytes(mkv_audio_tag, Some("mkv")).expect("open mkv audio tag");
+    let (_m, src) = measure_session_with_source(&mut s).expect("measure").expect("some");
+    assert_eq!(src, MeasureSource::EbuR128, "balise per_track sur fichier multi-pistes -> analyse");
+}
+
+#[test]
+fn mkv_media_valide_plus_per_track_volume_force_analyse() {
+    let base_av = fixture("ZZ-TEST-son-court.mkv");
+    let mkv_media_plus_pt_vol = mkv_with_tag_blocks(
+        &base_av,
+        &[
+            build_mkv_tag_block(Some("TRACK"), None, &[("REPLAYGAIN_GAIN", "-3.0 dB"), ("REPLAYGAIN_PEAK", "0.90")]),
+            build_mkv_tag_block(Some("TRACK"), Some(MKV_VIDEO_UID), &[("REPLAYGAIN_TRACK_GAIN", "-3.0 dB")]),
+        ],
+    );
+    let mut s = AudioDecoderSession::open_bytes(mkv_media_plus_pt_vol, Some("mkv")).expect("open mkv media+pt vol");
+    let (_m, src) = measure_session_with_source(&mut s).expect("measure").expect("some");
+    assert_eq!(src, MeasureSource::EbuR128, "balise volume per_track sur multi-pistes rejette meme un media valide");
+}
+
+#[test]
+fn mkv_media_valide_plus_per_track_bps_utilise_media() {
+    let base_av = fixture("ZZ-TEST-son-court.mkv");
+    let mkv_media_plus_pt_bps = mkv_with_tag_blocks(
+        &base_av,
+        &[
+            build_mkv_tag_block(Some("TRACK"), None, &[("REPLAYGAIN_GAIN", "-3.0 dB"), ("REPLAYGAIN_PEAK", "0.90")]),
+            build_mkv_tag_block(None, Some(MKV_VIDEO_UID), &[("BPS", "128000")]),
+        ],
+    );
+    let mut s = AudioDecoderSession::open_bytes(mkv_media_plus_pt_bps, Some("mkv")).expect("open mkv media+bps");
+    let (m, src) = measure_session_with_source(&mut s).expect("measure").expect("some");
+    assert_eq!(src, MeasureSource::Tags, "per_track sans volume (BPS) ne doit pas rejeter un media valide");
+    assert!((m.integrated_lufs - (-15.0)).abs() < 1e-3);
+}
+
+#[test]
+fn mka_une_seule_piste_per_track_visant_uid_est_utilisee() {
+    // 8 trames MP3 CBR 32 kbps 48 kHz mono (96 octets chacune) de ZZ-TEST-f6b1-32k.mp3.
+    let base_mp3 = fixture("ZZ-TEST-f6b1-32k.mp3");
+    let raw_mp3 = mp3_strip_id3v2(&base_mp3);
+    let frames: Vec<&[u8]> = (0..8).map(|i| &raw_mp3[i * 96..(i + 1) * 96]).collect();
+    let mka_with_uid = build_single_track_mka(
+        MKV_AUDIO_UID,
+        &frames,
+        &[build_mkv_tag_block(
+            Some("TRACK"),
+            Some(MKV_AUDIO_UID),
+            &[("REPLAYGAIN_GAIN", "-5.0 dB"), ("REPLAYGAIN_PEAK", "0.70")],
+        )],
+    );
+    let mut s = AudioDecoderSession::open_bytes(mka_with_uid, Some("mka")).expect("open mka mono-piste");
+    let (m, src) = measure_session_with_source(&mut s).expect("measure").expect("some");
+    assert_eq!(src, MeasureSource::Tags, "MKA mono-piste avec TagTrackUID doit utiliser la balise");
+    assert!((m.integrated_lufs - (-13.0)).abs() < 1e-3);
 }
 
 #[cfg(windows)]

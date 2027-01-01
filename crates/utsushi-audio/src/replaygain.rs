@@ -35,7 +35,7 @@ const SPL_TO_LUFS_OFFSET: f32 = 107.0;
 const DEFAULT_REPLAYGAIN_REF_LUFS: f32 = -18.0;
 /// Référence fixe R128 (en LUFS) pour `R128_TRACK_GAIN`.
 const R128_REF_LUFS: f32 = -23.0;
-/// Tolérance maximale (en dB) entre deux occurrences d'une même balise avant rejet pour ambiguïté.
+/// Tolérance maximale (en dB), par écart à la première valeur lue, entre occurrences d'une même balise avant rejet pour ambiguïté.
 const DUPLICATE_TOLERANCE_DB: f32 = 0.05;
 /// Borne supérieure de la crête linéaire ReplayGain (`]0.0, 10.0]`, soit jusqu'à +20 dBTP).
 const MAX_PEAK_LINEAR: f32 = 10.0;
@@ -86,6 +86,7 @@ pub struct ReplayGainCollector {
     rg_track_gain: TagSlot,
     rg_track_peak: TagSlot,
     rg_ref_lufs: TagSlot,
+    rejected: bool,
 }
 
 impl ReplayGainCollector {
@@ -135,13 +136,22 @@ impl ReplayGainCollector {
     }
 
     /// Parcourt l'ensemble d'une révision (`media` et `per_track`).
-    pub fn push_revision(&mut self, rev: &MetadataRevision) {
+    ///
+    /// `per_track` n'est accepté que si `allow_per_track` est vrai (fichier à une seule piste, tous types
+    /// confondus). Sinon, toute balise de volume piste dans `per_track` rejette le résultat (retour `None`
+    /// vers l'analyse), même si `media` porte une balise valide ; les balises `per_track` sans rapport avec
+    /// le volume sont ignorées.
+    pub fn push_revision(&mut self, rev: &MetadataRevision, allow_per_track: bool) {
         for tag in &rev.media.tags {
             self.push_tag(tag, false);
         }
         for pt in &rev.per_track {
             for tag in &pt.metadata.tags {
-                self.push_tag(tag, true);
+                if allow_per_track {
+                    self.push_tag(tag, true);
+                } else if is_track_loudness_tag(tag) {
+                    self.rejected = true;
+                }
             }
         }
     }
@@ -149,6 +159,9 @@ impl ReplayGainCollector {
     /// Résout la mesure finale selon la priorité `R128_TRACK_GAIN` > `REPLAYGAIN_TRACK_GAIN` et les bornes strictes.
     #[must_use]
     pub fn finish(self) -> Option<LoudnessMeasure> {
+        if self.rejected {
+            return None;
+        }
         match self.r128_track_gain {
             TagSlot::Value(gain_db) => {
                 let integrated_lufs = R128_REF_LUFS - gain_db;
@@ -178,13 +191,13 @@ impl ReplayGainCollector {
 
 /// Extrait la mesure de sonie depuis toutes les révisions de `metadata` (de la plus ancienne à la plus récente).
 #[must_use]
-pub fn parse_loudness_from_metadata(metadata: &mut Metadata<'_>) -> Option<LoudnessMeasure> {
+pub fn parse_loudness_from_metadata(metadata: &mut Metadata<'_>, allow_per_track: bool) -> Option<LoudnessMeasure> {
     let mut collector = ReplayGainCollector::default();
     while let Some(rev) = metadata.pop() {
-        collector.push_revision(&rev);
+        collector.push_revision(&rev, allow_per_track);
     }
     if let Some(rev) = metadata.current() {
-        collector.push_revision(rev);
+        collector.push_revision(rev, allow_per_track);
     }
     collector.finish()
 }
@@ -199,6 +212,24 @@ pub fn parse_loudness_from_raw_entries<'a>(
         collector.push_raw_tag(key, Some(value), per_track);
     }
     collector.finish()
+}
+
+fn is_track_loudness_tag(tag: &Tag) -> bool {
+    if let Some(std) = &tag.std {
+        return matches!(
+            std,
+            StandardTag::ReplayGainTrackGain(_)
+                | StandardTag::ReplayGainTrackPeak(_)
+                | StandardTag::ReplayGainReferenceLoudness(_)
+        );
+    }
+    let (target_name, name) = tag.raw.key.split_once('@').unwrap_or(("", &tag.raw.key));
+    name.eq_ignore_ascii_case("R128_TRACK_GAIN")
+        || name.eq_ignore_ascii_case("REPLAYGAIN_TRACK_GAIN")
+        || name.eq_ignore_ascii_case("REPLAYGAIN_TRACK_PEAK")
+        || name.eq_ignore_ascii_case("REPLAYGAIN_REFERENCE_LOUDNESS")
+        || ((name.eq_ignore_ascii_case("REPLAYGAIN_GAIN") || name.eq_ignore_ascii_case("REPLAYGAIN_PEAK"))
+            && is_track_scoped(target_name, true))
 }
 
 fn is_track_scoped(target_name: &str, per_track: bool) -> bool {

@@ -1811,6 +1811,29 @@ mod tests {
     }
 
     #[test]
+    fn given_graines_replaygain_tags_when_comparees_au_corpus_libfuzzer_then_identiques_octet_a_octet() {
+        let seeds = replaygain_tags_seeds();
+        let names = [
+            "01-rg-track.bin",
+            "02-r128-neg.bin",
+            "03-r128-pos.bin",
+            "04-rg-ref-spl.bin",
+            "05-per-track-rg.bin",
+            "06-mkv-track-rg.bin",
+            "07-album-and-nan.bin",
+            "08-conflict.bin",
+        ];
+        assert_eq!(seeds.len(), names.len(), "nombre de graines replaygain_tags different des fichiers attendus");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/replaygain_tags");
+        for (name, expected) in names.iter().zip(seeds.iter()) {
+            let path = dir.join(name);
+            let actual = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("graine libFuzzer manquante ({}) : {e}", path.display()));
+            assert_eq!(&actual, expected, "graine libFuzzer desynchronisee : {name}");
+        }
+    }
+
+    #[test]
     fn given_graines_ac3_when_comparees_au_corpus_libfuzzer_then_identiques_octet_a_octet() {
         let seeds = decode_ac3_seeds();
         let names = [

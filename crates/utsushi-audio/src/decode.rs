@@ -348,7 +348,8 @@ impl AudioDecoderSession {
         if !crate::replaygain::has_single_audio_track(tracks) {
             return None;
         }
-        crate::replaygain::parse_loudness_from_metadata(&mut format.metadata())
+        let allow_per_track = self.masked.is_none() && tracks.len() == 1;
+        crate::replaygain::parse_loudness_from_metadata(&mut format.metadata(), allow_per_track)
     }
 
     /// Position (µs) du prochain bloc : début de l'époque plus les trames déjà émises.
