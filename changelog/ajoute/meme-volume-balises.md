@@ -1,0 +1,2 @@
+- Quand le réglage « Même volume entre les fichiers » est activé, Utsushi lit d'abord le niveau de volume déjà inscrit dans le fichier pour ajuster le son plus vite, et bascule sur l'analyse du signal si cette information manque ou paraît douteuse (#7).
+- Relancer la même piste audio après un blocage au démarrage conserve désormais son réglage de volume au lieu de le remettre à zéro (#7).

@@ -61,13 +61,37 @@ pub fn window_starts_us(duration_us: i64) -> [i64; SAMPLE_WINDOW_COUNT] {
 
 /// Ouvre `file` (poignée en lecture seule, sans chemin) et mesure son volume selon les règles de #7.
 pub fn measure_file(file: File, track_id: Option<u32>) -> Result<Option<LoudnessMeasure>, ErrorCode> {
-    let mut session = AudioDecoderSession::open_track(file, 0, track_id)?;
+    let mut session = AudioDecoderSession::open_track_for_measure(file, track_id)?;
     measure_session(&mut session)
 }
 
-/// Mesure la sonie et la vraie crête d'une session déjà ouverte (intégrale sous 7 min, 40 fenêtres de 10 s au-delà).
+/// Provenance d'une mesure de sonie retournée par [`measure_session_with_source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeasureSource {
+    /// Balise ReplayGain ou R128 validée sans décodage complet ni analyse `ebur128`.
+    Tags,
+    /// Analyse effective du signal PCM par `ebur128`.
+    EbuR128,
+}
+
+/// Mesure la sonie et la vraie crête d'une session déjà ouverte (balises ReplayGain/R128 si valides et piste
+/// audio unique, sinon analyse `ebur128` intégrale sous 7 min ou 40 fenêtres de 10 s au-delà).
 /// Retourne `Ok(None)` si le fichier dépasse 7 min et que le saut est impossible, ou si le flux est silencieux/hors bornes.
 pub fn measure_session(session: &mut AudioDecoderSession) -> Result<Option<LoudnessMeasure>, ErrorCode> {
+    Ok(measure_session_with_source(session)?.map(|(measure, _)| measure))
+}
+
+/// Comme [`measure_session`], en indiquant si le résultat vient des balises ou de l'analyse `ebur128`.
+pub fn measure_session_with_source(
+    session: &mut AudioDecoderSession,
+) -> Result<Option<(LoudnessMeasure, MeasureSource)>, ErrorCode> {
+    if let Some(measure) = session.read_loudness_tags() {
+        return Ok(Some((measure, MeasureSource::Tags)));
+    }
+    Ok(measure_session_ebur128(session)?.map(|measure| (measure, MeasureSource::EbuR128)))
+}
+
+fn measure_session_ebur128(session: &mut AudioDecoderSession) -> Result<Option<LoudnessMeasure>, ErrorCode> {
     match session.duration_us() {
         Some(duration_us) if duration_us > FULL_MEASURE_LIMIT_US => {
             if !session.is_seekable() {

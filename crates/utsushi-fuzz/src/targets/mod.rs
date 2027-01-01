@@ -60,6 +60,7 @@ pub const ALL: &[Target] = &[
     DECODE_AC3,
     IPC,
     IPC_LOUDNESS,
+    REPLAYGAIN_TAGS,
     PREFERENCES,
     RECENT,
     // Le module n'existe que là où le lecteur existe (le fuzzing guidé, sous Linux, ne l'a pas).
@@ -89,6 +90,8 @@ const DECODE_AC3: Target =
 const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check, skeleton: false };
 const IPC_LOUDNESS: Target =
     Target { name: "ipc_loudness", seeds: ipc_loudness_seeds, check: ipc_loudness_check, skeleton: false };
+const REPLAYGAIN_TAGS: Target =
+    Target { name: "replaygain_tags", seeds: replaygain_tags_seeds, check: replaygain_tags_check, skeleton: false };
 const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check, skeleton: false };
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check, skeleton: false };
 #[cfg(any(windows, target_os = "macos"))]
@@ -983,7 +986,92 @@ fn decode_mp3_seeds() -> Vec<Vec<u8>> {
     let avi_aac_raw = minimal_avi_aac_seed(false);
     let avi_aac_adts = minimal_avi_aac_seed(true);
 
-    vec![valid, nested_id3, complex_id3, fake_headers, giant_id3, avi_mp3, avi_aac_raw, avi_aac_adts]
+    // 9. MP3 avec ReplayGain en TXXX ID3v2.3 (exerce le lecteur ID3v2 de la sonde de mesure).
+    let mut id3v2_txxx_rg =
+        build_id3v23_txxx_seed(&[("REPLAYGAIN_TRACK_GAIN", "-6.00 dB"), ("REPLAYGAIN_TRACK_PEAK", "0.80")]);
+    id3v2_txxx_rg.extend_from_slice(&frame);
+    id3v2_txxx_rg.extend_from_slice(&frame);
+
+    // 10. MP3 avec ReplayGain en APEv2 (exerce le lecteur APEv2 de la sonde de mesure).
+    let mut apev2_rg = Vec::with_capacity(frame.len() * 2 + 128);
+    apev2_rg.extend_from_slice(&frame);
+    apev2_rg.extend_from_slice(&frame);
+    apev2_rg.extend_from_slice(&build_apev2_seed(&[
+        ("REPLAYGAIN_TRACK_GAIN", "-4.00 dB"),
+        ("REPLAYGAIN_TRACK_PEAK", "0.50"),
+    ]));
+
+    // 11. MP3 avec trailer ID3v1 (exerce le lecteur ID3v1 de la sonde de mesure).
+    let mut id3v1 = Vec::with_capacity(frame.len() * 2 + 128);
+    id3v1.extend_from_slice(&frame);
+    id3v1.extend_from_slice(&frame);
+    let mut tag = [0u8; 128];
+    tag[0..3].copy_from_slice(b"TAG");
+    tag[3..16].copy_from_slice(b"ZZ-TEST-id3v1");
+    tag[127] = 255;
+    id3v1.extend_from_slice(&tag);
+
+    vec![
+        valid,
+        nested_id3,
+        complex_id3,
+        fake_headers,
+        giant_id3,
+        avi_mp3,
+        avi_aac_raw,
+        avi_aac_adts,
+        id3v2_txxx_rg,
+        apev2_rg,
+        id3v1,
+    ]
+}
+
+fn build_id3v23_txxx_seed(txxx: &[(&str, &str)]) -> Vec<u8> {
+    let mut frames = Vec::new();
+    for (desc, val) in txxx {
+        let mut payload = Vec::new();
+        payload.push(0x00);
+        payload.extend_from_slice(desc.as_bytes());
+        payload.push(0x00);
+        payload.extend_from_slice(val.as_bytes());
+        frames.extend_from_slice(b"TXXX");
+        frames.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frames.extend_from_slice(&[0x00, 0x00]);
+        frames.extend_from_slice(&payload);
+    }
+    let mut out = Vec::with_capacity(10 + frames.len());
+    out.extend_from_slice(b"ID3\x03\x00\x00");
+    out.extend_from_slice(&encode_synchsafe(frames.len()));
+    out.extend_from_slice(&frames);
+    out
+}
+
+fn build_apev2_seed(items: &[(&str, &str)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (k, v) in items {
+        body.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(k.as_bytes());
+        body.push(0x00);
+        body.extend_from_slice(v.as_bytes());
+    }
+    let tag_size = (body.len() + 32) as u32;
+    let item_count = items.len() as u32;
+    let mut out = Vec::with_capacity(64 + body.len());
+    out.extend_from_slice(b"APETAGEX");
+    out.extend_from_slice(&2000u32.to_le_bytes());
+    out.extend_from_slice(&tag_size.to_le_bytes());
+    out.extend_from_slice(&item_count.to_le_bytes());
+    out.extend_from_slice(&0xA000_0000u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 8]);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(b"APETAGEX");
+    out.extend_from_slice(&2000u32.to_le_bytes());
+    out.extend_from_slice(&tag_size.to_le_bytes());
+    out.extend_from_slice(&item_count.to_le_bytes());
+    out.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 8]);
+    out
 }
 
 /// AVI à une piste AAC-LC 48 kHz stéréo de trois chunks fictifs (`ZZ-TEST`), sans index.
@@ -1046,6 +1134,13 @@ pub fn decode_mp3_check(bytes: &[u8]) -> Result<(), String> {
     // Le démultiplexeur AVI est parcouru sans décodeur : sous Linux, la session refuse l'AAC avant tout paquet.
     if utsushi_audio::avi::is_avi_header(bytes) {
         utsushi_audio::avi::walk_for_fuzz(bytes.to_vec(), 64)?;
+    }
+    // Chemin de la sonde de mesure : exerce les vrais lecteurs ID3v2, APEv2 et ID3v1 de Symphonia.
+    if let Ok(mut measure_session) = AudioDecoderSession::open_bytes_for_measure(bytes.to_vec(), Some("mp3"))
+        && let Some(m) = measure_session.read_loudness_tags()
+        && utsushi_audio::revalidate_measure(m.integrated_lufs, m.true_peak_dbtp).is_none()
+    {
+        return Err(format!("mesure balise MP3 hors bornes dans decode_mp3 : {m:?}"));
     }
     let mut session = match AudioDecoderSession::open_bytes(bytes.to_vec(), Some("mp3")) {
         Ok(s) => s,
@@ -1388,6 +1483,53 @@ pub fn ipc_loudness_check(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+// --- Balises ReplayGain / R128 (#7, PR 4) -----------------------------------------------------------
+
+fn replaygain_tags_seeds() -> Vec<Vec<u8>> {
+    vec![
+        b"0\tREPLAYGAIN_TRACK_GAIN=-6.50 dB\n0\tREPLAYGAIN_TRACK_PEAK=0.891251\n".to_vec(),
+        b"0\tR128_TRACK_GAIN=-2560\n".to_vec(),
+        b"0\tR128_TRACK_GAIN=+1280\n".to_vec(),
+        b"0\tREPLAYGAIN_TRACK_GAIN=-4.0 dB\n0\tREPLAYGAIN_REFERENCE_LOUDNESS=89.0 dB\n0\tREPLAYGAIN_TRACK_PEAK=0.5\n"
+            .to_vec(),
+        b"1\tREPLAYGAIN_GAIN=-5.0 dB\n1\tREPLAYGAIN_PEAK=0.75\n".to_vec(),
+        b"0\tTRACK@REPLAYGAIN_GAIN=-3.2 dB\n0\tTRACK@REPLAYGAIN_PEAK=0.9\n".to_vec(),
+        b"0\tALBUM@REPLAYGAIN_GAIN=-6.0 dB\n0\tREPLAYGAIN_TRACK_GAIN=NaN\n".to_vec(),
+        b"0\tREPLAYGAIN_TRACK_GAIN=-6.0 dB\n0\tREPLAYGAIN_TRACK_GAIN=-6.2 dB\n0\tREPLAYGAIN_TRACK_PEAK=0.8\n".to_vec(),
+    ]
+}
+
+/// L'analyseur pur de balises ReplayGain / R128 ne panique jamais et respecte strictement les bornes.
+pub fn replaygain_tags_check(bytes: &[u8]) -> Result<(), String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut entries = Vec::new();
+    for line in text.lines().take(64) {
+        let (per_track, rest) = match line.split_once('\t') {
+            Some((flag, r)) => (flag == "1", r),
+            None => (false, line),
+        };
+        if let Some((key, val)) = rest.split_once('=') {
+            entries.push((key, val, per_track));
+        }
+    }
+    if let Some(m) = utsushi_audio::replaygain::parse_loudness_from_raw_entries(entries) {
+        if !m.integrated_lufs.is_finite() || !(-70.0..=0.0).contains(&m.integrated_lufs) {
+            return Err(format!("sonie balise hors bornes : {}", m.integrated_lufs));
+        }
+        if !m.true_peak_dbtp.is_finite() || !(-90.0..=20.0).contains(&m.true_peak_dbtp) {
+            return Err(format!("crete balise hors bornes : {}", m.true_peak_dbtp));
+        }
+        if utsushi_audio::revalidate_measure(m.integrated_lufs, m.true_peak_dbtp).is_none() {
+            return Err(format!("mesure balise refusee par revalidate_measure : {m:?}"));
+        }
+        let gain = utsushi_audio::normalization_gain_db(m, utsushi_audio::DEFAULT_TARGET_LUFS);
+        if !gain.is_finite() || !(-15.0..=12.0).contains(&gain) {
+            return Err(format!("gain issu de balise hors bornes : {gain}"));
+        }
+    }
+    Ok(())
+}
+
 // --- Préférences (fichier TOML de l'utilisateur) ---------------------------------------------------
 
 fn prefs_seeds() -> Vec<Vec<u8>> {
@@ -1619,11 +1761,27 @@ mod tests {
     #[test]
     fn given_graines_avi_aac_when_parcourues_then_trois_paquets_avant_et_apres_saut() {
         let seeds = decode_mp3_seeds();
-        for seed in &seeds[6..] {
+        for seed in &seeds[6..8] {
             // Trois paquets, puis trois de nouveau après le saut (pré-roll depuis le début).
             assert_eq!(utsushi_audio::avi::walk_for_fuzz(seed.clone(), 64), Ok(6));
         }
         assert_eq!(utsushi_audio::avi::walk_for_fuzz(seeds[6].clone(), 1), Ok(2), "plafond d'itérations");
+    }
+
+    #[test]
+    fn given_graines_mp3_balises_when_sonde_mesure_then_lecteurs_id3_et_ape_atteints() {
+        let seeds = decode_mp3_seeds();
+        let mut s_id3v2 = AudioDecoderSession::open_bytes_for_measure(seeds[8].clone(), Some("mp3"))
+            .expect("graine ID3v2 TXXX ReplayGain");
+        assert!(s_id3v2.read_loudness_tags().is_some(), "ID3v2 TXXX doit produire une mesure");
+
+        let mut s_apev2 = AudioDecoderSession::open_bytes_for_measure(seeds[9].clone(), Some("mp3"))
+            .expect("graine APEv2 ReplayGain");
+        assert!(s_apev2.read_loudness_tags().is_some(), "APEv2 doit produire une mesure");
+
+        let mut s_id3v1 =
+            AudioDecoderSession::open_bytes_for_measure(seeds[10].clone(), Some("mp3")).expect("graine ID3v1");
+        assert!(s_id3v1.read_loudness_tags().is_none(), "ID3v1 sans ReplayGain ne doit pas inventer de mesure");
     }
 
     #[test]
@@ -1638,6 +1796,9 @@ mod tests {
             "06-avi-mp3.bin",
             "07-avi-aac-brut.bin",
             "08-avi-aac-adts.bin",
+            "09-id3v2-txxx-rg.bin",
+            "10-apev2-rg.bin",
+            "11-id3v1.bin",
         ];
         assert_eq!(seeds.len(), names.len(), "nombre de graines MP3 différent des fichiers attendus");
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/decode_mp3");
@@ -1646,6 +1807,29 @@ mod tests {
             let actual = std::fs::read(&path)
                 .unwrap_or_else(|e| panic!("graine libFuzzer manquante ({}) : {e}", path.display()));
             assert_eq!(&actual, expected, "graine libFuzzer désynchronisée : {name}");
+        }
+    }
+
+    #[test]
+    fn given_graines_replaygain_tags_when_comparees_au_corpus_libfuzzer_then_identiques_octet_a_octet() {
+        let seeds = replaygain_tags_seeds();
+        let names = [
+            "01-rg-track.bin",
+            "02-r128-neg.bin",
+            "03-r128-pos.bin",
+            "04-rg-ref-spl.bin",
+            "05-per-track-rg.bin",
+            "06-mkv-track-rg.bin",
+            "07-album-and-nan.bin",
+            "08-conflict.bin",
+        ];
+        assert_eq!(seeds.len(), names.len(), "nombre de graines replaygain_tags different des fichiers attendus");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/replaygain_tags");
+        for (name, expected) in names.iter().zip(seeds.iter()) {
+            let path = dir.join(name);
+            let actual = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("graine libFuzzer manquante ({}) : {e}", path.display()));
+            assert_eq!(&actual, expected, "graine libFuzzer desynchronisee : {name}");
         }
     }
 

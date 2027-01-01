@@ -35,6 +35,7 @@ pub mod normalize;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod output;
 pub mod pcm;
+pub mod replaygain;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod resample;
 #[cfg(any(windows, target_os = "macos"))]
@@ -54,8 +55,8 @@ pub use downmix::{
 pub use equalizer::{EQ_BAND_FREQUENCIES_HZ, EQ_BANDS, EQ_MAX_GAIN_DB, Equalizer, EqualizerPreset};
 pub use limiter::{DEFAULT_CEILING_DBTP, DEFAULT_LOOKAHEAD_MS, TruePeakLimiter};
 pub use measure::{
-    FULL_MEASURE_LIMIT_US, SAMPLE_WINDOW_COUNT, SAMPLE_WINDOW_US, measure_file, measure_session, measure_session_full,
-    revalidate_measure, window_starts_us,
+    FULL_MEASURE_LIMIT_US, MeasureSource, SAMPLE_WINDOW_COUNT, SAMPLE_WINDOW_US, measure_file, measure_session,
+    measure_session_full, measure_session_with_source, revalidate_measure, window_starts_us,
 };
 #[cfg(any(windows, target_os = "macos"))]
 pub use measure::{measure_file_confined, measure_file_confined_cancellable};
