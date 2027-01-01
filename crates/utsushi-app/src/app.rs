@@ -1897,17 +1897,19 @@ impl App {
         if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
             eprintln!("[SPIKE] enter choose_capture_dir");
         }
-        let title = self.main.global::<Texts>().get_dialog_capture_folder().to_string();
-        let picked = dialog::pick_folder(Some(self.main_hwnd), &title);
-        #[cfg(feature = "test-hooks")]
-        if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
-            eprintln!("[SPIKE] exit choose_capture_dir ok={}", picked.is_ok());
-        }
-        if let Ok(Some(dir)) = picked {
-            let saved = self.data.borrow_mut().set_capture_dir(Some(dir));
-            self.note.set(PanelNote::from(saved));
-            self.sync_data();
-        }
+        after_redraw_dialog(|app| {
+            let title = app.main.global::<Texts>().get_dialog_capture_folder().to_string();
+            let picked = dialog::pick_folder(Some(app.main_hwnd), &title);
+            #[cfg(feature = "test-hooks")]
+            if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
+                eprintln!("[SPIKE] exit choose_capture_dir ok={}", picked.is_ok());
+            }
+            if let Ok(Some(dir)) = picked {
+                let saved = app.data.borrow_mut().set_capture_dir(Some(dir));
+                app.note.set(PanelNote::from(saved));
+                app.sync_data();
+            }
+        });
     }
 
     /// Capture l'image affichee D'ABORD, puis demande le dossier si besoin (maquette etats 4 et 6), puis ecrit (issue #75).
@@ -2031,25 +2033,27 @@ impl App {
         self.model.borrow_mut().set_capture_prompt_open(false);
         self.main.set_capture_prompt(0);
         let Some((capture, flight_guard)) = self.pending_capture.borrow_mut().take() else { return };
-        let title = self.main.global::<Texts>().get_dialog_capture_folder().to_string();
-        #[cfg(feature = "test-hooks")]
-        if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
-            eprintln!("[SPIKE] before pick_folder in on_capture_prompt_choose");
-        }
-        let picked = dialog::pick_folder(Some(self.main_hwnd), &title);
-        #[cfg(feature = "test-hooks")]
-        if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
-            eprintln!("[SPIKE] after pick_folder in on_capture_prompt_choose ok={}", picked.is_ok());
-        }
-        let Ok(Some(dir)) = picked else {
-            drop(flight_guard);
-            return;
-        };
-        let saved = self.data.borrow_mut().set_capture_dir(Some(dir.clone()));
-        self.note.set(PanelNote::from(saved));
-        self.sync_data();
-        let note = crate::capture::capture_dir_save_note(saved);
-        self.save_captured_frame(capture, dir, note, flight_guard);
+        after_redraw_dialog(move |app| {
+            let title = app.main.global::<Texts>().get_dialog_capture_folder().to_string();
+            #[cfg(feature = "test-hooks")]
+            if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
+                eprintln!("[SPIKE] before pick_folder in on_capture_prompt_choose");
+            }
+            let picked = dialog::pick_folder(Some(app.main_hwnd), &title);
+            #[cfg(feature = "test-hooks")]
+            if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
+                eprintln!("[SPIKE] after pick_folder in on_capture_prompt_choose ok={}", picked.is_ok());
+            }
+            let Ok(Some(dir)) = picked else {
+                drop(flight_guard);
+                return;
+            };
+            let saved = app.data.borrow_mut().set_capture_dir(Some(dir.clone()));
+            app.note.set(PanelNote::from(saved));
+            app.sync_data();
+            let note = crate::capture::capture_dir_save_note(saved);
+            app.save_captured_frame(capture, dir, note, flight_guard);
+        });
     }
 
     #[cfg(feature = "test-hooks")]
@@ -2165,15 +2169,17 @@ impl App {
     /// « Ajouter un dossier... » : dialogue de dossier de Windows, puis la liste d'exclusion (C93, C95). Le chemin
     /// choisi n'est ni journalisé ni mis dans un message : seul un code est montré.
     fn add_excluded(&self) {
-        let title = self.main.global::<Texts>().get_dialog_pick_folder().to_string();
-        match dialog::pick_folder(Some(self.main_hwnd), &title) {
-            Ok(Some(dir)) => {
-                let note = self.data.borrow_mut().add_exclusion(&dir);
-                self.after_exclusion(note);
+        after_redraw_dialog(|app| {
+            let title = app.main.global::<Texts>().get_dialog_pick_folder().to_string();
+            match dialog::pick_folder(Some(app.main_hwnd), &title) {
+                Ok(Some(dir)) => {
+                    let note = app.data.borrow_mut().add_exclusion(&dir);
+                    app.after_exclusion(note);
+                }
+                Ok(None) => {}
+                Err(_) => app.after_exclusion(ExclusionNote::NotAFolder),
             }
-            Ok(None) => {}
-            Err(_) => self.after_exclusion(ExclusionNote::NotAFolder),
-        }
+        });
     }
 
     fn after_exclusion(&self, note: ExclusionNote) {
@@ -4389,6 +4395,19 @@ fn apply_refuse_open(
     (effects, Some(EngineCommand::Close))
 }
 
+/// Laisse winit traiter le `WM_PAINT` en attente hors `call_event_handler` avant d'ouvrir un dialogue modal Windows :
+/// sans cela, lorsqu'un logiciel tiers remplace le dialogue de fichiers de Windows, la boucle modale peut figer la
+/// fenêtre principale (boucle `RDW_INTERNALPAINT`).
+fn after_redraw_dialog(run: impl FnOnce(&App) + 'static) {
+    let mut run = Some(run);
+    Timer::single_shot(Duration::from_millis(20), move || {
+        let Some(run) = run.take() else { return };
+        if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+            run(&app);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     /// La saisie directe du début passe par le même enregistrement et le même message que la ligne « ici ».
@@ -5817,5 +5836,50 @@ mod tests {
         let handler = &mac[mac.find("fn on_failed(&self, error: UserError)").expect("on_failed")..];
         let handler = &handler[..handler.find("playlist_opening").expect("suite de on_failed")];
         assert!(handler.contains("self.cancel_pending_capture();"), "macOS");
+    }
+
+    /// Sous Windows, ouvrir `pick_folder` depuis un bouton de la fenêtre principale pendant qu'un `WM_PAINT` est en
+    /// attente peut figer la fenêtre lorsqu'un logiciel tiers remplace le dialogue de fichiers de Windows (boucle
+    /// `RDW_INTERNALPAINT`). `on_capture_prompt_choose`, `choose_capture_dir` et `add_excluded` passent tous par
+    /// `after_redraw_dialog` (`Timer::single_shot`), en conservant `main_hwnd` comme propriétaire modal.
+    #[test]
+    fn windows_folder_dialogs_from_main_window_defer_after_redraw() {
+        let source = include_str!("app.rs");
+
+        let helper_start = source.find("fn after_redraw_dialog(").expect("after_redraw_dialog");
+        let helper_body = &source[helper_start..(helper_start + 500).min(source.len())];
+        assert!(helper_body.contains("Timer::single_shot("), "report par Timer::single_shot apres redessin");
+        assert!(
+            !helper_body.contains("invoke_from_event_loop"),
+            "invoke_from_event_loop s'execute avant WM_PAINT et ne leve pas la boucle RDW_INTERNALPAINT"
+        );
+
+        let start = source.find("fn on_capture_prompt_choose(&self)").expect("on_capture_prompt_choose");
+        let rest = &source[start..];
+        let end = rest.find("fn on_capture_prompt_cancel(&self)").expect("fin on_capture_prompt_choose");
+        let body = &rest[..end];
+        let close_pos = body.find("self.main.set_capture_prompt(0);").expect("fermeture ecran capture");
+        let defer_pos = body.find("after_redraw_dialog(").expect("report via after_redraw_dialog");
+        let pick_pos = body
+            .find("dialog::pick_folder(Some(app.main_hwnd), &title)")
+            .expect("pick_folder modal avec owner main_hwnd");
+        assert!(close_pos < defer_pos, "set_capture_prompt(0) doit preceder after_redraw_dialog");
+        assert!(defer_pos < pick_pos, "pick_folder doit etre ouvert dans after_redraw_dialog");
+        assert!(body.contains("drop(flight_guard);"), "la garde doit etre liberee en cas d'annulation ou fermeture");
+
+        for (name, next) in [
+            ("fn choose_capture_dir(&self)", "fn capture_image_to_file(&self)"),
+            ("fn add_excluded(&self)", "fn after_exclusion(&self"),
+        ] {
+            let s = source.find(name).expect(name);
+            let r = &source[s..];
+            let e = r.find(next).expect(next);
+            let b = &r[..e];
+            assert!(b.contains("after_redraw_dialog("), "{name} doit passer par after_redraw_dialog");
+            assert!(
+                b.contains("dialog::pick_folder(Some(app.main_hwnd), &title)"),
+                "{name} doit garder main_hwnd comme proprietaire modal"
+            );
+        }
     }
 }
