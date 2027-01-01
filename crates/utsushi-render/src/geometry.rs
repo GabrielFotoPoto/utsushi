@@ -27,6 +27,51 @@ pub fn display_aspect(width: u32, height: u32, sar: Option<(u32, u32)>) -> (u32,
     (u32::try_from(w / a).unwrap_or(u32::MAX), u32::try_from(h / a).unwrap_or(u32::MAX))
 }
 
+/// Borne d'une dimension de capture (en pixels), avant toute allocation memoire (critere 8).
+pub const MAX_CAPTURE_DIM: u32 = 16_384;
+/// Borne de taille du tampon BGRA de capture (256 Mio = 64 millions de pixels, couvre la 8K).
+pub const MAX_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Dimensions cibles d'une capture d'image a la taille d'origine du film, corrigees du ratio d'affichage (SAR).
+/// Bornees par `MAX_CAPTURE_DIM` et `MAX_CAPTURE_BYTES` avant toute allocation. `None` si une dimension est nulle
+/// ou depasse les bornes.
+pub fn capture_dimensions(width: u32, height: u32, display_aspect: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (target_w, target_h) = match display_aspect.filter(|&(aw, ah)| aw > 0 && ah > 0) {
+        Some((aw, ah)) => {
+            let lhs = u128::from(width) * u128::from(ah);
+            let rhs = u128::from(height) * u128::from(aw);
+            if lhs == rhs {
+                (u64::from(width), u64::from(height))
+            } else if lhs < rhs {
+                // Pixels plus larges que hauts : garder la hauteur d'origine et etendre la largeur.
+                let num = u128::from(height) * u128::from(aw);
+                let den = u128::from(ah);
+                let scaled_w = ((num + den / 2) / den).max(1);
+                (u64::try_from(scaled_w).ok()?, u64::from(height))
+            } else {
+                // Pixels plus hauts que larges : garder la largeur d'origine et etendre la hauteur.
+                let num = u128::from(width) * u128::from(ah);
+                let den = u128::from(aw);
+                let scaled_h = ((num + den / 2) / den).max(1);
+                (u64::from(width), u64::try_from(scaled_h).ok()?)
+            }
+        }
+        None => (u64::from(width), u64::from(height)),
+    };
+    if target_w == 0 || target_h == 0 || target_w > u64::from(MAX_CAPTURE_DIM) || target_h > u64::from(MAX_CAPTURE_DIM)
+    {
+        return None;
+    }
+    let bytes = target_w.checked_mul(target_h)?.checked_mul(4)?;
+    if bytes > MAX_CAPTURE_BYTES {
+        return None;
+    }
+    Some((target_w as u32, target_h as u32))
+}
+
 /// Plus grand rectangle de rapport `video_width : video_height` contenu dans la surface, centré
 /// (bandes noires de part et d'autre). `None` si l'une des dimensions est nulle : rien à dessiner.
 pub fn fit_rect(video_width: u32, video_height: u32, surface_width: u32, surface_height: u32) -> Option<Rect> {
@@ -147,5 +192,22 @@ mod tests {
         let huge = LogicalRect { x: f32::MAX, y: 0.0, width: f32::MAX, height: f32::NAN };
         let p = to_physical(huge, 4.0);
         assert_eq!((p.x, p.height), (i32::MAX, 1));
+    }
+
+    #[test]
+    fn capture_dimensions_applique_sar_et_borne_allocations() {
+        // Pixels carres : dimensions d'origine conservees.
+        assert_eq!(capture_dimensions(1920, 1080, Some((16, 9))), Some((1920, 1080)));
+        assert_eq!(capture_dimensions(1920, 1080, None), Some((1920, 1080)));
+        // 720x576 avec SAR 64:45 -> ratio 16:9 -> 1024x576 (aucune perte verticale, proportions vues a l'ecran).
+        assert_eq!(capture_dimensions(720, 576, Some((16, 9))), Some((1024, 576)));
+        // Video plus haute que large apres SAR (ex. 1920x1080 en 4:3 -> 1920x1440).
+        assert_eq!(capture_dimensions(1920, 1080, Some((4, 3))), Some((1920, 1440)));
+        // Dimensions nulles ou hors bornes refusees avant allocation.
+        assert_eq!(capture_dimensions(0, 1080, None), None);
+        assert_eq!(capture_dimensions(1920, 0, None), None);
+        assert_eq!(capture_dimensions(MAX_CAPTURE_DIM + 1, 1080, None), None);
+        // 16384 x 16384 x 4 = 1 Gio > MAX_CAPTURE_BYTES (256 Mio) -> refuse.
+        assert_eq!(capture_dimensions(16_384, 16_384, None), None);
     }
 }

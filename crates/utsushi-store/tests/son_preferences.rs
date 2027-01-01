@@ -48,6 +48,7 @@ audio_remember = false
         always_on_top: true,
         start_fullscreen: true,
         magnetic_edges: false,
+        show_chapter_markers: true,
         window: Some(WindowPlacement { x: -120, y: 40, width: 1280, height: 720 }),
         subtitle: SubtitleStyle {
             size: 70,
@@ -63,6 +64,7 @@ audio_remember = false
         subtitle_choice: Some(SubtitleChoice { kind: SubtitleKind::Forced, shown: true }),
         audio_language: Some(SubtitleLanguage::ENGLISH),
         remember_audio: false,
+        capture_dir: None,
         audio_clear_voices: false,
         audio_clear_voices_db: 4,
         audio_night_mode: false,
