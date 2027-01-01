@@ -1,0 +1,1 @@
+- **Nom dans « Ouvrir avec » sous Windows** : le programme s'affiche « Utsushi » au lieu de « utsushi.exe », grâce aux informations de version de l'exécutable et au nom convivial des quatre types de fichiers.

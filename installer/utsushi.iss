@@ -84,15 +84,19 @@ Name: "{autoprograms}\Utsushi"; Filename: "{app}\utsushi.exe"; Comment: "Utsushi
 ; ProgIDs par extension lisible (FORMATS playable: true : mp4, mov, mkv, avi).
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mp4"; ValueType: string; ValueName: ""; ValueData: "Video MP4"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mp4\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\utsushi.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mp4\shell\open"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Utsushi"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mp4\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\utsushi.exe"" -- ""%1"""; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mov"; ValueType: string; ValueName: ""; ValueData: "Video MOV"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mov\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\utsushi.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mov\shell\open"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Utsushi"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mov\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\utsushi.exe"" -- ""%1"""; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mkv"; ValueType: string; ValueName: ""; ValueData: "Video MKV"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mkv\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\utsushi.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mkv\shell\open"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Utsushi"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.mkv\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\utsushi.exe"" -- ""%1"""; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.avi"; ValueType: string; ValueName: ""; ValueData: "Video AVI"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.avi\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\utsushi.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.avi\shell\open"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Utsushi"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Utsushi.Media.avi\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\utsushi.exe"" -- ""%1"""; Flags: uninsdeletekey
 
 ; Candidat « Ouvrir avec » additif, sans toucher au defaut ni a UserChoice.
