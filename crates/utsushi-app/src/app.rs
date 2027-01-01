@@ -2007,16 +2007,26 @@ impl App {
         self.model.borrow_mut().set_capture_prompt_open(false);
         self.main.set_capture_prompt(0);
         let Some((capture, flight_guard)) = self.pending_capture.borrow_mut().take() else { return };
-        let title = self.main.global::<Texts>().get_dialog_capture_folder().to_string();
-        let Ok(Some(dir)) = dialog::pick_folder(Some(self.main_hwnd), &title) else {
-            drop(flight_guard);
-            return;
-        };
-        let saved = self.data.borrow_mut().set_capture_dir(Some(dir.clone()));
-        self.note.set(PanelNote::from(saved));
-        self.sync_data();
-        let note = crate::capture::capture_dir_save_note(saved);
-        self.save_captured_frame(capture, dir, note, flight_guard);
+        let mut payload = Some((capture, flight_guard));
+        // Laisser winit traiter le WM_PAINT declenche par `set_capture_prompt(0)` hors `call_event_handler` :
+        // ouvrir le dialogue modal pendant qu'un WM_PAINT est en attente fait boucler winit sur RDW_INTERNALPAINT.
+        Timer::single_shot(Duration::from_millis(20), move || {
+            let Some((capture, flight_guard)) = payload.take() else { return };
+            let Some(app) = APP.with(|slot| slot.borrow().clone()) else {
+                drop(flight_guard);
+                return;
+            };
+            let title = app.main.global::<Texts>().get_dialog_capture_folder().to_string();
+            let Ok(Some(dir)) = dialog::pick_folder(Some(app.main_hwnd), &title) else {
+                drop(flight_guard);
+                return;
+            };
+            let saved = app.data.borrow_mut().set_capture_dir(Some(dir.clone()));
+            app.note.set(PanelNote::from(saved));
+            app.sync_data();
+            let note = crate::capture::capture_dir_save_note(saved);
+            app.save_captured_frame(capture, dir, note, flight_guard);
+        });
     }
 
     fn on_capture_prompt_cancel(&self) {
@@ -5707,5 +5717,29 @@ mod tests {
         let handler = &mac[mac.find("fn on_failed(&self, error: UserError)").expect("on_failed")..];
         let handler = &handler[..handler.find("playlist_opening").expect("suite de on_failed")];
         assert!(handler.contains("self.cancel_pending_capture();"), "macOS");
+    }
+
+    /// Sous Windows, `on_capture_prompt_choose` ferme l'écran de capture (`set_capture_prompt(0)`) puis attend
+    /// que le `WM_PAINT` soit traité avant d'ouvrir le dialogue modal `pick_folder` (sinon winit boucle sur
+    /// `RDW_INTERNALPAINT` pendant la boucle modale). Le propriétaire modal `main_hwnd` reste conservé.
+    #[test]
+    fn windows_capture_prompt_choose_defers_folder_dialog_after_redraw() {
+        let source = include_str!("app.rs");
+        let start = source.find("fn on_capture_prompt_choose(&self)").expect("on_capture_prompt_choose");
+        let rest = &source[start..];
+        let end = rest.find("fn on_capture_prompt_cancel(&self)").expect("fin on_capture_prompt_choose");
+        let body = &rest[..end];
+        let close_pos = body.find("self.main.set_capture_prompt(0);").expect("fermeture ecran capture");
+        let timer_pos = body.find("Timer::single_shot(").expect("report par Timer::single_shot apres redessin");
+        let pick_pos = body
+            .find("dialog::pick_folder(Some(app.main_hwnd), &title)")
+            .expect("pick_folder modal avec owner main_hwnd");
+        assert!(close_pos < timer_pos, "set_capture_prompt(0) doit preceder Timer::single_shot");
+        assert!(timer_pos < pick_pos, "pick_folder doit etre ouvert dans Timer::single_shot");
+        assert!(
+            !body.contains("invoke_from_event_loop"),
+            "invoke_from_event_loop s'execute avant WM_PAINT et ne leve pas la boucle RDW_INTERNALPAINT"
+        );
+        assert!(body.contains("drop(flight_guard);"), "la garde doit etre liberee en cas d'annulation ou fermeture");
     }
 }
