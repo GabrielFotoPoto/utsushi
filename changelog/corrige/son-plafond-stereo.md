@@ -1,0 +1,1 @@
+- **Son abîmé trop fort à bas volume** : en mono et en stéréo, ou à l'instant où le Mode nuit ou l'égaliseur s'active, une trame abîmée pouvait sortir au niveau maximal même avec un volume réduit. Ses crêtes sont maintenant bornées à 2 fois le maximum normal avant le volume ; un son normal n'est pas modifié.
