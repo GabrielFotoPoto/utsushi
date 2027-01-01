@@ -1,11 +1,11 @@
 # Notice macOS (Apple Silicon)
 
-Utsushi `0.6.0-rc.2` pour les Mac Apple Silicon, pré-version non signée par Apple. Les nouveautés du son (égaliseur 5 bandes, comme Voix claires, Mode nuit, décalage audio/vidéo et piste audio externe) et la fenêtre « À propos » visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le même numéro de version et bénéficie de la navigation par chapitres, de la capture d'image et du son AAC des AVI. Version minimale annoncée : macOS 15, **jamais essayée** ; essayé seulement sur macOS 27 (pas de vrai Mac sur cette pré-version).
+Utsushi `0.6.0` pour les Mac Apple Silicon, version finale non signée par Apple. Les nouveautés du son (égaliseur 5 bandes, comme Voix claires, Mode nuit, décalage audio/vidéo et piste audio externe) et la fenêtre « À propos » visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le même numéro de version et bénéficie de la navigation par chapitres, de la capture d'image et du son AAC des AVI. Version minimale annoncée : macOS 15, **jamais essayée** ; essayé seulement sur macOS 27 (pas de vrai Mac sur cette version).
 
 **À savoir**
 
 - **Préférences et retour en arrière vers `0.5.0`** : `preferences.toml` reste en version 4. La `0.5.0` le relit tant qu'aucun des nouveaux réglages (repères de chapitres désactivés, dossier de capture choisi, ou égaliseur hors « Plat ») n'y est écrit, et le refuse entièrement (elle ne relit aucun réglage, mode privé compris, le laisse intact, démarre avec valeurs par défaut, mode privé désactivé) si un fichier contenant ces clés est repris sous `0.5.0`. Gardez une copie de `preferences.toml` avant mise à jour si vous comptez revenir en `0.5.0`.
-- **Non vérifié** : écoute réelle, AVI réels (essais sur vidéos fictives seulement), HE-AAC et 5.1 en AVI, AVI faits par d'autres outils que `ffmpeg`, AVI MPEG-4 avec `HEC = 1` ou données partitionnées (inchangés), vrai Mac (compilation et exécution sur macOS pour cette pré-version vérifiées par la CI macOS uniquement), changement de piste très rapide, bref gel d'image, bip éventuel après la dernière image, sortie Bluetooth, macOS 15.
+- **Non vérifié** : écoute réelle, AVI réels (essais sur vidéos fictives seulement), HE-AAC et 5.1 en AVI, AVI faits par d'autres outils que `ffmpeg`, AVI MPEG-4 avec `HEC = 1` ou données partitionnées (inchangés), vrai Mac (compilation et exécution sur macOS pour cette version vérifiées par la CI macOS uniquement), changement de piste très rapide, bref gel d'image, bip éventuel après la dernière image, sortie Bluetooth, macOS 15.
 
 ## 1. Contenu
 
