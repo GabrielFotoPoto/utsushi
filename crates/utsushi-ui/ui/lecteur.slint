@@ -87,6 +87,8 @@ export component MainWindow inherits Window {
     in property <int> goto-error-code: 0;
     in property <string> goto-error-input;
     in property <string> goto-duration-text: "00:00";
+    in property <bool> goto-intro: false;
+    in property <string> goto-prefill;
     // Le temps de droite est le temps restant (`duration-text` vaut alors « -mm:ss »).
     in property <bool> remaining: false;
     in property <int> rate: 100;
@@ -600,10 +602,30 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if root.goto-open : GotoRow {
+                if root.goto-open && root.goto-intro : GotoRow {
                     duration-text: root.goto-duration-text;
                     error-code: root.goto-error-code;
                     error-input: root.goto-error-input;
+                    title: Texts.menu-intro;
+                    label-text: "";
+                    placeholder: Texts.menu-intro-input-placeholder;
+                    go-text: Texts.validate;
+                    hint-text: Texts.menu-intro-input-hint;
+                    initial-text: root.goto-prefill;
+                    intro: true;
+                    submit(text) => { root.goto-submit(text); }
+                    cancel => { root.action("close-goto"); }
+                }
+                if root.goto-open && !root.goto-intro : GotoRow {
+                    duration-text: root.goto-duration-text;
+                    error-code: root.goto-error-code;
+                    error-input: root.goto-error-input;
+                    label-text: Texts.goto-label;
+                    placeholder: Texts.goto-placeholder;
+                    go-text: Texts.goto-go;
+                    hint-text: Texts.goto-hint(root.goto-duration-text);
+                    initial-text: "";
+                    intro: false;
                     submit(text) => { root.goto-submit(text); }
                     cancel => { root.action("close-goto"); }
                 }

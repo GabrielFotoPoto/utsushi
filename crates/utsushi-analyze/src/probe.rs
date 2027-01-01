@@ -33,7 +33,7 @@ use crate::error::ProbeError;
 use crate::isobmff::{BoxHeader, HeaderError, codec_of, decode_box_header};
 use crate::limits::{
     MAX_BOXES, MAX_BYTES_READ, MAX_DEMUX_OPEN_ELEMENTS, MAX_EBML_DEPTH, MAX_EBML_ELEMENT_SIZE, MAX_EBML_ELEMENTS,
-    MAX_EBML_HEADER_SIZE, MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_MOOV_SIZE,
+    MAX_EBML_HEADER_SIZE, MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_MOOV_SIZE, MAX_TOP_LEVEL_HEADER_BYTES,
 };
 
 type Result<T> = std::result::Result<T, ProbeError>;
@@ -610,6 +610,7 @@ impl<R: Read + Seek> Prober<R> {
         let mut budget_error = None;
         let result = {
             let in_cues = Cell::new(false);
+            let in_top_level = Cell::new(false);
             let counted = BudgetedReader {
                 inner: &mut self.reader,
                 bytes_read: &mut self.bytes_read,
@@ -617,10 +618,14 @@ impl<R: Read + Seek> Prober<R> {
                 in_cues: &in_cues,
                 cues_bytes: 0,
                 cues_limit: MAX_INDEX_BYTES,
+                in_top_level: &in_top_level,
+                top_level_bytes: 0,
+                top_level_limit: MAX_TOP_LEVEL_HEADER_BYTES,
                 exceeded: &mut budget_error,
             };
             let mut cues_hook = |active: bool| in_cues.set(active);
-            match MkvDemuxer::open_with_cues_hook(counted, &mut cues_hook) {
+            let mut top_level_hook = |active: bool| in_top_level.set(active);
+            match MkvDemuxer::open_with_hooks(counted, &mut cues_hook, &mut top_level_hook) {
                 Ok(demux) => {
                     let cfg = demux.video_config();
                     let duration_ms = cfg.duration_us.checked_div(1_000).unwrap_or(0);
@@ -1456,8 +1461,8 @@ fn is_ebml_master(id: u64) -> bool {
 }
 
 /// Lecteur compté partagé avec `MkvDemuxer::open` lors de l'enrichissement de la sonde MKV : chaque
-/// octet lu alimente `MAX_BYTES_READ`, sauf pendant l'analyse d'un `Cues` où il alimente le budget
-/// séparé `MAX_INDEX_BYTES`.
+/// octet lu alimente `MAX_BYTES_READ`, sauf pendant l'analyse d'un `Cues` (`MAX_INDEX_BYTES`) ou la
+/// lecture d'un en-tête de premier niveau du `Segment` (`MAX_TOP_LEVEL_HEADER_BYTES`).
 struct BudgetedReader<'a, R> {
     inner: &'a mut R,
     bytes_read: &'a mut u64,
@@ -1465,6 +1470,9 @@ struct BudgetedReader<'a, R> {
     in_cues: &'a Cell<bool>,
     cues_bytes: u64,
     cues_limit: u64,
+    in_top_level: &'a Cell<bool>,
+    top_level_bytes: u64,
+    top_level_limit: u64,
     exceeded: &'a mut Option<ProbeError>,
 }
 
@@ -1473,46 +1481,68 @@ impl<R: Read> Read for BudgetedReader<'_, R> {
         if buf.is_empty() {
             return Ok(0);
         }
+        if self.in_top_level.get() {
+            return Self::read_budgeted(
+                self.inner,
+                buf,
+                &mut self.top_level_bytes,
+                self.top_level_limit,
+                self.exceeded,
+                ProbeError::ReadBudgetExceeded,
+                "top-level header budget exceeded",
+            );
+        }
         if self.in_cues.get() {
-            if self.cues_bytes >= self.cues_limit {
-                if self.exceeded.is_none() {
-                    *self.exceeded = Some(ProbeError::IndexTooLarge);
-                }
-                return Err(std::io::Error::other("cues index budget exceeded"));
-            }
-            let remaining = self.cues_limit.saturating_sub(self.cues_bytes);
-            let want = usize::try_from(remaining.saturating_add(1)).unwrap_or(buf.len()).min(buf.len());
-            let Some(slice) = buf.get_mut(..want) else {
-                return Ok(0);
-            };
-            let n = self.inner.read(slice)?;
-            self.cues_bytes = self.cues_bytes.saturating_add(n as u64);
-            if self.cues_bytes > self.cues_limit {
-                if self.exceeded.is_none() {
-                    *self.exceeded = Some(ProbeError::IndexTooLarge);
-                }
-                return Err(std::io::Error::other("cues index budget exceeded"));
-            }
-            return Ok(n);
+            return Self::read_budgeted(
+                self.inner,
+                buf,
+                &mut self.cues_bytes,
+                self.cues_limit,
+                self.exceeded,
+                ProbeError::IndexTooLarge,
+                "cues index budget exceeded",
+            );
         }
-        if *self.bytes_read >= self.limit {
-            if self.exceeded.is_none() {
-                *self.exceeded = Some(ProbeError::ReadBudgetExceeded);
+        Self::read_budgeted(
+            self.inner,
+            buf,
+            self.bytes_read,
+            self.limit,
+            self.exceeded,
+            ProbeError::ReadBudgetExceeded,
+            "read budget exceeded",
+        )
+    }
+}
+
+impl<R: Read> BudgetedReader<'_, R> {
+    fn read_budgeted(
+        inner: &mut R,
+        buf: &mut [u8],
+        used: &mut u64,
+        limit: u64,
+        exceeded: &mut Option<ProbeError>,
+        error: ProbeError,
+        message: &'static str,
+    ) -> std::io::Result<usize> {
+        if *used >= limit {
+            if exceeded.is_none() {
+                *exceeded = Some(error);
             }
-            return Err(std::io::Error::other("read budget exceeded"));
+            return Err(std::io::Error::other(message));
         }
-        let remaining = self.limit.saturating_sub(*self.bytes_read);
+        let remaining = limit.saturating_sub(*used);
         let want = usize::try_from(remaining.saturating_add(1)).unwrap_or(buf.len()).min(buf.len());
         let Some(slice) = buf.get_mut(..want) else {
             return Ok(0);
         };
-        let n = self.inner.read(slice)?;
-        *self.bytes_read = self.bytes_read.saturating_add(n as u64);
-        if *self.bytes_read > self.limit {
-            if self.exceeded.is_none() {
-                *self.exceeded = Some(ProbeError::ReadBudgetExceeded);
+        let n = inner.read(slice)?;
+        *used = used.saturating_add(n as u64);
+        if *used > limit {
+            if exceeded.is_none() {
+                *exceeded = Some(error);
             }
-            return Err(std::io::Error::other("read budget exceeded"));
+            return Err(std::io::Error::other(message));
         }
         Ok(n)
     }

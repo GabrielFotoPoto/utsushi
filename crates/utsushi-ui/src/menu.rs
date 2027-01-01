@@ -257,6 +257,8 @@ pub enum MenuTarget {
     ScaleSubmenu,
     /// « Commencer les vidéos de ce dossier ici », avec la position montrée.
     IntroSet(u32),
+    /// « Choisir le début... » : ouvre la boîte de saisie du début.
+    IntroChoose,
     /// « Ne plus passer le début ».
     IntroForget,
     /// « Désactivés » : plus aucun sous-titre à l'écran.
@@ -379,6 +381,7 @@ impl MenuItem {
             MenuTarget::SubtitleSubmenu => "subtitles-submenu",
             MenuTarget::IntroSubmenu => "intro-submenu",
             MenuTarget::IntroSet(_) => "intro-set",
+            MenuTarget::IntroChoose => "intro-choose",
             MenuTarget::IntroForget => "intro-forget",
             MenuTarget::ScaleSubmenu => "scale-submenu",
             MenuTarget::SubtitleOff => "subtitles-off",
@@ -429,6 +432,8 @@ pub enum MenuStep {
     DisableSubtitles,
     /// Fermer le menu et retenir ce début pour le dossier.
     SetIntro(u32),
+    /// Fermer le menu et ouvrir la boîte de saisie du début du dossier.
+    ChooseIntro,
     /// Fermer le menu et ne plus passer le début du dossier.
     ForgetIntro,
     /// Fermer le menu sans rien faire.
@@ -636,6 +641,7 @@ impl ContextMenu {
         let retained = menu.retained.map(time);
         self.intro = vec![
             MenuItem::row(MenuTarget::IntroSet(menu.position_secs), time(menu.position_secs), false, !menu.settable),
+            MenuItem::row(MenuTarget::IntroChoose, String::new(), false, false),
             MenuItem::row(MenuTarget::IntroForget, retained.unwrap_or_default(), false, menu.retained.is_none()),
         ];
         self.main.push(MenuItem::row(MenuTarget::IntroSubmenu, String::new(), false, false));
@@ -795,6 +801,7 @@ impl ContextMenu {
                     | MenuTarget::AudioTrack(_)
                     | MenuTarget::SubtitleEmbedded(_)
                     | MenuTarget::IntroSet(_)
+                    | MenuTarget::IntroChoose
                     | MenuTarget::IntroForget
                     | MenuTarget::IntroSubmenu
                     | MenuTarget::ScaleSubmenu
@@ -814,6 +821,7 @@ impl ContextMenu {
                     MenuTarget::SubtitleOff => MenuStep::DisableSubtitles,
                     MenuTarget::IntroSubmenu => self.open_level(MenuLevel::Intro),
                     MenuTarget::IntroSet(secs) => MenuStep::SetIntro(secs),
+                    MenuTarget::IntroChoose => MenuStep::ChooseIntro,
                     MenuTarget::IntroForget => MenuStep::ForgetIntro,
                     MenuTarget::ScaleSubmenu => self.open_level(MenuLevel::Scale),
                 };
