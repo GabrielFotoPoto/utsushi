@@ -22,7 +22,7 @@ Code : `crates/utsushi-render` (issue #45, [lot 1](LOT-1.md), D1 option b). Le r
 2. Donner `renderer.luid()` au décodeur ; à réception de `PoolInit`, `import_pool(&pool, SourceProcess::Child(poignée du fils))`. Un autre LUID est refusé **avant** toute duplication (C12). Le rapport dit la matrice appliquée ; si `must_be_reported()`, l'interface le signale (C5).
 3. À chaque `FrameReady` : `show(slot, fence_val)` attend la fence au plus 2 s (C13), dessine, présente. Après chaque image : `take_releasable()` donne les emplacements à rendre par `FrameRelease` (remplacés **et** lus en entier par le GPU).
 4. Seek : `quiesce_for_seek()` **avant** d'émettre le `Seek` (le fils peut réécrire les textures dès qu'il le traite) ; l'écran reste noir jusqu'à la première image de la nouvelle époque. Fin de session : `release_pool()`.
-5. Toute `RenderError` avec `blames_child()` arrête le fils ; la perte du périphérique (`DeviceLost`) affiche l'erreur et propose de rouvrir le fichier (#26, hors lot 1).
+5. Toute `RenderError` avec `blames_child()` arrête le fils ; sur une perte du périphérique (`is_device_lost`), le moteur détruit le rendu, en crée un autre, relance le fils et reprend au même endroit, au plus 2 fois par minute ; au-delà, l'erreur propose de rouvrir le fichier (#26). L'ancien rendu doit être détruit **avant** : tant qu'une référence reste, D3D12 rend le même périphérique perdu.
 
 La fenêtre fille se crée, se place et se détruit sur le fil de l'interface ; le fil de rendu ne reçoit que son HWND (`VideoWindow::hwnd`). La surface doit être détruite avant la fenêtre. Le rendu travaille en pixels physiques : la conversion DPI (`to_physical`) est faite par l'appelant, qui connaît le facteur d'échelle.
 
@@ -57,7 +57,7 @@ Voir `spikes/c37-fenetre-possedee/README.md` et, pour le choix du moteur (mesure
 - Le décodeur réel (sous-lot 1.4) : les textures viennent d'un producteur D3D11 de synthèse dans le même processus ; la duplication depuis un **autre** processus (`SourceProcess::Child`) passe par `Child::import_handle` de `utsushi-process` (accès explicite `GENERIC_READ`, jamais `DUPLICATE_SAME_ACCESS`), testé par 1.3 et 1.4 ; ici, le même accès explicite est testé sur le processus courant (texture et fence ouvertes par D3D12), mais pas encore avec le vrai décodeur de bout en bout (1.7).
 - Le chemin d'échec de la sonde `probe_nt_sharing` sur un GPU matériel : aucun GPU matériel sans partage NT sous la main ; seul le refus d'un adaptateur logiciel est testé.
 - Le GPU intégré (Radeon) : les tests ont tourné sur la RTX 5070 Ti seule.
-- Mode HDR, plage complète en vrai, 10 bits, rognage de 1088 à 1080 lignes (C6 : l'annonce ne porte qu'une taille ; relève de 1.4 et du contrat), DPI à plusieurs écrans, perte réelle du GPU (TDR) : seule la destruction du périphérique est simulée.
+- Mode HDR, plage complète en vrai, 10 bits, rognage de 1088 à 1080 lignes (C6 : l'annonce ne porte qu'une taille ; relève de 1.4 et du contrat), DPI à plusieurs écrans, perte réelle du GPU (TDR) : elle est seulement simulée (`Device::destroy` et `ID3D12Device5::RemoveDevice`, limités au processus de test).
 - Redimensionnement à la souris (fluidité), occlusion de la fenêtre (`Presented::Skipped`) : non essayés à la main.
 
 ## macOS

@@ -23,6 +23,7 @@ Invoke-Step 'construction des fils' { cargo build --workspace --locked }
 Invoke-Step 'reparation confinement (vrai fils AppContainer)' { cargo test -p utsushi-process --locked --test acl_repair p1_v2_vrai_binaire_analyze_child -- --ignored }
 Invoke-Step 'tests du moteur (GPU, fils)' { cargo test -p utsushi-app --locked --test moteur -- --ignored --test-threads=2 }
 Invoke-Step 'tests du moteur avec son (GPU, fils)' { cargo test -p utsushi-app --features test-hooks --locked --test moteur_son -- --ignored --test-threads=1 }
+Invoke-Step 'perte du GPU (GPU, fils)' { cargo test -p utsushi-app --features test-hooks --locked --test perte_gpu -- --ignored --test-threads=1 }
 Invoke-Step 'recette F.6b.4 AVI MPEG-4 Part 2 (GPU, fils)' { cargo test -p utsushi-app --locked --test recette_f6b4_avi_mpeg4 -- --ignored --test-threads=1 }
 # Donnees locales de bout en bout (sous-lot 1.9) : le vrai utsushi.exe avec %LOCALAPPDATA% redirige, puis le dialogue d'ouverture et le dossier Recent de Windows (C26 : sort en le disant si le suivi des documents recents est coupe).
 Invoke-Step 'donnees de bout en bout (GPU, fils)' { cargo test -p utsushi-app --locked --test donnees -- --ignored --test-threads=1 }

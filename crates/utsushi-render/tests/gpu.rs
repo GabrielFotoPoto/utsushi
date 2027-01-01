@@ -358,6 +358,34 @@ fn un_peripherique_perdu_donne_une_erreur_lisible() {
     assert!(err.to_string().contains("rouvrez le fichier"), "{err}");
 }
 
+/// #26 : le périphérique est retiré comme après une réinitialisation du pilote. Un second rendu s'ouvre sur la même
+/// fenêtre (jamais affichée) dès que le premier est détruit, et montre une image.
+#[test]
+#[ignore = "GPU matériel requis"]
+fn given_a_removed_device_when_the_renderer_is_replaced_then_the_same_window_shows_images_again() {
+    use utsushi_render::{PhysicalRect, VideoWindow, WindowTarget};
+    let _gpu = gpu_lock();
+    let parent = support::hidden_top_level_window();
+    let child = VideoWindow::create(parent.hwnd()).expect("fenêtre fille");
+    child.place(PhysicalRect { x: 0, y: 0, width: 800, height: 450 }).unwrap();
+    for round in 0..3u32 {
+        // SAFETY : `child` survit au rendu, détruit à la fin de chaque tour.
+        let target = unsafe { WindowTarget::from_hwnd(child.hwnd(), 800, 450) };
+        let mut r = Renderer::new(RendererConfig::default(), Some(target)).expect("rendu recréé");
+        assert!(!r.is_device_lost());
+        let mut p = Producer::new(r.luid(), Spec::default()).unwrap();
+        r.import_pool(&p.pool_init(r.luid()), SourceProcess::Current).unwrap();
+        let v = p.produce(0, round);
+        assert_eq!(r.show(0, v).unwrap(), Presented::Yes);
+        assert_eq!(read_number(640, 360, pixels(&r.capture().unwrap())), round);
+        r.remove_device_for_test();
+        // Sans aucune image à montrer (pause), la perte est vue tout de suite.
+        assert!(r.is_device_lost());
+        assert!(matches!(r.take_releasable(), Err(RenderError::DeviceLost(_))));
+        assert!(matches!(r.show(0, v), Err(RenderError::DeviceLost(_))));
+    }
+}
+
 // --- C7 : fenêtre fille et surface ------------------------------------------------------------------------------------
 
 #[test]
