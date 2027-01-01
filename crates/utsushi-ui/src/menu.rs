@@ -267,6 +267,8 @@ pub enum MenuTarget {
     SubtitleEmbedded(u32),
     /// La piste de sous-titres externe chargée (lot T.2b) : la choisir la montre ou la cache.
     SubtitleTrack,
+    /// « À propos d'Utsushi » (lot A1), sous Windows.
+    About,
 }
 
 /// La piste audio externe telle que le menu la reçoit : son nom assaini (sans chemin) et si elle joue.
@@ -387,6 +389,7 @@ impl MenuItem {
             MenuTarget::SubtitleOff => "subtitles-off",
             MenuTarget::SubtitleEmbedded(_) => "subtitles-embedded",
             MenuTarget::SubtitleTrack => "subtitles-track",
+            MenuTarget::About => "about",
         }
     }
 }
@@ -410,6 +413,8 @@ pub enum MenuPress {
 pub enum MenuStep {
     /// Rien ne change.
     Stay,
+    /// Fermer le menu et ouvrir « À propos » (lot A1).
+    About,
     /// La ligne sélectionnée change.
     Select(usize),
     /// Le niveau a changé : les lignes sont autres, le menu doit être redessiné et reposé.
@@ -682,6 +687,12 @@ impl ContextMenu {
         self
     }
 
+    /// Ajoute la ligne « À propos d'Utsushi » (lot A1), la dernière du menu.
+    pub fn with_about(mut self) -> ContextMenu {
+        self.main.push(MenuItem::row(MenuTarget::About, String::new(), false, false));
+        self
+    }
+
     fn subtitle_item(entry: SubtitleTrackMenuEntry) -> MenuItem {
         let reason = entry.reason.or(entry.track_id.is_none().then_some(SubtitleMenuReason::Unknown));
         let mut item = MenuItem::row(
@@ -840,6 +851,7 @@ impl ContextMenu {
                     MenuTarget::IntroChoose => MenuStep::ChooseIntro,
                     MenuTarget::IntroForget => MenuStep::ForgetIntro,
                     MenuTarget::ScaleSubmenu => self.open_level(MenuLevel::Scale),
+                    MenuTarget::About => MenuStep::About,
                 };
             }
             MenuPress::Close => {

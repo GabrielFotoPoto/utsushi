@@ -1595,6 +1595,50 @@ msgstr "Ouvrir un fichier audio"
 msgid "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
 msgstr "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
 
+msgid "Lecteur vidéo libre, confiné et sobre."
+msgstr "Lecteur vidéo libre, confiné et sobre."
+
+msgid "Utsushi ne se connecte pas au réseau et n'envoie aucune télémétrie."
+msgstr "Utsushi ne se connecte pas au réseau et n'envoie aucune télémétrie."
+
+msgid "Licence : GNU GPL version 3 ou ultérieure (GPL-3.0-or-later). Logiciel libre, sans aucune garantie. Le binaire inclut Slint sous GPL-3.0-only."
+msgstr "Licence : GNU GPL version 3 ou ultérieure (GPL-3.0-or-later). Logiciel libre, sans aucune garantie. Le binaire inclut Slint sous GPL-3.0-only."
+
+msgid "Le logo et le nom « Utsushi » ne sont pas sous GPL : © 2026 Gabriel Chollet, tous droits réservés."
+msgstr "Le logo et le nom « Utsushi » ne sont pas sous GPL : © 2026 Gabriel Chollet, tous droits réservés."
+
+msgid "Copier le lien"
+msgstr "Copier le lien"
+
+msgid "Composants principaux et licences"
+msgstr "Composants principaux et licences"
+
+msgid "Composant"
+msgstr "Composant"
+
+msgid "Version utilisée"
+msgstr "Version utilisée"
+
+msgid "Licence"
+msgstr "Licence"
+
+msgid "Symphonia (MPL-2.0) : sources disponibles avec la version et sur github.com/pdeljanov/Symphonia. Toutes les licences (textes complets) : fichier THIRD-PARTY-LICENSES."
+msgstr "Symphonia (MPL-2.0) : sources disponibles avec la version et sur github.com/pdeljanov/Symphonia. Toutes les licences (textes complets) : fichier THIRD-PARTY-LICENSES."
+
+msgid "Toutes les licences"
+msgstr "Toutes les licences"
+
+msgid "Lien copié dans le presse-papiers."
+msgstr "Lien copié dans le presse-papiers."
+
+msgid "Les textes complets sont dans le fichier THIRD-PARTY-LICENSES, à côté d'Utsushi."
+msgstr "Les textes complets sont dans le fichier THIRD-PARTY-LICENSES, à côté d'Utsushi."
+
+msgid "Le fichier THIRD-PARTY-LICENSES est introuvable à côté d'Utsushi (version de développement ou dossier incomplet). Les licences sont aussi publiées avec chaque version sur la page du dépôt."
+msgstr "Le fichier THIRD-PARTY-LICENSES est introuvable à côté d'Utsushi (version de développement ou dossier incomplet). Les licences sont aussi publiées avec chaque version sur la page du dépôt."
+
+msgid "Utsushi, version {}"
+msgstr "Utsushi, version {}"
 
 msgid "Capturer l'image..."
 msgstr "Capturer l'image..."

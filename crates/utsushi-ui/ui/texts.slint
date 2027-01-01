@@ -635,6 +635,24 @@ export global Texts {
     out property <string> shortcuts-title: @tr("" => "Raccourcis clavier");
     out property <string> shortcuts-close: @tr("" => "Fermer (Échap)");
 
+    // Fenêtre « À propos » (lot A1).
+    out property <string> about-title: @tr("" => "À propos d'Utsushi");
+    out property <string> about-tagline: @tr("" => "Lecteur vidéo libre, confiné et sobre.");
+    out property <string> about-privacy: @tr("" => "Utsushi ne se connecte pas au réseau et n'envoie aucune télémétrie.");
+    out property <string> about-license: @tr("" => "Licence : GNU GPL version 3 ou ultérieure (GPL-3.0-or-later). Logiciel libre, sans aucune garantie. Le binaire inclut Slint sous GPL-3.0-only.");
+    out property <string> about-brand: @tr("" => "Le logo et le nom « Utsushi » ne sont pas sous GPL : © 2026 Gabriel Chollet, tous droits réservés.");
+    out property <string> about-copy-link: @tr("" => "Copier le lien");
+    out property <string> about-components: @tr("" => "Composants principaux et licences");
+    out property <string> about-column-name: @tr("" => "Composant");
+    out property <string> about-column-version: @tr("" => "Version utilisée");
+    out property <string> about-column-license: @tr("" => "Licence");
+    out property <string> about-symphonia: @tr("" => "Symphonia (MPL-2.0) : sources disponibles avec la version et sur github.com/pdeljanov/Symphonia. Toutes les licences (textes complets) : fichier THIRD-PARTY-LICENSES.");
+    out property <string> about-all-licenses: @tr("" => "Toutes les licences");
+    out property <string> about-copied: @tr("" => "Lien copié dans le presse-papiers.");
+    out property <string> about-licenses-present: @tr("" => "Les textes complets sont dans le fichier THIRD-PARTY-LICENSES, à côté d'Utsushi.");
+    out property <string> about-licenses-missing: @tr("" => "Le fichier THIRD-PARTY-LICENSES est introuvable à côté d'Utsushi (version de développement ou dossier incomplet). Les licences sont aussi publiées avec chaque version sur la page du dépôt.");
+    public pure function about-version(version: string) -> string { return @tr("" => "Utsushi, version {}", version); }
+
     public pure function shortcut-group(group: string) -> string {
         if (group == "playback") { return @tr("" => "LECTURE"); }
         if (group == "navigation") { return @tr("" => "NAVIGATION"); }

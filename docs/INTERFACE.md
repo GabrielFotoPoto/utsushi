@@ -144,6 +144,14 @@ Le menu et le redimensionnement lisent le même calcul (`window_scale::step`) :
 
 Après une adaptation (menu ou clavier), la vidéo affiche 3 s « 200 % dépasse l'écran » puis « Taille adaptée automatiquement : N % » (pourcentage réel, arrondi à l'entier inférieur), sur 90 % de la largeur au plus et à la ligne si besoin. Ces messages sont aussi annoncés au lecteur d'écran, sans déplacer le focus.
 
+## À propos (lot A1)
+
+Toute dernière ligne du menu contextuel, « À propos d'Utsushi » (avec ou sans vidéo), et bouton du même nom au bas des Préférences ; Windows seulement (macOS a son panneau système standard). Aucun raccourci. Fenêtre flottante de 600 × 520 possédée par le lecteur, qui continue de lire derrière ; Échap ou « Fermer » la ferme et rend le clavier au lecteur.
+
+Elle montre la version (`CARGO_PKG_VERSION`, lue à la compilation), la licence, l'engagement « Utsushi ne se connecte pas au réseau et n'envoie aucune télémétrie. », l'adresse fixe du dépôt avec « Copier le lien », les composants principaux (repliés ; versions lues dans le `Cargo.lock` embarqué) et « Toutes les licences », qui dit si le fichier `THIRD-PARTY-LICENSES` est à côté d'`utsushi.exe` (aucun chemin affiché, aucun autre emplacement essayé). L'ouvrir ne lance aucun programme, n'écrit rien sur le disque et n'ouvre aucune connexion (`utsushi_ui::about`).
+
+![Fenêtre À propos, composants dépliés](captures/lecteur-a-propos.png)
+
 ## Début des vidéos du dossier (lot D-b)
 
 Une dernière ligne « Début des vidéos du dossier » (Windows) : sans vidéo, barrée avec « ouvrez d'abord une vidéo », atteignable au clavier, Entrée et Droite n'ouvrent rien. Sur une vidéo, elle ouvre un sous-menu de trois lignes, sans touche dédiée :

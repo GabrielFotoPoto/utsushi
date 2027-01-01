@@ -2,7 +2,7 @@
 //!
 //! `engine` ne connaît ni Slint ni le clavier ; `map` traduit tout ce qui peut mal
 //! tourner en une erreur lisible ; l'interface (`utsushi-ui`) décide, ce crate exécute. Le code `unsafe` est
-//! confiné à `app`, `menu_window`, `osd`, `placement`, `properties_window`, `shortcuts_window`, `sizing` et `snapping` (fenêtres et écrans Win32), `dialog` et `location` (COM, shell), chaque bloc avec sa justification.
+//! confiné à `about_window`, `app`, `menu_window`, `osd`, `placement`, `properties_window`, `shortcuts_window`, `sizing` et `snapping` (fenêtres et écrans Win32), `dialog` et `location` (COM, shell), chaque bloc avec sa justification.
 //!
 //! Sur macOS (sous-lot M.8 de `docs/LOT-MACOS.md`), tout est dans `macos` ; seule la table `map` est commune.
 
@@ -13,6 +13,8 @@ compile_error!(
     "La feature `test-hooks` de utsushi-app est reservee aux tests (debug) et interdite en build release (CD8)."
 );
 
+#[cfg(windows)]
+pub mod about_window;
 #[cfg(windows)]
 pub mod app;
 #[cfg(any(windows, target_os = "macos"))]
