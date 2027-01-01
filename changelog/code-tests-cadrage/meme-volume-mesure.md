@@ -1,1 +1,0 @@
-- Mesure de sonie EBU R128 et de vraie crête (`ebur128` 0.1.11) dans un second processus son confiné à priorité basse (`--measure`), avec échantillonnage en 40 fenêtres de 10 s au-delà de 7 min, contrat IPC v12 borné (`MeasureAudio` / `AudioLoudness`), délai maximal de 30 s et cible de fuzz `ipc_loudness` (#7, lot PR 2, non encore branché à la lecture).
