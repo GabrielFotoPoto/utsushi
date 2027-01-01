@@ -77,6 +77,50 @@ impl NightStrength {
     }
 }
 
+/// Réglage de l'égaliseur, commun à tous les fichiers : un préréglage nommé, ou les cinq gains choisis en dB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EqualizerSetting {
+    #[default]
+    Flat,
+    Voice,
+    Bass,
+    SoftTreble,
+    SmallSpeakers,
+    /// Gains des bandes 60 Hz, 250 Hz, 1 kHz, 4 kHz et 12 kHz.
+    Custom([i8; 5]),
+}
+
+/// Gain maximal d'une bande de l'égaliseur, en valeur absolue (dB).
+pub const MAX_EQ_GAIN_DB: i8 = 12;
+/// Clés des bandes, dans l'ordre de [`EqualizerSetting::Custom`].
+const EQ_BAND_KEYS: [&str; 5] = ["audio_eq_60", "audio_eq_250", "audio_eq_1000", "audio_eq_4000", "audio_eq_12000"];
+
+impl EqualizerSetting {
+    const PRESETS: [Self; 5] = [Self::Flat, Self::Voice, Self::Bass, Self::SoftTreble, Self::SmallSpeakers];
+
+    /// Gains ramenés dans les bornes ; un réglage personnalisé à zéro partout vaut « Plat ».
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Custom(gains) => {
+                let gains = gains.map(|g| g.clamp(-MAX_EQ_GAIN_DB, MAX_EQ_GAIN_DB));
+                if gains == [0; 5] { Self::Flat } else { Self::Custom(gains) }
+            }
+            preset => preset,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Voice => "voice",
+            Self::Bass => "bass",
+            Self::SoftTreble => "soft-treble",
+            Self::SmallSpeakers => "small-speakers",
+            Self::Custom(_) => "custom",
+        }
+    }
+}
+
 /// Position et taille de la fenêtre à sa fermeture, en pixels physiques (sous-lot 2.6, C86, C106) : le coin haut
 /// gauche de la fenêtre (négatif à gauche ou au-dessus de l'écran principal) et la taille de sa zone intérieure.
 /// Aucun identifiant d'écran : on contrôle la géométrie des écrans présents à l'ouverture.
@@ -429,6 +473,8 @@ pub struct Preferences {
     pub audio_night_mode: bool,
     /// Force du mode nuit, `medium` par défaut.
     pub audio_night_strength: NightStrength,
+    /// Égaliseur, « Plat » par défaut.
+    pub audio_equalizer: EqualizerSetting,
     /// Pas du décalage audio en ms : 10, 25, 50 ou 100 (défaut 50). Le décalage lui-même n'est jamais retenu.
     pub audio_delay_step_ms: u16,
     /// Dossier choisi par l'utilisateur pour enregistrer les captures d'image (issue #75). `None` : demandé au premier usage.
@@ -459,6 +505,7 @@ impl fmt::Debug for Preferences {
             .field("audio_clear_voices_db", &self.audio_clear_voices_db)
             .field("audio_night_mode", &self.audio_night_mode)
             .field("audio_night_strength", &self.audio_night_strength)
+            .field("audio_equalizer", &self.audio_equalizer)
             .field("audio_delay_step_ms", &self.audio_delay_step_ms)
             .field("has_capture_dir", &self.capture_dir.is_some())
             .finish()
@@ -490,6 +537,7 @@ impl Default for Preferences {
             audio_clear_voices_db: DEFAULT_AUDIO_CLEAR_VOICES_DB,
             audio_night_mode: false,
             audio_night_strength: NightStrength::Medium,
+            audio_equalizer: EqualizerSetting::Flat,
             audio_delay_step_ms: DEFAULT_AUDIO_DELAY_STEP_MS,
             capture_dir: None,
         }
@@ -902,6 +950,12 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
                 | "audio_delay_step_ms",
                 value,
             ) => apply_audio_key(&mut prefs, key, value),
+            // Égaliseur : lu après la boucle, le préréglage et les bandes allant ensemble.
+            (
+                "audio_eq_preset" | "audio_eq_60" | "audio_eq_250" | "audio_eq_1000" | "audio_eq_4000"
+                | "audio_eq_12000",
+                _,
+            ) => {}
             ("capture_dir", Value::Text(t)) if !t.is_empty() => {
                 prefs.capture_dir = Some(std::path::PathBuf::from(t));
             }
@@ -928,8 +982,32 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
         }
     }
     prefs.window = window_of(raw)?;
+    prefs.audio_equalizer = equalizer_of(raw);
     prefs.subtitle_choice = choice_of(raw);
     Ok(prefs)
+}
+
+/// L'égaliseur : au moindre doute (préréglage inconnu ou absent, gain illisible ou hors bornes) il est « Plat ».
+fn equalizer_of(raw: &RawPrefs) -> EqualizerSetting {
+    let Some(Value::Text(name)) = raw.get("audio_eq_preset") else { return EqualizerSetting::Flat };
+    let mut gains = [0i8; 5];
+    for (gain, key) in gains.iter_mut().zip(EQ_BAND_KEYS) {
+        let value = match raw.get(key) {
+            None => continue,
+            Some(Value::Integer(n)) => i8::try_from(*n).ok(),
+            Some(Value::Negative(n)) => i8::try_from(*n).ok().map(|n| -n),
+            Some(_) => None,
+        };
+        match value {
+            Some(value) if (-MAX_EQ_GAIN_DB..=MAX_EQ_GAIN_DB).contains(&value) => *gain = value,
+            _ => return EqualizerSetting::Flat,
+        }
+    }
+    if name == "custom" {
+        EqualizerSetting::Custom(gains).normalized()
+    } else {
+        EqualizerSetting::PRESETS.into_iter().find(|p| p.name() == name).unwrap_or_default()
+    }
 }
 
 /// Le dernier choix n'existe qu'avec « affichés » ; un type absent ou invalide vaut « complète ».
@@ -1049,6 +1127,16 @@ fn audio_lines(prefs: &Preferences) -> String {
     }
     if prefs.audio_night_strength != defaults.audio_night_strength {
         out.push_str(&format!("audio_night_strength = \"{}\"\n", prefs.audio_night_strength.name()));
+    }
+    // Rien n'est écrit tant que l'égaliseur est plat : une version plus ancienne refuserait ces clés.
+    let equalizer = prefs.audio_equalizer.normalized();
+    if equalizer != EqualizerSetting::Flat {
+        out.push_str(&format!("audio_eq_preset = \"{}\"\n", equalizer.name()));
+        if let EqualizerSetting::Custom(gains) = equalizer {
+            for (key, gain) in EQ_BAND_KEYS.iter().zip(gains) {
+                out.push_str(&format!("{key} = {gain}\n"));
+            }
+        }
     }
     if prefs.audio_delay_step_ms != defaults.audio_delay_step_ms {
         out.push_str(&format!("audio_delay_step_ms = {}\n", prefs.audio_delay_step_ms));

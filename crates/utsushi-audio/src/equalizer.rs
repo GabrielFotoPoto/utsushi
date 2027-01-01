@@ -101,6 +101,8 @@ type ChannelMemory = [Memory; EQ_BANDS];
 /// Égaliseur pour flux mono (1 ch) ou stéréo (2 ch) entrelacé.
 pub struct Equalizer {
     format: PcmFormat,
+    /// Fréquence du fichier avant rééchantillonnage : au-delà de sa moitié, il n'y a rien à régler.
+    source_rate: u32,
     /// Gains demandés, bornés.
     target: [f32; EQ_BANDS],
     /// Gains appliqués en ce moment (différents de `target` pendant la transition).
@@ -119,6 +121,7 @@ impl Equalizer {
     pub fn new(sample_rate: u32, channels: u8) -> Result<Self, PcmError> {
         let mut eq = Self {
             format: Self::checked_format(sample_rate, channels)?,
+            source_rate: u32::MAX,
             target: [0.0; EQ_BANDS],
             current: [0.0; EQ_BANDS],
             filters: [Biquad::IDENTITY; EQ_BANDS],
@@ -138,6 +141,17 @@ impl Equalizer {
             return Err(PcmError::InvalidChannels(channels));
         }
         PcmFormat::new(sample_rate, channels)
+    }
+
+    /// Déclare la fréquence du fichier quand le flux traité a été rééchantillonné, et remet à zéro.
+    pub fn set_source_rate(&mut self, source_rate: u32) {
+        self.source_rate = source_rate;
+        self.reset();
+    }
+
+    /// Fréquence au-delà de laquelle une bande est ignorée.
+    fn band_limit_hz(&self) -> f64 {
+        MAX_BAND_RATIO * f64::from(self.format.sample_rate().min(self.source_rate))
     }
 
     /// Change de fréquence ou de nombre de canaux et remet à zéro ; les gains demandés sont conservés.
@@ -194,7 +208,7 @@ impl Equalizer {
 
     /// Gains demandés, les bandes trop hautes pour la fréquence du flux étant ramenées à 0.
     fn effective_target(&self) -> [f64; EQ_BANDS] {
-        let limit = MAX_BAND_RATIO * f64::from(self.format.sample_rate());
+        let limit = self.band_limit_hz();
         std::array::from_fn(
             |i| {
                 if f64::from(EQ_BAND_FREQUENCIES_HZ[i]) <= limit { f64::from(self.target[i]) } else { 0.0 }
@@ -208,10 +222,11 @@ impl Equalizer {
 
     fn update_filters(&mut self) {
         let rate = f64::from(self.format.sample_rate());
+        let limit = self.band_limit_hz();
         // Une bande revenue à 0 dB garde ses pôles : sa mémoire s'éteint sans claquement.
         self.filters = std::array::from_fn(|i| {
             let freq = f64::from(EQ_BAND_FREQUENCIES_HZ[i]);
-            if freq <= MAX_BAND_RATIO * rate { Biquad::peaking(freq, rate, self.current[i]) } else { Biquad::IDENTITY }
+            if freq <= limit { Biquad::peaking(freq, rate, self.current[i]) } else { Biquad::IDENTITY }
         });
     }
 

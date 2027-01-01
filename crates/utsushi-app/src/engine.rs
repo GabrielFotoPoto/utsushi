@@ -8843,6 +8843,7 @@ mod son_s3_tests {
             clear_voices_db: 5,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Strong,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(active_processing);
 
@@ -8883,6 +8884,7 @@ mod son_s3_tests {
             clear_voices_db: 4,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Light,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(initial_proc);
         play.request_open_external_audio(dummy_ro_file("ext-change"), "ZZ-TEST-change.flac".into(), &sink, 1);
@@ -8894,6 +8896,7 @@ mod son_s3_tests {
             clear_voices_db: 6,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Strong,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(updated_proc);
         assert_eq!(
@@ -8949,6 +8952,7 @@ mod son_s3_tests {
             clear_voices_db: 3,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Medium,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(desired);
 
@@ -8983,6 +8987,7 @@ mod son_s3_tests {
             clear_voices_db: 6,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Strong,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(updated);
         first_flag.store(true, Ordering::Release);
@@ -9056,6 +9061,7 @@ mod son_s3_tests {
             clear_voices_db: 4,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Medium,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(proc);
 

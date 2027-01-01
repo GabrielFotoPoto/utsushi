@@ -69,6 +69,7 @@ audio_remember = false
         audio_clear_voices_db: 4,
         audio_night_mode: false,
         audio_night_strength: NightStrength::Medium,
+        audio_equalizer: Default::default(),
         audio_delay_step_ms: 50,
     };
     assert_eq!(prefs::parse(text.as_bytes()), Ok(expected));
