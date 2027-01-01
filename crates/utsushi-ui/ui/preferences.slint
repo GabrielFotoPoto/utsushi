@@ -321,6 +321,8 @@ export component PreferencesPanel inherits Rectangle {
     in property <int> audio-night-strength: 1;
     in property <int> audio-delay-step: 50;
     in property <string> capture-dir: "";
+    in property <int> spike-probe: 0;
+    callback spike-report(length, length);
     callback choose-capture-dir();
     callback clear-capture-dir();
     private property <bool> remembering: remember-available && subtitle.remember;
@@ -340,6 +342,15 @@ export component PreferencesPanel inherits Rectangle {
     in property <[string]> excluded;
     in property <int> excluded-note: 0;
     in property <bool> excluded-unreadable: false;
+    changed spike-probe => {
+        if (root.spike-probe > 0) {
+            scroller.content-y = min(0px, scroller.height - scroller.content-height);
+            root.spike-report(
+                capture-dir-btn.absolute-position.x + capture-dir-btn.width / 2,
+                capture-dir-btn.absolute-position.y + capture-dir-btn.height / 2
+            );
+        }
+    }
     in-out property <bool> asking-reset: false;
     in-out property <bool> asking-erase: false;
 
@@ -1045,7 +1056,7 @@ export component PreferencesPanel inherits Rectangle {
                 HorizontalLayout {
                     spacing: Theme.spacing;
                     alignment: start;
-                    Button {
+                    capture-dir-btn := Button {
                         text: Texts.pref-capture-choose;
                         clicked => { root.choose-capture-dir(); }
                         changed has-focus => { if (self.has-focus) { scroller.reveal(self.absolute-position.y, self.height); } }
@@ -1234,6 +1245,16 @@ export component Notice inherits Rectangle {
     // rend le clavier.
     in property <bool> modal: false;
     in property <int> focus-tick: 0;
+    in property <int> spike-probe: 0;
+    callback spike-report(length, length);
+    changed spike-probe => {
+        if (root.spike-probe > 0) {
+            root.spike-report(
+                primary-btn.absolute-position.x + primary-btn.width / 2,
+                primary-btn.absolute-position.y + primary-btn.height / 2
+            );
+        }
+    }
     property <int> secondary-tick: 0;
     changed focus-tick => {
         if (!root.modal) { return; }

@@ -517,6 +517,8 @@ fn build(setup: Setup) -> Result<(), StartError> {
     }
     // Le canal ne reçoit qu'une fois l'application construite : les commandes arrivées plus tôt attendent dans le tube.
     *app.instance.borrow_mut() = channel.and_then(|listener| serve_instance(listener, app.instance_closing.clone()));
+    #[cfg(feature = "test-hooks")]
+    app.maybe_start_spike();
     Ok(())
 }
 
@@ -1142,13 +1144,22 @@ impl App {
     }
 
     fn open_dialog(&self) {
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
+            eprintln!("[SPIKE] enter open_dialog");
+        }
         // Les noms des filtres sont dans la langue courante de l'interface.
         let texts = self.main.global::<Texts>();
         let names = FilterNames {
             videos: texts.get_dialog_videos().to_string(),
             all_files: texts.get_dialog_all_files().to_string(),
         };
-        match dialog::pick_file(Some(self.main_hwnd), &names) {
+        let picked = dialog::pick_file(Some(self.main_hwnd), &names);
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
+            eprintln!("[SPIKE] exit open_dialog ok={}", picked.is_ok());
+        }
+        match picked {
             Ok(Some(path)) => self.open_path(path),
             Ok(None) => {}
             Err(_) => self.refuse_open(utsushi_ui::ErrorKind::Internal),
@@ -1882,8 +1893,17 @@ impl App {
 
     /// Choisit le dossier des captures d'image dans les preferences (issue #75).
     fn choose_capture_dir(&self) {
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
+            eprintln!("[SPIKE] enter choose_capture_dir");
+        }
         let title = self.main.global::<Texts>().get_dialog_capture_folder().to_string();
-        if let Ok(Some(dir)) = dialog::pick_folder(Some(self.main_hwnd), &title) {
+        let picked = dialog::pick_folder(Some(self.main_hwnd), &title);
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
+            eprintln!("[SPIKE] exit choose_capture_dir ok={}", picked.is_ok());
+        }
+        if let Ok(Some(dir)) = picked {
             let saved = self.data.borrow_mut().set_capture_dir(Some(dir));
             self.note.set(PanelNote::from(saved));
             self.sync_data();
@@ -2004,11 +2024,24 @@ impl App {
     }
 
     fn on_capture_prompt_choose(&self) {
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
+            eprintln!("[SPIKE] enter on_capture_prompt_choose");
+        }
         self.model.borrow_mut().set_capture_prompt_open(false);
         self.main.set_capture_prompt(0);
         let Some((capture, flight_guard)) = self.pending_capture.borrow_mut().take() else { return };
         let title = self.main.global::<Texts>().get_dialog_capture_folder().to_string();
-        let Ok(Some(dir)) = dialog::pick_folder(Some(self.main_hwnd), &title) else {
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
+            eprintln!("[SPIKE] before pick_folder in on_capture_prompt_choose");
+        }
+        let picked = dialog::pick_folder(Some(self.main_hwnd), &title);
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("UTSUSHI_SPIKE_SCENARIO").is_some() {
+            eprintln!("[SPIKE] after pick_folder in on_capture_prompt_choose ok={}", picked.is_ok());
+        }
+        let Ok(Some(dir)) = picked else {
             drop(flight_guard);
             return;
         };
@@ -2017,6 +2050,83 @@ impl App {
         self.sync_data();
         let note = crate::capture::capture_dir_save_note(saved);
         self.save_captured_frame(capture, dir, note, flight_guard);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn maybe_start_spike(&self) {
+        let Ok(scenario) = std::env::var("UTSUSHI_SPIKE_SCENARIO") else { return };
+        let scale = self.main.window().scale_factor();
+        let scen_cb = scenario.clone();
+        self.main.on_spike_report(move |lx, ly| {
+            let px = (lx * scale).round() as i32;
+            let py = (ly * scale).round() as i32;
+            eprintln!("SPIKE_READY={scen_cb} {px} {py}");
+        });
+        let scen_timer = scenario.clone();
+        Timer::single_shot(Duration::from_millis(600), move || {
+            let Some(app) = APP.with(|slot| slot.borrow().clone()) else { return };
+            match scen_timer.as_str() {
+                "A" => {
+                    app.apply(vec![Effect::OpenPreferences]);
+                    Timer::single_shot(Duration::from_millis(300), || {
+                        if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                            app.main.set_spike_probe(1);
+                            // Second probe apres scroll du Flickable.
+                            Timer::single_shot(Duration::from_millis(200), || {
+                                if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                                    app.main.set_spike_probe(2);
+                                }
+                            });
+                        }
+                    });
+                }
+                "B_MOUSE" | "B_ENTER" | "C_TOPMOST" => {
+                    app.model.borrow_mut().started_at(10_000_000, 0);
+                    app.refresh();
+                    if let Some(guard) = app.capture_in_flight.try_acquire() {
+                        let cap = utsushi_render::Capture { width: 16, height: 16, bgra: vec![0u8; 16 * 16 * 4] };
+                        app.open_capture_prompt(1, Some("utsushi-capture-20260101-120000.png".into()), cap, guard);
+                    }
+                    Timer::single_shot(Duration::from_millis(300), || {
+                        if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                            app.main.set_spike_probe(1);
+                        }
+                    });
+                }
+                "C_FULLSCREEN" => {
+                    app.model.borrow_mut().started_at(10_000_000, 0);
+                    app.refresh();
+                    app.apply(vec![Effect::SetFullscreen(true)]);
+                    Timer::single_shot(Duration::from_millis(500), || {
+                        if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                            if let Some(guard) = app.capture_in_flight.try_acquire() {
+                                let cap =
+                                    utsushi_render::Capture { width: 16, height: 16, bgra: vec![0u8; 16 * 16 * 4] };
+                                app.open_capture_prompt(
+                                    1,
+                                    Some("utsushi-capture-20260101-120000.png".into()),
+                                    cap,
+                                    guard,
+                                );
+                            }
+                            Timer::single_shot(Duration::from_millis(300), || {
+                                if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                                    app.main.set_spike_probe(1);
+                                }
+                            });
+                        }
+                    });
+                }
+                "D" => {
+                    Timer::single_shot(Duration::from_millis(200), || {
+                        if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+                            app.main.set_spike_probe(1);
+                        }
+                    });
+                }
+                _ => {}
+            }
+        });
     }
 
     fn on_capture_prompt_cancel(&self) {
