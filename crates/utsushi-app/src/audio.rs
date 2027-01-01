@@ -367,9 +367,9 @@ fn stretch_then_resample(
     resampler.process_validated(stretched).map_err(|_| ErrorKind::AudioStopped)
 }
 
-/// Crête maximale laissée au volume sans limiteur : +6 dB, pour garder intactes les crêtes légères des MP3 et AAC. La
-/// file de sortie n'écrête à 1,0 qu'après le volume : sans cette borne, une trame abîmée (22 fois le maximum) ressort à
-/// plein niveau même à 10 %.
+/// Crête maximale laissée au volume : +6 dB, pour garder intactes les crêtes légères des MP3 et AAC. La file de sortie
+/// n'écrête à 1,0 qu'après le volume : sans cette borne, une trame abîmée (22 fois le maximum) ressort à plein niveau
+/// même à 10 %. Sans effet une fois le limiteur engagé, qui tient un plafond plus bas ; utile pendant sa rampe.
 const MAX_PEAK_BEFORE_VOLUME: f32 = 2.0;
 
 fn bound_peaks(samples: &mut [f32]) {
@@ -1577,9 +1577,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                 self.pending_pcm.extend_from_slice(&self.adapt_scratch);
             }
             let block_clock_pts = if self.pending_pcm.is_empty() { None } else { self.resampler_first_pts.take() };
-            if !need_limiter {
-                bound_peaks(&mut self.pending_pcm);
-            }
+            bound_peaks(&mut self.pending_pcm);
             apply_gain(&mut self.pending_pcm, self.volume);
             self.pending_pos = 0;
             self.pending_clock_pts = block_clock_pts;
@@ -1614,7 +1612,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         if self.limiter_flush_scratch.is_empty() {
             return Ok(());
         }
-        // Flux fini pendant la rampe d'engagement du limiteur : il ne tient pas encore son plafond.
+        // Flux fini pendant la rampe d'engagement du limiteur.
         bound_peaks(&mut self.limiter_flush_scratch);
         apply_gain(&mut self.limiter_flush_scratch, self.volume);
         if self.pending_pos >= self.pending_pcm.len() {
@@ -2955,6 +2953,50 @@ mod tests {
         played.expect("lecture");
         assert_eq!(heard.len(), (19 * 960 + 100) * 2);
         assert!(peak(&heard[19 * 960 * 2..]) <= 0.2, "fin : {}", peak(&heard[19 * 960 * 2..]));
+    }
+
+    #[test]
+    fn given_a_broken_sound_when_night_mode_or_the_equalizer_starts_while_playing_then_the_ramp_is_bounded_too() {
+        let peaks = [([0; 5], true), (CUT_MIDS, false)].map(|(gains, night)| {
+            let processing = |n| if n < 10 { AudioProcessing::default() } else { equalized(gains, night) };
+            let (heard, played) = play_wave(2, 10, broken, 960, processing);
+            played.expect("lecture");
+            assert_eq!(heard.len(), 20 * 960 * 2);
+            peak(&heard)
+        });
+        assert!(peaks.iter().all(|p| *p <= 0.2), "mode nuit, égaliseur : {peaks:?}");
+    }
+
+    /// Rampe d'engagement comprise : même référence, sans aucune borne, que pour l'essai suivant.
+    #[test]
+    fn given_a_normal_sound_when_night_mode_starts_while_playing_then_nothing_changes() {
+        const PEAKS: [f32; 8] = [1.0, -1.0, 0.9, -0.5, 0.123, -0.9, 0.3, -0.0];
+        let wave = |n: i64| PEAKS[n as usize % 8];
+        let (heard, played) = play_wave(2, 10, wave, 960, |n| equalized([0; 5], n >= 10));
+        played.expect("lecture");
+
+        let mut night = NightCompressor::new(48_000, 2).expect("nuit");
+        night.set_strength(AudioProcessing::default().night_strength);
+        let mut limiter = TruePeakLimiter::new(48_000, 2).expect("limiteur");
+        let (mut expected, mut limited) = (Vec::new(), Vec::new());
+        for block in 0..20 {
+            let mut stereo: Vec<f32> = (block * 960..(block + 1) * 960).flat_map(|n| [wave(n), wave(n)]).collect();
+            night.set_enabled(block >= 10);
+            night.process_in_place(&mut stereo).expect("nuit");
+            if block < 10 {
+                expected.extend(stereo.iter().map(|s| s * 0.1));
+                continue;
+            }
+            if block == 10 {
+                limiter.engage_from_bypass();
+            }
+            limiter.process_interleaved(&stereo, &mut limited).expect("limiteur");
+            expected.extend(limited.iter().map(|s| s * 0.1));
+        }
+        limiter.flush_interleaved(&mut limited);
+        expected.extend(limited.iter().map(|s| s * 0.1));
+        let bits = |samples: &[f32]| samples.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+        assert!(bits(&heard) == bits(&expected));
     }
 
     /// Les étages existants, appelés à la main sans aucune borne, donnent exactement le son entendu.
