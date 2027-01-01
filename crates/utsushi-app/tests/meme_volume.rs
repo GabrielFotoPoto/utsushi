@@ -7,17 +7,22 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 use utsushi_app::data::{Change, Data};
-use utsushi_app::normalization::{
-    ConfinedMeasureRunner, MeasureRunner, NormalizationController, NormalizationSettings, NormalizationStatus,
-};
+#[cfg(windows)]
+use utsushi_app::normalization::ConfinedMeasureRunner;
+use utsushi_app::normalization::{MeasureRunner, NormalizationController, NormalizationSettings, NormalizationStatus};
 use utsushi_audio::TruePeakLimiter;
-use utsushi_audio::measure::{measure_file, measure_file_confined_cancellable};
+use utsushi_audio::measure::measure_file;
+#[cfg(windows)]
+use utsushi_audio::measure::measure_file_confined_cancellable;
 use utsushi_audio::normalize::{DEFAULT_TARGET_LUFS, LoudnessMeasure, NormalizationGain, normalization_gain_db};
+#[cfg(windows)]
 use utsushi_ipc::limits::AUDIO_MEASURE_TIMEOUT;
-use utsushi_process::Supervisor;
+#[cfg(windows)]
+use utsushi_process::{AppContainerProfile, Supervisor, ensure_appcontainer_profile, profile_ac_dir};
 use utsushi_ui::menu::MenuNormalizationStatus;
 use utsushi_ui::osd::OsdMessage;
 
@@ -238,38 +243,139 @@ fn given_private_mode_when_reading_or_toggling_normalize_then_nothing_is_written
     assert!(!dir.exists(), "mode privé ne doit rien créer ni écrire sur disque : {dir:?}");
 }
 
-/// Vérification de bout en bout avec le vrai exécutable `utsushi-audio` confiné (si présent dans target/debug) :
-/// mesure confinée + annulation immédiate sans processus restant.
+#[cfg(windows)]
+fn build_audio_exe() -> PathBuf {
+    let exe = std::env::current_exe().expect("exécutable de test");
+    let dir = exe
+        .ancestors()
+        .find(|d| d.file_name().is_some_and(|n| n == "debug" || n == "release"))
+        .expect("dossier profil cargo")
+        .to_path_buf();
+    let path = dir.join("utsushi-audio.exe");
+    if !path.exists() {
+        let mut cmd = std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        cmd.args(["build", "--locked", "-p", "utsushi-audio"]);
+        if dir.ends_with("release") {
+            cmd.arg("--release");
+        }
+        assert!(cmd.status().expect("cargo build utsushi-audio").success(), "échec compilation utsushi-audio");
+    }
+    assert!(path.is_file(), "utsushi-audio.exe introuvable : {}", path.display());
+    path
+}
+
+#[cfg(windows)]
+fn process_running(image_name: &str) -> bool {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("IMAGENAME eq {image_name}"), "/NH", "/FO", "CSV"])
+        .output()
+        .expect("tasklist");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout.contains(&format!("\"{image_name}\""))
+}
+
+/// Écrit un WAV PCM 16 bits stéréo 48 kHz de `secs` secondes en répétant un bloc de 1 s (faible mémoire).
+#[cfg(windows)]
+fn write_long_wav_stereo_48k(amp: f32, secs: u32, prefix: &str) -> TempFile {
+    let tmp = TempFile::new(prefix, "wav");
+    let mut file = File::create(&tmp.path).expect("creation long wav");
+    let one_sec_samples = sine_stereo_48k(amp, 1);
+    let mut one_sec_pcm = Vec::with_capacity(one_sec_samples.len() * 2);
+    for &s in &one_sec_samples {
+        let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        one_sec_pcm.extend_from_slice(&q.to_le_bytes());
+    }
+    let data_bytes = (one_sec_pcm.len() as u32).checked_mul(secs).expect("taille wav");
+    let riff_size = 36u32.checked_add(data_bytes).expect("taille riff");
+    file.write_all(b"RIFF").unwrap();
+    file.write_all(&riff_size.to_le_bytes()).unwrap();
+    file.write_all(b"WAVE").unwrap();
+    file.write_all(b"fmt ").unwrap();
+    file.write_all(&16u32.to_le_bytes()).unwrap();
+    file.write_all(&1u16.to_le_bytes()).unwrap();
+    file.write_all(&2u16.to_le_bytes()).unwrap();
+    file.write_all(&48_000u32.to_le_bytes()).unwrap();
+    file.write_all(&(48_000u32 * 4).to_le_bytes()).unwrap();
+    file.write_all(&4u16.to_le_bytes()).unwrap();
+    file.write_all(&16u16.to_le_bytes()).unwrap();
+    file.write_all(b"data").unwrap();
+    file.write_all(&data_bytes.to_le_bytes()).unwrap();
+    for _ in 0..secs {
+        file.write_all(&one_sec_pcm).unwrap();
+    }
+    tmp
+}
+
+/// Vérification de bout en bout avec le vrai exécutable `utsushi-audio` confiné :
+/// annulation d'une vraie mesure EN COURS (processus confiné démarré et observé vivant), puis preuve qu'il a disparu.
 #[cfg(windows)]
 #[test]
 fn given_confined_measure_process_when_cancelled_then_it_stops_cleanly() {
-    let exe = std::env::current_exe().expect("current_exe");
-    let audio_exe = exe.parent().and_then(|p| p.parent()).map(|p| p.join("utsushi-audio.exe"));
-    let Some(audio_exe) = audio_exe.filter(|p| p.is_file()) else {
-        // Exécutable non compilé dans ce run ciblé : ignoré silencieusement (testé par cargo test --workspace).
-        return;
-    };
-    let supervisor = Arc::new(Supervisor::new().expect("supervisor"));
-    let wav = write_wav_stereo_48k(&sine_stereo_48k(0.1, 2), "c-confined");
+    let audio_exe_src = build_audio_exe();
+    ensure_appcontainer_profile(&AppContainerProfile::AUDIO).expect("profil AppContainer utsushi.audio");
+    let ac_dir = profile_ac_dir(&AppContainerProfile::AUDIO).expect("dossier AC utsushi.audio");
+    let image_name = format!("ZZ-TEST-measure-cancel-{}.exe", std::process::id());
+    let staged_exe = ac_dir.join(&image_name);
+    std::fs::copy(&audio_exe_src, &staged_exe).expect("copie utsushi-audio dans dossier AC");
 
-    // 1. Annulation préalable : aucun processus ne reste, retour immédiat.
-    let cancelled = AtomicBool::new(true);
-    assert!(
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(staged_exe.clone());
+    assert!(!process_running(&image_name), "aucun processus {image_name} ne doit tourner avant le test");
+
+    let supervisor = Arc::new(Supervisor::new().expect("supervisor"));
+    // 6 minutes (< 7 min -> analyse intégrale) : laisse largement le temps d'observer le processus en cours d'analyse.
+    let long_wav = write_long_wav_stereo_48k(0.1, 360, "c-confined-long");
+
+    // 1. Annulation d'une VRAIE mesure en cours : attendre que le processus tourne, annuler, vérifier arrêt et disparition.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let sup_clone = Arc::clone(&supervisor);
+    let exe_clone = staged_exe.clone();
+    let file_clone = long_wav.open_read();
+    let cancel_clone = Arc::clone(&cancelled);
+    let handle = std::thread::spawn(move || {
         measure_file_confined_cancellable(
-            &supervisor,
-            &audio_exe,
-            &wav.open_read(),
+            &sup_clone,
+            &exe_clone,
+            &file_clone,
             None,
             AUDIO_MEASURE_TIMEOUT,
-            &cancelled,
+            &cancel_clone,
         )
-        .is_none()
-    );
+    });
 
-    // 2. Exécution réelle via NormalizationController + fermeture propre (cancel_and_wait).
-    let runner = Arc::new(ConfinedMeasureRunner::new(supervisor, audio_exe));
+    let start_deadline = Instant::now() + Duration::from_secs(10);
+    let mut observed_running = false;
+    while Instant::now() < start_deadline {
+        if process_running(&image_name) {
+            observed_running = true;
+            break;
+        }
+        assert!(!handle.is_finished(), "la mesure s'est terminée avant que le processus ne soit observé en cours");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(observed_running, "le processus confiné {image_name} doit avoir démarré et été observé vivant");
+
+    let cancel_at = Instant::now();
+    cancelled.store(true, Ordering::Release);
+    let result = handle.join().expect("thread mesure confinée");
+    assert!(result.is_none(), "la mesure annulée en cours ne doit pas renvoyer de résultat");
+    assert!(
+        cancel_at.elapsed() < Duration::from_secs(3),
+        "l'arrêt après annulation doit être rapide (écoulé : {:?})",
+        cancel_at.elapsed()
+    );
+    assert!(!process_running(&image_name), "le processus confiné {image_name} doit avoir disparu après annulation");
+
+    // 2. Exécution nominale courte via NormalizationController + fermeture propre (cancel_and_wait).
+    let short_wav = write_wav_stereo_48k(&sine_stereo_48k(0.1, 2), "c-confined-short");
+    let runner = Arc::new(ConfinedMeasureRunner::new(supervisor, staged_exe.clone()));
     let mut ctrl = NormalizationController::new(NormalizationSettings::default(), runner);
-    let start = ctrl.start_source(&wav.open_read(), None);
+    let start = ctrl.start_source(&short_wav.open_read(), None);
     assert_eq!(start.status, NormalizationStatus::Analyzing);
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut got = None;
@@ -283,6 +389,9 @@ fn given_confined_measure_process_when_cancelled_then_it_stops_cleanly() {
     let update = got.expect("la mesure confinée doit répondre en moins de 15 s");
     assert!(update.gain_db.is_finite());
     ctrl.cancel_and_wait();
+    assert!(!process_running(&image_name), "aucun processus confiné ne doit rester après cancel_and_wait");
+    // Sous Windows, la suppression immédiate du binaire prouve qu'aucun processus ne le détient encore.
+    std::fs::remove_file(&staged_exe).expect("le binaire stagé doit être supprimable après arrêt du processus");
 }
 
 /// Journal sans chemin ni nom de fichier (C29) pour les types OSD / normalisation.

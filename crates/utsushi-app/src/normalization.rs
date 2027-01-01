@@ -368,7 +368,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn dummy_file() -> File {
-        let path = std::env::temp_dir().join(format!("utsushi-norm-test-{}.tmp", std::process::id()));
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("utsushi-norm-test-{}-{id}.tmp", std::process::id()));
         std::fs::write(&path, b"test").expect("ecriture fichier temporaire");
         let file = File::open(&path).expect("ouverture fichier temporaire");
         let _ = std::fs::remove_file(&path);
