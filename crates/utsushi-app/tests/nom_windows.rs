@@ -1,6 +1,6 @@
 //! Nom affiché d'Utsushi dans Windows : informations de version de `utsushi.exe`, refus d'une version de paquet
 //! inattendue par le script de ressources, et FriendlyAppName des quatre ProgIDs dans l'installeur.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn installer_source() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installer/utsushi.iss");
@@ -27,6 +27,7 @@ mod windows {
     use std::collections::BTreeMap;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
     use std::process::{Command, Output};
 
     const RT_ICON: u32 = 3;
@@ -72,6 +73,7 @@ mod windows {
         let mut len = 0u32;
         let ok = unsafe { VerQueryValueW(data.as_ptr().cast(), translation.as_ptr(), &mut buffer, &mut len) };
         assert!(ok != 0 && len >= 4, "table de traduction absente");
+        assert!(!buffer.is_null(), "pointeur de la table de traduction nul");
         let language = unsafe { *(buffer.cast::<u16>()) };
         let code_page = unsafe { *(buffer.cast::<u16>().add(1)) };
         let block = format!(r"\StringFileInfo\{language:04x}{code_page:04x}");
@@ -83,6 +85,7 @@ mod windows {
             let mut len = 0u32;
             let ok = unsafe { VerQueryValueW(data.as_ptr().cast(), query.as_ptr(), &mut buffer, &mut len) };
             assert!(ok != 0 && len > 0, "champ {key} absent des informations de version");
+            assert!(!buffer.is_null(), "pointeur du champ {key} nul");
             let units = unsafe { std::slice::from_raw_parts(buffer.cast::<u16>(), len as usize) };
             let text = String::from_utf16_lossy(&units[..units.iter().position(|&u| u == 0).unwrap_or(units.len())]);
             values.insert(key.to_string(), text);
@@ -110,6 +113,7 @@ mod windows {
         let mut len = 0u32;
         let ok = unsafe { VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), &mut buffer, &mut len) };
         assert!(ok != 0 && len >= 52, "VS_FIXEDFILEINFO absent");
+        assert!(!buffer.is_null(), "pointeur de VS_FIXEDFILEINFO nul");
         let fields = unsafe { std::slice::from_raw_parts(buffer.cast::<u32>(), 6) };
         let parts = |high: u32, low: u32| (high >> 16, high & 0xffff, low >> 16, low & 0xffff);
         (parts(fields[2], fields[3]), parts(fields[4], fields[5]))
