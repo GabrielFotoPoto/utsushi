@@ -25,6 +25,7 @@ pub mod child_main;
 pub mod decode;
 pub mod downmix;
 pub mod equalizer;
+mod id3_skip;
 pub mod limiter;
 pub mod measure;
 #[cfg(windows)]

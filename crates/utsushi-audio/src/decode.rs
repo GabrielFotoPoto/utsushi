@@ -803,6 +803,9 @@ fn open_format_reader(
         let index = reader.index();
         return Ok((Box::new(reader), Some(index)));
     }
+    if !with_metadata_probe && read >= 3 && &head[..3] == b"ID3" {
+        source = crate::id3_skip::skip_leading_id3v2(source).map_err(|_| ErrorCode::OpenFailed)?;
+    }
     let mss = MediaSourceStream::new(source, Default::default());
     let probe = if with_metadata_probe { symphonia::default::get_probe() } else { playback_probe() };
     let reader = probe
