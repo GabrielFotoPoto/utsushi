@@ -112,19 +112,27 @@ fn wfx(tag: u16, channels: u16, rate: u32, extra: &[u8]) -> Vec<u8> {
 
 /// AVI de synthèse à une seule piste son (`00wb`), sans index.
 fn avi(strf: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
-    let mut strh = [0u8; 56];
-    strh[0..4].copy_from_slice(b"auds");
-    strh[20..24].copy_from_slice(&1024u32.to_le_bytes());
-    strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
-    let mut strl = Vec::new();
-    push_chunk(&mut strl, b"strh", &strh);
-    push_chunk(&mut strl, b"strf", strf);
+    avi_tracks(&[(strf, chunks)])
+}
+
+/// AVI de synthèse à plusieurs pistes son (`00wb`, `01wb`...), sans index.
+fn avi_tracks(tracks: &[(&[u8], &[Vec<u8>])]) -> Vec<u8> {
     let mut hdrl = Vec::new();
     push_chunk(&mut hdrl, b"avih", &[0u8; 56]);
-    hdrl.extend(list(b"strl", &strl));
     let mut movi = Vec::new();
-    for chunk in chunks {
-        push_chunk(&mut movi, b"00wb", chunk);
+    for (index, (strf, chunks)) in tracks.iter().enumerate() {
+        let mut strh = [0u8; 56];
+        strh[0..4].copy_from_slice(b"auds");
+        strh[20..24].copy_from_slice(&1024u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        let mut strl = Vec::new();
+        push_chunk(&mut strl, b"strh", &strh);
+        push_chunk(&mut strl, b"strf", strf);
+        hdrl.extend(list(b"strl", &strl));
+        let id = [b'0', b'0' + u8::try_from(index).unwrap(), b'w', b'b'];
+        for chunk in *chunks {
+            push_chunk(&mut movi, &id, chunk);
+        }
     }
     let mut riff = b"AVI ".to_vec();
     riff.extend(list(b"hdrl", &hdrl));
@@ -252,4 +260,26 @@ fn given_oversized_chunk_when_read_then_refused() {
     let strf = wfx(0x00FF, 2, 48_000, &ASC_LC_48K_STEREO);
     let code = open_err(&strf, &[vec![0u8; 64 * 1024]]);
     assert_eq!(code, ErrorCode::CorruptMedia);
+}
+
+/// Une piste AAC abîmée n'empêche pas de lire l'autre, et le changement de piste reste possible entre deux AAC.
+#[test]
+fn given_two_tracks_when_one_is_unreadable_or_selected_then_the_other_plays() {
+    let raw = audio_chunks("ZZ-TEST-aac-avi-lc.avi");
+    let adts = audio_chunks("ZZ-TEST-aac-avi-adts.avi");
+    let good = wfx(0x00FF, 2, 48_000, &ASC_LC_48K_STEREO);
+    // Configuration tronquée : refusée dès les en-têtes, la piste suivante est prise par défaut.
+    let broken = wfx(0x00FF, 2, 48_000, &[0x11]);
+
+    let bytes = avi_tracks(&[(&broken, &raw), (&good, &raw)]);
+    let mut session = AudioDecoderSession::open_bytes(bytes, Some("avi")).expect("la seconde piste est lisible");
+    assert_eq!(session.track_id(), 2);
+    assert_onsets(&drain(&mut session), &BURSTS_S);
+
+    let path = std::env::temp_dir().join(format!("ZZ-TEST-avi-aac-pistes-{}.avi", std::process::id()));
+    std::fs::write(&path, avi_tracks(&[(&good, &raw), (&wfx(0x1600, 2, 48_000, &[]), &adts)])).unwrap();
+    let mut session = AudioDecoderSession::open(std::fs::File::open(&path).unwrap(), 0).expect("ouverture");
+    session.select_track(2).expect("changement de piste");
+    assert_eq!(session.track_id(), 2);
+    assert_onsets(&drain(&mut session), &BURSTS_S);
 }

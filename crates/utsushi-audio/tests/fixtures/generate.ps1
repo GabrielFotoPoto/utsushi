@@ -18,6 +18,21 @@ function Invoke-Ffmpeg {
 }
 
 try {
+    # AVI H.264 + AAC (tests/avi_aac.rs) : salves à 0,5 s, 3 s et 5,5 s.
+    $AviLc = Join-Path $Dir "ZZ-TEST-aac-avi-lc.avi"
+    $Adts = Join-Path ([System.IO.Path]::GetTempPath()) "ZZ-TEST-aac-avi.aac"
+    Invoke-Ffmpeg @(
+        "-f", "lavfi", "-i", "testsrc=s=64x64:r=10:d=6",
+        "-f", "lavfi", "-i", "aevalsrc=0.8*sin(2*PI*1000*t)*(between(t\,0.5\,0.55)+between(t\,3\,3.05)+between(t\,5.5\,5.55)):s=48000:d=6:c=mono",
+        "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "veryslow", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-map_metadata", "-1", "-fflags", "+bitexact", $AviLc
+    )
+    Invoke-Ffmpeg @("-i", $AviLc, "-map", "0:a", "-c", "copy", "-f", "adts", $Adts)
+    Invoke-Ffmpeg @(
+        "-i", $AviLc, "-i", $Adts, "-map", "0:v", "-map", "1:a", "-c", "copy", "-tag:a", "0x1610",
+        "-map_metadata", "-1", "-fflags", "+bitexact", (Join-Path $Dir "ZZ-TEST-aac-avi-adts.avi")
+    )
+
     # Signal de référence : sinus pur 440 Hz, amplitude 0.5, stéréo 48 kHz, 0.25 s (12 000 trames, 99 périodes exactes sur 90 %).
     # Le WAV n'est pas versionné : il est généré en Rust pur dans son_s2.rs.
     Invoke-Ffmpeg @(
