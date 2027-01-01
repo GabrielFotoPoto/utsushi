@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use crate::actions::{ActionId, ActionTable, ContextState, Gesture, Input};
 use crate::errors::UserError;
+use crate::format_time;
 use crate::osd::OsdMessage;
 use crate::playlist::PlaylistState;
-use crate::temps::{TimeError, parse_time, right_time_text};
+use crate::temps::{TimeError, parse_intro_seconds, parse_time, right_time_text};
 
 /// Pas du seek des flèches et de la molette (C40, C21), en microsecondes.
 pub const STEP_US: i64 = 5_000_000;
@@ -136,6 +137,8 @@ pub enum Effect {
     PlayPlaylistIndex(usize),
     /// Placer le focus clavier dans la liste de lecture (Ctrl+Maj+P).
     FocusPlaylist,
+    /// Placer le focus clavier dans la liste des chapitres (Ctrl+Maj+C, #76).
+    FocusChapters,
     /// Rendre le focus clavier à la fenêtre principale (Échap sur la liste).
     FocusWindow,
     /// Ouvrir le menu contextuel (lot M.0) : le programme place la fenêtre du menu, le contenu vient de `menu`.
@@ -164,6 +167,8 @@ pub enum Effect {
     OpenProperties,
     /// Mettre la fenêtre à ce pourcentage de la vidéo (lot Z) : le programme mesure la fenêtre et l'écran.
     ScaleWindow(u32),
+    /// Retenir ce début, en secondes, pour le dossier du fichier affiché (saisie directe du début).
+    SetIntro(u32),
     /// Enregistrer l'image courante en PNG (issue #75).
     CaptureImage,
     /// Copier l'image courante dans le presse-papiers (issue #75).
@@ -243,6 +248,13 @@ pub struct GotoError {
     pub input: String,
 }
 
+/// Ce que la boîte de saisie règle : un temps à atteindre ou le début des vidéos du dossier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GotoPurpose {
+    Time,
+    Intro,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ClickSnapshot {
     at: Duration,
@@ -277,6 +289,8 @@ pub struct Model {
     pub requested_rate: i32,
     goto_open: bool,
     goto_error: Option<GotoError>,
+    goto_purpose: GotoPurpose,
+    intro_prefill: Option<u32>,
     /// Le temps de droite montre le temps restant (affichage de la session, jamais enregistré : 2.3).
     remaining: bool,
     /// Repères A et B de la boucle A-B (2.5) : propres au fichier, jamais enregistrés.
@@ -297,6 +311,10 @@ pub struct Model {
     playlist: PlaylistState,
     /// Chapitres du fichier courant (MP4 ou MKV, #76), triés par `start_us`, jamais enregistrés.
     chapters: Vec<Chapter>,
+    chapters_gen: u64,
+    chapters_open: bool,
+    chapters_focused_index: usize,
+    chapters_focused: bool,
 }
 
 impl Model {
@@ -323,6 +341,8 @@ impl Model {
             requested_rate: 100,
             goto_open: false,
             goto_error: None,
+            goto_purpose: GotoPurpose::Time,
+            intro_prefill: None,
             remaining: false,
             marker_a_us: None,
             marker_b_us: None,
@@ -335,6 +355,10 @@ impl Model {
             muted: false,
             playlist: PlaylistState::new(),
             chapters: Vec::new(),
+            chapters_gen: 0,
+            chapters_open: false,
+            chapters_focused_index: 0,
+            chapters_focused: false,
         }
     }
 
@@ -348,12 +372,49 @@ impl Model {
         &self.chapters
     }
 
+    pub fn chapters_gen(&self) -> u64 {
+        self.chapters_gen
+    }
+
+    pub fn chapters_open(&self) -> bool {
+        self.chapters_open && !self.chapters.is_empty() && !self.minimal
+    }
+
+    pub fn chapters_focused_index(&self) -> usize {
+        self.chapters_focused_index
+    }
+
+    pub fn set_chapters_focused(&mut self, focused: bool) {
+        self.chapters_focused = focused;
+    }
+
+    pub fn current_chapter_index(&self) -> Option<usize> {
+        if self.chapters.is_empty() {
+            return None;
+        }
+        let after = self.chapters.partition_point(|c| c.start_us <= self.position_us);
+        after.checked_sub(1)
+    }
+
+    pub fn pick_chapter_index(&mut self, index: usize) -> Vec<Effect> {
+        self.chapters_focused_index = index.min(self.chapters.len().saturating_sub(1));
+        self.jump_to_chapter(index)
+    }
+
     /// Définit les chapitres du fichier ouvert (triés par `start_us`, dédupliqués sur `start_us`, filtrés sur la durée si connue).
     pub fn set_chapters(&mut self, mut chapters: Vec<Chapter>) {
         chapters.retain(|c| c.start_us >= 0 && (self.duration_us <= 0 || c.start_us <= self.duration_us));
         chapters.sort_by_key(|c| c.start_us);
         chapters.dedup_by_key(|c| c.start_us);
         self.chapters = chapters;
+        self.chapters_gen = self.chapters_gen.wrapping_add(1);
+        if self.chapters.is_empty() {
+            self.chapters_open = false;
+            self.chapters_focused_index = 0;
+            self.chapters_focused = false;
+        } else {
+            self.chapters_focused_index = self.chapters_focused_index.min(self.chapters.len() - 1);
+        }
     }
 
     pub fn has_video(&self) -> bool {
@@ -496,6 +557,19 @@ impl Model {
         self.goto_error.as_ref()
     }
 
+    /// La boîte ouverte règle le début des vidéos du dossier (sinon, un temps à atteindre).
+    pub fn goto_is_intro(&self) -> bool {
+        self.goto_open && self.goto_purpose == GotoPurpose::Intro
+    }
+
+    /// La saisie à préremplir dans la boîte du début : le début retenu, en `mm:ss`, ou vide.
+    pub fn goto_prefill(&self) -> String {
+        if !self.goto_is_intro() {
+            return String::new();
+        }
+        self.intro_prefill.map_or_else(String::new, |secs| format_time(i64::from(secs) * 1_000_000))
+    }
+
     /// Le temps de droite est le temps restant.
     pub fn remaining(&self) -> bool {
         self.remaining
@@ -585,6 +659,7 @@ impl Model {
 
     fn context(&self) -> ContextState {
         let playlist_visible = self.playlist.is_open() && !self.fullscreen && !self.minimal && !self.preferences_open;
+        let chapters_visible = self.chapters_open() && !self.minimal && !self.preferences_open;
         ContextState {
             shortcuts_shown: self.shortcuts_open,
             properties_shown: false,
@@ -594,6 +669,8 @@ impl Model {
             end_choice_shown: self.end_choice_open,
             playlist_shown: playlist_visible,
             playlist_focused: playlist_visible && self.playlist.is_list_focused(),
+            chapters_shown: chapters_visible,
+            chapters_focused: chapters_visible && self.chapters_focused,
             capture_prompt_shown: self.capture_prompt_open && !self.preferences_open,
             fullscreen: self.fullscreen,
             bar_focused: self.bar_focused,
@@ -630,6 +707,7 @@ impl Model {
                 ActionId::ToggleMute
                     | ActionId::TogglePlaylist
                     | ActionId::TogglePlaylistShuffle
+                    | ActionId::ToggleChapters
                     | ActionId::CaptureImage
                     | ActionId::CopyImage
             )
@@ -754,6 +832,56 @@ impl Model {
             ActionId::PreviousFile => self.on_video(Effect::PreviousFile),
             ActionId::NextChapter => self.next_chapter(),
             ActionId::PreviousChapter => self.previous_chapter(),
+            ActionId::ToggleChapters => {
+                if self.video_interactive() && !self.chapters.is_empty() && !self.minimal {
+                    if self.chapters_open {
+                        self.chapters_open = false;
+                        self.chapters_focused = false;
+                        vec![Effect::FocusWindow]
+                    } else {
+                        self.playlist.close_panel();
+                        self.chapters_open = true;
+                        self.chapters_focused_index = self.current_chapter_index().unwrap_or(0);
+                        vec![Effect::FocusChapters]
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::CloseChapters => {
+                if self.chapters_open {
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
+                    vec![Effect::FocusWindow]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::ChaptersUp => {
+                self.chapters_focused_index = self.chapters_focused_index.saturating_sub(1);
+                Vec::new()
+            }
+            ActionId::ChaptersDown => {
+                if !self.chapters.is_empty() {
+                    self.chapters_focused_index = (self.chapters_focused_index + 1).min(self.chapters.len() - 1);
+                }
+                Vec::new()
+            }
+            ActionId::ChaptersFirst => {
+                self.chapters_focused_index = 0;
+                Vec::new()
+            }
+            ActionId::ChaptersLast => {
+                self.chapters_focused_index = self.chapters.len().saturating_sub(1);
+                Vec::new()
+            }
+            ActionId::ChaptersPlay => {
+                if self.chapters_open && !self.chapters.is_empty() {
+                    self.jump_to_chapter(self.chapters_focused_index)
+                } else {
+                    Vec::new()
+                }
+            }
             ActionId::OpenLocation => self.on_video(Effect::OpenLocation),
             ActionId::CloseFile => self.on_video(Effect::CloseFile),
             ActionId::ToggleAlwaysOnTop => vec![Effect::ToggleAlwaysOnTop],
@@ -770,6 +898,8 @@ impl Model {
                     self.minimal = false;
                 } else if self.has_video() && !self.preferences_open {
                     self.minimal = true;
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
                 }
                 Vec::new()
             }
@@ -834,6 +964,8 @@ impl Model {
                 if self.playlist.is_empty() {
                     Vec::new()
                 } else if self.playlist.toggle_open() {
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
                     vec![Effect::FocusPlaylist]
                 } else {
                     vec![Effect::FocusWindow]
@@ -918,6 +1050,9 @@ impl Model {
 
     /// Un fichier est donné au moteur : analyse puis démarrage.
     pub fn opening(&mut self) -> Vec<Effect> {
+        self.chapters_open = false;
+        self.chapters_focused = false;
+        self.chapters_focused_index = 0;
         self.rate = 100;
         self.requested_rate = 100;
         self.preferences_open = false;
@@ -1039,6 +1174,10 @@ impl Model {
         self.marker_b_us = None;
         self.marker_error = None;
         self.chapters.clear();
+        self.chapters_gen = self.chapters_gen.wrapping_add(1);
+        self.chapters_open = false;
+        self.chapters_focused_index = 0;
+        self.chapters_focused = false;
         self.wants_playing = false;
         self.ended = false;
         self.position_us = 0;
@@ -1079,14 +1218,37 @@ impl Model {
     fn open_goto(&mut self) -> Vec<Effect> {
         if self.has_video() && !self.preferences_open && !self.fullscreen && self.notice.is_none() {
             self.end_choice_open = false;
+            self.goto_purpose = GotoPurpose::Time;
+            self.intro_prefill = None;
             self.goto_open = true;
         }
         Vec::new()
     }
 
+    /// Ouvre la boîte de saisie du début des vidéos d'un dossier, préremplie du début retenu (`retained`). En plein
+    /// écran, le plein écran est quitté d'abord pour que la barre et sa boîte se voient ; la lecture continue.
+    pub fn open_intro_input(&mut self, retained: Option<u32>) -> Vec<Effect> {
+        if !self.has_video() || self.preferences_open || self.notice.is_some() {
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        if self.fullscreen {
+            self.set_fullscreen(false);
+            effects.push(Effect::SetFullscreen(false));
+        }
+        self.end_choice_open = false;
+        self.close_goto();
+        self.goto_open = true;
+        self.goto_purpose = GotoPurpose::Intro;
+        self.intro_prefill = retained;
+        effects
+    }
+
     fn close_goto(&mut self) {
         self.goto_open = false;
         self.goto_error = None;
+        self.goto_purpose = GotoPurpose::Time;
+        self.intro_prefill = None;
     }
 
     /// Pose le repère A à `at_us` (la position courante par l'action). Sans vidéo interactive, rien ne se passe.
@@ -1156,6 +1318,18 @@ impl Model {
     pub fn submit_goto(&mut self, text: &str) -> Vec<Effect> {
         if !self.goto_open {
             return Vec::new();
+        }
+        if self.goto_purpose == GotoPurpose::Intro {
+            return match parse_intro_seconds(text) {
+                Ok(secs) => {
+                    self.close_goto();
+                    vec![Effect::SetIntro(secs)]
+                }
+                Err(kind) => {
+                    self.goto_error = Some(GotoError { kind, input: echo_of(text) });
+                    Vec::new()
+                }
+            };
         }
         match parse_time(text, self.duration_us) {
             Ok(target_us) => {

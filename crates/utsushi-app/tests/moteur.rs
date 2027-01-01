@@ -68,6 +68,64 @@ fn given_a_folder_intro_when_opened_then_no_image_comes_from_before_it() {
     assert!(positions.first() == Some(&seconds(8)) && positions.iter().all(|&us| us >= seconds(8)), "{positions:?}");
 }
 
+/// GIVEN un début de 2 s retenu WHEN une autre vidéo du dossier s'ouvre THEN elle démarre à 2 s, même si 2 s ne
+/// tombe pas sur une image clé (images clés toutes les 3 s ici).
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_a_2s_intro_when_another_video_opens_between_keyframes_then_it_starts_at_2s() {
+    let scratch = Scratch::new("intro-2s");
+    let path = scratch.path("ZZ-TEST-intro-2s.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30:duration=35",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-profile:v",
+            "main",
+            "-g",
+            "90",
+            "-keyint_min",
+            "90",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mp4",
+        ])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg requis pour générer la vidéo de synthèse");
+    assert!(status.success(), "génération de la vidéo de synthèse");
+    let data_dir = scratch.path("donnees");
+    std::fs::create_dir_all(&data_dir).expect("dossier de données");
+    let now = 1_800_000_000;
+    let mut data = utsushi_app::data::Data::from_dir(Ok(data_dir), now);
+    assert_eq!(data.set_intro(&path, 2, now), Some(true), "début de 2 s retenu");
+    assert_eq!(data.intro_start(&path), Some(2));
+    let mut harness = Harness::new();
+    harness.open_at(&path, None, data.intro_start(&path));
+    let mut events = harness.wait_for(WAIT, |e| is_started(e) || is_failed(e));
+    assert!(matches!(events.last(), Some(Event::Started(s)) if s.from_intro && s.start_us == seconds(2)), "{events:?}");
+    events.extend(harness.collect(Duration::from_secs(1)));
+    let positions = positions(&events);
+    let first = positions.first().copied().expect("une première image");
+    assert!(
+        first >= seconds(2) && first < seconds(3),
+        "première image {first} us : attendue à 2 s, avant l'image clé de 3 s"
+    );
+    assert!(positions.iter().all(|&us| us >= seconds(2)), "{positions:?}");
+}
+
 // --- C1, C2 : lecture, pause, reprise ---------------------------------------------------------------------------
 
 #[test]

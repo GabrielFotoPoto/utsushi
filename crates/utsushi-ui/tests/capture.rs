@@ -72,3 +72,23 @@ fn raccourcis_f1_incluent_capture_et_copie() {
     assert!(entries.iter().any(|e| e.action == ActionId::CaptureImage));
     assert!(entries.iter().any(|e| e.action == ActionId::CopyImage));
 }
+
+/// Assemblage capture + chapitres : Ctrl+S, Ctrl+C et Ctrl+Maj+C restent distincts sur les deux tables.
+#[test]
+fn ctrl_s_ctrl_c_et_ctrl_maj_c_restent_distincts_sur_windows_et_macos() {
+    let ctrl_shift_c = Input::Key(KeyCode::Char('c'), Modifiers { shift: true, ..Modifiers::CTRL });
+    for table in [ActionTable::standard().unwrap(), ActionTable::macos().unwrap()] {
+        for (input, expected) in [(ctrl_s(), Effect::CaptureImage), (ctrl_c(), Effect::CopyImage)] {
+            let mut model = Model::new(table.clone());
+            model.opening();
+            model.started(60_000_000);
+            assert_eq!(model.handle(input, Duration::ZERO), vec![expected]);
+        }
+        let mut model = Model::new(table);
+        model.opening();
+        model.started(60_000_000);
+        let effects = model.handle(ctrl_shift_c, Duration::ZERO);
+        assert!(!effects.contains(&Effect::CaptureImage) && !effects.contains(&Effect::CopyImage));
+        assert!(model.is_bound(ctrl_shift_c));
+    }
+}

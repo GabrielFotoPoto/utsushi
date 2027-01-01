@@ -105,6 +105,16 @@ pub enum ActionId {
     PlaylistFirst,
     PlaylistLast,
     PlaylistPlay,
+    /// Ouvre ou ferme la liste interactive des chapitres (#76, Ctrl+Maj+C).
+    ToggleChapters,
+    /// Ferme la liste des chapitres (Échap).
+    CloseChapters,
+    /// Navigation clavier dans la liste des chapitres.
+    ChaptersUp,
+    ChaptersDown,
+    ChaptersFirst,
+    ChaptersLast,
+    ChaptersPlay,
     /// Ouvre le menu contextuel : clic droit, touche Menu, Maj+F10 (lot M.0).
     OpenContextMenu,
     /// Piste audio lisible suivante, en cycle (lot M.1) : le moteur choisit, l'interface montre.
@@ -143,7 +153,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 75] = [
+    pub const ALL: [ActionId; 82] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -199,6 +209,13 @@ impl ActionId {
         ActionId::PlaylistFirst,
         ActionId::PlaylistLast,
         ActionId::PlaylistPlay,
+        ActionId::ToggleChapters,
+        ActionId::CloseChapters,
+        ActionId::ChaptersUp,
+        ActionId::ChaptersDown,
+        ActionId::ChaptersFirst,
+        ActionId::ChaptersLast,
+        ActionId::ChaptersPlay,
         ActionId::OpenContextMenu,
         ActionId::NextAudioTrack,
         ActionId::AudioDelayMinus,
@@ -279,6 +296,13 @@ impl ActionId {
             ActionId::PlaylistFirst => "playlist-first",
             ActionId::PlaylistLast => "playlist-last",
             ActionId::PlaylistPlay => "playlist-play",
+            ActionId::ToggleChapters => "toggle-chapters",
+            ActionId::CloseChapters => "close-chapters",
+            ActionId::ChaptersUp => "chapters-up",
+            ActionId::ChaptersDown => "chapters-down",
+            ActionId::ChaptersFirst => "chapters-first",
+            ActionId::ChaptersLast => "chapters-last",
+            ActionId::ChaptersPlay => "chapters-play",
             ActionId::OpenContextMenu => "context-menu",
             ActionId::NextAudioTrack => "next-audio-track",
             ActionId::AudioDelayMinus => "audio-delay-minus",
@@ -504,6 +528,10 @@ pub enum Context {
     PlaylistFocused,
     /// Le panneau de la liste de lecture est ouvert (S.7 vidéo) : Échap le ferme.
     PlaylistShown,
+    /// La liste des chapitres a le focus clavier (#76) : Haut, Bas, Début, Fin et Entrée la parcourent.
+    ChaptersFocused,
+    /// Le panneau des chapitres est ouvert (#76) : Échap le ferme avant le plein écran.
+    ChaptersShown,
     /// L'ecran de choix du dossier de capture est ouvert (issue #75) : Echap l'annule sans quitter le plein ecran.
     CapturePromptShown,
     Fullscreen,
@@ -529,6 +557,10 @@ pub struct ContextState {
     pub playlist_shown: bool,
     /// La liste de lecture a le focus clavier (S.7 vidéo).
     pub playlist_focused: bool,
+    /// Le panneau des chapitres est ouvert (#76).
+    pub chapters_shown: bool,
+    /// La liste des chapitres a le focus clavier (#76).
+    pub chapters_focused: bool,
     /// L'ecran de choix du dossier de capture est ouvert (issue #75).
     pub capture_prompt_shown: bool,
     pub fullscreen: bool,
@@ -552,6 +584,8 @@ impl ContextState {
             (self.playlist_shown && self.playlist_focused).then_some(Context::PlaylistFocused),
             self.playlist_shown.then_some(Context::PlaylistShown),
             self.capture_prompt_shown.then_some(Context::CapturePromptShown),
+            (self.chapters_shown && self.chapters_focused).then_some(Context::ChaptersFocused),
+            self.chapters_shown.then_some(Context::ChaptersShown),
             (self.fullscreen && !self.bar_focused && !self.capture_prompt_shown)
                 .then_some(Context::FullscreenOutsideBar),
             self.fullscreen.then_some(Context::Fullscreen),
@@ -562,6 +596,7 @@ impl ContextState {
                 && !self.goto_shown
                 && !self.end_choice_shown
                 && !self.playlist_focused
+                && !self.chapters_focused
                 && !self.capture_prompt_shown)
                 .then_some(Context::NoControlFocus),
             Some(Context::Always),
@@ -608,7 +643,7 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 94] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 101] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+S", Context::Always, "capture-image"),
@@ -617,6 +652,13 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 94] = [
     ("Ctrl+P", Context::Always, "properties"),
     ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
     ("Ctrl+Shift+S", Context::Always, "toggle-playlist-shuffle"),
+    ("Ctrl+Shift+C", Context::Always, "toggle-chapters"),
+    ("Escape", Context::ChaptersShown, "close-chapters"),
+    ("Up", Context::ChaptersFocused, "chapters-up"),
+    ("Down", Context::ChaptersFocused, "chapters-down"),
+    ("Home", Context::ChaptersFocused, "chapters-first"),
+    ("End", Context::ChaptersFocused, "chapters-last"),
+    ("Enter", Context::ChaptersFocused, "chapters-play"),
     ("RightClick", Context::Always, "context-menu"),
     ("Menu", Context::Always, "context-menu"),
     ("Shift+F10", Context::Always, "context-menu"),
@@ -709,7 +751,7 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 94] = [
 
 /// Liaisons de macOS (maquette M.7). « Ctrl » y est la touche ⌘ : Slint la livre ainsi. Le plein
 /// écran, ⌃⌘F, n'est que dans la barre des menus ([`MacShortcut::of`]).
-pub const MACOS_BINDINGS: [Entry<'static>; 72] = [
+pub const MACOS_BINDINGS: [Entry<'static>; 79] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
     ("Ctrl+S", Context::Always, "capture-image"),
@@ -757,6 +799,13 @@ pub const MACOS_BINDINGS: [Entry<'static>; 72] = [
     ("Ctrl+Shift+V", Context::Always, "toggle-minimal"),
     ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
     ("Ctrl+Shift+S", Context::Always, "toggle-playlist-shuffle"),
+    ("Ctrl+Shift+C", Context::Always, "toggle-chapters"),
+    ("Escape", Context::ChaptersShown, "close-chapters"),
+    ("Up", Context::ChaptersFocused, "chapters-up"),
+    ("Down", Context::ChaptersFocused, "chapters-down"),
+    ("Home", Context::ChaptersFocused, "chapters-first"),
+    ("End", Context::ChaptersFocused, "chapters-last"),
+    ("Enter", Context::ChaptersFocused, "chapters-play"),
     ("Ctrl+Shift+T", Context::Always, "toggle-remaining"),
     ("Ctrl+Shift+D", Context::Always, "toggle-bitrate"),
     ("Ctrl+Shift+A", Context::Always, "toggle-always-on-top"),

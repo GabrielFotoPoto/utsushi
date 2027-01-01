@@ -298,6 +298,7 @@ pub struct App {
     playlist_auto_advance: Cell<bool>,
     guard: RefCell<SleepGuard<Activity>>,
     bar_idle: RefCell<IdleTimer>,
+    chapter_rows_cache: RefCell<Option<(u64, slint::SharedString)>>,
     cursor_idle: RefCell<IdleTimer>,
     idle_timer: Timer,
     wheel: RefCell<[WheelAccumulator; 3]>,
@@ -387,6 +388,7 @@ impl App {
                 let _ = slint::invoke_from_event_loop(move || with_app(|app| app.on_system_request(request)));
             }))),
             bar_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
+            chapter_rows_cache: RefCell::new(None),
             cursor_idle: RefCell::new(IdleTimer::new(IDLE_DELAY, Duration::ZERO)),
             idle_timer: Timer::default(),
             wheel: RefCell::new([WheelAccumulator::new(), WheelAccumulator::new(), WheelAccumulator::new()]),
@@ -462,6 +464,18 @@ impl App {
         let on_wheel = self.callback(|app, (x, y, shift)| app.on_wheel(x, y, shift));
         main.on_wheel(move |x, y, shift| on_wheel((x, y, shift)));
         main.on_seek_to(self.callback(|app, seconds| app.on_seek(seconds)));
+        main.global::<utsushi_ui::view::SeekTime>().on_bubble_label({
+            let weak = self.weak.clone();
+            move |seconds| match weak.upgrade() {
+                Some(app) => panels::chapter_bubble_label(
+                    &app.main,
+                    &app.model.borrow(),
+                    app.main.get_pref_show_chapter_markers(),
+                    seconds,
+                ),
+                None => utsushi_ui::temps::seek_time_label(seconds).into(),
+            }
+        });
         main.on_choose_rate(self.callback(|app, rate| app.change(|model| model.set_rate(rate))));
         main.on_goto_submit(
             self.callback(|app, text: slint::SharedString| app.change(|model| model.submit_goto(&text))),
@@ -477,6 +491,14 @@ impl App {
         main.on_playlist_focus_changed(self.callback(|app, focused| {
             app.model.borrow_mut().set_playlist_focused(focused);
             app.refresh();
+        }));
+        main.on_chapter_pick(self.callback(|app, index: i32| {
+            if let Ok(index) = usize::try_from(index) {
+                app.change(|model| model.pick_chapter_index(index));
+            }
+        }));
+        main.on_chapters_focus_changed(self.callback(|app, focused| {
+            app.model.borrow_mut().set_chapters_focused(focused);
         }));
         let on_dismiss = self.callback(|app, ()| app.clear_folder_notice());
         main.on_dismiss_folder_notice(move || on_dismiss(()));
@@ -754,7 +776,19 @@ impl App {
                 Effect::OpenFolderDialog => self.pick(Pick::Folder),
                 Effect::PlayPlaylistIndex(index) => self.open_playlist_index(index, false),
                 Effect::FocusPlaylist => self.main.invoke_focus_playlist(),
-                Effect::FocusWindow => self.main.invoke_focus_window(),
+                Effect::FocusChapters => {
+                    if self.model.borrow().is_fullscreen() {
+                        self.return_key_from_bar();
+                        self.main.invoke_focus_window();
+                    }
+                    self.main.invoke_focus_chapters();
+                }
+                Effect::FocusWindow => {
+                    if self.model.borrow().is_fullscreen() {
+                        self.return_key_from_bar();
+                    }
+                    self.main.invoke_focus_window();
+                }
                 Effect::SetFullscreen(on) => self.set_fullscreen(on),
                 Effect::FocusBar => self.focus_bar(),
                 Effect::Osd(message) => self.show_osd(message),
@@ -793,6 +827,7 @@ impl App {
                 | Effect::SelectSubtitleTrack(_)
                 | Effect::NextSubtitleTrack => {}
                 Effect::ScaleWindow(_) => {}
+                Effect::SetIntro(_) => {}
                 Effect::CaptureImage => self.capture_image_to_file(),
                 Effect::CopyImage => self.copy_image_to_clipboard(),
                 Effect::CancelCapturePrompt => self.cancel_pending_capture(),
@@ -1165,8 +1200,13 @@ impl App {
     fn refresh(&self) {
         let model = self.model.borrow();
         panels::show_model(&self.main, &model);
+        panels::sync_chapter_rows(&self.main, &model, &mut self.chapter_rows_cache.borrow_mut(), true);
         if let Some(bar) = self.bar.borrow().as_ref() {
+            bar.component().set_show_chapter_markers(self.main.get_pref_show_chapter_markers());
             panels::show_model_in_bar(bar.component(), &model);
+            self.main.set_fullscreen_bar_height(self.fullscreen_bar_reserved_height());
+        } else {
+            self.main.set_fullscreen_bar_height(0.0);
         }
         let is_covered = model.preferences_open() || model.notice_shown();
         let is_shown = model.has_video() && !is_covered;
@@ -1361,7 +1401,8 @@ impl App {
         }
         let now = self.now();
         let is_bar_focused =
-            self.bar.borrow().as_ref().is_some_and(|bar| bar.component().get_controls_focused() && bar.is_key());
+            self.bar.borrow().as_ref().is_some_and(|bar| bar.component().get_controls_focused() && bar.is_key())
+                || self.model.borrow().chapters_open();
         if self.bar_idle.borrow_mut().poll(now, is_bar_focused) {
             self.hide_bar();
         }
@@ -1370,12 +1411,21 @@ impl App {
         }
     }
 
+    /// Zone réservée sous `ChapterPanel` en plein écran : du haut de la barre au bord bas de la fenêtre.
+    fn fullscreen_bar_reserved_height(&self) -> f32 {
+        let win = self.window.frame();
+        let bar = bottom_strip(win, BAR_HEIGHT, BAR_MARGIN);
+        let bar_top = bar.origin.y + bar.size.height;
+        (bar_top - win.origin.y).max(0.0) as f32
+    }
+
     fn show_bar(&self) {
         if !self.is_settled_in_fullscreen() || self.main.get_capture_prompt() != 0 {
             return;
         }
         let frame = bottom_strip(self.window.frame(), BAR_HEIGHT, BAR_MARGIN);
         if let Some(bar) = self.bar.borrow().as_ref() {
+            self.main.set_fullscreen_bar_height(self.fullscreen_bar_reserved_height());
             return bar.show(frame);
         }
         // Sans barre, le plein écran reste utilisable au clavier et par les menus.
@@ -1390,6 +1440,19 @@ impl App {
         announce_platform(&bar.global::<Platform>());
         apply_theme_to_bar(bar, &self.theme.borrow());
         wire_seek_time_bar(bar);
+        bar.set_show_chapter_markers(self.main.get_pref_show_chapter_markers());
+        bar.global::<utsushi_ui::view::SeekTime>().on_bubble_label({
+            let weak = self.weak.clone();
+            move |seconds| match weak.upgrade() {
+                Some(app) => panels::chapter_bubble_label(
+                    &app.main,
+                    &app.model.borrow(),
+                    app.main.get_pref_show_chapter_markers(),
+                    seconds,
+                ),
+                None => utsushi_ui::temps::seek_time_label(seconds).into(),
+            }
+        });
         let weak = self.weak.clone();
         bar.on_key_event(move |text, command, option, shift, repeat| {
             let modifiers = Modifiers { ctrl: command, alt: option, shift };
@@ -1402,6 +1465,13 @@ impl App {
         bar.on_seek_to(self.callback(|app, seconds| app.on_seek(seconds)));
         let on_moved = self.callback(|app, ()| app.on_activity());
         bar.on_pointer_moved(move || on_moved(()));
+    }
+
+    /// Rend la clé clavier à `self.window` seulement si la barre plein écran l'avait (pas de vol de focus).
+    fn return_key_from_bar(&self) {
+        if self.bar.borrow().as_ref().is_some_and(|bar| bar.is_key()) {
+            self.window.makeKeyAndOrderFront(None);
+        }
     }
 
     fn hide_bar(&self) {
@@ -1820,6 +1890,9 @@ impl App {
             | ActionId::ToggleAlwaysOnTop => true,
             ActionId::CaptureImage | ActionId::CopyImage => model.has_video(),
             ActionId::TogglePlaylist => !model.playlist().is_empty(),
+            ActionId::ToggleChapters => {
+                model.video_interactive() && !model.is_minimal() && !model.chapters().is_empty()
+            }
             ActionId::TogglePlaylistShuffle => has_file && !model.playlist().is_empty(),
             ActionId::GotoTime | ActionId::OpenEndChoice => has_file && !model.is_fullscreen(),
             ActionId::NextChapter | ActionId::PreviousChapter => has_file && !model.chapters().is_empty(),
@@ -1831,6 +1904,7 @@ impl App {
             ActionId::ToggleFullscreen => model.is_fullscreen(),
             ActionId::ToggleMinimal => model.is_minimal(),
             ActionId::TogglePlaylist => model.playlist().is_open(),
+            ActionId::ToggleChapters => model.chapters_open(),
             ActionId::TogglePlaylistShuffle => model.playlist().is_shuffled(),
             ActionId::ToggleRemaining => model.remaining(),
             ActionId::ToggleBitrate => model.is_bitrate_shown(),

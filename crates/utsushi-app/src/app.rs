@@ -405,6 +405,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         main_hwnd,
         bar: RefCell::new(None),
         bar_unavailable: Cell::new(false),
+        chapter_rows_cache: RefCell::new(None),
         overlay: RefCell::new(None),
         overlay_unavailable: Cell::new(false),
         menu: RefCell::new(None),
@@ -577,6 +578,7 @@ struct App {
     bar: RefCell<Option<BarWindow>>,
     /// La barre n'a pas pu être créée (C103) : le plein écran continue sans elle, Échap le quitte toujours.
     bar_unavailable: Cell<bool>,
+    chapter_rows_cache: RefCell<Option<(u64, slint::SharedString)>>,
     /// La superposition des retours à l'écran (2.8) : créée au premier retour, jamais recréée (C62).
     overlay: RefCell<Option<Overlay>>,
     overlay_unavailable: Cell<bool>,
@@ -781,6 +783,18 @@ impl App {
                 }
             }
         });
+        self.main.global::<utsushi_ui::view::SeekTime>().on_bubble_label({
+            let weak = weak.clone();
+            move |seconds| match with_app(&weak) {
+                Some(app) => panels::chapter_bubble_label(
+                    &app.main,
+                    &app.model.borrow(),
+                    app.data.borrow().preferences().show_chapter_markers,
+                    seconds,
+                ),
+                None => utsushi_ui::temps::seek_time_label(seconds).into(),
+            }
+        });
         self.main.on_choose_rate({
             let weak = weak.clone();
             move |rate| {
@@ -819,6 +833,25 @@ impl App {
             move |focused| {
                 if let Some(app) = with_app(&weak) {
                     app.on_playlist_focus_changed(focused);
+                }
+            }
+        });
+        self.main.on_chapter_pick({
+            let weak = weak.clone();
+            move |index| {
+                if let Some(app) = with_app(&weak)
+                    && let Ok(idx) = usize::try_from(index)
+                {
+                    let effects = app.model.borrow_mut().pick_chapter_index(idx);
+                    app.apply(effects);
+                }
+            }
+        });
+        self.main.on_chapters_focus_changed({
+            let weak = weak.clone();
+            move |focused| {
+                if let Some(app) = with_app(&weak) {
+                    app.model.borrow_mut().set_chapters_focused(focused);
                 }
             }
         });
@@ -1016,7 +1049,20 @@ impl App {
                 Effect::OpenFolderDialog => self.open_folder_dialog(),
                 Effect::PlayPlaylistIndex(index) => self.open_playlist_index(index, false),
                 Effect::FocusPlaylist => self.main.invoke_focus_playlist(),
-                Effect::FocusWindow => self.main.invoke_focus_window(),
+                Effect::FocusChapters => {
+                    if self.model.borrow().is_fullscreen() {
+                        // En plein écran, le clic peut venir de BarWindow : ne rendre le premier plan qu'à elle (pas de vol de focus).
+                        self.return_foreground_from_bar(self.bar_has_foreground());
+                        self.main.invoke_focus_window();
+                    }
+                    self.main.invoke_focus_chapters();
+                }
+                Effect::FocusWindow => {
+                    if self.model.borrow().is_fullscreen() {
+                        self.return_foreground_from_bar(self.bar_has_foreground());
+                    }
+                    self.main.invoke_focus_window();
+                }
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),
                 Effect::StepFrame => self.send(EngineCommand::StepFrame),
@@ -1055,6 +1101,7 @@ impl App {
                 Effect::SelectSubtitleTrack(track_id) => self.choose_subtitle_track(track_id),
                 Effect::NextSubtitleTrack => self.next_subtitle_track(),
                 Effect::ScaleWindow(percent) => self.ask_scale(percent),
+                Effect::SetIntro(secs) => self.apply_intro(secs),
                 Effect::CaptureImage => self.capture_image_to_file(),
                 Effect::CopyImage => self.copy_image_to_clipboard(),
                 Effect::CancelCapturePrompt => self.cancel_pending_capture(),
@@ -2152,6 +2199,10 @@ impl App {
         main.set_pref_always_on_top(prefs.always_on_top);
         main.set_pref_start_fullscreen(prefs.start_fullscreen);
         main.set_pref_magnetic_edges(prefs.magnetic_edges);
+        main.set_pref_show_chapter_markers(prefs.show_chapter_markers);
+        if let Some(bar) = self.bar.borrow().as_ref() {
+            bar.set_show_chapter_markers(prefs.show_chapter_markers);
+        }
         main.set_pref_subtitle(crate::subtitle_style::view_of(&prefs));
         main.set_pref_subtitle_remember_available(true);
         main.set_pref_audio_remember(prefs.remember_audio);
@@ -2196,10 +2247,14 @@ impl App {
     fn refresh(&self) {
         let model = self.model.borrow();
         panels::show_model(&self.main, &model);
+        panels::sync_chapter_rows(&self.main, &model, &mut self.chapter_rows_cache.borrow_mut(), false);
         sizing::set_suspended(model.is_minimal() || model.is_fullscreen() || !matches!(model.screen(), Screen::Video));
         snapping::set_fullscreen(model.is_fullscreen());
         if let Some(bar) = self.bar.borrow().as_ref() {
             panels::show_model_in_bar(bar, &model);
+            self.main.set_fullscreen_bar_height(self.fullscreen_bar_reserved_height());
+        } else {
+            self.main.set_fullscreen_bar_height(0.0);
         }
         let covered = model.preferences_open() || model.notice_shown();
         self.show_video(model.has_video() && !covered);
@@ -2399,12 +2454,9 @@ impl App {
             self.idle_timer.stop();
             // Quitté depuis la barre (Échap) : elle avait le premier plan, il revient à la fenêtre du lecteur, sinon
             // le clavier n'atteindrait plus ses raccourcis (C21). Rien n'est activé si la barre ne l'avait pas.
-            let bar_had_foreground = self.bar_hwnd().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd);
+            let bar_had_foreground = self.bar_has_foreground();
             self.hide_bar();
-            if bar_had_foreground {
-                // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur vient d'appuyer sur une touche dans ce processus.
-                let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
-            }
+            self.return_foreground_from_bar(bar_had_foreground);
             self.main.set_cursor_hidden(false);
         }
     }
@@ -2421,6 +2473,15 @@ impl App {
             })
             .flatten()
             .unwrap_or_else(|| rect_of(self.main_hwnd))
+    }
+
+    /// Zone réservée sous `ChapterPanel` en plein écran : du haut de la barre au bord bas de l'écran (`BAR_HEIGHT + BAR_MARGIN`).
+    fn fullscreen_bar_reserved_height(&self) -> f32 {
+        let (_, top, _, height) = self.screen_rect();
+        let (_, bar_top, _, _) = self.bar_rect();
+        let bottom = top + i32::try_from(height).unwrap_or(0);
+        let reserved_px = (bottom - bar_top).max(0) as f32;
+        reserved_px / self.main.window().scale_factor().max(1.0)
     }
 
     fn bar_rect(&self) -> Rect {
@@ -2441,6 +2502,7 @@ impl App {
         }
         if self.bar.borrow().is_some() {
             self.place_bar(true);
+            self.main.set_fullscreen_bar_height(self.fullscreen_bar_reserved_height());
             return;
         }
         self.create_bar();
@@ -2464,6 +2526,19 @@ impl App {
         apply_theme_to_bar(&bar, &self.theme.borrow());
         wire_seek_time_bar(&bar);
         let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        bar.set_show_chapter_markers(self.data.borrow().preferences().show_chapter_markers);
+        bar.global::<utsushi_ui::view::SeekTime>().on_bubble_label({
+            let weak = weak.clone();
+            move |seconds| match weak.as_ref().and_then(Weak::upgrade) {
+                Some(app) => panels::chapter_bubble_label(
+                    &app.main,
+                    &app.model.borrow(),
+                    app.data.borrow().preferences().show_chapter_markers,
+                    seconds,
+                ),
+                None => utsushi_ui::temps::seek_time_label(seconds).into(),
+            }
+        });
         bar.on_key_event({
             let weak = weak.clone();
             move |text, ctrl, alt, shift, repeat| {
@@ -2597,16 +2672,14 @@ impl App {
     /// (sauf focus clavier dans la barre).
     fn poll_idle(&self) {
         let now = self.now();
-        let bar_focused = self.bar.borrow().as_ref().is_some_and(BarWindow::get_controls_focused);
+        let bar_focused = self.bar.borrow().as_ref().is_some_and(BarWindow::get_controls_focused)
+            || self.model.borrow().chapters_open();
         if self.bar_idle.borrow_mut().poll(now, bar_focused) {
             // Si la barre avait le premier plan, il revient à la fenêtre du lecteur (sinon un autre programme le prendrait) ;
             // rien n'est activé si la barre ne l'avait pas : pas de vol de focus.
-            let had_foreground = self.bar_hwnd().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd);
+            let had_foreground = self.bar_has_foreground();
             self.hide_bar();
-            if had_foreground {
-                // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur interagissait avec ce processus.
-                let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
-            }
+            self.return_foreground_from_bar(had_foreground);
             self.main.invoke_focus_window();
         }
         if self.cursor_idle.borrow_mut().poll(now, false) {
@@ -2683,6 +2756,11 @@ impl App {
             let external_audio = self.external_audio_entry.borrow().clone();
             let has_any_audio = !audio_entries.is_empty() || external_audio.is_some();
             let mut menu = ContextMenu::open_with_audio(model.playlist(), model.table(), audio_entries)
+                .with_chapters(
+                    model.chapters_open(),
+                    !model.video_interactive() || model.is_minimal() || model.chapters().is_empty(),
+                    model.table(),
+                )
                 .with_capture(has_video, model.table())
                 .with_external_audio(has_video, external_audio);
             if has_any_audio {
@@ -3036,10 +3114,13 @@ impl App {
             }
             MenuStep::SetIntro(secs) => {
                 self.close_menu(true);
-                let written = self.on_shown_file(|data, path| data.set_intro(path, secs, unix_now()));
-                if let Some(written) = written {
-                    self.show_osd(OsdMessage::IntroSet { secs, session: !written });
-                }
+                self.apply_intro(secs);
+            }
+            MenuStep::ChooseIntro => {
+                self.close_menu(true);
+                let retained = self.on_shown_file(|data, path| data.intro_start(path));
+                let effects = self.model.borrow_mut().open_intro_input(retained);
+                self.apply(effects);
             }
             MenuStep::ForgetIntro => {
                 self.close_menu(true);
@@ -3061,6 +3142,14 @@ impl App {
     fn on_shown_file<T>(&self, change: impl FnOnce(&mut Data, &Path) -> Option<T>) -> Option<T> {
         let path = self.file.borrow().path().map(Path::to_path_buf)?;
         change(&mut self.data.borrow_mut(), &path)
+    }
+
+    /// Retient `secs` comme début du dossier du fichier affiché et montre le même message que la ligne du menu.
+    fn apply_intro(&self, secs: u32) {
+        let written = self.on_shown_file(|data, path| data.set_intro(path, secs, unix_now()));
+        if let Some(written) = written {
+            self.show_osd(OsdMessage::IntroSet { secs, session: !written });
+        }
     }
 
     /// Cache le menu. `give_back` : le premier plan et le clavier reviennent à la fenêtre du lecteur.
@@ -4078,6 +4167,29 @@ fn apply_refuse_open(
 
 #[cfg(test)]
 mod tests {
+    /// La saisie directe du début passe par le même enregistrement et le même message que la ligne « ici ».
+    /// Garde de régression sur la source (`App` n'est pas constructible sans fenêtre).
+    #[test]
+    fn given_the_intro_input_or_menu_when_validated_then_both_save_through_the_same_path_with_an_osd() {
+        let source = include_str!("app.rs").replace("\r\n", "\n");
+        let source = &source[..source.find("#[cfg(test)]\nmod").expect("modules d'essais")];
+        let from = source.find("MenuStep::ChooseIntro =>").expect("la ligne du menu ouvre la saisie");
+        let choose: String = source[from..].chars().take(320).collect();
+        assert!(choose.contains("data.intro_start(path)"), "le début retenu préremplit la saisie");
+        assert!(choose.contains("open_intro_input(retained)"), "la saisie du début s'ouvre");
+        for needle in ["MenuStep::SetIntro(secs) =>", "Effect::SetIntro(secs) =>"] {
+            let from = source.find(needle).expect(needle);
+            let tail: String = source[from..].chars().take(200).collect();
+            assert!(tail.contains("self.apply_intro(secs)"), "{needle}");
+        }
+        let from = source.find("fn apply_intro(&self, secs: u32)").expect("enregistrement commun");
+        let body = &source[from..];
+        let end = body[1..].find("\n    fn ").map_or(body.len(), |i| i + 1);
+        let body = &body[..end];
+        assert!(body.contains(".set_intro(path, secs, unix_now())"), "même appel à set_intro");
+        assert!(body.contains("OsdMessage::IntroSet { secs, session: !written }"), "même message à l'écran");
+    }
+
     /// Lot Z3 : un menu ouvert décrit le fichier affiché ; il se ferme quand ce fichier part (suivant, fermeture,
     /// échec). Garde de régression sur la source.
     #[test]
@@ -5336,6 +5448,10 @@ mod tests {
         assert!(win_check < win_hide, "Windows : bar_has_foreground doit etre appele AVANT hide_bar");
         assert!(win_hide < win_return, "Windows : return_foreground_from_bar doit etre appele APRES hide_bar");
         assert!(
+            open_prompt.contains("self.return_foreground_from_bar(bar_had_foreground);"),
+            "Windows : le premier plan ne revient que si la barre l'avait, jamais sans condition"
+        );
+        assert!(
             !open_prompt.contains("SetForegroundWindow"),
             "Windows : open_capture_prompt ne doit pas appeler SetForegroundWindow sans condition"
         );
@@ -5386,6 +5502,10 @@ mod tests {
             .expect("macOS open_capture_prompt doit appeler return_foreground_from_bar");
         assert!(mac_check < mac_hide, "macOS : bar_has_foreground doit etre appele AVANT hide_bar");
         assert!(mac_hide < mac_return, "macOS : return_foreground_from_bar doit etre appele APRES hide_bar");
+        assert!(
+            mac_open_prompt.contains("self.return_foreground_from_bar(bar_had_foreground);"),
+            "macOS : le premier plan ne revient que si la barre l'avait, jamais sans condition"
+        );
         assert!(
             !mac_open_prompt.contains("makeKeyAndOrderFront"),
             "macOS : open_capture_prompt ne doit pas appeler makeKeyAndOrderFront sans condition"

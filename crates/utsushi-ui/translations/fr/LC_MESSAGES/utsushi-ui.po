@@ -271,6 +271,63 @@ msgstr "Ouvrir en plein écran au démarrage"
 msgid "Bords magnétiques"
 msgstr "Bords magnétiques"
 
+msgid "Afficher les repères de chapitres"
+msgstr "Afficher les repères de chapitres"
+
+msgid "Chapitre"
+msgstr "Chapitre"
+
+msgid "Fermer les chapitres"
+msgstr "Fermer les chapitres"
+
+msgid "Chapitres..."
+msgstr "Chapitres..."
+
+msgid "Aucun chapitre"
+msgstr "Aucun chapitre"
+
+msgid "{} / {} : chapitre précédent / suivant. {} : ouvrir ou fermer."
+msgstr "{} / {} : chapitre précédent / suivant. {} : ouvrir ou fermer."
+
+msgid "Chapitres ({})"
+msgstr "Chapitres ({})"
+
+msgid "Afficher la liste des chapitres"
+msgstr "Afficher la liste des chapitres"
+
+msgid "Fermer la liste des chapitres"
+msgstr "Fermer la liste des chapitres"
+
+msgid "Chapitre précédent dans la liste"
+msgstr "Chapitre précédent dans la liste"
+
+msgid "Chapitre suivant dans la liste"
+msgstr "Chapitre suivant dans la liste"
+
+msgid "Premier chapitre de la liste"
+msgstr "Premier chapitre de la liste"
+
+msgid "Dernier chapitre de la liste"
+msgstr "Dernier chapitre de la liste"
+
+msgid "Aller au chapitre sélectionné"
+msgstr "Aller au chapitre sélectionné"
+
+msgid "Chapitre précédent (liste)"
+msgstr "Chapitre précédent (liste)"
+
+msgid "Chapitre suivant (liste)"
+msgstr "Chapitre suivant (liste)"
+
+msgid "Premier chapitre"
+msgstr "Premier chapitre"
+
+msgid "Dernier chapitre"
+msgstr "Dernier chapitre"
+
+msgid "Lire le chapitre"
+msgstr "Lire le chapitre"
+
 msgid "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 msgstr "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 
@@ -306,6 +363,9 @@ msgstr "Effacer"
 
 msgid "Annuler"
 msgstr "Annuler"
+
+msgid "Valider"
+msgstr "Valider"
 
 msgid "Réinitialiser les réglages..."
 msgstr "Réinitialiser les réglages..."
@@ -1316,11 +1376,26 @@ msgstr "Touche Début : revenir à 0:00"
 msgid "Début des vidéos du dossier"
 msgstr "Début des vidéos du dossier"
 
-msgid "placez-vous entre 0:05 et 5:00"
-msgstr "placez-vous entre 0:05 et 5:00"
+msgid "placez-vous entre 0:01 et 5:00"
+msgstr "placez-vous entre 0:01 et 5:00"
 
 msgid "aucun début retenu pour ce dossier"
 msgstr "aucun début retenu pour ce dossier"
+
+msgid "Choisir le début..."
+msgstr "Choisir le début..."
+
+msgid "de 0:01 à 5:00"
+msgstr "de 0:01 à 5:00"
+
+msgid "2 ou 0:02"
+msgstr "2 ou 0:02"
+
+msgid "« {} » n'est pas un temps. Saisissez par exemple 2 ou 0:02."
+msgstr "« {} » n'est pas un temps. Saisissez par exemple 2 ou 0:02."
+
+msgid "« {} » est hors bornes. Saisissez un début entre 0:01 et 5:00."
+msgstr "« {} » est hors bornes. Saisissez un début entre 0:01 et 5:00."
 
 msgid "Commencer les vidéos de ce dossier ici ({})"
 msgstr "Commencer les vidéos de ce dossier ici ({})"

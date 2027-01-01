@@ -8,6 +8,9 @@ use crate::model::END_GUARD_US;
 /// Longueur maximale (en caractères) d'une saisie lue : au-delà, ce n'est pas un temps (et le texte ne sera jamais
 /// recopié tel quel dans un message).
 pub const MAX_INPUT_CHARS: usize = 32;
+/// Bornes du début des vidéos d'un dossier, en secondes (mêmes valeurs que `utsushi-store`).
+pub const INTRO_MIN_SECS: u32 = 1;
+pub const INTRO_MAX_SECS: u32 = 300;
 
 /// Pourquoi une saisie n'est pas acceptée (C79). Le genre seul est gardé ici : le message est traduit par l'interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,14 +31,18 @@ impl TimeError {
     }
 }
 
-/// Lit `text` comme un temps `mm:ss` ou `h:mm:ss` (chiffres ASCII seulement, espaces de bord ignorés) et rend la
-/// cible en microsecondes. Les minutes d'une saisie `mm:ss` ne sont pas bornées à 59 (« 99:00 » est un temps, hors
-/// bornes si le fichier est plus court) ; les secondes le sont toujours, les minutes d'une saisie `h:mm:ss` aussi.
-/// Un temps égal à la durée est accepté (le seek le ramène à la dernière image).
-pub fn parse_time(text: &str, duration_us: i64) -> Result<i64, TimeError> {
+/// Lit `text` comme un temps `mm:ss` ou `h:mm:ss` (chiffres ASCII seulement, espaces de bord ignorés). Avec
+/// `allow_bare`, des chiffres seuls sont aussi lus comme des secondes (« 2 » vaut 2 s pour le début du dossier).
+fn parse_clock_seconds(text: &str, allow_bare: bool) -> Result<u64, TimeError> {
     let text = text.trim();
     if text.chars().count() > MAX_INPUT_CHARS {
         return Err(TimeError::NotATime);
+    }
+    if allow_bare && !text.contains(':') {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(TimeError::NotATime);
+        }
+        return Ok(text.parse::<u64>().unwrap_or(u64::MAX));
     }
     let parts: Vec<&str> = text.split(':').collect();
     let well_formed =
@@ -55,9 +62,28 @@ pub fn parse_time(text: &str, duration_us: i64) -> Result<i64, TimeError> {
         return Err(TimeError::NotATime);
     }
     let total_seconds = u128::from(hours) * 3600 + u128::from(minutes) * 60 + u128::from(seconds);
-    let target_us = total_seconds * 1_000_000;
+    Ok(u64::try_from(total_seconds).unwrap_or(u64::MAX))
+}
+
+/// Lit `text` comme un temps `mm:ss` ou `h:mm:ss` (chiffres ASCII seulement, espaces de bord ignorés) et rend la
+/// cible en microsecondes. Les minutes d'une saisie `mm:ss` ne sont pas bornées à 59 (« 99:00 » est un temps, hors
+/// bornes si le fichier est plus court) ; les secondes le sont toujours, les minutes d'une saisie `h:mm:ss` aussi.
+/// Un temps égal à la durée est accepté (le seek le ramène à la dernière image).
+pub fn parse_time(text: &str, duration_us: i64) -> Result<i64, TimeError> {
+    let total_seconds = parse_clock_seconds(text, false)?;
+    let target_us = u128::from(total_seconds) * 1_000_000;
     match i64::try_from(target_us) {
         Ok(target) if target <= duration_us => Ok(target),
+        _ => Err(TimeError::OutOfRange),
+    }
+}
+
+/// Lit la saisie du début des vidéos d'un dossier : mêmes formes que [`parse_time`], plus des chiffres seuls lus
+/// comme des secondes (« 2 » vaut 2 s), dans les bornes de [`INTRO_MIN_SECS`] à [`INTRO_MAX_SECS`].
+pub fn parse_intro_seconds(text: &str) -> Result<u32, TimeError> {
+    let total_seconds = parse_clock_seconds(text, true)?;
+    match u32::try_from(total_seconds) {
+        Ok(secs) if (INTRO_MIN_SECS..=INTRO_MAX_SECS).contains(&secs) => Ok(secs),
         _ => Err(TimeError::OutOfRange),
     }
 }
@@ -86,6 +112,85 @@ pub fn seek_target_seconds(ratio: f32, duration_seconds: f32) -> f32 {
 /// Le texte de la bulle de survol : le temps `seconds`, comme les temps de la barre.
 pub fn seek_time_label(seconds: f32) -> String {
     format_time((f64::from(seconds.max(0.0)) * 1_000_000.0) as i64)
+}
+
+/// Longueur maximale d'un titre de chapitre dans la bulle de survol (caractères Unicode).
+pub const MAX_CHAPTER_BUBBLE_CHARS: usize = 48;
+
+/// Positions relatives (0 à 1) des repères de chapitres sur la barre : triées, dédupliquées, rien au-delà de la
+/// durée, vide si la durée est inconnue. Borné à `MAX_CHAPTERS` (128).
+pub fn chapter_marker_ratios(chapters: &[crate::model::Chapter], duration_us: i64) -> Vec<f32> {
+    if duration_us <= 0 || chapters.is_empty() {
+        return Vec::new();
+    }
+    let dur = duration_us as f64;
+    let mut ratios: Vec<f32> = chapters
+        .iter()
+        .filter(|c| c.start_us >= 0 && c.start_us < duration_us)
+        .take(128)
+        .map(|c| (c.start_us as f64 / dur).clamp(0.0, 1.0) as f32)
+        .collect();
+    ratios.sort_by(|a, b| a.total_cmp(b));
+    ratios.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    ratios
+}
+
+/// Nettoie un titre de chapitre (donnée non fiable) pour la bulle de survol : retire les caractères de contrôle et
+/// de direction Unicode, réduit les espaces, remplace un titre vide par « `<prefix>` `<N>` », et tronque proprement.
+pub fn sanitize_chapter_title(raw: &str, number_1based: usize, fallback_prefix: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_CHAPTER_BUBBLE_CHARS * 4));
+    let mut last_space = false;
+    for ch in raw.chars() {
+        let is_bidi =
+            matches!(ch, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+        if ch.is_control() || is_bidi {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                last_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            last_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return format!("{fallback_prefix} {number_1based}");
+    }
+    let count = trimmed.chars().count();
+    if count <= MAX_CHAPTER_BUBBLE_CHARS {
+        trimmed.to_owned()
+    } else {
+        let keep = MAX_CHAPTER_BUBBLE_CHARS.saturating_sub(3);
+        let mut out: String = trimmed.chars().take(keep).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// Texte complet de la bulle de survol : heure seule (même arrondi à la seconde) si désactivé, durée inconnue ou
+/// aucun chapitre visé ; sinon « `mm:ss - <titre>` ».
+pub fn seek_hover_label(
+    seconds: f32,
+    chapters: &[crate::model::Chapter],
+    duration_us: i64,
+    enabled: bool,
+    fallback_prefix: &str,
+) -> String {
+    let time = seek_time_label(seconds);
+    if !enabled || duration_us <= 0 || chapters.is_empty() {
+        return time;
+    }
+    let target_us = (f64::from(seconds.max(0.0)) * 1_000_000.0) as i64;
+    let idx = chapters.partition_point(|c| c.start_us <= target_us);
+    if idx == 0 {
+        return time;
+    }
+    let chapter = &chapters[idx - 1];
+    format!("{time} - {}", sanitize_chapter_title(&chapter.title, idx, fallback_prefix))
 }
 
 #[cfg(test)]

@@ -214,6 +214,7 @@ impl Storage {
         main.set_pref_recents(stored.recents);
         main.set_pref_always_on_top(stored.always_on_top);
         main.set_pref_start_fullscreen(stored.start_fullscreen);
+        main.set_pref_show_chapter_markers(stored.show_chapter_markers);
         main.set_pref_capture_dir(
             stored.capture_dir.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()).into(),
         );

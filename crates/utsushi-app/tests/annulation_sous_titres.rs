@@ -24,22 +24,23 @@ const LIMIT: Duration = Duration::from_secs(1);
 /// Ce que fait l'utilisateur pendant la lecture.
 type Action = fn(&SubtitleJobs);
 
-/// 1,5 million de petits blocs vidéo : plusieurs secondes de balayage.
+/// 30 millions de petits éléments Void (2 octets, ignorés du balayage) : environ 5,7 s de lecture mesurée pour ~60 Mo,
+/// bien plus que l'attente de 500 ms et que le délai d'arrêt d'une seconde.
 fn long_mkv(path: &Path) {
     let mut head = build_mkv_subtitles(&[MkvSubtitleTrack::srt(2, "fra", "ZZ-TEST")]);
     let at = head.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).expect("Segment") + 4;
     let width = head[at].leading_zeros() as usize + 1;
     head.splice(at..at + width, [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
     let mut cluster = vec![0xE7, 0x81, 0x00];
-    for _ in 0..1_000 {
-        cluster.extend_from_slice(&[0xA3, 0x88, 0x81, 0, 0, 0x80, 1, 2, 3, 4]);
+    for _ in 0..20_000 {
+        cluster.extend_from_slice(&[0xEC, 0x80]);
     }
     let size = (0x0100_0000_0000_0000u64 | cluster.len() as u64).to_be_bytes();
     let mut out = std::io::BufWriter::new(File::create(path).expect("fichier"));
     out.write_all(&head).expect("en-tête");
     for _ in 0..1_500 {
         out.write_all(&[0x1F, 0x43, 0xB6, 0x75]).and_then(|()| out.write_all(&size)).expect("cluster");
-        out.write_all(&cluster).expect("blocs");
+        out.write_all(&cluster).expect("éléments");
     }
     out.flush().expect("vidage");
 }
