@@ -4,6 +4,25 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.6.0-rc.2] - 2027-01-01
+
+Deuxième pré-version 0.6.0 pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé (pas de vrai Mac sur cette pré-version), macOS 15 (minimum annoncé) jamais essayé. Elle reprend la `0.6.0-rc.1` avec quatre correctifs et ajouts (décodeur AC-3 `oxideav-ac3` 0.0.14, AVI MPEG-4 découpés en tranches sous Windows, son AAC des AVI, bornage des crêtes à bas volume sur fichier abîmé).
+
+**À savoir**
+
+- **Retour à la `0.5.0` après avoir changé un nouveau réglage** : `preferences.toml` reste en version 4. Tant qu'aucun des nouveaux réglages (repères de chapitres désactivés `show_chapter_markers`, dossier de capture `capture_dir`, ou égaliseur hors « Plat » `audio_eq_*`) n'est enregistré, la `0.5.0` relit le fichier normalement. Dès qu'une de ces clés est écrite, la `0.5.0` refuse tout le fichier pour clé inconnue : elle ne relit aucun réglage, mode privé compris, démarre avec ses valeurs par défaut (mode privé désactivé), laisse le fichier intact sans l'écraser et n'écrit rien tant que vous ne choisissez pas de le remplacer. Gardez une copie de `preferences.toml` avant mise à jour si vous comptez revenir en `0.5.0`.
+- **Non vérifié** : écoute réelle, AVI réels (essais sur vidéos fictives seulement), HE-AAC et 5.1 en AVI, AVI faits par d'autres outils que `ffmpeg`, AVI MPEG-4 avec `HEC = 1` ou données partitionnées (inchangés), vrai Mac (compilation et exécution macOS vérifiées par la CI macOS), essais ouvrant la sortie audio WASAPI ou de vraies fenêtres en local sur cette pré-version, perte réelle de pilote graphique (vérifiée par perte simulée), scripts d'installateur / nettoyage / release Windows en local (vérifiés par la CI Windows), Windows 10, macOS 15.
+
+### Ajouté
+
+- Le son AAC des fichiers AVI (AAC brut avec sa configuration, ou ADTS) est lu ; une configuration absente ou incohérente laisse l'image et signale le son illisible.
+
+### Corrigé
+
+- Les AVI DivX ou Xvid découpés en tranches n'affichent plus de bande d'image décalée sous Windows.
+- Correction de lecture audio : certains sons AC-3 pouvaient être fortement saturés (`oxideav-ac3` 0.0.14).
+- **Son abîmé trop fort à bas volume** : en mono et en stéréo, ou à l'instant où le Mode nuit ou l'égaliseur s'active, une trame abîmée pouvait sortir au niveau maximal même avec un volume réduit. Ses crêtes sont maintenant bornées à 2 fois le maximum normal avant le volume ; un son normal n'est pas modifié.
+
 ## [0.6.0-rc.1] - 2027-01-01
 
 Première pré-version 0.6.0 pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 (minimum annoncé) jamais essayé.

@@ -1,11 +1,11 @@
 # Notice macOS (Apple Silicon)
 
-Utsushi `0.6.0-rc.1` pour les Mac Apple Silicon, pre-version non signee par Apple. Les nouveautes du son (egaliseur 5 bandes, comme Voix claires, Mode nuit, decalage audio/video et piste audio externe) et la fenetre « A propos » visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le meme numero de version et beneficie de la navigation par chapitres et de la capture d'image. Version minimale annoncee : macOS 15, **jamais essayee** ; essaye seulement sur macOS 27.
+Utsushi `0.6.0-rc.2` pour les Mac Apple Silicon, pré-version non signée par Apple. Les nouveautés du son (égaliseur 5 bandes, comme Voix claires, Mode nuit, décalage audio/vidéo et piste audio externe) et la fenêtre « À propos » visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le même numéro de version et bénéficie de la navigation par chapitres, de la capture d'image et du son AAC des AVI. Version minimale annoncée : macOS 15, **jamais essayée** ; essayé seulement sur macOS 27 (pas de vrai Mac sur cette pré-version).
 
-**A savoir**
+**À savoir**
 
-- **Preferences et retour en arriere vers `0.5.0`** : `preferences.toml` reste en version 4. La `0.5.0` le relit tant qu'aucun des nouveaux reglages (reperes de chapitres desactives, dossier de capture choisi, ou egaliseur hors « Plat ») n'y est ecrit, et le refuse entierement (elle ne relit aucun reglage, mode prive compris, le laisse intact, demarre avec valeurs par defaut, mode prive desactive) si un fichier contenant ces cles est repris sous `0.5.0`. Gardez une copie de `preferences.toml` avant mise a jour si vous comptez revenir en `0.5.0`.
-- **Non verifie** : ecoute reelle, compilation et execution locales sur macOS pour cette pre-version (verifiees par la CI macOS), changement de piste tres rapide, bref gel d'image, bip eventuel apres la derniere image, sortie Bluetooth, macOS 15.
+- **Préférences et retour en arrière vers `0.5.0`** : `preferences.toml` reste en version 4. La `0.5.0` le relit tant qu'aucun des nouveaux réglages (repères de chapitres désactivés, dossier de capture choisi, ou égaliseur hors « Plat ») n'y est écrit, et le refuse entièrement (elle ne relit aucun réglage, mode privé compris, le laisse intact, démarre avec valeurs par défaut, mode privé désactivé) si un fichier contenant ces clés est repris sous `0.5.0`. Gardez une copie de `preferences.toml` avant mise à jour si vous comptez revenir en `0.5.0`.
+- **Non vérifié** : écoute réelle, AVI réels (essais sur vidéos fictives seulement), HE-AAC et 5.1 en AVI, AVI faits par d'autres outils que `ffmpeg`, AVI MPEG-4 avec `HEC = 1` ou données partitionnées (inchangés), vrai Mac (compilation et exécution sur macOS pour cette pré-version vérifiées par la CI macOS uniquement), changement de piste très rapide, bref gel d'image, bip éventuel après la dernière image, sortie Bluetooth, macOS 15.
 
 ## 1. Contenu
 
@@ -36,7 +36,7 @@ Ne desactivez pas Gatekeeper pour tout le Mac.
 
 - Video, decodee par macOS : H.264 dans des MP4, MOV, MKV et AVI ; HEVC dans des MOV et MKV (un MP4 en HEVC est refuse avec un message).
 - Son : AAC (decode par macOS), AC-3, E-AC-3, MP3, FLAC, Vorbis et PCM. Une piste non prise en charge donne un avis, la video continue.
-- Dans un AVI, seul le son MP3 est lu ; sinon la video se joue sans son, avec un avis.
+- Dans un AVI, les sons MP3 et AAC (brut avec sa configuration, ou ADTS) sont lus ; sinon la vidéo se joue sans son, avec un avis.
 - **Pas encore de sous-titres** sur macOS.
 - **Vitesse de lecture** : de 0,5x a 2x le son suit la vitesse sans changer de hauteur, avec environ 0,3 s de silence a chaque changement ; en dehors il est coupe et l'ecran le dit.
 - L'utilisation de certains formats peut relever de brevets dans certains pays ; ce logiciel n'est pas un avis juridique.
