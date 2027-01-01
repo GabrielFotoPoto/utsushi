@@ -1,1 +1,0 @@
-- Les AVI DivX ou Xvid découpés en tranches n'affichent plus de bande d'image décalée sous Windows.
