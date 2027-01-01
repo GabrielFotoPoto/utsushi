@@ -12,15 +12,16 @@ use utsushi_ipc::{Codec, ColorMatrix, ErrorCode, Rotation, Sar};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFSample, IMFSourceReader, IMFSourceReaderEx, MF_BYTESTREAM_CONTENT_TYPE, MF_E_INVALID_POSITION,
     MF_E_INVALIDINDEX, MF_MT_AVG_BITRATE, MF_MT_FRAME_SIZE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX, MF_READWRITE_DISABLE_CONVERTERS,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MFCreateAttributes, MFCreateMFByteStreamOnStreamEx, MFCreateSourceReaderFromByteStream,
-    MFNominalRange_0_255, MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+    MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_ROTATION, MF_MT_YUV_MATRIX,
+    MF_READWRITE_DISABLE_CONVERTERS, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFCreateAttributes, MFCreateMFByteStreamOnStreamEx,
+    MFCreateSourceReaderFromByteStream, MFNominalRange_0_255, MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, Interface, w};
 
+use crate::annexb::{AviPackets, CodecConfig, parse_avcc};
 use crate::error::{Fail, Stage};
 use crate::gpu::{Gpu, Pool, Region};
 use crate::handle_stream::{HandleStream, OwnedFile};
@@ -106,6 +107,7 @@ pub struct Source {
     aperture: Option<Region>,
     draining: bool,
     pending_packet: Option<(Vec<u8>, i64)>,
+    avi_packets: AviPackets,
     info: StreamInfo,
     /// Le seek demande tombe apres la fin : aucune image, et `info` n'est que celle d'avant la premiere image.
     past_end: bool,
@@ -131,7 +133,8 @@ impl Source {
 
     /// `IMFSourceReader` en demultiplexage pur (sortie compressee native, `MF_READWRITE_DISABLE_CONVERTERS = 1`, sans
     /// aucun decodeur ni gestionnaire D3D), couple a `MftDecoder` (CF6-5, issue #165). AVI : H.264 seulement ; MP4 :
-    /// H.264 ou HEVC. Le lecteur livre du flux Annex B avec les jeux de parametres en ligne : poussee telle quelle.
+    /// H.264 ou HEVC. Le lecteur livre du flux Annex B avec les jeux de parametres en ligne : poussee telle quelle,
+    /// sauf un AVI portant un `avcC` (`AviPackets`).
     unsafe fn open_direct(
         bytes: &windows::Win32::Media::MediaFoundation::IMFByteStream,
         gpu: &Gpu,
@@ -162,6 +165,7 @@ impl Source {
         // CF6-5 : confirmer qu'aucune MFT decodeur n'a ete chargee dans `IMFSourceReader`.
         assert_no_reader_decoder_transform(&reader)?;
 
+        let avi_config = if is_avi { read_avi_avcc(&reader)? } else { None };
         let (mut info, aperture) = read_native_info(&reader)?;
         let decoder = Box::new(crate::mft::MftDecoder::open(gpu, codec, info.display.width, info.display.height)?);
         info.decoder = sanitize_decoder_name(&format!("{} (D3D11)", decoder.friendly_name()));
@@ -173,6 +177,7 @@ impl Source {
             aperture,
             draining: false,
             pending_packet: None,
+            avi_packets: AviPackets::new(avi_config),
             info,
             past_end: false,
         };
@@ -216,6 +221,7 @@ impl Source {
         self.past_end = false;
         self.draining = false;
         self.pending_packet = None;
+        self.avi_packets.restart();
 
         self.decoder.reset_for_seek_fixed_pool(gpu)?;
         let pos_hns = target_us.max(0).saturating_mul(10);
@@ -322,6 +328,7 @@ impl Source {
             if data.is_empty() {
                 return Ok(Next::Gap);
             }
+            let Some(data) = self.avi_packets.convert(data)? else { continue };
             let pts_us = timestamp / 10;
             if !self.decoder.try_push_input(&data, pts_us)? {
                 self.pending_packet = Some((data, pts_us));
@@ -385,6 +392,31 @@ fn read_native_info(reader: &IMFSourceReader) -> Result<(StreamInfo, Option<Regi
             StreamInfo { display, matrix, full_range, sar, rotation, decoder: String::new(), video_bitrate_bps },
             aperture,
         ))
+    }
+}
+
+/// `avcC` range par l'AVI File Source dans `MF_MT_USER_DATA` (octets qui suivent `strf`), present quand l'AVI est la
+/// copie d'un MP4. Absent ou illisible : `None`, les paquets partent tels quels. Profil non decodable : refuse.
+fn read_avi_avcc(reader: &IMFSourceReader) -> Result<Option<CodecConfig>, Fail> {
+    // SAFETY : COM ; lecture seule du type natif, tampon local de la taille annoncee.
+    let data = unsafe {
+        let native = reader
+            .GetNativeMediaType(FIRST_VIDEO, 0)
+            .map_err(|e| Fail::from_windows(Stage::SelectDecoder, "native type", &e))?;
+        let size = native.GetBlobSize(&MF_MT_USER_DATA).unwrap_or(0) as usize;
+        if size == 0 || size > utsushi_ipc::packet::MAX_CODEC_PRIVATE_LEN {
+            return Ok(None);
+        }
+        let mut data = vec![0u8; size];
+        native
+            .GetBlob(&MF_MT_USER_DATA, &mut data, None)
+            .map_err(|e| Fail::from_windows(Stage::SelectDecoder, "user data", &e))?;
+        data
+    };
+    match parse_avcc(&data) {
+        Ok(config) => Ok(Some(config)),
+        Err(fail) if fail.code == ErrorCode::CorruptMedia => Ok(None),
+        Err(fail) => Err(fail),
     }
 }
 

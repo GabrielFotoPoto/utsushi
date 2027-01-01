@@ -166,8 +166,7 @@ wire_enum! {
 
 wire_enum! {
     /// Format des textures du pool. `Unknown` n'est permis que dans la sonde (le conteneur ne le dit pas toujours) :
-    /// le décodeur annonce toujours le format réel. `P010` est déclarable mais le principal le refuse tant qu'il
-    /// n'est pas rendu (C49).
+    /// le décodeur annonce toujours le format réel, que le principal compare à la sonde (#215).
     PixelFormat { Unknown = 0, Nv12 = 1, P010 = 2 }
 }
 
@@ -812,6 +811,14 @@ fn validate_probe(p: &ProbeInfo) -> Result<(), IpcError> {
 /// Trois lettres minuscules ASCII (ISO 639-2).
 fn is_language(code: [u8; 3]) -> bool {
     code.iter().all(u8::is_ascii_lowercase)
+}
+
+/// Vrai si l'image réelle tient dans celle que le fichier déclare, à l'alignement de décodage près (blocs de 64 au
+/// plus : 1080 lignes en donnent 1088). Une image plus petite passe : un recadrage valide ne s'en distingue pas.
+pub fn fits_declared_size(actual: (u32, u32), declared: (u32, u32)) -> bool {
+    const ALIGNMENT: u32 = 64;
+    let fits = |actual: u32, declared: u32| actual.div_ceil(ALIGNMENT) <= declared.div_ceil(ALIGNMENT);
+    fits(actual.0, declared.0) && fits(actual.1, declared.1)
 }
 
 fn validate_pool(p: &PoolInit) -> Result<(), IpcError> {

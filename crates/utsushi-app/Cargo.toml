@@ -20,6 +20,10 @@ name = "son_s3"
 required-features = ["test-hooks"]
 
 [[test]]
+name = "perte_gpu"
+required-features = ["test-hooks"]
+
+[[test]]
 name = "moteur_son"
 required-features = ["test-hooks"]
 

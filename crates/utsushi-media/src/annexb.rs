@@ -496,6 +496,67 @@ pub fn packet_to_annexb(config: &CodecConfig, packet: &[u8], prepend_params: boo
     Ok(out)
 }
 
+/// Paquets video d'un AVI. Si l'en-tete porte un `avcC`, ils sont prefixes par leur longueur (copie d'un MP4) ou deja
+/// en Annex B : le premier paquet lisible decide pour tous les suivants, sauts compris.
+pub struct AviPackets {
+    /// `avcC` des paquets a convertir ; `None` : tout part tel quel.
+    config: Option<CodecConfig>,
+    undecided: bool,
+    /// Les jeux de parametres restent a donner au decodeur (ouverture, saut).
+    need_params: bool,
+}
+
+impl AviPackets {
+    pub fn new(config: Option<CodecConfig>) -> AviPackets {
+        AviPackets { config, undecided: true, need_params: true }
+    }
+
+    /// Apres un saut : le decodeur vide attend de nouveau les jeux de parametres.
+    pub fn restart(&mut self) {
+        self.need_params = true;
+    }
+
+    /// Rend en Annex B le paquet non vide `packet`, ou `None` s'il est abime : a sauter, la lecture continue.
+    pub fn convert(&mut self, packet: Vec<u8>) -> Result<Option<Vec<u8>>, Fail> {
+        if self.undecided && self.is_annexb(&packet)? {
+            self.config = None;
+        }
+        let Some(config) = &self.config else { return Ok(Some(packet)) };
+        match packet_to_annexb(config, &packet, false) {
+            Ok(converted) => {
+                self.undecided = false;
+                if !std::mem::take(&mut self.need_params) {
+                    return Ok(Some(converted));
+                }
+                packet_to_annexb(config, &packet, true).map(Some)
+            }
+            Err(fail) if fail.code == ErrorCode::CorruptMedia => Ok(None),
+            Err(fail) => Err(fail),
+        }
+    }
+
+    /// Aucun paquet ne commence par une unite d'un octet ou vide : `00 00 00 01` est toujours un code de depart, et
+    /// `00 00 01` aussi si les longueurs tiennent sur moins de 4 octets. Sur 4 octets, `00 00 01 xx` peut etre une
+    /// longueur (256 a 511) : elle prime si toute la suite de longueurs tombe juste a la fin du paquet.
+    fn is_annexb(&self, packet: &[u8]) -> Result<bool, Fail> {
+        let Some(config) = &self.config else { return Ok(false) };
+        if packet.starts_with(&START_CODE) {
+            return Ok(true);
+        }
+        if !packet.starts_with(&START_CODE[1..]) {
+            return Ok(false);
+        }
+        if config.nal_length_size < 4 {
+            return Ok(true);
+        }
+        match packet_to_annexb(config, packet, false) {
+            Ok(_) => Ok(false),
+            Err(fail) if fail.code == ErrorCode::CorruptMedia => Ok(true),
+            Err(fail) => Err(fail),
+        }
+    }
+}
+
 fn read_nal_length(packet: &[u8], pos: usize, n: usize) -> Result<usize, Fail> {
     if packet.len().saturating_sub(pos) < n {
         return Err(Fail::new(ErrorCode::CorruptMedia, "truncated nal length prefix"));

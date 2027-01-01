@@ -29,7 +29,7 @@ pub use message::{
     ProbeInfo, Role, Rotation, Sar, SeekMode, SubtitleCue, SubtitleImageHeader, SubtitleLine, SubtitleSpan, Title,
     TrackInfo, TrackKind, VideoInfo,
 };
-pub use message::{forget_duplicate_track_ids, is_image_subtitle_codec};
+pub use message::{fits_declared_size, forget_duplicate_track_ids, is_image_subtitle_codec};
 pub use readable::{Readability, Unreadable, audio_readability, is_supported_channel_count};
 pub use session::{Peer, Session, State, Verdict};
 
