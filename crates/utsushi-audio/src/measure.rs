@@ -126,7 +126,7 @@ fn measure_session_windowed(
     let mut advanced_windows = 0usize;
 
     for (idx, start_us) in starts.into_iter().enumerate() {
-        if session.seek(start_us).is_err() {
+        if session.seek_for_measure(start_us).is_err() {
             // Saut impossible au-delà de 7 min : aucune mesure (ne jamais mesurer le début seul).
             return Ok(None);
         }

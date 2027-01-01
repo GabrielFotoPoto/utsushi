@@ -704,6 +704,294 @@ fn erreur_echantillonnage_et_duree_sur_programmes_variables_plus_de_7_min() {
     }
 }
 
+mod avi_mp3_coarse {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SINE_MP3_FIXTURE: &[u8] = include_bytes!("fixtures/ZZ-TEST-s2-sine.mp3");
+
+    /// Extrait les trames MPEG-1 Layer III 48 kHz stereo 128 kbps (384 octets) d'une fixture MP3.
+    fn extract_sine_mp3_frames() -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        let mut i = 0usize;
+        while i + 4 <= SINE_MP3_FIXTURE.len() {
+            if SINE_MP3_FIXTURE[i] == 0xFF
+                && (SINE_MP3_FIXTURE[i + 1] & 0xFE) == 0xFA
+                && (SINE_MP3_FIXTURE[i + 2] & 0xFC) == 0x94
+            {
+                let padding = usize::from((SINE_MP3_FIXTURE[i + 2] >> 1) & 0x01);
+                let len = 384 + padding;
+                if i + len <= SINE_MP3_FIXTURE.len() {
+                    frames.push(SINE_MP3_FIXTURE[i..i + len].to_vec());
+                    i += len;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        assert!(frames.len() >= 4, "fixture MP3 trop courte : {} trames", frames.len());
+        // Retire les trames de bord (rampe/Xing eventuelle) pour garder un sinus propre.
+        frames[1..frames.len() - 1].to_vec()
+    }
+
+    fn silent_mp3_frame_48k_128k() -> Vec<u8> {
+        let mut frame = vec![0u8; 384];
+        frame[0] = 0xFF;
+        frame[1] = 0xFB;
+        frame[2] = 0x94; // 128 kbps, 48 kHz, padding 0
+        frame[3] = 0x04; // stereo
+        frame
+    }
+
+    fn push_chunk(dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        dst.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            dst.push(0);
+        }
+    }
+
+    fn make_list(list_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(4 + body.len());
+        payload.extend_from_slice(list_type);
+        payload.extend_from_slice(body);
+        let mut out = Vec::new();
+        push_chunk(&mut out, b"LIST", &payload);
+        out
+    }
+
+    fn build_avi_mp3(scale: u32, rate: u32, sample_size: u32, chunks: &[Vec<u8>]) -> (Vec<u8>, u64) {
+        let mut avih = [0u8; 56];
+        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+        avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+        avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+
+        let mut aud_strh = [0u8; 56];
+        aud_strh[0..4].copy_from_slice(b"auds");
+        aud_strh[20..24].copy_from_slice(&scale.to_le_bytes());
+        aud_strh[24..28].copy_from_slice(&rate.to_le_bytes());
+        aud_strh[32..36].copy_from_slice(&u32::try_from(chunks.len()).unwrap().to_le_bytes());
+        aud_strh[44..48].copy_from_slice(&sample_size.to_le_bytes());
+
+        let mut aud_strf = [0u8; 30];
+        aud_strf[0..2].copy_from_slice(&0x0055u16.to_le_bytes());
+        aud_strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+        aud_strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        aud_strf[8..12].copy_from_slice(&16_000u32.to_le_bytes());
+        aud_strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        aud_strf[16..18].copy_from_slice(&12u16.to_le_bytes());
+
+        let mut aud_strl = Vec::new();
+        push_chunk(&mut aud_strl, b"strh", &aud_strh);
+        push_chunk(&mut aud_strl, b"strf", &aud_strf);
+
+        let mut hdrl_body = Vec::new();
+        push_chunk(&mut hdrl_body, b"avih", &avih);
+        hdrl_body.extend_from_slice(&make_list(b"strl", &aud_strl));
+
+        let mut movi_body = Vec::new();
+        let mut idx1_body = Vec::new();
+        for chunk in chunks {
+            let off = 4u32 + u32::try_from(movi_body.len()).unwrap();
+            push_chunk(&mut movi_body, b"00wb", chunk);
+            idx1_body.extend_from_slice(b"00wb");
+            idx1_body.extend_from_slice(&0x10u32.to_le_bytes());
+            idx1_body.extend_from_slice(&off.to_le_bytes());
+            idx1_body.extend_from_slice(&u32::try_from(chunk.len()).unwrap().to_le_bytes());
+        }
+        let idx1_len = idx1_body.len() as u64;
+
+        let mut riff_payload = b"AVI ".to_vec();
+        riff_payload.extend_from_slice(&make_list(b"hdrl", &hdrl_body));
+        riff_payload.extend_from_slice(&make_list(b"movi", &movi_body));
+        push_chunk(&mut riff_payload, b"idx1", &idx1_body);
+
+        let mut avi = b"RIFF".to_vec();
+        avi.extend_from_slice(&u32::try_from(riff_payload.len()).unwrap().to_le_bytes());
+        avi.extend_from_slice(&riff_payload);
+        (avi, idx1_len)
+    }
+
+    /// Fabrique `total_frames` trames MP3 (24 ms chacune a 48 kHz) en alternant silence et sinus
+    /// pour verifier que le positionnement des fenetres influe reellement sur la mesure.
+    fn make_patterned_mp3_frames(total_frames: usize) -> Vec<Vec<u8>> {
+        let sine_frames = extract_sine_mp3_frames();
+        let silent = silent_mp3_frame_48k_128k();
+        let mut out = Vec::with_capacity(total_frames);
+        for i in 0..total_frames {
+            // Premier quart silencieux, puis alternance 15 s actif / 5 s silencieux (~41.67 trames/s).
+            let active = i >= total_frames / 4 && ((i / 208) % 4) != 0;
+            if active {
+                out.push(sine_frames[i % sine_frames.len()].clone());
+            } else {
+                out.push(silent.clone());
+            }
+        }
+        out
+    }
+
+    struct CountingMediaSource {
+        inner: Cursor<Vec<u8>>,
+        bytes_read: Arc<AtomicU64>,
+    }
+
+    impl Read for CountingMediaSource {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl Seek for CountingMediaSource {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl MediaSource for CountingMediaSource {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.inner.get_ref().len() as u64)
+        }
+    }
+
+    /// Mesure de reference utilisant le `seek` public (`SeekMode::Accurate`) sur les 40 memes fenetres.
+    fn measure_with_accurate_seeks(session: &mut AudioDecoderSession) -> utsushi_audio::LoudnessMeasure {
+        let duration_us = session.duration_us().expect("duration_us");
+        let sr = session.sample_rate();
+        let ch = usize::from(session.channels());
+        let window_frames = ((u128::from(SAMPLE_WINDOW_US as u64) * u128::from(sr)) / 1_000_000) as u64;
+        let mut meter =
+            ebur128::EbuR128::new(2, sr, ebur128::Mode::I | ebur128::Mode::TRUE_PEAK | ebur128::Mode::HISTOGRAM)
+                .expect("meter");
+        let mut raw = Vec::new();
+        for start_us in window_starts_us(duration_us) {
+            session.seek(start_us).expect("accurate seek");
+            let mut read_frames = 0u64;
+            while read_frames < window_frames {
+                let Some((frames, _)) = session.next_block(&mut raw).expect("next_block") else { break };
+                let need = (window_frames - read_frames).min(u64::from(frames)) as usize;
+                meter.add_frames_f32(&raw[..need * ch]).expect("add_frames");
+                read_frames += need as u64;
+            }
+        }
+        let lufs = meter.loudness_global().expect("lufs") as f32;
+        let tp = (0..2).map(|c| meter.true_peak(c).unwrap_or(0.0)).fold(0.0f64, f64::max);
+        let tp_db = if tp > 0.0 { (20.0 * tp.log10()) as f32 } else { -90.0 };
+        revalidate_measure(lufs, tp_db).expect("valid reference measure")
+    }
+
+    #[test]
+    fn test1_avi_mp3_long_octets_lus_proches_de_index_plus_40_fenetres() {
+        // 15 min = 900 s = 37 500 trames de 24 ms (~15,3 Mo) : contraste net entre Coarse (~7-8 Mo) et Accurate (~290 Mo).
+        let frames = make_patterned_mp3_frames(37_500);
+        let (avi, idx1_len) = build_avi_mp3(1152, 48_000, 0, &frames);
+        let file_len = avi.len() as u64;
+        let counter = Arc::new(AtomicU64::new(0));
+        let source = Box::new(CountingMediaSource { inner: Cursor::new(avi), bytes_read: Arc::clone(&counter) });
+        let mut session = AudioDecoderSession::open_media_source(source, Some("avi")).expect("open avi");
+        assert!(session.duration_us().unwrap() > FULL_MEASURE_LIMIT_US);
+
+        let measured = measure_session(&mut session).expect("measure").expect("some measure");
+        let total_read = counter.load(Ordering::Relaxed);
+        // 40 fenetres * 10 s * 16 Ko/s = 6,4 Mo + ~0,5 s pre-roll par fenetre + en-tetes de chunks + idx1.
+        let windows_bytes = 40u64 * 10 * 16_000;
+        let budget = idx1_len + (windows_bytes * 15) / 10 + 512 * 1024;
+        eprintln!(
+            "[test1-avi-coarse] file_len={file_len} idx1_len={idx1_len} total_read={total_read} budget={budget} measure={measured:?}"
+        );
+        assert!(
+            total_read <= budget,
+            "trop d'octets lus en mesure AVI MP3 : {total_read} > budget {budget} (taille fichier {file_len})"
+        );
+    }
+
+    #[test]
+    fn test2_avi_mp3_coarse_egal_accurate_a_0_5_lu_pres_dw_sample_size_zero_et_non_nul() {
+        // 8 min = 480 s = 20 000 trames de 24 ms.
+        let frames = make_patterned_mp3_frames(20_000);
+
+        // a) dwSampleSize = 0 (un chunk par trame)
+        let (avi_zero, _) = build_avi_mp3(1152, 48_000, 0, &frames);
+        let mut s_coarse_0 = AudioDecoderSession::open_bytes(avi_zero.clone(), Some("avi")).expect("open coarse 0");
+        let mut s_acc_0 = AudioDecoderSession::open_bytes(avi_zero, Some("avi")).expect("open acc 0");
+        let m_coarse_0 = measure_session(&mut s_coarse_0).expect("measure coarse 0").expect("some coarse 0");
+        let m_acc_0 = measure_with_accurate_seeks(&mut s_acc_0);
+        let diff_0 = (m_coarse_0.integrated_lufs - m_acc_0.integrated_lufs).abs();
+        eprintln!(
+            "[test2a-dwSampleSize=0] coarse={:.2} LUFS accurate={:.2} LUFS ecart={:.3} LU",
+            m_coarse_0.integrated_lufs, m_acc_0.integrated_lufs, diff_0
+        );
+        assert!(diff_0 <= 0.5, "ecart dwSampleSize=0 trop grand : {diff_0:.3} LU");
+
+        // b) dwSampleSize = 1 avec chunks de 1 000 octets (coupe les trames de 384 octets en plein milieu).
+        let raw_stream: Vec<u8> = frames.into_iter().flatten().collect();
+        let split_chunks: Vec<Vec<u8>> = raw_stream.chunks(1_000).map(|c| c.to_vec()).collect();
+        let (avi_split, _) = build_avi_mp3(1, 16_000, 1, &split_chunks);
+        let mut s_coarse_nz = AudioDecoderSession::open_bytes(avi_split.clone(), Some("avi")).expect("open coarse nz");
+        let mut s_acc_nz = AudioDecoderSession::open_bytes(avi_split, Some("avi")).expect("open acc nz");
+        let m_coarse_nz = measure_session(&mut s_coarse_nz).expect("measure coarse nz").expect("some coarse nz");
+        let m_acc_nz = measure_with_accurate_seeks(&mut s_acc_nz);
+        let diff_nz = (m_coarse_nz.integrated_lufs - m_acc_nz.integrated_lufs).abs();
+        eprintln!(
+            "[test2b-dwSampleSize=1-coupe] coarse={:.2} LUFS accurate={:.2} LUFS ecart={:.3} LU",
+            m_coarse_nz.integrated_lufs, m_acc_nz.integrated_lufs, diff_nz
+        );
+        assert!(diff_nz <= 0.5, "ecart dwSampleSize!=0 trop grand : {diff_nz:.3} LU");
+    }
+
+    #[test]
+    fn test3_avi_mp3_strh_aberrants_et_chunks_invalides_sans_panique_ni_boucle() {
+        // 1 200 trames (~460 Ko) suffisent pour que `max_by_bytes` depasse 7 min (~483 s) sur les `strh`
+        // a grande echelle et exerce `seek_mp3_coarse`, tout en gardant les cas < 7 min rapides en debug.
+        let frames_short = make_patterned_mp3_frames(1_200);
+
+        // 1. dwRate = 0 et dwScale = 0 : rejet propre a l'ouverture.
+        for (scale, rate, sample_size) in [(1152, 0, 0), (0, 48_000, 0), (0, 0, 1)] {
+            let (avi, _) = build_avi_mp3(scale, rate, sample_size, &frames_short[..100]);
+            assert!(AudioDecoderSession::open_bytes(avi, Some("avi")).is_err());
+        }
+
+        // 2. Valeurs extremes / overflow potentiel : ni panique ni boucle, None ou mesure bornee.
+        let extreme_cases = [
+            (u32::MAX, 1, 0),
+            (1, u32::MAX, 0),
+            (u32::MAX, u32::MAX, 0),
+            (1, 16_000, u32::MAX),
+            (u32::MAX, 1, 1),
+            (1, u32::MAX, 1),
+        ];
+        for (scale, rate, sample_size) in extreme_cases {
+            let (avi, _) = build_avi_mp3(scale, rate, sample_size, &frames_short);
+            if let Ok(mut session) = AudioDecoderSession::open_bytes(avi, Some("avi")) {
+                let res = measure_session(&mut session);
+                if let Ok(Some(m)) = res {
+                    assert!(revalidate_measure(m.integrated_lufs, m.true_peak_dbtp).is_some());
+                }
+            }
+        }
+
+        // 3. Chunks invalides (bruit sans syncword MP3) au milieu d'un AVI > 7 min : ni panique ni boucle.
+        let mut corrupted = make_patterned_mp3_frames(18_000);
+        for chunk in corrupted.iter_mut().skip(200).take(10_000) {
+            chunk.fill(0x55);
+        }
+        let (avi_bad, _) = build_avi_mp3(1152, 48_000, 0, &corrupted);
+        if let Ok(mut session) = AudioDecoderSession::open_bytes(avi_bad, Some("avi")) {
+            let res = measure_session(&mut session);
+            if let Ok(Some(m)) = res {
+                assert!(revalidate_measure(m.integrated_lufs, m.true_peak_dbtp).is_some());
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 mod confined_windows {
     use super::*;

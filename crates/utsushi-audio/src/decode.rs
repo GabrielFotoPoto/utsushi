@@ -337,6 +337,16 @@ impl AudioDecoderSession {
 
     /// Positionne le flux au nouvel instant `target_us` (en microsecondes).
     pub fn seek(&mut self, target_us: i64) -> Result<(), ErrorCode> {
+        self.seek_with_mode(target_us, SeekMode::Accurate)
+    }
+
+    /// Positionne le flux pour la mesure de volume : `SeekMode::Coarse` pour AVI, `Accurate` pour les autres formats.
+    pub(crate) fn seek_for_measure(&mut self, target_us: i64) -> Result<(), ErrorCode> {
+        let mode = if self.avi_index.is_some() { SeekMode::Coarse } else { SeekMode::Accurate };
+        self.seek_with_mode(target_us, mode)
+    }
+
+    fn seek_with_mode(&mut self, target_us: i64, mode: SeekMode) -> Result<(), ErrorCode> {
         let cible_initiale = target_us.clamp(0, MAX_POSITION_US);
         if self.eof || self.reopen.is_some() {
             self.reopen_demuxer()?;
@@ -350,7 +360,7 @@ impl AudioDecoderSession {
             let time = Time::try_new(cible / 1_000_000, ((cible % 1_000_000) * 1_000) as u32)
                 .ok_or(ErrorCode::LimitExceeded)?;
             let format = self.format.as_mut().ok_or(ErrorCode::CorruptMedia)?;
-            let seeked = match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) }) {
+            let seeked = match format.seek(mode, SeekTo::Time { time, track_id: Some(self.track_id) }) {
                 Ok(seeked) => seeked,
                 Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)) => {
                     // Au plus une fois par saut, hors du compte des reculs : le saut est toujours refait.
