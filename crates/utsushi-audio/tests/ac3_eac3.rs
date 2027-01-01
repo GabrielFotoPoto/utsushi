@@ -237,3 +237,20 @@ fn given_a_raw_ac3_stream_outside_any_container_when_opened_then_it_is_refused_w
         assert_eq!(AudioDecoderSession::open_bytes(raw, None).err(), Some(ErrorCode::UnsupportedAudioAc3), "{sync:?}");
     }
 }
+
+/// GIVEN la trame `issue21_frame.ac3` d'oxideav-ac3 (couplage desactive en bloc 2, reactive en bloc 4) WHEN decodee
+/// par Utsushi THEN aucun echantillon ne sature ni n'est non fini (regression corrigee en 0.0.14).
+#[test]
+fn given_issue21_frame_when_decoded_then_no_clipping() {
+    let frame = fs::read(fixture("ZZ-TEST-issue21_frame.ac3")).expect("lecture fixture issue21");
+    let mut dec = Ac3Decoder::new(false, 48_000, 2).expect("decodeur");
+    let mut out = Vec::new();
+    dec.decode_packet(&frame, &mut out).expect("decodage issue21");
+    let peak = out.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    let rms = (out.iter().map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>() / out.len().max(1) as f64).sqrt();
+    eprintln!("ISSUE21: len={} ch={:?} peak={peak:.6} rms={rms:.6}", out.len(), dec.channels());
+    assert_eq!(dec.channels(), Some(2));
+    assert_eq!(out.len(), 1536 * 2);
+    assert!(out.iter().all(|s| s.is_finite()));
+    assert!(peak <= 1.0, "saturation detectee sur issue21_frame.ac3 : peak={peak}");
+}
