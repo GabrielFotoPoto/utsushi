@@ -7,6 +7,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod about;
 pub mod actions;
 pub mod cmdline;
 pub mod errors;
@@ -45,8 +46,9 @@ pub mod view {
 }
 
 pub use view::{
-    BarWindow, EqualizerWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, Platform, PlaylistRow, PropertiesWindow,
-    PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow, SubtitleStyleView, Texts,
+    AboutWindow, BarWindow, ChapterRow, EqualizerWindow, MainWindow, MenuRow, MenuWindow, OsdWindow, Platform,
+    PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, ShortcutsWindow,
+    SubtitleStyleView, Texts,
 };
 
 use slint::{Color, ComponentHandle};
@@ -90,6 +92,7 @@ macro_rules! wire_seek_time_to {
         let seek = $window.global::<view::SeekTime>();
         seek.on_target_at(temps::seek_target_seconds);
         seek.on_label(|seconds| temps::seek_time_label(seconds).into());
+        seek.on_bubble_label(|seconds| temps::seek_time_label(seconds).into());
     }};
 }
 
@@ -146,6 +149,11 @@ pub fn apply_theme_to_equalizer(window: &EqualizerWindow, theme: &Theme) {
 
 /// Applique `theme` à la fenêtre Propriétés (lot T2).
 pub fn apply_theme_to_properties(window: &PropertiesWindow, theme: &Theme) {
+    apply_theme_to!(window, theme);
+}
+
+/// Applique `theme` à la fenêtre « À propos » (lot A1).
+pub fn apply_theme_to_about(window: &AboutWindow, theme: &Theme) {
     apply_theme_to!(window, theme);
 }
 

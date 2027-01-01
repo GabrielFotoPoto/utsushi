@@ -1,0 +1,205 @@
+// Fenetre flottante « A propos » : possedee par la fenetre du lecteur (`utsushi-app`, `about_window.rs`), comme celle des
+// raccourcis. Le contenu et les gestes sont branches par `utsushi_ui::about::wire`.
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Button } from "controles.slint";
+import { Scroller } from "preferences.slint";
+
+export struct AboutComponent {
+    name: string,
+    version: string,
+    license: string,
+}
+
+component Body inherits Text {
+    color: Theme.text;
+    font-size: Theme.font-size * 0.95;
+    wrap: word-wrap;
+    accessible-role: text;
+}
+
+component Line inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> version;
+    in property <string> license;
+    in property <bool> header: false;
+    spacing: Theme.spacing;
+    Body {
+        width: 12 * Theme.font-size;
+        text: root.name;
+        font-weight: root.header ? 700 : 400;
+    }
+    Body {
+        width: 5 * Theme.font-size;
+        text: root.version;
+        font-weight: root.header ? 700 : 400;
+    }
+    Body {
+        horizontal-stretch: 1;
+        text: root.license;
+        font-weight: root.header ? 700 : 400;
+    }
+}
+
+export component AboutWindow inherits Window {
+    no-frame: true;
+    background: Theme.surface-raised;
+    title: Texts.about-title;
+    preferred-width: 600px;
+    preferred-height: 520px;
+
+    in property <string> version;
+    in property <string> repository;
+    in property <[AboutComponent]> components;
+    // Code de `utsushi_ui::about::AboutNotice` (0 : rien).
+    in-out property <int> notice;
+    in-out property <bool> components-open: false;
+
+    callback close-requested();
+    callback copy-requested();
+    callback open-repository-requested();
+    callback licenses-requested();
+    callback key-event(string, bool, bool, bool) -> bool;
+
+    public function take-focus() { close-btn.take-focus(); }
+
+    FocusScope {
+        key-pressed(event) => {
+            if (root.key-event(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift)) {
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            border-width: 2px;
+            border-color: Theme.border;
+            border-radius: Theme.radius;
+            background: Theme.surface-raised;
+
+            VerticalLayout {
+                padding: Theme.spacing * 1.5;
+                spacing: Theme.spacing;
+
+                HorizontalLayout {
+                    spacing: Theme.spacing;
+                    Text {
+                        text: Texts.about-title;
+                        color: Theme.text;
+                        font-size: Theme.font-size * 1.25;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: text;
+                    }
+                    close-btn := Button {
+                        name: "about-close";
+                        text: Texts.shortcuts-close;
+                        clicked => { root.close-requested(); }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border;
+                    accessible-role: none;
+                }
+
+                if root.notice != 0 : Rectangle {
+                    border-width: 2px;
+                    border-color: root.notice == 1 ? Theme.accent : Theme.error;
+                    border-radius: Theme.radius;
+                    VerticalLayout {
+                        padding: Theme.spacing;
+                        Body {
+                            text: root.notice == 1 ? Texts.about-copied
+                                : root.notice == 2 ? Texts.properties-copy-failed
+                                : root.notice == 3 ? Texts.about-licenses-missing
+                                : root.notice == 4 ? Texts.about-licenses-failed
+                                : Texts.about-repository-failed;
+                        }
+                    }
+                }
+
+                scroller := Scroller {
+                    vertical-stretch: 1;
+                    content-height: content.preferred-height;
+
+                    content := VerticalLayout {
+                        width: scroller.width;
+                        spacing: Theme.spacing;
+                        padding-right: Theme.spacing;
+                        padding-bottom: Theme.spacing;
+
+                        Body {
+                            text: Texts.about-version(root.version);
+                            font-weight: 700;
+                        }
+                        Body { text: Texts.about-tagline; }
+                        Body { text: Texts.about-privacy; }
+                        Body { text: Texts.about-license; }
+                        Body {
+                            text: Texts.about-brand;
+                            color: Theme.text-muted;
+                        }
+                        Body { text: root.repository; }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: Theme.spacing;
+                            Button {
+                                name: "about-open-repository";
+                                text: Texts.about-open-repository;
+                                primary: true;
+                                clicked => { root.open-repository-requested(); }
+                                changed has-focus => { if (self.has-focus) { scroller.reveal(self.absolute-position.y, self.height); } }
+                            }
+                            Button {
+                                name: "about-copy";
+                                text: Texts.about-copy-link;
+                                clicked => { root.copy-requested(); }
+                                changed has-focus => { if (self.has-focus) { scroller.reveal(self.absolute-position.y, self.height); } }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                name: "about-components";
+                                text: (root.components-open ? "- " : "+ ") + Texts.about-components;
+                                label: Texts.about-components;
+                                clicked => { root.components-open = !root.components-open; }
+                                changed has-focus => { if (self.has-focus) { scroller.reveal(self.absolute-position.y, self.height); } }
+                            }
+                        }
+                        if root.components-open : VerticalLayout {
+                            spacing: 2px;
+                            Line {
+                                header: true;
+                                name: Texts.about-column-name;
+                                version: Texts.about-column-version;
+                                license: Texts.about-column-license;
+                            }
+                            for component in root.components : Line {
+                                name: component.name;
+                                version: component.version;
+                                license: component.license;
+                            }
+                        }
+                        if root.components-open : Body {
+                            text: Texts.about-symphonia;
+                            color: Theme.text-muted;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                name: "about-licenses";
+                                text: Texts.about-all-licenses;
+                                clicked => { root.licenses-requested(); }
+                                changed has-focus => { if (self.has-focus) { scroller.reveal(self.absolute-position.y, self.height); } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

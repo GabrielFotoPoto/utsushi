@@ -155,6 +155,16 @@ Le menu et le redimensionnement lisent le même calcul (`window_scale::step`) :
 
 Après une adaptation (menu ou clavier), la vidéo affiche 3 s « 200 % dépasse l'écran » puis « Taille adaptée automatiquement : N % » (pourcentage réel, arrondi à l'entier inférieur), sur 90 % de la largeur au plus et à la ligne si besoin. Ces messages sont aussi annoncés au lecteur d'écran, sans déplacer le focus.
 
+## À propos (lot A1)
+
+Toute dernière ligne du menu contextuel, « À propos d'Utsushi » (avec ou sans vidéo), et bouton du même nom au bas des Préférences ; Windows seulement (macOS a son panneau système standard). Aucun raccourci. Fenêtre flottante de 600 × 520 possédée par le lecteur, qui continue de lire derrière ; Échap ou « Fermer » la ferme et rend le clavier au lecteur.
+
+Elle montre la version (`CARGO_PKG_VERSION`, lue à la compilation), la licence, l'engagement « Utsushi ne se connecte pas au réseau et n'envoie aucune télémétrie. Il n'ouvre une page web que si vous cliquez sur « Ouvrir dans le navigateur ». », l'adresse fixe du dépôt avec « Ouvrir dans le navigateur » et « Copier le lien », les composants principaux (repliés ; versions lues dans le `Cargo.lock` embarqué) et « Ouvrir toutes les licences » (fichier `THIRD-PARTY-LICENSES` à côté d'`utsushi.exe`, aucun autre emplacement essayé ; message s'il manque, ou si ce n'est pas un fichier ordinaire : lien ou point de réanalyse refusé). Ouvrir la fenêtre ne lance aucun programme, n'écrit rien sur le disque et n'ouvre aucune connexion (`utsushi_ui::about`).
+
+Les deux ouvertures n'ont lieu que sur clic, par `ShellExecuteExW` sans ligne de commande (`utsushi-app`, `about_window.rs`) : l'adresse du dépôt est une constante du code, seule acceptée ; le fichier des licences, sans extension, est ouvert comme un texte (classe `.txt`), donc par l'éditeur de texte de l'utilisateur et jamais exécuté. Si le système ne peut pas ouvrir, la fenêtre le dit.
+
+![Fenêtre À propos, composants dépliés](captures/lecteur-a-propos.png)
+
 ## Début des vidéos du dossier (lot D-b)
 
 Une dernière ligne « Début des vidéos du dossier » (Windows) : sans vidéo, barrée avec « ouvrez d'abord une vidéo », atteignable au clavier, Entrée et Droite n'ouvrent rien. Sur une vidéo, elle ouvre un sous-menu de trois lignes, sans touche dédiée :

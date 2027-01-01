@@ -16,6 +16,8 @@ export global SeekTime {
     // (part de la largeur de 0 a 1, duree en secondes) -> temps vise en secondes entieres.
     pure callback target-at(float, float) -> float;
     pure callback label(float) -> string;
+    // Libelle complet avec titre de chapitre (#76), branche par le programme ; sans branchement, heure seule.
+    pure callback bubble-label(float) -> string;
     // Etat de la bulle de survol, recopie par la barre de position pour les tests (texte vide : bulle cachee ; rectangle
     // de la bulle dans la fenetre). Aucune autre logique ne les lit.
     in-out property <string> hover-text;
@@ -99,6 +101,9 @@ export component SeekBar inherits Rectangle {
     // Reperes A et B en secondes, -1 quand ils ne sont pas poses.
     in property <float> marker-a: -1;
     in property <float> marker-b: -1;
+    // Reperes de chapitres (positions relatives 0..1) et reglage d'affichage (#76).
+    in property <[float]> chapter-markers: [];
+    in property <bool> show-chapter-markers: true;
     // Limite haute (coordonnee de la fenetre) sous laquelle on peut dessiner : la fenetre fille de la video recouvre
     // tout ce qui depasse au-dessus de la barre (elle est au-dessus de Slint), la bulle de survol s'y tient.
     in property <length> top-limit: 0px;
@@ -153,6 +158,16 @@ export component SeekBar inherits Rectangle {
             width: parent.width * (ratio(root.marker-b) - ratio(root.marker-a));
             background: Theme.accent;
             opacity: 0.35;
+        }
+        if root.show-chapter-markers && root.maximum > 0 : Rectangle {
+            for pos in root.chapter-markers : Rectangle {
+                x: Math.clamp(parent.width * pos - 1px, 0px, Math.max(parent.width - 2px, 0px));
+                y: parent.height / 2 - 6px;
+                width: 2px;
+                height: 12px;
+                background: Theme.text;
+                opacity: 0.9;
+            }
         }
         Rectangle {
             x: 0px;
@@ -217,16 +232,20 @@ export component SeekBar inherits Rectangle {
         property <length> gap: 2px;
         property <length> track-top: root.height / 2 - 4px;
         property <bool> above: self.height + gap <= track-top + root.absolute-position.y - root.top-limit;
-        width: bubble-text.preferred-width + 16px;
+        width: Math.min(bubble-text.preferred-width + 16px, Math.max(root.width, 0px));
         height: bubble-text.preferred-height + 4px;
         x: Math.clamp(ta.mouse-x - self.width / 2, 0px, Math.max(root.width - self.width, 0px));
-        y: self.above ? track-top - self.gap - self.height : root.height / 2 + 4px + self.gap;
+        y: self.above ? Math.max(track-top - self.gap - self.height, root.top-limit - root.absolute-position.y) : root.height / 2 + 4px + self.gap;
         background: Theme.surface-raised;
         border-width: 1px;
         border-color: Theme.text-muted;
         border-radius: Theme.radius;
         bubble-text := Text {
-            text: SeekTime.label(root.target-at(ta.mouse-x));
+            max-width: Math.max(root.width - 16px, 0px);
+            overflow: elide;
+            text: root.show-chapter-markers && root.chapter-markers.length > 0
+                ? SeekTime.bubble-label(root.target-at(ta.mouse-x))
+                : SeekTime.label(root.target-at(ta.mouse-x));
             color: Theme.text;
             font-size: Theme.font-size;
             horizontal-alignment: center;

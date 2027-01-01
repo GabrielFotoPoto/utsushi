@@ -106,6 +106,8 @@ pub enum Change {
     StartFullscreen(bool),
     /// Aimantation aux bords des écrans et des fenêtres.
     MagneticEdges(bool),
+    /// Repères de chapitres sur la barre de position (#76).
+    ChapterMarkers(bool),
     /// Style des sous-titres texte (lot ST.12) : taille en dixièmes de pour cent, couleurs, fond, position, marge.
     SubtitleSize(u8),
     SubtitleColor(SubtitleTextColor),
@@ -168,6 +170,7 @@ impl Change {
             "always-on-top" => flag().map(Change::AlwaysOnTop),
             "start-fullscreen" => flag().map(Change::StartFullscreen),
             "magnetic-edges" => flag().map(Change::MagneticEdges),
+            "chapter-markers" => flag().map(Change::ChapterMarkers),
             "sub-size" => u8::try_from(value)
                 .ok()
                 .filter(|v| (MIN_SUBTITLE_SIZE..=MAX_SUBTITLE_SIZE).contains(v))
@@ -234,6 +237,7 @@ impl Change {
             Change::AlwaysOnTop(on) => prefs.always_on_top = on,
             Change::StartFullscreen(on) => prefs.start_fullscreen = on,
             Change::MagneticEdges(on) => prefs.magnetic_edges = on,
+            Change::ChapterMarkers(on) => prefs.show_chapter_markers = on,
             Change::SubtitleSize(size) => prefs.subtitle.size = size,
             Change::SubtitleColor(color) => prefs.subtitle.color = color,
             Change::SubtitleFill(fill) => prefs.subtitle.fill = fill,
@@ -522,7 +526,7 @@ impl Data {
 
     /// La seule base de ce qui s'écrit.
     fn stored_preferences(&self) -> Preferences {
-        self.store.as_ref().map_or(self.memory, |store| *store.preferences())
+        self.store.as_ref().map_or_else(|| self.memory.clone(), |store| store.preferences().clone())
     }
 
     /// Un choix de sous-titres fait maintenant ne doit jamais rejoindre le disque : mode privé (ou sans dossier de
@@ -602,6 +606,18 @@ impl Data {
                 RecentItem { path, name, opened_at: entry.opened_at }
             })
             .collect()
+    }
+
+    /// Retient ou efface le dossier des captures d'image (issue #75), dans le respect du mode prive.
+    pub fn set_capture_dir(&mut self, dir: Option<PathBuf>) -> Saved {
+        let Some(store) = &mut self.store else {
+            self.memory.capture_dir = dir;
+            return Saved::NotSaved(NotSaved::PrivateMode);
+        };
+        match store.set_capture_dir(dir) {
+            Ok(outcome) => saved(outcome),
+            Err(_) => Saved::Failed,
+        }
     }
 
     /// Applique un réglage à la session et l'écrit si les règles le permettent (C31).

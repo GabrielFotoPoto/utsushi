@@ -54,7 +54,7 @@ fn given_unchanged_volume_when_remembered_again_then_nothing_is_rewritten() {
     assert_eq!(store.remember_volume(40), Ok(false), "même valeur : pas de nouvelle écriture");
     assert_eq!(dir.read("preferences.toml"), before);
 
-    let mut prefs = *store.preferences();
+    let mut prefs = store.preferences().clone();
     prefs.theme = Theme::Light;
     assert_eq!(store.set_preferences(prefs), Ok(utsushi_store::SaveOutcome::Written));
     assert_eq!(store.remember_volume(45), Ok(true));
