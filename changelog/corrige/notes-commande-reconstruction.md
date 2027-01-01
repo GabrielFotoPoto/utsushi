@@ -1,1 +1,0 @@
-- Notes de version : la commande de reconstruction depuis les sources reprend le même remappage de `CARGO_HOME` que la construction publiée.

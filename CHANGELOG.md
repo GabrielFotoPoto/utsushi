@@ -4,9 +4,44 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.6.0-rc.1] - 2027-01-01
+
+Première pré-version 0.6.0 pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé, macOS 15 (minimum annoncé) jamais essayé.
+
+**À savoir**
+
+- **Windows seulement pour le son et certaines fenêtres** : l'égaliseur 5 bandes (comme les nouveautés du son de la `0.5.0` : Voix claires, Mode nuit, décalage audio/vidéo, piste audio externe), la fenêtre « À propos », la reprise après perte de la carte graphique et le nom « Utsushi » dans « Ouvrir avec » concernent Windows uniquement dans cette pré-version ; la partie macOS suivra (le paquet macOS suit le même numéro de version et bénéficie de la navigation par chapitres et de la capture d'image).
+- **AVI H.264 créés par `ffmpeg`** : les AVI H.264 copiés depuis un MP4 sans réencodage (par exemple avec `ffmpeg -c copy`) affichent désormais la vidéo, mais leur piste audio AAC reste muette (dans un AVI, seul le son MP3 est lu).
+- **Défaut connu non corrigé (AVI MPEG-4)** : sur certains AVI MPEG-4 découpés en tranches avec images B, une bande de l'image est décalée (décodeur de Windows).
+- **Retour à la `0.5.0` après avoir changé un nouveau réglage** : `preferences.toml` reste en version 4. Tant qu'aucun des nouveaux réglages (repères de chapitres désactivés `show_chapter_markers`, dossier de capture `capture_dir`, ou égaliseur hors « Plat » `audio_eq_*`) n'est enregistré, la `0.5.0` relit le fichier normalement. Dès qu'une de ces clés est écrite, la `0.5.0` refuse tout le fichier pour clé inconnue : elle ne relit aucun réglage, mode privé compris, démarre avec ses valeurs par défaut (mode privé désactivé), laisse le fichier intact sans l'écraser et n'écrit rien tant que vous ne choisissez pas de le remplacer. Gardez une copie de `preferences.toml` avant mise à jour si vous comptez revenir en `0.5.0`.
+- **Non vérifié** : écoute réelle (égaliseur 5 bandes et préréglages, sortie Bluetooth), essais ouvrant la sortie audio WASAPI ou de vraies fenêtres en local sur cette pré-version, perte réelle de pilote graphique (vérifiée par perte simulée), compilation et exécution sur macOS en local (vérifiées par la CI macOS), scripts d'installateur / nettoyage / release Windows en local (vérifiés par la CI Windows), Windows 10, macOS 15.
+
+### Sécurité
+
+- **Cohérence du pool vidéo avec la sonde (#215)** : le lecteur compare maintenant la profondeur (8 ou 10 bits) annoncée par le décodeur à ce que la sonde a lu dans le fichier, avant d'ouvrir la moindre surface partagée, et refuse une contradiction avec « Format non pris en charge ». Sous Windows, un MKV ou un MOV dont le flux est nettement plus grand que ses dimensions déclarées est refusé avec le même message, au lieu d'être affiché rogné. Un MP4 ou un AVI mal étiqueté se lit comme avant, en entier.
+
+### Ajouté
+
+- **Navigation par chapitres (#76)** :
+  - Repères de chapitres sur la barre de lecture (en fenêtre et en plein écran) avec titre du chapitre nettoyé dans la bulle de survol, désactivables dans les préférences (« Afficher les repères de chapitres », activé par défaut), et correction du débordement haut de la bulle en plein écran.
+  - Liste interactive des chapitres (`Ctrl+Maj+C`, bouton « Chapitres » dans la barre quand le fichier en contient, entrée « Chapitres... » du menu contextuel grisée sans chapitre) avec navigation clavier sans modifier le volume, repère non coloré du chapitre en cours, défilement jusqu'à 128 chapitres, nettoyage des titres et maintien de la barre en plein écran.
+- **Capture d'image (#75)** : capture en PNG (`Ctrl+S` / `Cmd+S`) et copie dans le presse-papiers (`Ctrl+C` / `Cmd+C` hors champ texte), accessibles aussi depuis le menu contextuel y compris en plein écran, sans sous-titres ni interface et à la taille d'origine corrigée du ratio d'affichage. Nom de fichier neutre (`utsushi-capture-AAAAMMJJ-HHMMSS.png`), dossier choisi au premier usage et modifiable dans les préférences, encodage natif hors fil d'interface (WIC sous Windows, AppKit sous macOS), exclusion de l'historique et du presse-papiers nuage Windows (`CanIncludeInClipboardHistory` = 0, `CanUploadToCloudClipboard` = 0).
+- **Égaliseur 5 bandes (Windows)** : fenêtre ouverte par `Ctrl+Maj+E` ou le menu contextuel, lecture continue, préréglages Plat, Voix, Graves, Aigus doux et Petits haut-parleurs, réglage par bande de -12 à +12 dB au clavier et à la souris (clic ou glissement), réglage enregistré après 500 ms sans changement ou à la fermeture (clés `audio_eq_*` écrites seulement s'il n'est pas plat, rien en mode privé), filtres en cloche 60 Hz, 250 Hz, 1 kHz, 4 kHz et 12 kHz avec limiteur engagé dès qu'il n'est pas plat et court-circuit au bit près à plat, textes en français et en anglais.
+- **Fenêtre « À propos » (Windows)** : dernière ligne du menu contextuel et bouton au bas des Préférences ; version, licence, composants principaux, lien du dépôt à ouvrir dans le navigateur ou à copier, ouverture du fichier des licences (comme un texte), et l'engagement « aucun réseau ni télémétrie ». Rien n'est ouvert sans un clic ; rien n'est enregistré.
+
 ### Corrigé
 
+- **Perte de la carte graphique en lecture (Windows, #26)** : après une réinitialisation du pilote, l'affichage et le décodage sont relancés et la vidéo reprend au même endroit, en lecture ou en pause, avec son son. Au plus 2 reprises par minute ; au-delà, l'erreur lisible habituelle propose de rouvrir le fichier. Une perte pendant qu'aucun fichier ne joue n'affiche plus d'erreur.
+- **AVI H.264 copiés depuis un MP4** : les AVI H.264 copiés depuis un MP4 sans réencodage (par exemple avec `ffmpeg -c copy`) se lisent, au lieu de se terminer aussitôt sans image ; un paquet abîmé y est sauté (leur piste audio AAC reste toutefois muette, seul le son MP3 étant lu dans un AVI). Une vidéo dont ni l'image ni le son ne sont lisibles affiche « Ce fichier est abîmé » au lieu d'une fin silencieuse.
+- **Nom dans « Ouvrir avec » sous Windows** : le programme s'affiche « Utsushi » au lieu de « utsushi.exe », grâce aux informations de version de l'exécutable et au nom convivial des quatre types de fichiers.
 - **Écran de capture** : tant qu'il est affiché, les touches, les raccourcis et les gestes sur la vidéo n'agissent plus derrière lui (liste des chapitres, liste de lecture, lecture). Échap annule la capture sans fermer la liste, qui retrouve ensuite le clavier. Tab et Maj+Tab restent entre ses boutons, Cmd+W (macOS) annule la capture seulement, et un échec de lecture abandonne la capture en attente.
+- **Notes de version** : la commande de reconstruction depuis les sources reprend le même remappage de `CARGO_HOME` que la construction publiée.
+
+### Code, tests et cadrage
+
+- Finitions MKV (TrackUID, rembobinage sur annulation et tests de sous-titres) et allongement du MKV fictif de l'essai d'annulation des sous-titres.
+- Essais supplémentaires sur les formes UNC moins courantes et les dossiers sans droit de lecture dans la liste de lecture (#216).
+- Profil `dev` Cargo : informations de débogage limitées aux numéros de ligne.
 
 ## [0.5.0] - 2026-12-31
 
