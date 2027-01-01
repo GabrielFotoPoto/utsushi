@@ -1,1 +1,0 @@
-- **Fenêtre « À propos »** (Windows) : dernière ligne du menu contextuel et bouton au bas des Préférences ; version, licence, composants principaux, lien du dépôt à ouvrir dans le navigateur ou à copier, ouverture du fichier des licences (comme un texte), et l'engagement « aucun réseau ni télémétrie ». Rien n'est ouvert sans un clic ; rien n'est enregistré.
