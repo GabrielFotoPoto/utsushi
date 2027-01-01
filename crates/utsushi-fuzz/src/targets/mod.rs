@@ -986,7 +986,92 @@ fn decode_mp3_seeds() -> Vec<Vec<u8>> {
     let avi_aac_raw = minimal_avi_aac_seed(false);
     let avi_aac_adts = minimal_avi_aac_seed(true);
 
-    vec![valid, nested_id3, complex_id3, fake_headers, giant_id3, avi_mp3, avi_aac_raw, avi_aac_adts]
+    // 9. MP3 avec ReplayGain en TXXX ID3v2.3 (exerce le lecteur ID3v2 de la sonde de mesure).
+    let mut id3v2_txxx_rg =
+        build_id3v23_txxx_seed(&[("REPLAYGAIN_TRACK_GAIN", "-6.00 dB"), ("REPLAYGAIN_TRACK_PEAK", "0.80")]);
+    id3v2_txxx_rg.extend_from_slice(&frame);
+    id3v2_txxx_rg.extend_from_slice(&frame);
+
+    // 10. MP3 avec ReplayGain en APEv2 (exerce le lecteur APEv2 de la sonde de mesure).
+    let mut apev2_rg = Vec::with_capacity(frame.len() * 2 + 128);
+    apev2_rg.extend_from_slice(&frame);
+    apev2_rg.extend_from_slice(&frame);
+    apev2_rg.extend_from_slice(&build_apev2_seed(&[
+        ("REPLAYGAIN_TRACK_GAIN", "-4.00 dB"),
+        ("REPLAYGAIN_TRACK_PEAK", "0.50"),
+    ]));
+
+    // 11. MP3 avec trailer ID3v1 (exerce le lecteur ID3v1 de la sonde de mesure).
+    let mut id3v1 = Vec::with_capacity(frame.len() * 2 + 128);
+    id3v1.extend_from_slice(&frame);
+    id3v1.extend_from_slice(&frame);
+    let mut tag = [0u8; 128];
+    tag[0..3].copy_from_slice(b"TAG");
+    tag[3..16].copy_from_slice(b"ZZ-TEST-id3v1");
+    tag[127] = 255;
+    id3v1.extend_from_slice(&tag);
+
+    vec![
+        valid,
+        nested_id3,
+        complex_id3,
+        fake_headers,
+        giant_id3,
+        avi_mp3,
+        avi_aac_raw,
+        avi_aac_adts,
+        id3v2_txxx_rg,
+        apev2_rg,
+        id3v1,
+    ]
+}
+
+fn build_id3v23_txxx_seed(txxx: &[(&str, &str)]) -> Vec<u8> {
+    let mut frames = Vec::new();
+    for (desc, val) in txxx {
+        let mut payload = Vec::new();
+        payload.push(0x00);
+        payload.extend_from_slice(desc.as_bytes());
+        payload.push(0x00);
+        payload.extend_from_slice(val.as_bytes());
+        frames.extend_from_slice(b"TXXX");
+        frames.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frames.extend_from_slice(&[0x00, 0x00]);
+        frames.extend_from_slice(&payload);
+    }
+    let mut out = Vec::with_capacity(10 + frames.len());
+    out.extend_from_slice(b"ID3\x03\x00\x00");
+    out.extend_from_slice(&encode_synchsafe(frames.len()));
+    out.extend_from_slice(&frames);
+    out
+}
+
+fn build_apev2_seed(items: &[(&str, &str)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (k, v) in items {
+        body.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(k.as_bytes());
+        body.push(0x00);
+        body.extend_from_slice(v.as_bytes());
+    }
+    let tag_size = (body.len() + 32) as u32;
+    let item_count = items.len() as u32;
+    let mut out = Vec::with_capacity(64 + body.len());
+    out.extend_from_slice(b"APETAGEX");
+    out.extend_from_slice(&2000u32.to_le_bytes());
+    out.extend_from_slice(&tag_size.to_le_bytes());
+    out.extend_from_slice(&item_count.to_le_bytes());
+    out.extend_from_slice(&0xA000_0000u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 8]);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(b"APETAGEX");
+    out.extend_from_slice(&2000u32.to_le_bytes());
+    out.extend_from_slice(&tag_size.to_le_bytes());
+    out.extend_from_slice(&item_count.to_le_bytes());
+    out.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 8]);
+    out
 }
 
 /// AVI à une piste AAC-LC 48 kHz stéréo de trois chunks fictifs (`ZZ-TEST`), sans index.
@@ -1049,6 +1134,13 @@ pub fn decode_mp3_check(bytes: &[u8]) -> Result<(), String> {
     // Le démultiplexeur AVI est parcouru sans décodeur : sous Linux, la session refuse l'AAC avant tout paquet.
     if utsushi_audio::avi::is_avi_header(bytes) {
         utsushi_audio::avi::walk_for_fuzz(bytes.to_vec(), 64)?;
+    }
+    // Chemin de la sonde de mesure : exerce les vrais lecteurs ID3v2, APEv2 et ID3v1 de Symphonia.
+    if let Ok(mut measure_session) = AudioDecoderSession::open_bytes_for_measure(bytes.to_vec(), Some("mp3"))
+        && let Some(m) = measure_session.read_loudness_tags()
+        && utsushi_audio::revalidate_measure(m.integrated_lufs, m.true_peak_dbtp).is_none()
+    {
+        return Err(format!("mesure balise MP3 hors bornes dans decode_mp3 : {m:?}"));
     }
     let mut session = match AudioDecoderSession::open_bytes(bytes.to_vec(), Some("mp3")) {
         Ok(s) => s,
@@ -1669,11 +1761,27 @@ mod tests {
     #[test]
     fn given_graines_avi_aac_when_parcourues_then_trois_paquets_avant_et_apres_saut() {
         let seeds = decode_mp3_seeds();
-        for seed in &seeds[6..] {
+        for seed in &seeds[6..8] {
             // Trois paquets, puis trois de nouveau après le saut (pré-roll depuis le début).
             assert_eq!(utsushi_audio::avi::walk_for_fuzz(seed.clone(), 64), Ok(6));
         }
         assert_eq!(utsushi_audio::avi::walk_for_fuzz(seeds[6].clone(), 1), Ok(2), "plafond d'itérations");
+    }
+
+    #[test]
+    fn given_graines_mp3_balises_when_sonde_mesure_then_lecteurs_id3_et_ape_atteints() {
+        let seeds = decode_mp3_seeds();
+        let mut s_id3v2 = AudioDecoderSession::open_bytes_for_measure(seeds[8].clone(), Some("mp3"))
+            .expect("graine ID3v2 TXXX ReplayGain");
+        assert!(s_id3v2.read_loudness_tags().is_some(), "ID3v2 TXXX doit produire une mesure");
+
+        let mut s_apev2 = AudioDecoderSession::open_bytes_for_measure(seeds[9].clone(), Some("mp3"))
+            .expect("graine APEv2 ReplayGain");
+        assert!(s_apev2.read_loudness_tags().is_some(), "APEv2 doit produire une mesure");
+
+        let mut s_id3v1 =
+            AudioDecoderSession::open_bytes_for_measure(seeds[10].clone(), Some("mp3")).expect("graine ID3v1");
+        assert!(s_id3v1.read_loudness_tags().is_none(), "ID3v1 sans ReplayGain ne doit pas inventer de mesure");
     }
 
     #[test]
@@ -1688,6 +1796,9 @@ mod tests {
             "06-avi-mp3.bin",
             "07-avi-aac-brut.bin",
             "08-avi-aac-adts.bin",
+            "09-id3v2-txxx-rg.bin",
+            "10-apev2-rg.bin",
+            "11-id3v1.bin",
         ];
         assert_eq!(seeds.len(), names.len(), "nombre de graines MP3 différent des fichiers attendus");
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/decode_mp3");

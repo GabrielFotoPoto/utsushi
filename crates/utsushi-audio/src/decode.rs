@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::ac3::{Ac3Decoder, Ac3Error};
 use crate::mp4_mask::MaskedFile;
@@ -20,7 +20,7 @@ use symphonia::core::codecs::audio::well_known::{
 };
 use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
-use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::probe::{Hint, Probe};
 use symphonia::core::formats::{FormatOptions, FormatReader, MediaInfo, SeekMode, SeekTo, Track, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
@@ -156,7 +156,33 @@ impl AudioDecoderSession {
 
     /// Comme [`open`](Self::open), en ouvrant directement la piste audio d'identifiant `track_id` du conteneur
     /// (`None` : piste par défaut). Une piste absente, non audio ou illisible est refusée (`UnsupportedAudio`).
-    pub fn open_track(mut file: File, start_us: i64, track_id: Option<u32>) -> Result<Self, ErrorCode> {
+    pub fn open_track(file: File, start_us: i64, track_id: Option<u32>) -> Result<Self, ErrorCode> {
+        Self::open_track_with_probe(file, start_us, track_id, false)
+    }
+
+    /// Ouvre un fichier pour la mesure de volume : tente d'abord la sonde avec lecteurs de balises
+    /// (ID3v2, ID3v1, APEv2), puis se replie sur la sonde de lecture sans balises en cas d'échec
+    /// (ex. ID3v2 abîmé sauté comme bruit en lecture) afin de poursuivre par analyse `ebur128`.
+    pub fn open_track_for_measure(file: File, track_id: Option<u32>) -> Result<Self, ErrorCode> {
+        let fallback = file.try_clone().ok();
+        match Self::open_track_with_probe(file, 0, track_id, true) {
+            Ok(session) => Ok(session),
+            Err(err) => {
+                let Some(mut f) = fallback else {
+                    return Err(err);
+                };
+                f.seek(SeekFrom::Start(0)).map_err(|_| err)?;
+                Self::open_track_with_probe(f, 0, track_id, false)
+            }
+        }
+    }
+
+    fn open_track_with_probe(
+        mut file: File,
+        start_us: i64,
+        track_id: Option<u32>,
+        with_metadata_probe: bool,
+    ) -> Result<Self, ErrorCode> {
         let file_len = file.metadata().map_err(|_| ErrorCode::OpenFailed)?.len();
         if file_len == 0 {
             return Err(ErrorCode::CorruptMedia);
@@ -171,11 +197,28 @@ impl AudioDecoderSession {
         file.seek(SeekFrom::Start(0)).map_err(|_| ErrorCode::OpenFailed)?;
 
         let reopen = file.try_clone().ok();
-        Self::open_source(Box::new(file), Hint::new(), start_us, reopen, track_id, None)
+        Self::open_source(Box::new(file), Hint::new(), start_us, reopen, track_id, None, with_metadata_probe)
     }
 
     /// Ouvre et sonde un flux audio en mémoire (ex. fuzzing du décodeur MP3 Symphonia du fils).
     pub fn open_bytes(bytes: Vec<u8>, hint_ext: Option<&str>) -> Result<Self, ErrorCode> {
+        Self::open_bytes_with_probe(bytes, hint_ext, false)
+    }
+
+    /// Comme [`open_bytes`](Self::open_bytes) pour le chemin de mesure : sonde avec balises ID3/APE puis repli
+    /// sur la sonde de lecture sans balises en cas d'échec.
+    pub fn open_bytes_for_measure(bytes: Vec<u8>, hint_ext: Option<&str>) -> Result<Self, ErrorCode> {
+        match Self::open_bytes_with_probe(bytes.clone(), hint_ext, true) {
+            Ok(session) => Ok(session),
+            Err(_) => Self::open_bytes_with_probe(bytes, hint_ext, false),
+        }
+    }
+
+    fn open_bytes_with_probe(
+        bytes: Vec<u8>,
+        hint_ext: Option<&str>,
+        with_metadata_probe: bool,
+    ) -> Result<Self, ErrorCode> {
         if bytes.is_empty() {
             return Err(ErrorCode::CorruptMedia);
         }
@@ -187,7 +230,7 @@ impl AudioDecoderSession {
         if let Some(ext) = hint_ext {
             hint.with_extension(ext);
         }
-        Self::open_source(Box::new(Cursor::new(bytes)), hint, 0, None, None, None)
+        Self::open_source(Box::new(Cursor::new(bytes)), hint, 0, None, None, None, with_metadata_probe)
     }
 
     /// Ouvre un flux audio depuis une [`MediaSource`] quelconque (ex. source non repositionnable en test).
@@ -196,7 +239,7 @@ impl AudioDecoderSession {
         if let Some(ext) = hint_ext {
             hint.with_extension(ext);
         }
-        Self::open_source(source, hint, 0, None, None, None)
+        Self::open_source(source, hint, 0, None, None, None, false)
     }
 
     fn open_source(
@@ -206,9 +249,11 @@ impl AudioDecoderSession {
         reopen: Option<File>,
         wanted_track: Option<u32>,
         cached_avi_index: Option<Arc<crate::avi::AviAudioIndex>>,
+        with_metadata_probe: bool,
     ) -> Result<Self, ErrorCode> {
         let seekable = source.is_seekable();
-        let (format, avi_index) = open_format_reader(source, hint, wanted_track, cached_avi_index)?;
+        let (format, avi_index) =
+            open_format_reader(source, hint, wanted_track, cached_avi_index, with_metadata_probe)?;
 
         let track = match wanted_track {
             Some(id) => audio_track_by_id(format.as_ref(), id).ok_or(ErrorCode::UnsupportedAudio)?,
@@ -294,7 +339,7 @@ impl AudioDecoderSession {
 
     /// Extrait une mesure de volume depuis les balises ReplayGain / R128 du conteneur, uniquement s'il y a
     /// exactement une piste audio (pistes audio non décodables comprises) et hors AVI.
-    pub(crate) fn read_loudness_tags(&mut self) -> Option<crate::normalize::LoudnessMeasure> {
+    pub fn read_loudness_tags(&mut self) -> Option<crate::normalize::LoudnessMeasure> {
         if self.avi_index.is_some() {
             return None;
         }
@@ -334,7 +379,7 @@ impl AudioDecoderSession {
         self.pending.clear();
         let cached_avi_index = self.avi_index.clone();
         // Ouverte au début puis placée : une piste plus courte que la position est alors finie, et non « abîmée ».
-        let opened = Self::open_source(Box::new(file), Hint::new(), 0, reopen, Some(track_id), cached_avi_index)
+        let opened = Self::open_source(Box::new(file), Hint::new(), 0, reopen, Some(track_id), cached_avi_index, false)
             .and_then(|mut fresh| fresh.seek(position_us).map(|()| fresh));
         match opened {
             Ok(fresh) => {
@@ -450,7 +495,8 @@ impl AudioDecoderSession {
             Some((types, _)) => Box::new(MaskedFile::new(file, types.clone())),
             None => Box::new(file),
         };
-        let (format, avi_index) = open_format_reader(source, Hint::new(), Some(self.track_id), self.avi_index.clone())?;
+        let (format, avi_index) =
+            open_format_reader(source, Hint::new(), Some(self.track_id), self.avi_index.clone(), false)?;
         let track = audio_track_by_id(format.as_ref(), self.track_id).ok_or(ErrorCode::CorruptMedia)?;
         self.time_base = track.time_base;
         self.format = Some(format);
@@ -710,13 +756,31 @@ impl AudioDecoderSession {
 
 type OpenedFormat = (Box<dyn FormatReader>, Option<Arc<crate::avi::AviAudioIndex>>);
 
+/// Sonde de lecture : enregistre exactement les formats conteneurs de `utsushi-audio`, sans aucun lecteur
+/// de métadonnées externe (ID3v2, ID3v1, APEv2) afin de ne pas consommer la mémoire de lecture ni rejeter
+/// un MP3 dont l'ID3v2 de tête est abîmé.
+fn playback_probe() -> &'static Probe {
+    static PROBE: OnceLock<Probe> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        let mut probe = Probe::default();
+        probe.register_format::<symphonia::default::formats::FlacReader<'_>>();
+        probe.register_format::<symphonia::default::formats::IsoMp4Reader<'_>>();
+        probe.register_format::<symphonia::default::formats::MpaReader<'_>>();
+        probe.register_format::<symphonia::default::formats::WavReader<'_>>();
+        probe.register_format::<symphonia::default::formats::OggReader<'_>>();
+        probe.register_format::<symphonia::default::formats::MkvReader<'_>>();
+        probe
+    })
+}
+
 /// Ouvre le lecteur de format : demultiplexeur AVI borne si en-tete `RIFF....AVI ` (avec reutilisation
-/// de l'index AVI deja calcule si present), sinon sonde Symphonia.
+/// de l'index AVI deja calcule si present), sinon sonde Symphonia (avec ou sans lecteurs de balises).
 fn open_format_reader(
     mut source: Box<dyn MediaSource>,
     hint: Hint,
     wanted_track: Option<u32>,
     cached_avi_index: Option<Arc<crate::avi::AviAudioIndex>>,
+    with_metadata_probe: bool,
 ) -> Result<OpenedFormat, ErrorCode> {
     if let Some(index) = cached_avi_index {
         let reader = crate::avi::AviAudioReader::open_with_index(source, index, wanted_track)?;
@@ -739,7 +803,8 @@ fn open_format_reader(
         return Ok((Box::new(reader), Some(index)));
     }
     let mss = MediaSourceStream::new(source, Default::default());
-    let reader = symphonia::default::get_probe()
+    let probe = if with_metadata_probe { symphonia::default::get_probe() } else { playback_probe() };
+    let reader = probe
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
         .map_err(|e| map_probe_error(&e))?;
     Ok((reader, None))
@@ -1509,5 +1574,73 @@ mod tests {
             "sans time_base, seek_for_measure doit refuser le saut"
         );
         assert!(session.seek(100_000).is_ok(), "seek de lecture normale ne doit pas etre bloque");
+    }
+
+    #[test]
+    fn sonde_lecture_couvre_tous_les_formats_actives() {
+        use super::{FormatOptions, Hint, MetadataOptions, playback_probe};
+        use std::io::Cursor;
+
+        // 1. Verifie que chaque format conteneur active dans Cargo.toml est reconnu par playback_probe().
+        let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let cases: &[(&str, &str)] = &[
+            ("ZZ-TEST-s2-sine.flac", "flac"),
+            ("ZZ-TEST-s2-sine.ogg", "ogg"),
+            ("ZZ-TEST-s2-sine.mp3", "mp3"),
+            ("ZZ-TEST-s2-sine-aac.mp4", "mp4"),
+            ("ZZ-TEST-lotac3-eac3-stereo.mkv", "mkv"),
+        ];
+        for (file, ext) in cases {
+            let bytes =
+                std::fs::read(fixtures_dir.join(file)).unwrap_or_else(|e| panic!("fixture {file} introuvable : {e}"));
+            let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+            let mut hint = Hint::new();
+            hint.with_extension(ext);
+            assert!(
+                playback_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()).is_ok(),
+                "playback_probe() ne reconnait pas le format {ext} ({file})"
+            );
+        }
+        // WAV minimal PCM 16 bits mono 48 kHz (48 octets).
+        let mut wav = Vec::with_capacity(48);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 4]);
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(wav)), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension("wav");
+        assert!(
+            playback_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()).is_ok(),
+            "playback_probe() ne reconnait pas le format wav"
+        );
+
+        // 2. Verifie qu'aucune feature format Symphonia supplementaire n'a ete ajoutee dans Cargo.toml
+        // sans etre enregistree dans playback_probe().
+        let cargo_toml = include_str!("../Cargo.toml");
+        let symphonia_block = cargo_toml
+            .split_once("symphonia = {")
+            .and_then(|(_, rest)| rest.split_once("] }"))
+            .map(|(inside, _)| inside)
+            .expect("bloc symphonia introuvable dans Cargo.toml");
+        let allowed = ["wav", "pcm", "flac", "ogg", "vorbis", "mkv", "isomp4", "mp3", "id3v2", "id3v1", "ape"];
+        for token in symphonia_block.split('"').skip(1).step_by(2) {
+            if token == "0.6.1" {
+                continue;
+            }
+            assert!(
+                allowed.contains(&token),
+                "nouvelle feature symphonia '{token}' dans Cargo.toml : verifier si playback_probe() doit l'enregistrer"
+            );
+        }
     }
 }

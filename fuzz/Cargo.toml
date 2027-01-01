@@ -71,6 +71,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "replaygain_tags"
+path = "fuzz_targets/replaygain_tags.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "preferences"
 path = "fuzz_targets/preferences.rs"
 test = false

@@ -149,9 +149,13 @@ impl ReplayGainCollector {
     /// Résout la mesure finale selon la priorité `R128_TRACK_GAIN` > `REPLAYGAIN_TRACK_GAIN` et les bornes strictes.
     #[must_use]
     pub fn finish(self) -> Option<LoudnessMeasure> {
-        if let TagSlot::Value(gain_db) = self.r128_track_gain {
-            let integrated_lufs = R128_REF_LUFS - gain_db;
-            return resolve_without_peak(integrated_lufs);
+        match self.r128_track_gain {
+            TagSlot::Value(gain_db) => {
+                let integrated_lufs = R128_REF_LUFS - gain_db;
+                return resolve_without_peak(integrated_lufs);
+            }
+            TagSlot::Invalid => return None,
+            TagSlot::Absent => {}
         }
 
         let TagSlot::Value(gain_db) = self.rg_track_gain else {

@@ -818,7 +818,7 @@ fn mp3_id3v2_plus_id3v1_apev2_inter_revisions_et_txxx_r128_ignore() {
     let mut mp3_v2_v1 = build_id3v23_txxx(&[("REPLAYGAIN_TRACK_GAIN", "-6.00 dB"), ("REPLAYGAIN_TRACK_PEAK", "0.80")]);
     mp3_v2_v1.extend_from_slice(&raw_mp3);
     mp3_v2_v1.extend_from_slice(&build_id3v1_trailer("ZZ-TEST"));
-    let mut s = AudioDecoderSession::open_bytes(mp3_v2_v1, Some("mp3")).expect("open mp3 v2+v1");
+    let mut s = AudioDecoderSession::open_bytes_for_measure(mp3_v2_v1, Some("mp3")).expect("open mp3 v2+v1");
     let (m, src) = measure_session_with_source(&mut s).expect("measure").expect("some");
     assert_eq!(src, MeasureSource::Tags, "ID3v2 doit etre lu meme avec ID3v1 en fin de fichier");
     assert!((m.integrated_lufs - (-12.0)).abs() < 1e-3);
@@ -830,7 +830,7 @@ fn mp3_id3v2_plus_id3v1_apev2_inter_revisions_et_txxx_r128_ignore() {
         ("REPLAYGAIN_TRACK_PEAK", "0.50"),
         ("replaygain_reference_loudness", "-23.0 LUFS"),
     ]));
-    let mut s = AudioDecoderSession::open_bytes(mp3_ape, Some("mp3")).expect("open mp3 ape");
+    let mut s = AudioDecoderSession::open_bytes_for_measure(mp3_ape, Some("mp3")).expect("open mp3 ape");
     let (m, src) = measure_session_with_source(&mut s).expect("measure").expect("some");
     assert_eq!(src, MeasureSource::Tags);
     assert!((m.integrated_lufs - (-19.0)).abs() < 1e-3);
@@ -842,7 +842,7 @@ fn mp3_id3v2_plus_id3v1_apev2_inter_revisions_et_txxx_r128_ignore() {
         ("REPLAYGAIN_TRACK_GAIN", "-6.03 dB"),
         ("REPLAYGAIN_TRACK_PEAK", "0.80"),
     ]));
-    let mut s = AudioDecoderSession::open_bytes(mp3_same, Some("mp3")).expect("open mp3 same");
+    let mut s = AudioDecoderSession::open_bytes_for_measure(mp3_same, Some("mp3")).expect("open mp3 same");
     let (m, src) = measure_session_with_source(&mut s).expect("measure").expect("some");
     assert_eq!(src, MeasureSource::Tags);
     assert!((m.integrated_lufs - (-12.0)).abs() < 0.06);
@@ -855,16 +855,92 @@ fn mp3_id3v2_plus_id3v1_apev2_inter_revisions_et_txxx_r128_ignore() {
         ("REPLAYGAIN_TRACK_GAIN", "-7.00 dB"),
         ("REPLAYGAIN_TRACK_PEAK", "0.80"),
     ]));
-    let mut s = AudioDecoderSession::open_bytes(mp3_conflict, Some("mp3")).expect("open mp3 conflict");
+    let mut s = AudioDecoderSession::open_bytes_for_measure(mp3_conflict, Some("mp3")).expect("open mp3 conflict");
     let res = measure_session_with_source(&mut s).expect("measure");
     assert!(!matches!(res, Some((_, MeasureSource::Tags))), "doublon contradictoire entre revisions -> ebur128");
 
     // R128_TRACK_GAIN en TXXX ID3v2 doit etre ignore -> EbuR128.
     let mut mp3_txxx_r128 = build_id3v23_txxx(&[("R128_TRACK_GAIN", "-2560")]);
     mp3_txxx_r128.extend_from_slice(&raw_mp3);
-    let mut s = AudioDecoderSession::open_bytes(mp3_txxx_r128, Some("mp3")).expect("open mp3 txxx r128");
+    let mut s = AudioDecoderSession::open_bytes_for_measure(mp3_txxx_r128, Some("mp3")).expect("open mp3 txxx r128");
     let res = measure_session_with_source(&mut s).expect("measure");
     assert!(!matches!(res, Some((_, MeasureSource::Tags))), "R128_TRACK_GAIN en TXXX doit etre ignore");
+}
+
+#[test]
+fn r128_invalide_ou_contradictoire_ne_retombe_pas_sur_replaygain() {
+    // R128_TRACK_GAIN invalide en presence d'un REPLAYGAIN_TRACK_GAIN valide -> None (ebur128).
+    let res = parse_loudness_from_raw_entries([
+        ("R128_TRACK_GAIN", "pas-un-entier", false),
+        ("REPLAYGAIN_TRACK_GAIN", "-6.0 dB", false),
+        ("REPLAYGAIN_TRACK_PEAK", "0.8", false),
+    ]);
+    assert!(res.is_none(), "R128_TRACK_GAIN invalide ne doit pas retomber sur ReplayGain");
+
+    // Deux R128_TRACK_GAIN contradictoires en presence d'un REPLAYGAIN_TRACK_GAIN valide -> None (ebur128).
+    let res = parse_loudness_from_raw_entries([
+        ("R128_TRACK_GAIN", "-2560", false),
+        ("R128_TRACK_GAIN", "-2048", false),
+        ("REPLAYGAIN_TRACK_GAIN", "-6.0 dB", false),
+        ("REPLAYGAIN_TRACK_PEAK", "0.8", false),
+    ]);
+    assert!(res.is_none(), "R128_TRACK_GAIN contradictoire ne doit pas retomber sur ReplayGain");
+}
+
+#[test]
+fn mp3_id3v2_en_tete_etendu_invalide_lu_en_lecture_et_mesure_par_ebur128() {
+    // Fixture CBR 32 kbps (~1,5 s) : assez longue pour produire une mesure ebur128 effective.
+    let base = fixture("ZZ-TEST-f6b1-32k.mp3");
+    let raw_mp3 = mp3_strip_id3v2(&base);
+    // ID3v2.3 avec drapeau en-tete etendu (0x40) et taille etendue invalide (1 octet -> erreur Symphonia id3v2).
+    let mut bad_id3 = Vec::with_capacity(20 + raw_mp3.len());
+    bad_id3.extend_from_slice(b"ID3");
+    bad_id3.extend_from_slice(&[3, 0, 0x40]); // v2.3.0, flag extended header
+    bad_id3.extend_from_slice(&[0, 0, 0, 10]); // taille synchsafe = 10
+    bad_id3.extend_from_slice(&[0, 0, 0, 1]); // extended header size = 1 (invalide, doit etre 6 ou 10)
+    bad_id3.extend_from_slice(&[0; 6]);
+    bad_id3.extend_from_slice(raw_mp3);
+
+    // 1. En lecture (sonde sans metadonnees) : l'ID3v2 abime est saute comme bruit et le MP3 est decode.
+    let mut playback = AudioDecoderSession::open_bytes(bad_id3.clone(), Some("mp3"))
+        .expect("un MP3 a ID3v2 abime doit rester lisible en lecture");
+    let mut block = Vec::new();
+    let got = playback.next_block(&mut block).expect("decodage premier bloc MP3");
+    assert!(got.is_some() && !block.is_empty(), "le MP3 a ID3v2 abime doit produire du PCM");
+
+    // 2. En mesure (sonde avec balises, repli sur sonde de lecture) : pas d'erreur, mesure par ebur128.
+    let path = std::env::temp_dir().join(format!("ZZ-TEST-bad-id3v2-ext-{}.mp3", std::process::id()));
+    std::fs::write(&path, &bad_id3).expect("ecriture fichier temporaire");
+    let file = std::fs::File::open(&path).expect("ouverture fichier temporaire");
+    let mut session =
+        AudioDecoderSession::open_track_for_measure(file, None).expect("reouverture de mesure apres ID3v2 abime");
+    let measured = measure_session_with_source(&mut session);
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        matches!(measured, Ok(Some((_, MeasureSource::EbuR128)))),
+        "la mesure d'un MP3 a ID3v2 abime doit se replier sur ebur128 : {measured:?}"
+    );
+}
+
+#[test]
+fn session_lecture_nexpose_aucune_balise_id3_ni_ape() {
+    let base = fixture("ZZ-TEST-f6b1-32k.mp3");
+    let raw_mp3 = mp3_strip_id3v2(&base);
+
+    let mut mp3_id3 = build_id3v23_txxx(&[("REPLAYGAIN_TRACK_GAIN", "-6.00 dB"), ("REPLAYGAIN_TRACK_PEAK", "0.80")]);
+    mp3_id3.extend_from_slice(raw_mp3);
+    let mut s = AudioDecoderSession::open_bytes(mp3_id3, Some("mp3")).expect("open lecture id3");
+    let (_, src) = measure_session_with_source(&mut s).expect("measure").expect("some");
+    assert_eq!(src, MeasureSource::EbuR128, "une session de lecture ne doit pas exposer ID3v2");
+
+    let mut mp3_ape = raw_mp3.to_vec();
+    mp3_ape.extend_from_slice(&build_apev2_trailer(&[
+        ("REPLAYGAIN_TRACK_GAIN", "-4.00 dB"),
+        ("REPLAYGAIN_TRACK_PEAK", "0.50"),
+    ]));
+    let mut s = AudioDecoderSession::open_bytes(mp3_ape, Some("mp3")).expect("open lecture ape");
+    let (_, src) = measure_session_with_source(&mut s).expect("measure").expect("some");
+    assert_eq!(src, MeasureSource::EbuR128, "une session de lecture ne doit pas exposer APEv2");
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -983,10 +1059,10 @@ mod confined_giant_cover {
         }
     }
 
-    /// Critère pochette géante : GIVEN un fichier à pochette géante (> 32 Mio) WHEN mesuré THEN au pire
-    /// le processus de mesure échoue (`None`, gain 0 dB) et la lecture continue.
+    /// Critère pochette géante : GIVEN un fichier à pochette géante (> 32 Mio) WHEN mesuré THEN le processus
+    /// de mesure échoue proprement (`None`, gain 0 dB) et la mesure d'un autre fichier ensuite continue.
     #[test]
-    fn pochette_geante_mesure_confinee_echoue_sans_crash_et_lecture_normale_continue() {
+    fn pochette_geante_mesure_confinee_echoue_sans_crash_et_mesure_suivante_continue() {
         let staged = StagedAudioExe::stage("giant");
         let base = fixture("ZZ-TEST-s2-sine.flac");
 

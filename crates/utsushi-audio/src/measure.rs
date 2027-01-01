@@ -61,7 +61,7 @@ pub fn window_starts_us(duration_us: i64) -> [i64; SAMPLE_WINDOW_COUNT] {
 
 /// Ouvre `file` (poignée en lecture seule, sans chemin) et mesure son volume selon les règles de #7.
 pub fn measure_file(file: File, track_id: Option<u32>) -> Result<Option<LoudnessMeasure>, ErrorCode> {
-    let mut session = AudioDecoderSession::open_track(file, 0, track_id)?;
+    let mut session = AudioDecoderSession::open_track_for_measure(file, track_id)?;
     measure_session(&mut session)
 }
 
