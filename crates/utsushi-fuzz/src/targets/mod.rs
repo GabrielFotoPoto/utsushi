@@ -60,6 +60,7 @@ pub const ALL: &[Target] = &[
     DECODE_AC3,
     IPC,
     IPC_LOUDNESS,
+    REPLAYGAIN_TAGS,
     PREFERENCES,
     RECENT,
     // Le module n'existe que là où le lecteur existe (le fuzzing guidé, sous Linux, ne l'a pas).
@@ -89,6 +90,8 @@ const DECODE_AC3: Target =
 const IPC: Target = Target { name: "ipc", seeds: ipc_seeds, check: ipc_check, skeleton: false };
 const IPC_LOUDNESS: Target =
     Target { name: "ipc_loudness", seeds: ipc_loudness_seeds, check: ipc_loudness_check, skeleton: false };
+const REPLAYGAIN_TAGS: Target =
+    Target { name: "replaygain_tags", seeds: replaygain_tags_seeds, check: replaygain_tags_check, skeleton: false };
 const PREFERENCES: Target = Target { name: "preferences", seeds: prefs_seeds, check: prefs_check, skeleton: false };
 const RECENT: Target = Target { name: "recent", seeds: recent_seeds, check: recent_check, skeleton: false };
 #[cfg(any(windows, target_os = "macos"))]
@@ -1385,6 +1388,53 @@ pub fn ipc_loudness_check(bytes: &[u8]) -> Result<(), String> {
 
     check_tagged(utsushi_ipc::Kind::AudioLoudness)?;
     check_tagged(utsushi_ipc::Kind::MeasureAudio)?;
+    Ok(())
+}
+
+// --- Balises ReplayGain / R128 (#7, PR 4) -----------------------------------------------------------
+
+fn replaygain_tags_seeds() -> Vec<Vec<u8>> {
+    vec![
+        b"0\tREPLAYGAIN_TRACK_GAIN=-6.50 dB\n0\tREPLAYGAIN_TRACK_PEAK=0.891251\n".to_vec(),
+        b"0\tR128_TRACK_GAIN=-2560\n".to_vec(),
+        b"0\tR128_TRACK_GAIN=+1280\n".to_vec(),
+        b"0\tREPLAYGAIN_TRACK_GAIN=-4.0 dB\n0\tREPLAYGAIN_REFERENCE_LOUDNESS=89.0 dB\n0\tREPLAYGAIN_TRACK_PEAK=0.5\n"
+            .to_vec(),
+        b"1\tREPLAYGAIN_GAIN=-5.0 dB\n1\tREPLAYGAIN_PEAK=0.75\n".to_vec(),
+        b"0\tTRACK@REPLAYGAIN_GAIN=-3.2 dB\n0\tTRACK@REPLAYGAIN_PEAK=0.9\n".to_vec(),
+        b"0\tALBUM@REPLAYGAIN_GAIN=-6.0 dB\n0\tREPLAYGAIN_TRACK_GAIN=NaN\n".to_vec(),
+        b"0\tREPLAYGAIN_TRACK_GAIN=-6.0 dB\n0\tREPLAYGAIN_TRACK_GAIN=-6.2 dB\n0\tREPLAYGAIN_TRACK_PEAK=0.8\n".to_vec(),
+    ]
+}
+
+/// L'analyseur pur de balises ReplayGain / R128 ne panique jamais et respecte strictement les bornes.
+pub fn replaygain_tags_check(bytes: &[u8]) -> Result<(), String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut entries = Vec::new();
+    for line in text.lines().take(64) {
+        let (per_track, rest) = match line.split_once('\t') {
+            Some((flag, r)) => (flag == "1", r),
+            None => (false, line),
+        };
+        if let Some((key, val)) = rest.split_once('=') {
+            entries.push((key, val, per_track));
+        }
+    }
+    if let Some(m) = utsushi_audio::replaygain::parse_loudness_from_raw_entries(entries) {
+        if !m.integrated_lufs.is_finite() || !(-70.0..=0.0).contains(&m.integrated_lufs) {
+            return Err(format!("sonie balise hors bornes : {}", m.integrated_lufs));
+        }
+        if !m.true_peak_dbtp.is_finite() || !(-90.0..=20.0).contains(&m.true_peak_dbtp) {
+            return Err(format!("crete balise hors bornes : {}", m.true_peak_dbtp));
+        }
+        if utsushi_audio::revalidate_measure(m.integrated_lufs, m.true_peak_dbtp).is_none() {
+            return Err(format!("mesure balise refusee par revalidate_measure : {m:?}"));
+        }
+        let gain = utsushi_audio::normalization_gain_db(m, utsushi_audio::DEFAULT_TARGET_LUFS);
+        if !gain.is_finite() || !(-15.0..=12.0).contains(&gain) {
+            return Err(format!("gain issu de balise hors bornes : {gain}"));
+        }
+    }
     Ok(())
 }
 

@@ -1,0 +1,2 @@
+- Lecture des balises de sonie ReplayGain et R128 (`REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_TRACK_PEAK`, `REPLAYGAIN_REFERENCE_LOUDNESS`, `R128_TRACK_GAIN`) dans le processus confiné de mesure (FLAC, Ogg Vorbis, MP3 ID3v2/APEv2, MP4/M4A, MKV) pour les fichiers à piste audio unique, avec repli automatique sur l'analyse EBU R128 en cas d'absence, d'ambiguïté, de valeur hors bornes ou de fichier multipiste (#7).
+- Correction d'une remise à zéro indue du gain de normalisation lors de la relance de la même piste audio active après un refus avant le premier bloc (#7).

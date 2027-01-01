@@ -292,6 +292,20 @@ impl AudioDecoderSession {
         self.track_id
     }
 
+    /// Extrait une mesure de volume depuis les balises ReplayGain / R128 du conteneur, uniquement s'il y a
+    /// exactement une piste audio (pistes audio non décodables comprises) et hors AVI.
+    pub(crate) fn read_loudness_tags(&mut self) -> Option<crate::normalize::LoudnessMeasure> {
+        if self.avi_index.is_some() {
+            return None;
+        }
+        let format = self.format.as_mut()?;
+        let tracks = self.masked.as_ref().map_or_else(|| format.tracks(), |(_, all)| all);
+        if !crate::replaygain::has_single_audio_track(tracks) {
+            return None;
+        }
+        crate::replaygain::parse_loudness_from_metadata(&mut format.metadata())
+    }
+
     /// Position (µs) du prochain bloc : début de l'époque plus les trames déjà émises.
     pub fn position_us(&self) -> i64 {
         let offset_us = i128::from(self.emitted_frames) * 1_000_000 / i128::from(self.sample_rate.max(1));

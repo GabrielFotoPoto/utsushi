@@ -1785,10 +1785,12 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                         multichannel: self.audio_tracks.active_is_multichannel(),
                         serial,
                     });
-                    // L'ancien gain éventuel appartenait à la piste refusée : on repart à 0 dB et `start_same_audio`
-                    // reprogramme la mesure de la piste active (ou laisse `normalized_track` sur la piste refusée en
-                    // cas d'échec, pour que la prochaine relance ré-analyse bien la piste active).
-                    self.normalization_gain_db = 0.0;
+                    // L'ancien gain éventuel appartenait à la piste refusée : si c'est une autre piste qui est refusée,
+                    // on repart à 0 dB et `start_same_audio` reprogramme la mesure de la piste active ; si c'est la
+                    // piste active elle-même qui est relancée, elle conserve son gain connu (cohérent avec le menu).
+                    if self.audio_tracks.active() != Some(index) {
+                        self.normalization_gain_db = 0.0;
+                    }
                     if !self.start_same_audio(None, pending.start_us) {
                         self.relaunches.pending = None;
                         sink(Event::AudioNotice { error: UserError::new(ErrorKind::AudioStopped), serial });
@@ -9826,5 +9828,55 @@ mod son_s3_tests {
         assert_eq!(runner.tracks().last().copied(), Some(Some(2)), "c'est bien A qui doit être mesurée");
         assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: 6 });
         assert_eq!(play.audio.as_ref().unwrap().normalization_gains.last().copied(), Some(6.0));
+    }
+
+    /// Correctif `engine.rs:1791` : après panne sur la piste active A + reclic sur A (`announce == Some(0)`),
+    /// si A est refusée avant le premier bloc puis relancée par `start_same_audio(None, ..)`, A doit retrouver
+    /// son gain connu (+6 dB, cohérent avec le menu) et non 0 dB.
+    #[test]
+    fn given_active_track_reclicked_after_failure_when_refused_before_first_block_then_relaunch_keeps_known_gain() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_sound(&starts);
+        let (sink, _events) = test_sink();
+
+        let runner = RecordedMeasureRunner::new(-24.0);
+        runner.set_track_lufs(Some(2), -24.0); // piste A (index 0, id 2) -> +6 dB
+        let mut ctrl = NormalizationController::new(NormalizationSettings::default(), runner);
+        let init = ctrl.start_source(&play._file, Some(2));
+        play.set_normalization_gain_db(init.gain_db);
+        wait_normalization_sync(&mut play, &mut ctrl, &sink, 1);
+        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: 6 });
+        assert_eq!(play.audio.as_ref().unwrap().normalization_gains.last().copied(), Some(6.0));
+
+        // Panne sur A sans bloc reçu après relance impossible -> `play.audio` devient `None`, A reste active.
+        let saved_retry = play.audio_retry.take();
+        {
+            let audio = play.audio.as_mut().unwrap();
+            audio.fail_poll = true;
+            audio.failure = Some(ErrorKind::AudioStopped);
+        }
+        play.poll_audio(&sink, 1);
+        assert!(play.audio.is_none());
+        assert_eq!(play.audio_tracks.active(), Some(0));
+
+        // Reclic sur la même piste active A (`announce == Some(0)`), qui échoue en `UnsupportedAudio` avant le 1er bloc.
+        play.audio_retry = saved_retry;
+        play.request_audio_track(2, &sink, 1);
+        assert!(play.audio.is_some());
+        {
+            let audio = play.audio.as_mut().unwrap();
+            audio.blocks = 0;
+            audio.fail_poll = true;
+            audio.failure = Some(ErrorKind::UnsupportedAudio);
+        }
+        play.poll_audio(&sink, 1);
+
+        // `start_same_audio(None, ..)` a relancé A : le gain appliqué doit rester +6 dB, cohérent avec le menu.
+        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: 6 });
+        assert_eq!(
+            play.audio.as_ref().unwrap().normalization_gains.last().copied(),
+            Some(6.0),
+            "la piste active relancée doit conserver son gain connu (+6 dB), pas repartir à 0 dB"
+        );
     }
 }
