@@ -263,6 +263,7 @@ mod tests {
 
     /// `AudioSpecificConfig` HE-AAC stéréo à cœur 24 kHz ; `output` est l'index de fréquence de sortie, suivi de la
     /// fréquence explicite quand il vaut 15.
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
     fn he_aac_asc(output_index: u32, explicit: Option<u32>) -> Vec<u8> {
         let mut fields = vec![(5, 5), (6, 4), (2, 4), (output_index, 4)];
         fields.extend(explicit.map(|rate| (rate, 24)));
