@@ -137,6 +137,8 @@ pub enum Effect {
     PlayPlaylistIndex(usize),
     /// Placer le focus clavier dans la liste de lecture (Ctrl+Maj+P).
     FocusPlaylist,
+    /// Placer le focus clavier dans la liste des chapitres (Ctrl+Maj+C, #76).
+    FocusChapters,
     /// Rendre le focus clavier à la fenêtre principale (Échap sur la liste).
     FocusWindow,
     /// Ouvrir le menu contextuel (lot M.0) : le programme place la fenêtre du menu, le contenu vient de `menu`.
@@ -302,6 +304,10 @@ pub struct Model {
     playlist: PlaylistState,
     /// Chapitres du fichier courant (MP4 ou MKV, #76), triés par `start_us`, jamais enregistrés.
     chapters: Vec<Chapter>,
+    chapters_gen: u64,
+    chapters_open: bool,
+    chapters_focused_index: usize,
+    chapters_focused: bool,
 }
 
 impl Model {
@@ -341,6 +347,10 @@ impl Model {
             muted: false,
             playlist: PlaylistState::new(),
             chapters: Vec::new(),
+            chapters_gen: 0,
+            chapters_open: false,
+            chapters_focused_index: 0,
+            chapters_focused: false,
         }
     }
 
@@ -354,12 +364,49 @@ impl Model {
         &self.chapters
     }
 
+    pub fn chapters_gen(&self) -> u64 {
+        self.chapters_gen
+    }
+
+    pub fn chapters_open(&self) -> bool {
+        self.chapters_open && !self.chapters.is_empty() && !self.minimal
+    }
+
+    pub fn chapters_focused_index(&self) -> usize {
+        self.chapters_focused_index
+    }
+
+    pub fn set_chapters_focused(&mut self, focused: bool) {
+        self.chapters_focused = focused;
+    }
+
+    pub fn current_chapter_index(&self) -> Option<usize> {
+        if self.chapters.is_empty() {
+            return None;
+        }
+        let after = self.chapters.partition_point(|c| c.start_us <= self.position_us);
+        after.checked_sub(1)
+    }
+
+    pub fn pick_chapter_index(&mut self, index: usize) -> Vec<Effect> {
+        self.chapters_focused_index = index.min(self.chapters.len().saturating_sub(1));
+        self.jump_to_chapter(index)
+    }
+
     /// Définit les chapitres du fichier ouvert (triés par `start_us`, dédupliqués sur `start_us`, filtrés sur la durée si connue).
     pub fn set_chapters(&mut self, mut chapters: Vec<Chapter>) {
         chapters.retain(|c| c.start_us >= 0 && (self.duration_us <= 0 || c.start_us <= self.duration_us));
         chapters.sort_by_key(|c| c.start_us);
         chapters.dedup_by_key(|c| c.start_us);
         self.chapters = chapters;
+        self.chapters_gen = self.chapters_gen.wrapping_add(1);
+        if self.chapters.is_empty() {
+            self.chapters_open = false;
+            self.chapters_focused_index = 0;
+            self.chapters_focused = false;
+        } else {
+            self.chapters_focused_index = self.chapters_focused_index.min(self.chapters.len() - 1);
+        }
     }
 
     pub fn has_video(&self) -> bool {
@@ -599,6 +646,7 @@ impl Model {
 
     fn context(&self) -> ContextState {
         let playlist_visible = self.playlist.is_open() && !self.fullscreen && !self.minimal && !self.preferences_open;
+        let chapters_visible = self.chapters_open() && !self.minimal && !self.preferences_open;
         ContextState {
             shortcuts_shown: self.shortcuts_open,
             properties_shown: false,
@@ -608,6 +656,8 @@ impl Model {
             end_choice_shown: self.end_choice_open,
             playlist_shown: playlist_visible,
             playlist_focused: playlist_visible && self.playlist.is_list_focused(),
+            chapters_shown: chapters_visible,
+            chapters_focused: chapters_visible && self.chapters_focused,
             fullscreen: self.fullscreen,
             bar_focused: self.bar_focused,
             minimal: self.minimal,
@@ -637,7 +687,14 @@ impl Model {
             self.note_click(gesture, now);
         }
         let Some(action) = self.table.resolve(input, self.context()) else { return Vec::new() };
-        if repeat && matches!(action, ActionId::ToggleMute | ActionId::TogglePlaylist | ActionId::TogglePlaylistShuffle)
+        if repeat
+            && matches!(
+                action,
+                ActionId::ToggleMute
+                    | ActionId::TogglePlaylist
+                    | ActionId::TogglePlaylistShuffle
+                    | ActionId::ToggleChapters
+            )
         {
             return Vec::new();
         }
@@ -759,6 +816,56 @@ impl Model {
             ActionId::PreviousFile => self.on_video(Effect::PreviousFile),
             ActionId::NextChapter => self.next_chapter(),
             ActionId::PreviousChapter => self.previous_chapter(),
+            ActionId::ToggleChapters => {
+                if self.video_interactive() && !self.chapters.is_empty() && !self.minimal {
+                    if self.chapters_open {
+                        self.chapters_open = false;
+                        self.chapters_focused = false;
+                        vec![Effect::FocusWindow]
+                    } else {
+                        self.playlist.close_panel();
+                        self.chapters_open = true;
+                        self.chapters_focused_index = self.current_chapter_index().unwrap_or(0);
+                        vec![Effect::FocusChapters]
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::CloseChapters => {
+                if self.chapters_open {
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
+                    vec![Effect::FocusWindow]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::ChaptersUp => {
+                self.chapters_focused_index = self.chapters_focused_index.saturating_sub(1);
+                Vec::new()
+            }
+            ActionId::ChaptersDown => {
+                if !self.chapters.is_empty() {
+                    self.chapters_focused_index = (self.chapters_focused_index + 1).min(self.chapters.len() - 1);
+                }
+                Vec::new()
+            }
+            ActionId::ChaptersFirst => {
+                self.chapters_focused_index = 0;
+                Vec::new()
+            }
+            ActionId::ChaptersLast => {
+                self.chapters_focused_index = self.chapters.len().saturating_sub(1);
+                Vec::new()
+            }
+            ActionId::ChaptersPlay => {
+                if self.chapters_open && !self.chapters.is_empty() {
+                    self.jump_to_chapter(self.chapters_focused_index)
+                } else {
+                    Vec::new()
+                }
+            }
             ActionId::OpenLocation => self.on_video(Effect::OpenLocation),
             ActionId::CloseFile => self.on_video(Effect::CloseFile),
             ActionId::ToggleAlwaysOnTop => vec![Effect::ToggleAlwaysOnTop],
@@ -775,6 +882,8 @@ impl Model {
                     self.minimal = false;
                 } else if self.has_video() && !self.preferences_open {
                     self.minimal = true;
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
                 }
                 Vec::new()
             }
@@ -839,6 +948,8 @@ impl Model {
                 if self.playlist.is_empty() {
                     Vec::new()
                 } else if self.playlist.toggle_open() {
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
                     vec![Effect::FocusPlaylist]
                 } else {
                     vec![Effect::FocusWindow]
@@ -913,6 +1024,9 @@ impl Model {
 
     /// Un fichier est donné au moteur : analyse puis démarrage.
     pub fn opening(&mut self) -> Vec<Effect> {
+        self.chapters_open = false;
+        self.chapters_focused = false;
+        self.chapters_focused_index = 0;
         self.rate = 100;
         self.requested_rate = 100;
         self.preferences_open = false;
@@ -1034,6 +1148,10 @@ impl Model {
         self.marker_b_us = None;
         self.marker_error = None;
         self.chapters.clear();
+        self.chapters_gen = self.chapters_gen.wrapping_add(1);
+        self.chapters_open = false;
+        self.chapters_focused_index = 0;
+        self.chapters_focused = false;
         self.wants_playing = false;
         self.ended = false;
         self.position_us = 0;

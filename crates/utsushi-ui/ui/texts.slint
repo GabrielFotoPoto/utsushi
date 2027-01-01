@@ -328,6 +328,16 @@ export global Texts {
     out property <string> pref-magnetic-edges: @tr("" => "Bords magnétiques");
     out property <string> pref-show-chapter-markers: @tr("" => "Afficher les repères de chapitres");
     out property <string> chapter-fallback: @tr("" => "Chapitre");
+    out property <string> chapters-button: @tr("" => "Chapitres");
+    out property <string> chapters-close: @tr("" => "Fermer les chapitres");
+    out property <string> menu-show-chapters: @tr("" => "Chapitres...");
+    out property <string> menu-no-chapters: @tr("" => "Aucun chapitre");
+    pure public function chapters-footer(prev: string, next: string, toggle: string) -> string {
+        return @tr("" => "{} / {} : chapitre précédent / suivant. {} : ouvrir ou fermer.", prev, next, toggle);
+    }
+    pure public function chapters-title(count: int) -> string {
+        return @tr("" => "Chapitres ({})", count);
+    }
     out property <string> start-fullscreen-hint: @tr("" => "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage.");
     out property <string> window-hint: @tr("" => "La position et la taille de la fenêtre sont retenues ; l'image s'ouvre toujours ajustée à la fenêtre. Si l'écran retenu n'existe plus, la fenêtre s'ouvre sur l'écran principal. Rien n'est enregistré en mode privé.");
     out property <string> exit-minimal: @tr("" => "Quitter la vue minimale");
@@ -671,6 +681,13 @@ export global Texts {
         if (kind == "properties") { return @tr("" => "Propriétés du fichier"); }
         if (kind == "close-properties") { return @tr("" => "Fermer les propriétés"); }
         if (kind == "toggle-playlist") { return @tr("" => "Afficher la liste de lecture"); }
+        if (kind == "toggle-chapters") { return @tr("" => "Afficher la liste des chapitres"); }
+        if (kind == "close-chapters") { return @tr("" => "Fermer la liste des chapitres"); }
+        if (kind == "chapters-up") { return @tr("" => "Chapitre précédent dans la liste"); }
+        if (kind == "chapters-down") { return @tr("" => "Chapitre suivant dans la liste"); }
+        if (kind == "chapters-first") { return @tr("" => "Premier chapitre de la liste"); }
+        if (kind == "chapters-last") { return @tr("" => "Dernier chapitre de la liste"); }
+        if (kind == "chapters-play") { return @tr("" => "Aller au chapitre sélectionné"); }
         if (kind == "toggle-playlist-shuffle") { return @tr("" => "Lecture aléatoire de la liste"); }
         if (kind == "close-playlist") { return @tr("" => "Fermer la liste de lecture"); }
         if (kind == "playlist-up") { return @tr("" => "Entrée précédente de la liste"); }
@@ -750,6 +767,13 @@ export global Texts {
         if (kind == "toggle-fullscreen") { return @tr("" => "Plein écran"); }
         if (kind == "toggle-minimal") { return @tr("" => "Vue minimale"); }
         if (kind == "toggle-playlist") { return @tr("" => "Liste de lecture"); }
+        if (kind == "toggle-chapters") { return @tr("" => "Chapitres"); }
+        if (kind == "close-chapters") { return @tr("" => "Fermer les chapitres"); }
+        if (kind == "chapters-up") { return @tr("" => "Chapitre précédent (liste)"); }
+        if (kind == "chapters-down") { return @tr("" => "Chapitre suivant (liste)"); }
+        if (kind == "chapters-first") { return @tr("" => "Premier chapitre"); }
+        if (kind == "chapters-last") { return @tr("" => "Dernier chapitre"); }
+        if (kind == "chapters-play") { return @tr("" => "Lire le chapitre"); }
         if (kind == "toggle-playlist-shuffle") { return @tr("" => "Ordre aléatoire"); }
         if (kind == "toggle-remaining") { return @tr("" => "Afficher le temps restant"); }
         if (kind == "toggle-bitrate") { return @tr("" => "Afficher le débit vidéo"); }

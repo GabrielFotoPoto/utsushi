@@ -405,6 +405,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         main_hwnd,
         bar: RefCell::new(None),
         bar_unavailable: Cell::new(false),
+        chapter_rows_cache: RefCell::new(None),
         overlay: RefCell::new(None),
         overlay_unavailable: Cell::new(false),
         menu: RefCell::new(None),
@@ -575,6 +576,7 @@ struct App {
     bar: RefCell<Option<BarWindow>>,
     /// La barre n'a pas pu être créée (C103) : le plein écran continue sans elle, Échap le quitte toujours.
     bar_unavailable: Cell<bool>,
+    chapter_rows_cache: RefCell<Option<(u64, slint::SharedString)>>,
     /// La superposition des retours à l'écran (2.8) : créée au premier retour, jamais recréée (C62).
     overlay: RefCell<Option<Overlay>>,
     overlay_unavailable: Cell<bool>,
@@ -830,6 +832,25 @@ impl App {
                 }
             }
         });
+        self.main.on_chapter_pick({
+            let weak = weak.clone();
+            move |index| {
+                if let Some(app) = with_app(&weak)
+                    && let Ok(idx) = usize::try_from(index)
+                {
+                    let effects = app.model.borrow_mut().pick_chapter_index(idx);
+                    app.apply(effects);
+                }
+            }
+        });
+        self.main.on_chapters_focus_changed({
+            let weak = weak.clone();
+            move |focused| {
+                if let Some(app) = with_app(&weak) {
+                    app.model.borrow_mut().set_chapters_focused(focused);
+                }
+            }
+        });
         self.main.on_dismiss_folder_notice({
             let weak = weak.clone();
             move || {
@@ -1024,7 +1045,20 @@ impl App {
                 Effect::OpenFolderDialog => self.open_folder_dialog(),
                 Effect::PlayPlaylistIndex(index) => self.open_playlist_index(index, false),
                 Effect::FocusPlaylist => self.main.invoke_focus_playlist(),
-                Effect::FocusWindow => self.main.invoke_focus_window(),
+                Effect::FocusChapters => {
+                    if self.model.borrow().is_fullscreen() {
+                        // En plein écran, le clic peut venir de BarWindow : ne rendre le premier plan qu'à elle (pas de vol de focus).
+                        self.return_foreground_from_bar(self.bar_has_foreground());
+                        self.main.invoke_focus_window();
+                    }
+                    self.main.invoke_focus_chapters();
+                }
+                Effect::FocusWindow => {
+                    if self.model.borrow().is_fullscreen() {
+                        self.return_foreground_from_bar(self.bar_has_foreground());
+                    }
+                    self.main.invoke_focus_window();
+                }
                 Effect::Pause => self.send(EngineCommand::Pause),
                 Effect::Resume => self.send(EngineCommand::Resume),
                 Effect::StepFrame => self.send(EngineCommand::StepFrame),
@@ -1994,10 +2028,14 @@ impl App {
     fn refresh(&self) {
         let model = self.model.borrow();
         panels::show_model(&self.main, &model);
+        panels::sync_chapter_rows(&self.main, &model, &mut self.chapter_rows_cache.borrow_mut(), false);
         sizing::set_suspended(model.is_minimal() || model.is_fullscreen() || !matches!(model.screen(), Screen::Video));
         snapping::set_fullscreen(model.is_fullscreen());
         if let Some(bar) = self.bar.borrow().as_ref() {
             panels::show_model_in_bar(bar, &model);
+            self.main.set_fullscreen_bar_height(self.fullscreen_bar_reserved_height());
+        } else {
+            self.main.set_fullscreen_bar_height(0.0);
         }
         let covered = model.preferences_open() || model.notice_shown();
         self.show_video(model.has_video() && !covered);
@@ -2197,12 +2235,9 @@ impl App {
             self.idle_timer.stop();
             // Quitté depuis la barre (Échap) : elle avait le premier plan, il revient à la fenêtre du lecteur, sinon
             // le clavier n'atteindrait plus ses raccourcis (C21). Rien n'est activé si la barre ne l'avait pas.
-            let bar_had_foreground = self.bar_hwnd().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd);
+            let bar_had_foreground = self.bar_has_foreground();
             self.hide_bar();
-            if bar_had_foreground {
-                // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur vient d'appuyer sur une touche dans ce processus.
-                let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
-            }
+            self.return_foreground_from_bar(bar_had_foreground);
             self.main.set_cursor_hidden(false);
         }
     }
@@ -2219,6 +2254,15 @@ impl App {
             })
             .flatten()
             .unwrap_or_else(|| rect_of(self.main_hwnd))
+    }
+
+    /// Zone réservée sous `ChapterPanel` en plein écran : du haut de la barre au bord bas de l'écran (`BAR_HEIGHT + BAR_MARGIN`).
+    fn fullscreen_bar_reserved_height(&self) -> f32 {
+        let (_, top, _, height) = self.screen_rect();
+        let (_, bar_top, _, _) = self.bar_rect();
+        let bottom = top + i32::try_from(height).unwrap_or(0);
+        let reserved_px = (bottom - bar_top).max(0) as f32;
+        reserved_px / self.main.window().scale_factor().max(1.0)
     }
 
     fn bar_rect(&self) -> Rect {
@@ -2239,6 +2283,7 @@ impl App {
         }
         if self.bar.borrow().is_some() {
             self.place_bar(true);
+            self.main.set_fullscreen_bar_height(self.fullscreen_bar_reserved_height());
             return;
         }
         self.create_bar();
@@ -2350,6 +2395,17 @@ impl App {
         bar_failed || overlay_failed || menu_failed || shortcuts_failed || properties_failed
     }
 
+    fn bar_has_foreground(&self) -> bool {
+        self.bar_hwnd().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd)
+    }
+
+    fn return_foreground_from_bar(&self, had_foreground: bool) {
+        if had_foreground {
+            // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur vient d'interagir avec ce processus.
+            let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+        }
+    }
+
     fn bar_hwnd(&self) -> Option<HWND> {
         self.bar.borrow().as_ref().and_then(|bar| hwnd_of(bar.window()))
     }
@@ -2389,16 +2445,14 @@ impl App {
     /// (sauf focus clavier dans la barre).
     fn poll_idle(&self) {
         let now = self.now();
-        let bar_focused = self.bar.borrow().as_ref().is_some_and(BarWindow::get_controls_focused);
+        let bar_focused = self.bar.borrow().as_ref().is_some_and(BarWindow::get_controls_focused)
+            || self.model.borrow().chapters_open();
         if self.bar_idle.borrow_mut().poll(now, bar_focused) {
             // Si la barre avait le premier plan, il revient à la fenêtre du lecteur (sinon un autre programme le prendrait) ;
             // rien n'est activé si la barre ne l'avait pas : pas de vol de focus.
-            let had_foreground = self.bar_hwnd().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd);
+            let had_foreground = self.bar_has_foreground();
             self.hide_bar();
-            if had_foreground {
-                // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur interagissait avec ce processus.
-                let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
-            }
+            self.return_foreground_from_bar(had_foreground);
             self.main.invoke_focus_window();
         }
         if self.cursor_idle.borrow_mut().poll(now, false) {
@@ -2475,6 +2529,11 @@ impl App {
             let external_audio = self.external_audio_entry.borrow().clone();
             let has_any_audio = !audio_entries.is_empty() || external_audio.is_some();
             let mut menu = ContextMenu::open_with_audio(model.playlist(), model.table(), audio_entries)
+                .with_chapters(
+                    model.chapters_open(),
+                    !model.video_interactive() || model.is_minimal() || model.chapters().is_empty(),
+                    model.table(),
+                )
                 .with_external_audio(has_video, external_audio);
             if has_any_audio {
                 let prefs = self.data.borrow().preferences();

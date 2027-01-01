@@ -134,7 +134,14 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
         | ActionId::PlaylistDown
         | ActionId::PlaylistFirst
         | ActionId::PlaylistLast
-        | ActionId::PlaylistPlay => ShortcutGroup::Files,
+        | ActionId::PlaylistPlay
+        | ActionId::ToggleChapters
+        | ActionId::CloseChapters
+        | ActionId::ChaptersUp
+        | ActionId::ChaptersDown
+        | ActionId::ChaptersFirst
+        | ActionId::ChaptersLast
+        | ActionId::ChaptersPlay => ShortcutGroup::Files,
     }
 }
 
