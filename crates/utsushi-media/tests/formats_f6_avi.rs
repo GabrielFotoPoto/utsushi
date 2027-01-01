@@ -20,7 +20,7 @@ use commun::{Outcome, Player, ProcessStats, Step, default_luid, run_to_outcome, 
 use utsushi_analyze::MovDemuxer;
 use utsushi_ipc::{Codec, ErrorCode};
 use utsushi_media::Runtime;
-use utsushi_media::annexb::{packet_to_annexb, parse_avcc};
+use utsushi_media::annexb::{AviPackets, packet_to_annexb, parse_avcc};
 use utsushi_media::gpu::Gpu;
 use utsushi_media::handle_stream::OwnedFile;
 use utsushi_media::mft::{
@@ -68,6 +68,18 @@ fn make_list(list_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
 
 /// Construit un conteneur RIFF/AVI minimal valide avec index `idx1` a partir de paquets video bruts.
 fn mux_avi(width: u32, height: u32, fps: u32, fourcc: &[u8; 4], frames: &[(Vec<u8>, bool)]) -> Vec<u8> {
+    mux_avi_with_private(width, height, fps, fourcc, &[], frames)
+}
+
+/// Comme `mux_avi`, avec les donnees privees du codec a la suite de l'en-tete `strf` (ex. `avcC`).
+fn mux_avi_with_private(
+    width: u32,
+    height: u32,
+    fps: u32,
+    fourcc: &[u8; 4],
+    codec_private: &[u8],
+    frames: &[(Vec<u8>, bool)],
+) -> Vec<u8> {
     let us_per_frame = 1_000_000 / fps;
     let total_frames = frames.len() as u32;
 
@@ -86,8 +98,10 @@ fn mux_avi(width: u32, height: u32, fps: u32, fourcc: &[u8; 4], frames: &[(Vec<u
     strh[24..28].copy_from_slice(&fps.to_le_bytes()); // rate
     strh[32..36].copy_from_slice(&total_frames.to_le_bytes());
 
-    let mut strf = [0u8; 40];
-    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    let mut strf = vec![0u8; 40];
+    strf.extend_from_slice(codec_private);
+    let strf_size = strf.len() as u32;
+    strf[0..4].copy_from_slice(&strf_size.to_le_bytes());
     strf[4..8].copy_from_slice(&(width as i32).to_le_bytes());
     strf[8..12].copy_from_slice(&(height as i32).to_le_bytes());
     strf[12..14].copy_from_slice(&1u16.to_le_bytes());
@@ -137,6 +151,108 @@ fn temp_avi_path(name: &str) -> PathBuf {
 }
 
 // --- Tests CI (sans GPU) : CF6-4 et CF6-5 ---------------------------------------------------------
+
+/// Paquets d'un AVI portant un `avcC` dont les longueurs tiennent sur `nal_length_size` octets.
+fn avi_packets(nal_length_size: usize) -> AviPackets {
+    let mut config = parse_avcc(&utsushi_analyze::corpus_mkv::avcc_synthetic(100, 1, 0, 0)).expect("avcC");
+    config.nal_length_size = nal_length_size;
+    AviPackets::new(Some(config))
+}
+
+#[test]
+fn given_an_avi_with_avcc_when_its_packets_are_converted_then_both_layouts_are_accepted_and_garbage_refused() {
+    let config = parse_avcc(&utsushi_analyze::corpus_mkv::avcc_synthetic(100, 1, 0, 0)).expect("avcC");
+    assert_eq!(config.nal_length_size, 4);
+    let prefixed = vec![0, 0, 0, 2, 0x65, 0xAA];
+    let mut packets = avi_packets(4);
+    let with_params = packets.convert(prefixed.clone()).unwrap().unwrap();
+    assert!(with_params.starts_with(&config.parameter_sets_annexb) && with_params.ends_with(&[0, 0, 0, 1, 0x65, 0xAA]));
+    assert_eq!(packets.convert(prefixed.clone()).unwrap().unwrap(), [0, 0, 0, 1, 0x65, 0xAA]);
+    packets.restart();
+    assert_eq!(packets.convert(prefixed).unwrap().unwrap(), with_params, "jeux de parametres redonnes apres un saut");
+
+    // Longueur 0x000001xx : ressemble a un code de depart, mais c'est bien une longueur, meme en premier paquet.
+    let mut long = vec![0, 0, 1, 0x10];
+    long.extend_from_slice(&[0x41; 0x110]);
+    let converted = avi_packets(4).convert(long).unwrap().unwrap();
+    let nal = &converted[config.parameter_sets_annexb.len()..];
+    assert_eq!(nal[..5], [0, 0, 0, 1, 0x41]);
+    assert_eq!(nal.len(), 4 + 0x110);
+
+    for annexb in [vec![0, 0, 0, 1, 0x65, 0xAA, 0xBB], vec![0, 0, 1, 0x65, 0xAA, 0xBB]] {
+        assert_eq!(avi_packets(4).convert(annexb.clone()).unwrap().unwrap(), annexb);
+    }
+    assert_eq!(avi_packets(4).convert(vec![0x7F, 0xFF, 0xFF, 0xFF, 1]).unwrap(), None, "jamais donne au decodeur");
+}
+
+#[test]
+fn given_an_avi_known_as_annexb_when_a_packet_looks_like_lengths_or_is_damaged_then_it_is_left_unchanged() {
+    let mut packets = avi_packets(4);
+    let first = vec![0, 0, 0, 1, 0x65, 0xAA, 0xBB];
+    assert_eq!(packets.convert(first.clone()).unwrap().unwrap(), first);
+    packets.restart();
+    // 325 octets : `00 00 01 41` est aussi la longueur exacte du reste (321).
+    let mut ambiguous = vec![0, 0, 1, 0x41];
+    ambiguous.resize(325, 0xAA);
+    for packet in [ambiguous, vec![0x7F; 40]] {
+        assert_eq!(packets.convert(packet.clone()).unwrap().unwrap(), packet);
+    }
+}
+
+#[test]
+fn given_an_avi_known_as_length_prefixed_when_a_packet_is_damaged_then_it_is_skipped_and_the_next_one_converted() {
+    let good = vec![0, 0, 0, 2, 0x65, 0xAA];
+    let mut packets = avi_packets(4);
+    let with_params = packets.convert(good.clone()).unwrap().unwrap();
+    for damaged in [vec![0x7F; 40], vec![0; 40], vec![0, 0, 0, 1, 0x41, 0xAA, 0xBB], vec![0, 0, 1, 0x41, 0xAA, 0xBB]] {
+        assert_eq!(packets.convert(damaged.clone()).unwrap(), None);
+        assert_eq!(packets.convert(good.clone()).unwrap().unwrap(), [0, 0, 0, 1, 0x65, 0xAA]);
+        // Abime juste apres un saut : les jeux de parametres attendent le paquet suivant.
+        packets.restart();
+        assert_eq!(packets.convert(damaged).unwrap(), None);
+        assert_eq!(packets.convert(good.clone()).unwrap().unwrap(), with_params);
+    }
+}
+
+#[test]
+fn given_a_damaged_first_packet_when_skipped_then_the_next_one_decides_the_layout() {
+    for damaged in [vec![0x7F; 40], vec![0; 40]] {
+        let mut lengths = avi_packets(4);
+        assert_eq!(lengths.convert(damaged.clone()).unwrap(), None);
+        assert!(lengths.convert(vec![0, 0, 0, 2, 0x65, 0xAA]).unwrap().unwrap().ends_with(&[0, 0, 0, 1, 0x65, 0xAA]));
+
+        let mut annexb = avi_packets(4);
+        let packet = vec![0, 0, 0, 1, 0x65, 0xAA, 0xBB];
+        assert_eq!(annexb.convert(damaged.clone()).unwrap(), None);
+        assert_eq!(annexb.convert(packet.clone()).unwrap().unwrap(), packet);
+        assert_eq!(annexb.convert(damaged.clone()).unwrap().unwrap(), damaged, "format fixe : plus rien n'est saute");
+    }
+}
+
+#[test]
+fn given_a_packet_over_the_limit_when_converted_then_the_error_is_raised_and_never_skipped() {
+    let mut packets = avi_packets(4);
+    let too_large = vec![0x7F; utsushi_ipc::packet::MAX_VIDEO_PACKET_LEN + 1];
+    assert_eq!(packets.convert(too_large.clone()).unwrap_err().code, ErrorCode::LimitExceeded);
+    packets.convert(vec![0, 0, 0, 2, 0x65, 0xAA]).unwrap();
+    assert_eq!(packets.convert(too_large).unwrap_err().code, ErrorCode::LimitExceeded);
+}
+
+#[test]
+fn given_lengths_of_one_or_two_bytes_when_the_first_packet_is_read_then_both_layouts_are_recognized() {
+    for (size, prefixed) in [(1, vec![2, 0x65, 0xAA]), (2, vec![0, 2, 0x65, 0xAA])] {
+        let converted = avi_packets(size).convert(prefixed).unwrap().unwrap();
+        assert!(converted.ends_with(&[0, 0, 0, 1, 0x65, 0xAA]), "longueurs de {size}");
+        // Lus comme des longueurs de 1 octet, ces deux paquets seraient aussi une suite valide (0, 0, [0,] 1 puis 2).
+        for annexb in [vec![0, 0, 0, 1, 0x65, 2, 0xAA, 0xBB], vec![0, 0, 1, 0x65, 2, 0xAA, 0xBB]] {
+            assert_eq!(
+                avi_packets(size).convert(annexb.clone()).unwrap().unwrap(),
+                annexb,
+                "Annex B, longueurs de {size}"
+            );
+        }
+    }
+}
 
 #[test]
 fn cf6_4_given_excluded_mpeg4_part2_fourccs_when_checked_then_refused() {
@@ -470,6 +586,78 @@ fn synth_h264_avi(name: &str) -> (PathBuf, Spec) {
     let avi_path = temp_avi_path(name);
     fs::write(&avi_path, &avi_bytes).expect("ecriture avi de test");
     (avi_path, spec)
+}
+
+/// Images lues jusqu'a la fin du flux.
+fn count_to_end(source: &mut Source, gpu: &Gpu) -> usize {
+    let mut frames = 0usize;
+    loop {
+        match source.read_next(gpu).expect("read_next AVI") {
+            Next::Frame(_) => frames += 1,
+            Next::Gap => {}
+            Next::EndOfStream => return frames,
+        }
+    }
+}
+
+/// Un paquet abime au milieu d'un AVI copie d'un MP4 : une image de moins, la lecture va jusqu'a la fin.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_an_avi_copied_from_an_mp4_when_one_packet_is_damaged_then_the_others_are_read_until_the_end() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_luid()).expect("GPU D3D11");
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 60);
+    let mut demux = MovDemuxer::open(File::open(video(spec)).expect("ouverture mp4 de synthese")).expect("demux mp4");
+    let avcc = demux.track().codec_private.clone();
+    let mut packets = Vec::new();
+    while let Some(pkt) = demux.next_packet().expect("paquet mp4") {
+        packets.push((pkt.data.to_vec(), pkt.keyframe));
+    }
+    let damaged = packets.iter().enumerate().skip(20).find(|(_, (_, key))| !key).map(|(i, _)| i).expect("image P");
+    packets[damaged].0.fill(0x7F);
+    let path = temp_avi_path("ZZ-TEST-paquet-abime");
+    fs::write(&path, mux_avi_with_private(spec.width, spec.height, spec.fps, b"avc1", &avcc, &packets)).expect("avi");
+    let owned = OwnedFile::new(HANDLE(File::open(&path).expect("ouverture avi").into_raw_handle()));
+    let mut source = Source::open(&owned, &gpu, 0).expect("Source::open AVI");
+    assert_eq!(count_to_end(&mut source, &gpu), packets.len() - 1);
+    drop(source);
+    drop(owned);
+    let _ = fs::remove_file(&path);
+}
+
+/// `ffmpeg -c copy` d'un MP4 vers un AVI garde l'`avcC` (dans `strf`) et les paquets prefixes par leur longueur.
+#[test]
+#[ignore = "GPU requis : test local (scripts/verify.ps1), le runner de la CI n'en a pas"]
+fn given_an_avi_copied_from_an_mp4_when_read_then_every_image_until_the_end_and_after_a_seek() {
+    let _rt = Runtime::start().expect("MF runtime");
+    let gpu = Gpu::new(default_luid()).expect("GPU D3D11");
+    let spec = Spec::new(VideoCodec::H264, 320, 240, 30, 60);
+    let mut demux = MovDemuxer::open(File::open(video(spec)).expect("ouverture mp4 de synthese")).expect("demux mp4");
+    let avcc = demux.track().codec_private.clone();
+    let config = parse_avcc(&avcc).expect("parse avcC");
+    let (mut prefixed, mut annexb) = (Vec::new(), Vec::new());
+    while let Some(pkt) = demux.next_packet().expect("paquet mp4") {
+        annexb.push((packet_to_annexb(&config, &pkt.data, pkt.keyframe).expect("Annex B"), pkt.keyframe));
+        prefixed.push((pkt.data.to_vec(), pkt.keyframe));
+    }
+    // Le second cas porte un `avcC` mais des paquets deja en Annex B : lisible avant, il doit le rester.
+    for (name, packets) in [("ZZ-TEST-copie-mp4", &prefixed), ("ZZ-TEST-avcc-annexb", &annexb)] {
+        let avi = mux_avi_with_private(spec.width, spec.height, spec.fps, b"avc1", &avcc, packets);
+        let path = temp_avi_path(name);
+        fs::write(&path, avi).expect("ecriture avi de test");
+        let owned = OwnedFile::new(HANDLE(File::open(&path).expect("ouverture avi").into_raw_handle()));
+        let mut source = Source::open(&owned, &gpu, 0).expect("Source::open AVI");
+        assert_eq!(count_to_end(&mut source, &gpu), packets.len(), "{name} : toutes les images");
+        source.seek_in_place(&gpu, 1_000_000).expect("seek");
+        assert!(count_to_end(&mut source, &gpu) > 0, "{name} : des images apres un saut");
+        drop(source);
+        // Saut apres la fin, reprise : la source est rouverte ailleurs qu'au debut, le format y est reconnu de nouveau.
+        let mut source = Source::open(&owned, &gpu, 1_500_000).expect("ouverture au milieu");
+        assert!(count_to_end(&mut source, &gpu) > 0, "{name} : des images depuis le milieu");
+        drop(source);
+        drop(owned);
+        let _ = fs::remove_file(&path);
+    }
 }
 
 #[test]
