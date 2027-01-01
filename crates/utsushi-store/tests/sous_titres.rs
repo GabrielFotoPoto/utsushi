@@ -185,7 +185,7 @@ fn given_a_style_change_when_saved_then_it_is_written_only_outside_private_mode(
     let dir = TempDir::new();
     dir.put("preferences.toml", b"version = 2\ntheme = \"light\"\nvolume = 40\n");
     let mut store = Store::open(dir.path(), NOW);
-    let mut prefs = *store.preferences();
+    let mut prefs = store.preferences().clone();
     prefs.subtitle_language = Some(SubtitleLanguage::ENGLISH);
     store.set_preferences(prefs).expect("écriture");
     let text = String::from_utf8(dir.read("preferences.toml")).expect("texte");
@@ -198,7 +198,7 @@ fn given_a_style_change_when_saved_then_it_is_written_only_outside_private_mode(
     private_dir.put("preferences.toml", b"version = 3\nprivate_mode = true\n");
     let before = private_dir.read("preferences.toml");
     let mut store = Store::open(private_dir.path(), NOW);
-    let mut prefs = *store.preferences();
+    let mut prefs = store.preferences().clone();
     prefs.subtitle = custom_style();
     prefs.subtitle_language = Some(SubtitleLanguage::SPANISH);
     let outcome = store.set_preferences(prefs).expect("accepté");
@@ -331,6 +331,7 @@ fn given_a_full_v3_file_when_opened_then_every_setting_is_kept_and_the_file_is_n
         always_on_top: true,
         start_fullscreen: true,
         magnetic_edges: false,
+        show_chapter_markers: true,
         window: Some(WindowPlacement { x: 40, y: 30, width: 800, height: 600 }),
         subtitle: custom_style(),
         subtitle_language: Some(SubtitleLanguage::JAPANESE),

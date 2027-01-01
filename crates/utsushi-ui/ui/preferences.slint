@@ -6,7 +6,7 @@
 import { Theme } from "theme.slint";
 import { Platform } from "platform.slint";
 import { Texts } from "texts.slint";
-import { Button, FocusRing } from "controles.slint";
+import { Button, Focus, FocusRing } from "controles.slint";
 import { SubtitleColors, SubtitleStyleView } from "subtitle_style.slint";
 
 // Un dossier exclu : son chemin (montre a l'utilisateur lui-meme) et un bouton pour le retirer de la liste.
@@ -304,6 +304,7 @@ export component PreferencesPanel inherits Rectangle {
     in property <bool> always-on-top;
     in property <bool> start-fullscreen;
     in property <bool> magnetic-edges;
+    in property <bool> show-chapter-markers: true;
     // Style des sous-titres texte et langue preferee (lot ST.12) ; `subtitle-image-track` : la piste active est une image
     // (taille, couleurs et fond ne s'appliquent pas ; position et marge, si).
     in property <SubtitleStyleView> subtitle;
@@ -319,6 +320,9 @@ export component PreferencesPanel inherits Rectangle {
     in property <bool> audio-night-mode: false;
     in property <int> audio-night-strength: 1;
     in property <int> audio-delay-step: 50;
+    in property <string> capture-dir: "";
+    callback choose-capture-dir();
+    callback clear-capture-dir();
     private property <bool> remembering: remember-available && subtitle.remember;
     // Nom d'une langue de la liste fermee des sous-titres (rang de 1 a 6).
     pure function language-name(index: int) -> string {
@@ -463,6 +467,12 @@ export component PreferencesPanel inherits Rectangle {
                             text: Texts.pref-magnetic-edges;
                             checked: root.magnetic-edges;
                             toggled => { root.set("magnetic-edges", root.magnetic-edges ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        if Platform.has-storage : Toggle {
+                            text: Texts.pref-show-chapter-markers;
+                            checked: root.show-chapter-markers;
+                            toggled => { root.set("chapter-markers", root.show-chapter-markers ? 0 : 1); }
                             focused(y, h) => { scroller.reveal(y, h); }
                         }
                         if Platform.has-storage : Hint { text: Texts.window-hint; }
@@ -1020,6 +1030,30 @@ export component PreferencesPanel inherits Rectangle {
                         }
                     }
                 }
+            // Captures d'image (issue #75) : dossier choisi, modifiable ou oubliable.
+            Group {
+                title: Texts.pref-capture-section;
+                Text {
+                    text: root.capture-dir != "" ? root.capture-dir : Texts.pref-capture-none;
+                    color: root.capture-dir != "" ? Theme.text : Theme.text-muted;
+                    font-size: Theme.font-size;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: Theme.spacing;
+                    alignment: start;
+                    Button {
+                        text: Texts.pref-capture-choose;
+                        clicked => { root.choose-capture-dir(); }
+                        changed has-focus => { if (self.has-focus) { scroller.reveal(self.absolute-position.y, self.height); } }
+                    }
+                    if root.capture-dir != "" : Button {
+                        text: Texts.pref-capture-clear;
+                        clicked => { root.clear-capture-dir(); }
+                        changed has-focus => { if (self.has-focus) { scroller.reveal(self.absolute-position.y, self.height); } }
+                    }
+                }
+            }
             HorizontalLayout {
                 alignment: start;
                 Button {
@@ -1182,9 +1216,28 @@ export component Notice inherits Rectangle {
     in property <string> text;
     in property <string> detail;
     in property <string> primary-text;
+    in property <string> primary-name;
     in property <string> secondary-text;
+    in property <string> secondary-name;
+    in property <bool> auto-focus: false;
+    // Ecran modal : chaque pas de `focus-tick` (Tab, Maj+Tab) passe d'un de ses deux boutons a l'autre, ou lui
+    // rend le clavier.
+    in property <bool> modal: false;
+    in property <int> focus-tick: 0;
+    property <int> secondary-tick: 0;
+    changed focus-tick => {
+        if (!root.modal) { return; }
+        if (primary-btn.has-focus) { root.secondary-tick += 1; } else { root.focus-primary(); }
+    }
     callback primary();
     callback secondary();
+    public function focus-primary() {
+        primary-btn.take-focus();
+        if (root.primary-name != "") { Focus.current = root.primary-name; }
+    }
+    init => {
+        if (root.auto-focus) { root.focus-primary(); }
+    }
     height: content.preferred-height + Theme.spacing;
     border-width: 2px;
     border-color: Theme.accent;
@@ -1209,14 +1262,18 @@ export component Notice inherits Rectangle {
         HorizontalLayout {
             spacing: Theme.spacing;
             alignment: start;
-            Button {
+            primary-btn := Button {
+                name: root.primary-name;
                 text: root.primary-text;
                 primary: true;
                 clicked => { root.primary(); }
             }
-            if root.secondary-text != "" : Button {
+            if root.secondary-text != "" : secondary-btn := Button {
+                name: root.secondary-name;
                 text: root.secondary-text;
                 clicked => { root.secondary(); }
+                property <int> tick: root.secondary-tick;
+                changed tick => { self.take-focus(); }
             }
         }
     }

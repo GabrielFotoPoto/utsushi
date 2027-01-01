@@ -30,7 +30,10 @@ pub mod window;
 #[cfg(windows)]
 pub use d3d::SourceProcess;
 pub use error::{RenderError, SharedObject};
-pub use geometry::{LogicalRect, PhysicalRect, Rect, display_aspect, fit_rect, to_physical};
+pub use geometry::{
+    LogicalRect, MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, PhysicalRect, Rect, capture_dimensions, display_aspect, fit_rect,
+    to_physical,
+};
 #[cfg(windows)]
 pub use gpu::AdapterChoice;
 #[cfg(target_os = "macos")]

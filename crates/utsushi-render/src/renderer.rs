@@ -15,7 +15,7 @@ use crate::validate::{check_luid, check_slot, check_texture};
 use std::num::NonZeroIsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use utsushi_ipc::{ColorMatrix, Message, PixelFormat, PoolInit};
 use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 
@@ -24,6 +24,9 @@ pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
 /// Délai d'attente d'une fence (C13).
 pub const FENCE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Delai maximal d'attente du GPU lors de la relecture d'une capture d'image (#75).
+pub const CAPTURE_GPU_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct RendererConfig {
@@ -609,12 +612,90 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| gpu_error("attente du GPU", e))?;
-        rx.recv().map_err(|e| gpu_error("relecture", e))?.map_err(|e| gpu_error("relecture", e))?;
+        self.wait_capture_readback(&rx)?;
         let mapped = slice.get_mapped_range().map_err(|e| gpu_error("relecture", e))?;
         let mut bgra = Vec::with_capacity((width * height * 4) as usize);
         for row in mapped.chunks(bytes_per_row as usize).take(height as usize) {
             bgra.extend_from_slice(&row[..(width * 4) as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+        self.take_gpu_error()?;
+        Ok(Capture { width, height, bgra })
+    }
+
+    /// Relit l'image affichee (y compris preservee pendant un recyclage) a la taille d'origine corrigee du ratio
+    /// d'affichage (SAR), avec les couleurs vues a l'ecran, sans sous-titres ni interface. Borne les dimensions avant
+    /// toute allocation.
+    pub fn capture_display(&mut self) -> Result<Capture, RenderError> {
+        self.check_device()?;
+        let (pool, held, is_active) = self.hold.redraw_source().ok_or(RenderError::NothingToShow)?;
+        let aspect =
+            if is_active { self.hold.display_aspect } else { self.hold.preserved.as_ref().and_then(|p| p.aspect) };
+        let (width, height) = crate::geometry::capture_dimensions(pool.width, pool.height, aspect)
+            .ok_or_else(|| RenderError::Gpu("dimensions de capture hors bornes".into()))?;
+        let max_dim = self.gpu.device.limits().max_texture_dimension_2d;
+        if width > max_dim || height > max_dim {
+            return Err(RenderError::Gpu("dimensions de capture superieures aux limites du GPU".into()));
+        }
+        let owned_target = if width != pool.width || height != pool.height {
+            Some(self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("capture-affichage"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: OUTPUT_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }))
+        } else {
+            None
+        };
+        let target = owned_target.as_ref().unwrap_or(&pool.target);
+        let bytes_per_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relecture-affichage"),
+            size: u64::from(bytes_per_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let view = target.create_view(&Default::default());
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        self.encode_pass(
+            &mut encoder,
+            &view,
+            Some(Rect { x: 0, y: 0, width, height }),
+            Some(&pool.slots[held.slot as usize].bind_group),
+        );
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.gpu.queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.wait_capture_readback(&rx)?;
+        let mapped = slice.get_mapped_range().map_err(|e| gpu_error("relecture", e))?;
+        let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for row in mapped.chunks(bytes_per_row as usize).take(height as usize) {
+            bgra.extend_from_slice(&row[..(width as usize) * 4]);
         }
         drop(mapped);
         readback.unmap();
@@ -640,6 +721,22 @@ impl Renderer {
             Some(why) => Err(RenderError::Gpu(why)),
             None => Ok(()),
         }
+    }
+
+    /// Attend la fin du transfert GPU et la mise en memoire dans un seul budget total (`CAPTURE_GPU_TIMEOUT`),
+    /// en verifiant l'erreur GPU en cas d'expiration.
+    fn wait_capture_readback(
+        &self,
+        rx: &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    ) -> Result<(), RenderError> {
+        wait_capture_readback_with(
+            CAPTURE_GPU_TIMEOUT,
+            |timeout| {
+                self.gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(timeout) }).map(drop)
+            },
+            rx,
+            || self.check_device(),
+        )
     }
 
     /// Fixe le ratio d'affichage de la vidéo (calculé par `display_aspect`) ; la capture garde la taille décodée.
@@ -737,6 +834,38 @@ fn create_surface(instance: &wgpu::Instance, window: &WindowTarget) -> Result<wg
         })
     }
     .map_err(|e| gpu_error("surface", e))
+}
+
+/// Attend `poll` puis `rx` dans un seul budget total `timeout`, et verifie l'erreur GPU avant de remonter
+/// l'erreur de delai.
+fn wait_capture_readback_with<FPoll, FCheck, E>(
+    timeout: Duration,
+    poll: FPoll,
+    rx: &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    mut check_gpu: FCheck,
+) -> Result<(), RenderError>
+where
+    FPoll: FnOnce(Duration) -> Result<(), E>,
+    FCheck: FnMut() -> Result<(), RenderError>,
+    E: std::fmt::Display,
+{
+    let started = Instant::now();
+    if let Err(err) = poll(timeout) {
+        check_gpu()?;
+        return Err(gpu_error("attente du GPU", err));
+    }
+    let remaining = timeout.checked_sub(started.elapsed()).unwrap_or(Duration::ZERO);
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            check_gpu()?;
+            Err(gpu_error("relecture", err))
+        }
+        Err(err) => {
+            check_gpu()?;
+            Err(gpu_error("relecture", err))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -857,5 +986,60 @@ mod tests {
         );
         assert!(r.gpu.faults.lost().is_none());
         assert!(r.gpu.faults.take_error().is_none());
+    }
+
+    #[test]
+    fn point_3_delai_gpu_budget_total_unique_et_erreur_gpu_verifiee_a_expiration() {
+        use std::sync::mpsc;
+
+        // 1. Budget total unique : si `poll` consomme 45 ms sur un budget de 60 ms et que `rx` ne repond jamais,
+        // `recv_timeout` ne dispose que du reliquat (~15 ms), pas d'un nouveau budget complet de 60 ms.
+        let (_tx, rx) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
+        let budget = Duration::from_millis(60);
+        let t0 = Instant::now();
+        let err = wait_capture_readback_with(
+            budget,
+            |_timeout| {
+                std::thread::sleep(Duration::from_millis(45));
+                Ok::<(), &str>(())
+            },
+            &rx,
+            || Ok(()),
+        )
+        .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(matches!(err, RenderError::Gpu(_)), "attendu RenderError::Gpu, recu {err:?}");
+        assert!(
+            elapsed < Duration::from_millis(105),
+            "budget total unique attendu (~60 ms), obtenu {elapsed:?} (double delai ?)"
+        );
+
+        // 2. A l'expiration du `poll`, si une erreur GPU est presente, elle prime sur l'erreur de delai.
+        let (_tx2, rx2) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
+        let err2 = wait_capture_readback_with(
+            Duration::from_millis(10),
+            |_| Err("timeout".to_string()),
+            &rx2,
+            || Err(RenderError::DeviceLost("perte GPU simulee".into())),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err2, RenderError::DeviceLost(ref msg) if msg == "perte GPU simulee"),
+            "l'erreur GPU doit primer a l'expiration du poll : {err2:?}"
+        );
+
+        // 3. A l'expiration de `recv_timeout`, si une erreur GPU est presente, elle prime aussi.
+        let (_tx3, rx3) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
+        let err3 = wait_capture_readback_with(
+            Duration::from_millis(10),
+            |_| Ok::<(), &str>(()),
+            &rx3,
+            || Err(RenderError::Gpu("faute validation GPU".into())),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err3, RenderError::Gpu(ref msg) if msg == "faute validation GPU"),
+            "l'erreur GPU doit primer a l'expiration de recv_timeout : {err3:?}"
+        );
     }
 }
