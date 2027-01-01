@@ -82,6 +82,11 @@ try {
     $refusesOk = ($refuses -match 'Opus') -and ($refuses -match 'AAC 7\.1') -and ($refuses -notmatch 'AC-3')
     Verifier 'notes de release : AC-3, E-AC-3 et AAC 5.1 annonces comme lus, plus de limite AAC a 2 canaux' (($codecs.Count -eq 1) -and $luOk -and $refusesOk -and ($wfRaw -notmatch 'AAC limite a 2 canaux'))
 
+    # Notes de release : la commande de reconstruction utilise les memes options que la construction publiee.
+    $notes = if ($wfRaw -match "(?s)cat > notes\.md <<'EOF'(.+?)\r?\n\s*EOF\r?\n") { $Matches[1] } else { '' }
+    $options = '--remap-path-prefix=$cargoHome=/cargo'
+    Verifier 'notes de release : la commande de reconstruction reprend --remap-path-prefix de CARGO_HOME' (($notes -match [regex]::Escape($options)) -and ($notes -match [regex]::Escape('$cargoHome = if ($env:CARGO_HOME)')))
+
     $readme = Get-Content -LiteralPath (Join-Path $RepoRoot 'README.md') -Raw -Encoding UTF8
     $notice = Get-Content -LiteralPath (Join-Path $RepoRoot 'docs\PREVERSION-WINDOWS.md') -Raw -Encoding UTF8
     $readmeOk = ($readme -match 'installateur Inno Setup') -and ($readme -match 'zip portable') -and ($readme -match 'SmartScreen') -and ($readme -match 'SHA256SUMS') -and ($readme -match 'ne lancez pas le fichier')

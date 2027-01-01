@@ -43,7 +43,7 @@ fn c31_les_choix_sont_retrouves_au_redemarrage() {
         ..Preferences::default()
     };
     let mut store = Store::open(dir.path(), NOW);
-    assert_eq!(store.set_preferences(chosen), Ok(SaveOutcome::Written));
+    assert_eq!(store.set_preferences(chosen.clone()), Ok(SaveOutcome::Written));
     drop(store);
     let reopened = Store::open(dir.path(), NOW);
     assert_eq!(*reopened.preferences(), chosen);
@@ -91,7 +91,7 @@ fn c31_mode_prive_un_fichier_existant_n_est_pas_modifie() {
     dir.put("preferences.toml", &original);
     let mut store = Store::open(dir.path(), NOW);
     assert!(store.is_private());
-    let changed = Preferences { theme: Theme::Dark, private_mode: true, ..*store.preferences() };
+    let changed = Preferences { theme: Theme::Dark, private_mode: true, ..store.preferences().clone() };
     assert_eq!(store.set_preferences(changed), Ok(SaveOutcome::NotWritten(NotWritten::PrivateMode)));
     assert_eq!(dir.read("preferences.toml"), original);
     assert_eq!(dir.names(), ["preferences.toml"]);
@@ -365,7 +365,7 @@ fn c43_migree_en_memoire_le_fichier_n_est_reecrit_qu_a_la_sauvegarde_voulue() {
     assert_eq!(dir.read("preferences.toml"), v1, "ouvrir ne réécrit pas le fichier");
     assert_eq!(dir.names(), ["preferences.toml"]);
 
-    store.set_preferences(*store.preferences()).expect("sauvegarde voulue");
+    store.set_preferences(store.preferences().clone()).expect("sauvegarde voulue");
     let rewritten = dir.read("preferences.toml");
     assert!(String::from_utf8_lossy(&rewritten).contains("version = 3"), "version écrite : celle du schéma");
     let reread = Store::open_with_schema(dir.path(), NOW, FICTIVE);

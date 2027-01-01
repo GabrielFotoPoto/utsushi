@@ -168,7 +168,20 @@ export global Texts {
         if (kind == "subtitle-none") { return @tr("" => "Aucun sous-titre dans ce fichier"); }
         if (kind == "playlist-shuffle-on") { return @tr("" => "Ordre : Aléatoire"); }
         if (kind == "playlist-shuffle-off") { return @tr("" => "Ordre : Séquentiel"); }
+        if (kind == "capture-copied") { return @tr("" => "Image copiée dans le presse-papiers."); }
+        if (kind == "capture-error") {
+            if (amount == 1) { return @tr("" => "Enregistrement impossible : le dossier choisi est introuvable."); }
+            if (amount == 2) { return @tr("" => "Enregistrement impossible : le dossier choisi est protégé en écriture."); }
+            if (amount == 3) { return @tr("" => "Enregistrement impossible : espace disque insuffisant."); }
+            if (amount == 4) { return @tr("" => "Copie dans le presse-papiers impossible."); }
+            return @tr("" => "Enregistrement de la capture impossible.");
+        }
         return "";
+    }
+    public pure function capture-saved(name: string, note: int) -> string {
+        if (note == 1) { return @tr("" => "Capture enregistrée : {} (dossier non retenu en mode privé)", name); }
+        if (note == 2) { return @tr("" => "Capture enregistrée : {} (dossier non retenu)", name); }
+        return @tr("" => "Capture enregistrée : {}", name);
     }
     // Piste audio choisie (lot M.1) : `label` est un texte brut de la piste, deja assaini.
     public pure function audio-track(label: string, index: int, total: int) -> string {
@@ -326,6 +339,18 @@ export global Texts {
     out property <string> pref-always-on-top: @tr("" => "Toujours au-dessus des autres fenêtres");
     out property <string> pref-start-fullscreen: @tr("" => "Ouvrir en plein écran au démarrage");
     out property <string> pref-magnetic-edges: @tr("" => "Bords magnétiques");
+    out property <string> pref-show-chapter-markers: @tr("" => "Afficher les repères de chapitres");
+    out property <string> chapter-fallback: @tr("" => "Chapitre");
+    out property <string> chapters-button: @tr("" => "Chapitres");
+    out property <string> chapters-close: @tr("" => "Fermer les chapitres");
+    out property <string> menu-show-chapters: @tr("" => "Chapitres...");
+    out property <string> menu-no-chapters: @tr("" => "Aucun chapitre");
+    pure public function chapters-footer(prev: string, next: string, toggle: string) -> string {
+        return @tr("" => "{} / {} : chapitre précédent / suivant. {} : ouvrir ou fermer.", prev, next, toggle);
+    }
+    pure public function chapters-title(count: int) -> string {
+        return @tr("" => "Chapitres ({})", count);
+    }
     out property <string> start-fullscreen-hint: @tr("" => "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage.");
     out property <string> window-hint: @tr("" => "La position et la taille de la fenêtre sont retenues ; l'image s'ouvre toujours ajustée à la fenêtre. Si l'écran retenu n'existe plus, la fenêtre s'ouvre sur l'écran principal. Rien n'est enregistré en mode privé.");
     out property <string> exit-minimal: @tr("" => "Quitter la vue minimale");
@@ -568,6 +593,21 @@ export global Texts {
     }
     out property <string> menu-no-playlist: @tr("" => "aucune liste : ouvrez un dossier");
     out property <string> menu-properties: @tr("" => "Propriétés...");
+    out property <string> menu-capture-image: @tr("" => "Capturer l'image...");
+    out property <string> menu-copy-image: @tr("" => "Copier l'image");
+    out property <string> dialog-capture-folder: @tr("" => "Choisir le dossier des captures d'image");
+    out property <string> pref-capture-section: @tr("" => "Captures d'image");
+    out property <string> pref-capture-none: @tr("" => "Aucun dossier choisi (demandé à la première capture)");
+    out property <string> pref-capture-choose: @tr("" => "Choisir un dossier...");
+    out property <string> pref-capture-clear: @tr("" => "Oublier le dossier");
+    out property <string> capture-first-title: @tr("" => "Choisir où enregistrer les captures");
+    public pure function capture-first-detail(sample: string) -> string {
+        return @tr("" => "Lors de votre première capture, choisissez un dossier. Utsushi le retiendra pour les suivantes (modifiable dans les préférences). Nom neutre : {}", sample);
+    }
+    out property <string> capture-first-choose: @tr("" => "Choisir un dossier et enregistrer");
+    out property <string> capture-missing-title: @tr("" => "Dossier des captures introuvable");
+    out property <string> capture-missing-detail: @tr("" => "Le dossier retenu n'existe plus ou ne peut pas être utilisé. Aucun fichier n'a été enregistré.");
+    out property <string> capture-missing-choose: @tr("" => "Choisir un autre dossier");
 
     // --- Fenetre Proprietes (lot T2) ---
     out property <string> properties-title: @tr("" => "Propriétés");
@@ -688,7 +728,18 @@ export global Texts {
         if (kind == "close-file") { return @tr("" => "Fermer le fichier"); }
         if (kind == "properties") { return @tr("" => "Propriétés du fichier"); }
         if (kind == "close-properties") { return @tr("" => "Fermer les propriétés"); }
+        if (kind == "capture-image") { return @tr("" => "Capturer l'image (PNG)"); }
+        if (kind == "copy-image") { return @tr("" => "Copier l'image"); }
+        if (kind == "cancel-capture-prompt") { return @tr("" => "Annuler la capture d'image"); }
+        if (kind == "cycle-capture-prompt-focus") { return @tr("" => "Bouton suivant de l'écran de capture"); }
         if (kind == "toggle-playlist") { return @tr("" => "Afficher la liste de lecture"); }
+        if (kind == "toggle-chapters") { return @tr("" => "Afficher la liste des chapitres"); }
+        if (kind == "close-chapters") { return @tr("" => "Fermer la liste des chapitres"); }
+        if (kind == "chapters-up") { return @tr("" => "Chapitre précédent dans la liste"); }
+        if (kind == "chapters-down") { return @tr("" => "Chapitre suivant dans la liste"); }
+        if (kind == "chapters-first") { return @tr("" => "Premier chapitre de la liste"); }
+        if (kind == "chapters-last") { return @tr("" => "Dernier chapitre de la liste"); }
+        if (kind == "chapters-play") { return @tr("" => "Aller au chapitre sélectionné"); }
         if (kind == "toggle-playlist-shuffle") { return @tr("" => "Lecture aléatoire de la liste"); }
         if (kind == "close-playlist") { return @tr("" => "Fermer la liste de lecture"); }
         if (kind == "playlist-up") { return @tr("" => "Entrée précédente de la liste"); }
@@ -731,6 +782,8 @@ export global Texts {
         if (kind == "next-file") { return @tr("" => "Fichier suivant"); }
         if (kind == "previous-file") { return @tr("" => "Fichier précédent"); }
         if (kind == "properties") { return @tr("" => "Propriétés du fichier"); }
+        if (kind == "capture-image") { return @tr("" => "Capturer l'image..."); }
+        if (kind == "copy-image") { return @tr("" => "Copier l'image"); }
         if (kind == "open-location") { return @tr("" => "Afficher dans le Finder"); }
         if (kind == "close-file") { return @tr("" => "Fermer le fichier"); }
         if (kind == "playback") { return @tr("" => "Lecture"); }
@@ -768,6 +821,13 @@ export global Texts {
         if (kind == "toggle-fullscreen") { return @tr("" => "Plein écran"); }
         if (kind == "toggle-minimal") { return @tr("" => "Vue minimale"); }
         if (kind == "toggle-playlist") { return @tr("" => "Liste de lecture"); }
+        if (kind == "toggle-chapters") { return @tr("" => "Chapitres"); }
+        if (kind == "close-chapters") { return @tr("" => "Fermer les chapitres"); }
+        if (kind == "chapters-up") { return @tr("" => "Chapitre précédent (liste)"); }
+        if (kind == "chapters-down") { return @tr("" => "Chapitre suivant (liste)"); }
+        if (kind == "chapters-first") { return @tr("" => "Premier chapitre"); }
+        if (kind == "chapters-last") { return @tr("" => "Dernier chapitre"); }
+        if (kind == "chapters-play") { return @tr("" => "Lire le chapitre"); }
         if (kind == "toggle-playlist-shuffle") { return @tr("" => "Ordre aléatoire"); }
         if (kind == "toggle-remaining") { return @tr("" => "Afficher le temps restant"); }
         if (kind == "toggle-bitrate") { return @tr("" => "Afficher le débit vidéo"); }
