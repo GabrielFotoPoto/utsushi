@@ -1609,6 +1609,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     ) -> Result<(), Stop> {
         self.poll_demux()?;
         self.poll_audio(sink, serial);
+        self.check_something_plays()?;
         match self.child.next_event(wait) {
             None => {}
             Some(ChildEvent::Failed(failure)) => return Err(self.attribute_decode_failure(&failure)),
@@ -2358,7 +2359,15 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             }
             self.seek_pending_present = false;
         }
-        Ok(())
+        self.check_something_plays()
+    }
+
+    /// Lu depuis le début sans une seule image, et sans son : fichier illisible, pas une fin de lecture. Relu à
+    /// chaque pas : le son peut être refusé ou perdu après la fin de l'image.
+    fn check_something_plays(&self) -> Result<(), Stop> {
+        let no_image = self.eos && !self.started && self.resume_target_us == 0;
+        let no_sound = self.audio.is_none() && self.pending_audio_swap.is_none() && self.queued_audio_swap.is_none();
+        if no_image && no_sound { Err(Stop::Kind(ErrorKind::Corrupt)) } else { Ok(()) }
     }
 
     fn request_seek(&mut self, target_us: i64, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
@@ -3886,6 +3895,35 @@ mod recyclage_fils_tests {
     }
 
     #[test]
+    fn given_a_stream_without_any_image_when_it_ends_then_corrupt_and_never_a_silent_end() {
+        for start_us in [0, 8_000_000] {
+            let mut play = opened_at(start_us);
+            let (sink, events) = collecting_sink();
+            let mut renderer = FakeRenderer::new([], false);
+            play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+            if start_us > 0 {
+                // Rien après la position d'ouverture : on repart d'abord du début (D2).
+                play.on_message(Message::Eos { epoch: 1 }, &mut renderer, &sink, 1).expect("retour au début");
+            }
+            let end = play.on_message(Message::Eos { epoch: play.epoch }, &mut renderer, &sink, 1);
+            assert!(matches!(end, Err(Stop::Kind(ErrorKind::Corrupt))), "ouverture à {start_us}");
+            assert!(events.lock().expect("events").is_empty());
+        }
+    }
+
+    #[test]
+    fn given_a_seek_past_the_end_before_the_first_image_when_it_ends_then_ended_and_no_error() {
+        let mut play = opened_at(0);
+        let (sink, events) = collecting_sink();
+        let mut renderer = FakeRenderer::new([], false);
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+        play.request_seek(25_000_000, &mut renderer).expect("seek");
+        play.on_message(Message::Eos { epoch: 2 }, &mut renderer, &sink, 1).expect("Eos");
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present");
+        assert_eq!(*events.lock().expect("events"), vec![Event::Ended]);
+    }
+
+    #[test]
     fn given_a_start_position_when_the_first_image_is_shown_then_started_and_position_report_it() {
         let mut play = opened_at(8_000_000);
         let (sink, events) = collecting_sink();
@@ -4851,6 +4889,25 @@ mod son_s3_tests {
             Box::new(move |event| events.lock().expect("events").push(event))
         };
         (sink, events)
+    }
+
+    #[test]
+    fn given_a_stream_without_any_image_but_a_sound_when_it_ends_then_the_sound_goes_on_until_it_is_lost() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { blocks: 5, ..Default::default() });
+        play.started = false;
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let origin = Instant::now();
+        play.on_message(Message::Eos { epoch: 1 }, &mut renderer, &sink, 1).expect("le son reste");
+        for _ in 0..50 {
+            play.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO).expect("le son continue");
+        }
+        assert_eq!(play.audio.as_ref().expect("son").calls, Vec::<String>::new(), "ni pause, ni saut");
+        assert_eq!(*events.lock().expect("events"), vec![Event::Ended]);
+
+        play.audio.as_mut().expect("son").fail_poll = true;
+        let end = play.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO);
+        assert!(matches!(end, Err(Stop::Kind(ErrorKind::Corrupt))), "ni image ni son");
     }
 
     #[test]
