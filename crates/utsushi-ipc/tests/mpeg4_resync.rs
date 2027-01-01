@@ -291,7 +291,7 @@ fn given_marker_like_bits_with_invalid_slice_header_when_adapted_then_unchanged(
 fn given_truncated_or_malformed_packets_when_adapted_then_no_panic_and_unchanged() {
     let vol = build_vol(320, 240, false, false);
     let mut valid_bvop = start_vop(2, 1, 1, 1, (0b1011, 4));
-    push_bvop_slice_18(&mut valid_bvop, 40, 9, 5, Some((1, 2, 1, 1)), (0b11001, 5));
+    push_bvop_slice_18(&mut valid_bvop, 40, 9, 5, None, (0b11001, 5));
     let full = valid_bvop.into_bytes();
 
     // Tous les prefixes tronques avant la fin de l'en-tete de tranche doivent rester inchanges sans panique.
@@ -317,10 +317,10 @@ fn given_truncated_or_malformed_packets_when_adapted_then_no_panic_and_unchanged
     }
 }
 
-// ---- Cas nominal + HEC = 1 + data_partitioned = 1 + stuffing 0x7F + packed bitstream + padding 0x00 ----
+// ---- Cas nominal + stuffing 0x7F + padding 0x00 + abstinence HEC = 1 / data_partitioned = 1 + packed bitstream ----
 
 #[test]
-fn given_valid_bvop_slices_with_hec_and_0x7f_stuffing_when_adapted_then_17bit_markers_and_realigned() {
+fn given_valid_bvop_slices_with_0x7f_stuffing_and_zero_padding_when_adapted_then_17bit_markers_and_realigned() {
     let vol = build_vol(320, 240, false, false); // 300 MB -> 9 bits
     let mut bw = start_vop(2, 1, 1, 1, (0b1011, 4));
     let s1 = bw.bytes.len();
@@ -328,8 +328,8 @@ fn given_valid_bvop_slices_with_hec_and_0x7f_stuffing_when_adapted_then_17bit_ma
     push_bvop_slice_18(&mut bw, 40, 9, 5, None, (0b101_0110, 7));
     assert_eq!(*bw.bytes.last().unwrap(), 0x7F, "precondition : tranche 1 finit par stuffing 0x7F");
     let s2_orig = bw.bytes.len();
-    // Tranche 2 avec HEC = 1 valide et stuffing court (56 + 5 = 61 bits -> stuffing 011, k = 2 < 7).
-    push_bvop_slice_18(&mut bw, 120, 9, 7, Some((1, 2, 1, 1)), (0b1_1010, 5));
+    // Tranche 2 (HEC = 0) et stuffing court (18 + 9 + 5 + 1 + 5 = 38 bits -> stuffing 01, k = 1 < 7).
+    push_bvop_slice_18(&mut bw, 120, 9, 7, None, (0b1_1010, 5));
     let mut bytes = bw.into_bytes();
     // Ajouter 2 octets 0x00 de padding en fin de VOP.
     bytes.extend_from_slice(&[0x00, 0x00]);
@@ -351,21 +351,13 @@ fn given_valid_bvop_slices_with_hec_and_0x7f_stuffing_when_adapted_then_17bit_ma
     assert_eq!(br1.read_bits(1), 0); // stuffing '0' exact sur frontiere d'octet !
     assert_eq!(br1.pos, (s2_orig - 1 - s1) * 8);
 
-    // Verifier tranche 2 (decalee d'1 octet a gauche grace a l'absorption du 0x7F) : HEC = 1 intact.
+    // Verifier tranche 2 (decalee d'1 octet a gauche grace a l'absorption du 0x7F) : HEC = 0 intact.
     let s2_new = s2_orig - 1;
     let mut br2 = BitReader::new(&out[s2_new..out.len() - 2]);
     assert_eq!(br2.read_bits(17), 1);
     assert_eq!(br2.read_bits(9), 120);
     assert_eq!(br2.read_bits(5), 7);
-    assert_eq!(br2.read_bits(1), 1); // HEC = 1
-    assert_eq!(br2.read_bits(1), 0); // modulo_time_base = 0
-    assert_eq!(br2.read_bits(1), 1); // marker
-    assert_eq!(br2.read_bits(5), 1); // time_inc = 1
-    assert_eq!(br2.read_bits(1), 1); // marker
-    assert_eq!(br2.read_bits(2), 2); // B-VOP
-    assert_eq!(br2.read_bits(3), 0); // intra_dc_vlc_thr
-    assert_eq!(br2.read_bits(3), 1); // fcode_fwd
-    assert_eq!(br2.read_bits(3), 1); // fcode_bwd
+    assert_eq!(br2.read_bits(1), 0); // HEC = 0
     assert_eq!(br2.read_bits(5), 0b1_1010); // payload intact
     // Stuffing restant : un '0' suivi uniquement de '1' jusqu'a la frontiere d'octet.
     assert_eq!(br2.read_bits(1), 0);
@@ -375,8 +367,42 @@ fn given_valid_bvop_slices_with_hec_and_0x7f_stuffing_when_adapted_then_17bit_ma
 }
 
 #[test]
-fn given_data_partitioned_vol_and_packed_bitstream_multi_vop_when_adapted_then_only_bvop_rewritten() {
+fn given_slice_with_hec_1_when_adapted_then_entire_packet_unchanged() {
+    let vol = build_vol(320, 240, false, false);
+
+    // 1. Tranche unique portant HEC = 1 valide -> paquet inchange (Cow::Borrowed).
+    let mut bw_single = start_vop(2, 1, 1, 1, (0b1011, 4));
+    push_bvop_slice_18(&mut bw_single, 40, 9, 5, Some((1, 2, 1, 1)), (0b11001, 5));
+    let single = bw_single.into_bytes();
+    let out_single = adapt_bvop_resync_markers(&vol, &single);
+    assert!(matches!(out_single, Cow::Borrowed(_)));
+    assert_eq!(out_single.as_ref(), single.as_slice());
+
+    // 2. Tranche 1 (HEC = 0) suivie de tranche 2 (HEC = 1) -> TOUT le paquet reste inchange
+    //    (ne pas reecrire la tranche 1 seule pour eviter un decalage avec la tranche 2).
+    let mut bw_mixed = start_vop(2, 1, 1, 1, (0b1011, 4));
+    push_bvop_slice_18(&mut bw_mixed, 40, 9, 5, None, (0b101_0110, 7));
+    push_bvop_slice_18(&mut bw_mixed, 120, 9, 7, Some((1, 2, 1, 1)), (0b1_1010, 5));
+    let mixed = bw_mixed.into_bytes();
+    let out_mixed = adapt_bvop_resync_markers(&vol, &mixed);
+    assert!(matches!(out_mixed, Cow::Borrowed(_)));
+    assert_eq!(out_mixed.as_ref(), mixed.as_slice());
+}
+
+#[test]
+fn given_data_partitioned_vol_when_adapted_then_unchanged() {
     let vol = build_vol(320, 240, false, true); // data_partitioned = 1
+    let mut bw = start_vop(2, 1, 1, 1, (0b1100, 4));
+    push_bvop_slice_18(&mut bw, 50, 9, 6, None, (0b101, 3));
+    let pkt = bw.into_bytes();
+    let out = adapt_bvop_resync_markers(&vol, &pkt);
+    assert!(matches!(out, Cow::Borrowed(_)));
+    assert_eq!(out.as_ref(), pkt.as_slice());
+}
+
+#[test]
+fn given_packed_bitstream_multi_vop_when_adapted_then_only_bvop_rewritten() {
+    let vol = build_vol(320, 240, false, false);
 
     // Packed bitstream : [P-VOP] + [B-VOP a 2 tranches] + [N-VOP].
     let p_vop = start_vop(1, 2, 1, 0, (0b1010_0101, 8)).into_bytes();

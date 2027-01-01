@@ -1526,3 +1526,99 @@ fn given_mpeg4_avi_8_slices_3_bframes_when_decoded_by_mp4sdecd_then_all_frames_m
         decoded.len()
     );
 }
+
+/// Retour T2 (update_tail) :
+/// GIVEN un paquet B-VOP reecrit dont le stuffing terminal `0x7F` est absorbe pour finir par `00 00`
+/// WHEN le paquet suivant commence par `01 20` (VOL), puis par `01 B5` (Visual Object)
+/// THEN `try_push_input` refuse avec `mpeg4 split header across packets`.
+#[test]
+fn given_rewritten_bvop_ending_with_00_00_when_next_packet_starts_with_vol_or_b5_then_split_header_refused() {
+    let _rt = Runtime::start().expect("MF runtime");
+
+    let mut vol_bytes = vec![0x00, 0x00, 0x01, 0x20];
+    let mut vb = VolBits::new();
+    vb.put(0, 1);
+    vb.put(1, 8);
+    vb.put(1, 1);
+    vb.put(2, 4); // verid = 2
+    vb.put(1, 3);
+    vb.put(1, 4);
+    vb.put(0, 1); // vol_control_parameters = 0
+    vb.put(0, 2); // rectangular
+    vb.put(1, 1);
+    vb.put(25, 16); // vop_time_increment_resolution = 25 (5 bits)
+    vb.put(1, 1);
+    vb.put(0, 1); // fixed_vop_rate = 0
+    vb.put(1, 1);
+    vb.put(320, 13);
+    vb.put(1, 1);
+    vb.put(240, 13);
+    vb.put(1, 1);
+    vb.put(0, 1); // interlaced = 0
+    vb.put(1, 1); // obmc_disable = 1
+    vb.put(0, 2); // sprite_enable = 0
+    vb.put(0, 1); // not_8_bit = 0 (quant_precision = 5)
+    vb.put(0, 1); // quant_type = 0
+    vb.put(0, 1); // quarter_sample = 0
+    vb.put(1, 1); // complexity_estimation_disable = 1
+    vb.put(0, 1); // resync_marker_disable = 0
+    vb.put(0, 1); // data_partitioned = 0
+    vb.put(0, 1); // newpred_enable = 0
+    vb.put(0, 1); // reduced_resolution_vop_enable = 0
+    vb.put(0, 1); // scalability = 0
+    vol_bytes.extend_from_slice(&vb.finish());
+    let vol = utsushi_ipc::mpeg4::find_and_parse_vol(&vol_bytes).expect("parse VOL");
+    assert!(!vol.resync_marker_disable);
+
+    // B-VOP fcode=(1,1) avec 1 tranche finissant par `81 00 00 7F` :
+    // apres reecriture (decalage 1 bit + absorption de `7F`), le payload finit par `02 00 00`.
+    let mut bw = VolBits::new();
+    bw.put(0x0000_01B6, 32);
+    bw.put(2, 2); // B-VOP
+    bw.put(0, 1); // modulo_time_base = 0
+    bw.put(1, 1); // marker
+    bw.put(1, 5); // vop_time_increment
+    bw.put(1, 1); // marker
+    bw.put(1, 1); // vop_coded = 1
+    bw.put(0, 3); // intra_dc_vlc_thr
+    bw.put(4, 5); // vop_quant = 4
+    bw.put(1, 3); // fcode_fwd = 1
+    bw.put(1, 3); // fcode_bwd = 1
+    bw.put(0b1011, 4);
+    bw.put(0, 1);
+    while bw.bits != 0 {
+        bw.put(1, 1);
+    }
+    // Tranche 1 : 18 + 9 + 5 + 1 + 7 = 40 bits (aligne sur octet).
+    bw.put(0, 17);
+    bw.put(1, 1);
+    bw.put(40, 9);
+    bw.put(5, 5);
+    bw.put(0, 1);
+    bw.put(0b101_0101, 7);
+    bw.put(0x81, 8);
+    bw.put(0x00, 8);
+    bw.put(0x00, 8);
+    bw.put(0x7F, 8);
+    let pkt1 = bw.finish();
+
+    assert!(pkt1.ends_with(&[0x00, 0x00, 0x7F]), "pkt1 doit finir par 00 00 7F");
+    let adapted = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, &pkt1);
+    assert!(matches!(adapted, std::borrow::Cow::Owned(_)), "pkt1 doit etre reecrit (Cow::Owned)");
+    assert!(adapted.ends_with(&[0x00, 0x00]), "le payload reecrit doit finir par 00 00");
+
+    for (label, next_pkt) in
+        [("VOL 01 20", &[0x01u8, 0x20, 0x00, 0x00][..]), ("VisualObject 01 B5", &[0x01u8, 0xB5, 0x09, 0x00][..])]
+    {
+        let mut mft = Mpeg4sMft::open(320, 240).expect("open Mpeg4sMft");
+        mft.set_reference_vol(&vol).expect("set_reference_vol");
+        let pushed = mft.try_push_input(&pkt1, 0).expect("pkt1 doit etre accepte par ProcessInput");
+        assert!(pushed, "pkt1 doit etre accepte (Ok(true))");
+
+        let err = mft
+            .try_push_input(next_pkt, 40_000)
+            .expect_err(&format!("{label} a cheval sur 00 00 reecrit doit etre refuse"));
+        assert_eq!(err.code, ErrorCode::CorruptMedia, "{label}: mauvais code erreur");
+        assert_eq!(err.at, "mpeg4 split header across packets", "{label}: mauvais motif erreur");
+    }
+}

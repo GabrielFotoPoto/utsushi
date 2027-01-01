@@ -671,7 +671,7 @@ impl Mpeg4sMft {
             })?;
             match mft.ProcessInput(0, &sample, 0) {
                 Ok(()) => {
-                    self.update_tail(packet);
+                    self.update_tail(payload);
                     Ok(true)
                 }
                 Err(e) if e.code() == MF_E_NOTACCEPTING => Ok(false),

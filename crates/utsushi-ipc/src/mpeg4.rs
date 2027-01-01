@@ -638,15 +638,18 @@ fn skip_complexity_estimation_header(br: &mut BitReader<'_>) -> Result<(), VolEr
 /// attend `16 + max(fcode_fwd, fcode_bwd)` bits sans plancher a 18, soit 17 bits (`16` zeros + `1`).
 ///
 /// Ne modifie le paquet que dans le seul cas touche :
-/// - `vol.resync_marker_disable == false`, forme rectangulaire, sans `complexity_estimation` / `scalability` / `newpred` ;
+/// - `vol.resync_marker_disable == false`, `vol.data_partitioned == false`, forme rectangulaire,
+///   sans `complexity_estimation` / `scalability` / `newpred` / `reduced_resolution` ;
 /// - B-VOP code avec `vop_fcode_forward == 1` et `vop_fcode_backward == 1` ;
 /// - chaque marqueur candidat est valide par son en-tete de tranche (`macroblock_number` strictement
-///   croissant dans `1..total_mbs`, `quant_scale != 0`, `HEC == 1` coherent si present, octet precedent `!= 0xFF`).
+///   croissant dans `1..total_mbs`, `quant_scale != 0`, `HEC == 0`, octet precedent `!= 0xFF`).
+///   Si un en-tete de tranche valide porte `HEC == 1`, tout le paquet reste inchange (`Cow::Borrowed`).
 ///
 /// Retourne `Cow::Borrowed(packet)` sans aucune allocation lorsqu'aucune reecriture n'est necessaire
 /// ou si le paquet est tronque/malforme. La sortie a toujours une taille inferieure ou egale a `packet.len()`.
 pub fn adapt_bvop_resync_markers<'a>(vol: &VolInfo, packet: &'a [u8]) -> Cow<'a, [u8]> {
     if vol.resync_marker_disable
+        || vol.data_partitioned
         || vol.shape != 0
         || !vol.complexity_estimation_disable
         || vol.scalability
@@ -686,7 +689,9 @@ pub fn adapt_bvop_resync_markers<'a>(vol: &VolInfo, packet: &'a [u8]) -> Cow<'a,
                 sc_pos = next_sc;
                 continue;
             }
-            let positions = find_bvop_resync_positions(vol, body, total_mbs, mb_num_bits);
+            let Some(positions) = find_bvop_resync_positions(vol, body, total_mbs, mb_num_bits) else {
+                return Cow::Borrowed(packet);
+            };
             if !positions.is_empty() {
                 let buf = out.get_or_insert_with(|| Vec::with_capacity(packet.len()));
                 let first_abs = body_start + positions[0];
@@ -735,47 +740,48 @@ fn read_modulo_time_base(br: &mut BitReader<'_>) -> Result<(), VolError> {
 
 /// Parcourt l'en-tete d'un B-VOP (avec `max(fcode_fwd, fcode_bwd) == 1`) puis collecte les offsets
 /// d'octets des `resync_marker` 18 bits valides dans `body`.
-fn find_bvop_resync_positions(vol: &VolInfo, body: &[u8], total_mbs: u32, mb_num_bits: usize) -> Vec<usize> {
+/// Retourne `None` si un en-tete de tranche valide porte `HEC = 1` (abstinence sur tout le paquet).
+fn find_bvop_resync_positions(vol: &VolInfo, body: &[u8], total_mbs: u32, mb_num_bits: usize) -> Option<Vec<usize>> {
     let mut br = BitReader::new(body);
     // vop_coding_type == B (2)
     let Ok(2) = br.read_bits(2) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if read_modulo_time_base(&mut br).is_err() || br.expect_marker().is_err() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let inc_bits = vol.vop_time_increment_bits();
     let Ok(time_inc) = br.read_bits(inc_bits) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if time_inc >= u32::from(vol.vop_time_increment_resolution) || br.expect_marker().is_err() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     // vop_coded == 1 (un N-VOP n'a pas de tranches).
     if !matches!(br.read_bool(), Ok(true)) {
-        return Vec::new();
+        return Some(Vec::new());
     }
     // intra_dc_vlc_thr (3 bits)
     if br.skip_bits(3).is_err() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     if vol.interlaced && br.skip_bits(2).is_err() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     // vop_quant (`quant_precision` bits, non nul).
     let q_bits = usize::from(vol.quant_precision);
     let Ok(vop_quant) = br.read_bits(q_bits) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if vop_quant == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     // vop_fcode_forward (3 bits) et vop_fcode_backward (3 bits) : seul max(fcode) == 1 est touche.
     let (Ok(fcode_fwd), Ok(fcode_bwd)) = (br.read_bits(3), br.read_bits(3)) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if fcode_fwd != 1 || fcode_bwd != 1 {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     let header_end_byte = br.bit_pos / 8;
@@ -786,61 +792,57 @@ fn find_bvop_resync_positions(vol: &VolInfo, body: &[u8], total_mbs: u32, mb_num
     while pos + 3 <= body.len() {
         if body[pos] == 0x00 && body[pos + 1] == 0x00 && (body[pos + 2] & 0xC0) == 0x40 && body[pos - 1] != 0xFF {
             let mut sbr = BitReader { data: body, bit_pos: (pos + 2) * 8 + 2 };
-            if let Some(mb_num) = validate_bvop_slice_header(vol, &mut sbr, prev_mb, total_mbs, mb_num_bits, q_bits) {
-                positions.push(pos);
-                prev_mb = mb_num;
-                pos = (sbr.bit_pos / 8).max(pos + 3);
-                continue;
+            match validate_bvop_slice_header(&mut sbr, prev_mb, total_mbs, mb_num_bits, q_bits) {
+                SliceHeader::Valid(mb_num) => {
+                    positions.push(pos);
+                    prev_mb = mb_num;
+                    pos = (sbr.bit_pos / 8).max(pos + 3);
+                    continue;
+                }
+                SliceHeader::HecPresent => return None,
+                SliceHeader::Invalid => {}
             }
         }
         pos += 1;
     }
 
-    positions
+    Some(positions)
+}
+
+enum SliceHeader {
+    Invalid,
+    Valid(u32),
+    HecPresent,
 }
 
 /// Valide strictement `video_packet_header` (ISO/IEC 14496-2 6.2.5.2) pour un B-VOP `fcode=(1,1)` :
 /// - `macroblock_number` strictement croissant et `< total_mbs` ;
 /// - `quant_scale != 0` ;
-/// - si `HEC == 1` : `modulo_time_base`, marqueurs, `vop_time_increment < res`, `coding_type == B`,
-///   `fcode_fwd == 1`, `fcode_bwd == 1`.
+/// - `HEC == 0` (si `HEC == 1`, signale `HecPresent` pour laisser tout le paquet inchange).
 fn validate_bvop_slice_header(
-    vol: &VolInfo,
     br: &mut BitReader<'_>,
     prev_mb: u32,
     total_mbs: u32,
     mb_num_bits: usize,
     q_bits: usize,
-) -> Option<u32> {
-    let mb_num = br.read_bits(mb_num_bits).ok()?;
+) -> SliceHeader {
+    let Ok(mb_num) = br.read_bits(mb_num_bits) else {
+        return SliceHeader::Invalid;
+    };
     if mb_num <= prev_mb || mb_num >= total_mbs {
-        return None;
+        return SliceHeader::Invalid;
     }
-    let quant_scale = br.read_bits(q_bits).ok()?;
+    let Ok(quant_scale) = br.read_bits(q_bits) else {
+        return SliceHeader::Invalid;
+    };
     if quant_scale == 0 {
-        return None;
+        return SliceHeader::Invalid;
     }
-    let hec = br.read_bool().ok()?;
-    if hec {
-        read_modulo_time_base(br).ok()?;
-        br.expect_marker().ok()?;
-        let time_inc = br.read_bits(vol.vop_time_increment_bits()).ok()?;
-        if time_inc >= u32::from(vol.vop_time_increment_resolution) {
-            return None;
-        }
-        br.expect_marker().ok()?;
-        let coding_type = br.read_bits(2).ok()?;
-        if coding_type != 2 {
-            return None;
-        }
-        br.skip_bits(3).ok()?; // intra_dc_vlc_thr
-        let fcode_fwd = br.read_bits(3).ok()?;
-        let fcode_bwd = br.read_bits(3).ok()?;
-        if fcode_fwd != 1 || fcode_bwd != 1 {
-            return None;
-        }
+    match br.read_bool() {
+        Ok(false) => SliceHeader::Valid(mb_num),
+        Ok(true) => SliceHeader::HecPresent,
+        Err(_) => SliceHeader::Invalid,
     }
-    Some(mb_num)
 }
 
 /// Reecrit une tranche B-VOP dont le `resync_marker` passe de 18 bits (`00 00 01...`) a 17 bits
