@@ -458,6 +458,18 @@ impl App {
         let on_wheel = self.callback(|app, (x, y, shift)| app.on_wheel(x, y, shift));
         main.on_wheel(move |x, y, shift| on_wheel((x, y, shift)));
         main.on_seek_to(self.callback(|app, seconds| app.on_seek(seconds)));
+        main.global::<utsushi_ui::view::SeekTime>().on_bubble_label({
+            let weak = self.weak.clone();
+            move |seconds| match weak.upgrade() {
+                Some(app) => panels::chapter_bubble_label(
+                    &app.main,
+                    &app.model.borrow(),
+                    app.main.get_pref_show_chapter_markers(),
+                    seconds,
+                ),
+                None => utsushi_ui::temps::seek_time_label(seconds).into(),
+            }
+        });
         main.on_choose_rate(self.callback(|app, rate| app.change(|model| model.set_rate(rate))));
         main.on_goto_submit(
             self.callback(|app, text: slint::SharedString| app.change(|model| model.submit_goto(&text))),
@@ -1148,6 +1160,7 @@ impl App {
         let model = self.model.borrow();
         panels::show_model(&self.main, &model);
         if let Some(bar) = self.bar.borrow().as_ref() {
+            bar.component().set_show_chapter_markers(self.main.get_pref_show_chapter_markers());
             panels::show_model_in_bar(bar.component(), &model);
         }
         let is_covered = model.preferences_open() || model.notice_shown();
@@ -1371,6 +1384,19 @@ impl App {
         announce_platform(&bar.global::<Platform>());
         apply_theme_to_bar(bar, &self.theme.borrow());
         wire_seek_time_bar(bar);
+        bar.set_show_chapter_markers(self.main.get_pref_show_chapter_markers());
+        bar.global::<utsushi_ui::view::SeekTime>().on_bubble_label({
+            let weak = self.weak.clone();
+            move |seconds| match weak.upgrade() {
+                Some(app) => panels::chapter_bubble_label(
+                    &app.main,
+                    &app.model.borrow(),
+                    app.main.get_pref_show_chapter_markers(),
+                    seconds,
+                ),
+                None => utsushi_ui::temps::seek_time_label(seconds).into(),
+            }
+        });
         let weak = self.weak.clone();
         bar.on_key_event(move |text, command, option, shift, repeat| {
             let modifiers = Modifiers { ctrl: command, alt: option, shift };

@@ -331,6 +331,7 @@ fn given_a_full_v3_file_when_opened_then_every_setting_is_kept_and_the_file_is_n
         always_on_top: true,
         start_fullscreen: true,
         magnetic_edges: false,
+        show_chapter_markers: true,
         window: Some(WindowPlacement { x: 40, y: 30, width: 800, height: 600 }),
         subtitle: custom_style(),
         subtitle_language: Some(SubtitleLanguage::JAPANESE),

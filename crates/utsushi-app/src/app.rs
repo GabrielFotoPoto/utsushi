@@ -777,6 +777,18 @@ impl App {
                 }
             }
         });
+        self.main.global::<utsushi_ui::view::SeekTime>().on_bubble_label({
+            let weak = weak.clone();
+            move |seconds| match with_app(&weak) {
+                Some(app) => panels::chapter_bubble_label(
+                    &app.main,
+                    &app.model.borrow(),
+                    app.data.borrow().preferences().show_chapter_markers,
+                    seconds,
+                ),
+                None => utsushi_ui::temps::seek_time_label(seconds).into(),
+            }
+        });
         self.main.on_choose_rate({
             let weak = weak.clone();
             move |rate| {
@@ -1937,6 +1949,10 @@ impl App {
         main.set_pref_always_on_top(prefs.always_on_top);
         main.set_pref_start_fullscreen(prefs.start_fullscreen);
         main.set_pref_magnetic_edges(prefs.magnetic_edges);
+        main.set_pref_show_chapter_markers(prefs.show_chapter_markers);
+        if let Some(bar) = self.bar.borrow().as_ref() {
+            bar.set_show_chapter_markers(prefs.show_chapter_markers);
+        }
         main.set_pref_subtitle(crate::subtitle_style::view_of(&prefs));
         main.set_pref_subtitle_remember_available(true);
         main.set_pref_audio_remember(prefs.remember_audio);
@@ -2246,6 +2262,19 @@ impl App {
         apply_theme_to_bar(&bar, &self.theme.borrow());
         wire_seek_time_bar(&bar);
         let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        bar.set_show_chapter_markers(self.data.borrow().preferences().show_chapter_markers);
+        bar.global::<utsushi_ui::view::SeekTime>().on_bubble_label({
+            let weak = weak.clone();
+            move |seconds| match weak.as_ref().and_then(Weak::upgrade) {
+                Some(app) => panels::chapter_bubble_label(
+                    &app.main,
+                    &app.model.borrow(),
+                    app.data.borrow().preferences().show_chapter_markers,
+                    seconds,
+                ),
+                None => utsushi_ui::temps::seek_time_label(seconds).into(),
+            }
+        });
         bar.on_key_event({
             let weak = weak.clone();
             move |text, ctrl, alt, shift, repeat| {

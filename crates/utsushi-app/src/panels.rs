@@ -1,7 +1,7 @@
 //! Ce que les fenêtres montrent, commun à Windows et macOS : le modèle, les propriétés et les raccourcis recopiés dans les
 //! propriétés Slint. Aucune décision ni aucun appel au système ici.
 
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
 use utsushi_ipc::{Codec, Container, ProbeInfo, TrackKind};
 use utsushi_ui::properties::{
     FileProperties, MAX_TITLE_CHARS, PropertiesChapter, PropertiesTrack, TrackCategory, UNKNOWN_VALUE, file_name_only,
@@ -16,6 +16,21 @@ use utsushi_ui::{
 
 pub(crate) fn seconds(us: i64) -> f32 {
     (us.max(0) as f64 / 1_000_000.0) as f32
+}
+
+/// Évite de reconstruire un `VecModel` Slint (jusqu'à 128 repères) à chaque rafraîchissement pendant la lecture.
+fn set_chapter_markers_if_changed(current: &ModelRc<f32>, next: Vec<f32>, apply: impl FnOnce(ModelRc<f32>)) {
+    let unchanged = current.row_count() == next.len()
+        && next.iter().enumerate().all(|(i, v)| current.row_data(i).is_some_and(|cur| (cur - v).abs() < 1e-6));
+    if !unchanged {
+        apply(ModelRc::new(VecModel::from(next)));
+    }
+}
+
+/// Texte de la bulle de survol (heure + titre de chapitre nettoyé), partagé entre Windows et macOS.
+pub fn chapter_bubble_label(main: &MainWindow, model: &Model, enabled: bool, seconds: f32) -> SharedString {
+    let prefix = main.global::<utsushi_ui::view::Texts>().get_chapter_fallback();
+    utsushi_ui::temps::seek_hover_label(seconds, model.chapters(), model.duration_us(), enabled, &prefix).into()
 }
 
 /// La fenêtre du lecteur d'après le modèle.
@@ -67,6 +82,8 @@ pub fn show_model(main: &MainWindow, model: &Model) {
     main.set_end_choice_open(model.end_choice_open());
     main.set_end_choice_index(i32::try_from(model.end_choice_index()).unwrap_or(0));
     main.set_prefs_open(model.preferences_open());
+    let ratios = utsushi_ui::temps::chapter_marker_ratios(model.chapters(), duration);
+    set_chapter_markers_if_changed(&main.get_chapter_markers(), ratios, |m| main.set_chapter_markers(m));
     show_playlist(main, model);
 }
 
@@ -81,6 +98,8 @@ pub fn show_model_in_bar(bar: &BarWindow, model: &Model) {
     bar.set_muted(model.is_muted());
     bar.set_marker_a(model.marker_a_us().map_or(-1.0, seconds));
     bar.set_marker_b(model.marker_b_us().map_or(-1.0, seconds));
+    let ratios = utsushi_ui::temps::chapter_marker_ratios(model.chapters(), model.duration_us());
+    set_chapter_markers_if_changed(&bar.get_chapter_markers(), ratios, |m| bar.set_chapter_markers(m));
 }
 
 fn show_playlist(main: &MainWindow, model: &Model) {
@@ -415,5 +434,16 @@ mod tests {
         let text = props.format_clipboard_text(Language::French);
         assert!(text.contains("codec=HEVC"));
         assert!(text.contains("codec=-"));
+    }
+
+    #[test]
+    fn given_same_chapter_markers_when_refreshed_twice_then_model_is_not_rebuilt() {
+        let current = ModelRc::new(VecModel::from(vec![0.0_f32, 0.25, 0.5]));
+        let mut calls = 0;
+        set_chapter_markers_if_changed(&current, vec![0.0, 0.25, 0.5], |_| calls += 1);
+        assert_eq!(calls, 0);
+
+        set_chapter_markers_if_changed(&current, vec![0.0, 0.3], |_| calls += 1);
+        assert_eq!(calls, 1);
     }
 }

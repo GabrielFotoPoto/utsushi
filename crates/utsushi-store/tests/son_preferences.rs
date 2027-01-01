@@ -48,6 +48,7 @@ audio_remember = false
         always_on_top: true,
         start_fullscreen: true,
         magnetic_edges: false,
+        show_chapter_markers: true,
         window: Some(WindowPlacement { x: -120, y: 40, width: 1280, height: 720 }),
         subtitle: SubtitleStyle {
             size: 70,

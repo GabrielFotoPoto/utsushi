@@ -90,6 +90,7 @@ macro_rules! wire_seek_time_to {
         let seek = $window.global::<view::SeekTime>();
         seek.on_target_at(temps::seek_target_seconds);
         seek.on_label(|seconds| temps::seek_time_label(seconds).into());
+        seek.on_bubble_label(|seconds| temps::seek_time_label(seconds).into());
     }};
 }
 
