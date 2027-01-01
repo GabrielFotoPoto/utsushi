@@ -8,8 +8,8 @@ Lire le son AC-3 (Dolby Digital) et E-AC-3 (Digital Plus) des MKV et MP4, stér�
 
 ## Dépendances
 
-- `oxideav-ac3` 0.0.13 et `oxideav-core` 0.1.44 (licence MIT, Rust pur ; `oxideav-ac3` ne contient pas de `unsafe` dans son code de décodage, `oxideav-core` en contient dans son module d'arène : `src/arena/mod.rs:159-160` (`unsafe impl Send/Sync`), `:189` (`alloc_zeroed`), `:204`, `:214`, `:528`, `:710`, et `src/arena/sync.rs`).
-- Forks miroirs `GabrielFotoPoto/oxideav-ac3` (commit `a1aee47e354975cd557a0d72517a567157a704ba`, étiquette `v0.0.13`) et `GabrielFotoPoto/oxideav-core` (commit `698fa021dab5b67eaceec1b1d02ccb957833b429`, étiquette `v0.1.44`), sans aucune modification : code vérifié identique aux crates évaluées. Épinglés par `rev` complet dans `crates/utsushi-audio/Cargo.toml` ; `[patch.crates-io]` force `oxideav-core` sur le même fork (la crate AC-3 le demande à crates.io), dans `Cargo.toml` et `fuzz/Cargo.toml`.
+- `oxideav-ac3` 0.0.14 et `oxideav-core` 0.1.44 (licence MIT, Rust pur ; `oxideav-ac3` ne contient pas de `unsafe` dans son code de décodage, `oxideav-core` en contient dans son module d'arène : `src/arena/mod.rs:159-160` (`unsafe impl Send/Sync`), `:189` (`alloc_zeroed`), `:204`, `:214`, `:528`, `:710`, et `src/arena/sync.rs`).
+- Forks miroirs `GabrielFotoPoto/oxideav-ac3` (commit `601c196f78ec98656f4442dcfdf3b9ceebb0a5ec`, étiquette `v0.0.14`) et `GabrielFotoPoto/oxideav-core` (commit `698fa021dab5b67eaceec1b1d02ccb957833b429`, étiquette `v0.1.44`), sans aucune modification : code vérifié identique aux crates évaluées. Épinglés par `rev` complet dans `crates/utsushi-audio/Cargo.toml` ; `[patch.crates-io]` force `oxideav-core` sur le même fork (la crate AC-3 le demande à crates.io), dans `Cargo.toml` et `fuzz/Cargo.toml`.
 - `deny.toml` : `allow-git` ne contient que ces deux dépôts. Dépendances transitives : `thiserror`, `serde_json` et leurs sous-dépendances, `bytemuck` (toutes sous licences déjà acceptées).
 - `THIRD-PARTY-LICENSES` est généré à l'empaquetage par `cargo about` (`about.toml`, liste de licences alignée sur `deny.toml`, MIT acceptée) : pas de fichier à éditer dans le dépôt.
 
