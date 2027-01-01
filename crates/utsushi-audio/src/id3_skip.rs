@@ -39,9 +39,21 @@ pub(crate) fn parse_id3v2_tag_len(header: &[u8; 10]) -> Option<u64> {
     10u64.checked_add(body_size)?.checked_add(footer)
 }
 
-/// Si `source` est repositionnable, connait sa taille et commence par une ou plusieurs balises ID3v2 valides,
-/// renvoie une vue decalee commencant juste apres ces balises (au plus [`MAX_CONSECUTIVE_ID3V2_TAGS`]),
-/// sans lire le contenu des balises. Sinon renvoie `source` intacte repositionnee a 0.
+/// Verifie que `head` forme un en-tete de trame MPEG audio valide :
+/// synchro 11 bits, version (!= 0b01), couche (!= 0b00), debit (!= 0xF) et frequence (!= 0b11) non reserves.
+pub(crate) fn is_mpeg_frame_header(head: [u8; 4]) -> bool {
+    head[0] == 0xFF
+        && (head[1] & 0xE0) == 0xE0
+        && ((head[1] >> 3) & 0x03) != 0x01
+        && ((head[1] >> 1) & 0x03) != 0x00
+        && (head[2] >> 4) != 0x0F
+        && ((head[2] >> 2) & 0x03) != 0x03
+}
+
+/// Si `source` est repositionnable, connait sa taille et commence par une ou plusieurs balises ID3v2 valides
+/// suivies d'un en-tete de trame MPEG valide, renvoie une vue decalee commencant juste apres ces balises
+/// (au plus [`MAX_CONSECUTIVE_ID3V2_TAGS`]), sans lire le contenu des balises. Sinon renvoie `source` intacte
+/// repositionnee a 0.
 pub(crate) fn skip_leading_id3v2(mut source: Box<dyn MediaSource>) -> io::Result<Box<dyn MediaSource>> {
     if !source.is_seekable() {
         return Ok(source);
@@ -75,10 +87,26 @@ pub(crate) fn skip_leading_id3v2(mut source: Box<dyn MediaSource>) -> io::Result
         source.seek(SeekFrom::Start(offset))?;
     }
 
-    source.seek(SeekFrom::Start(offset))?;
     if offset == 0 {
+        source.seek(SeekFrom::Start(0))?;
         return Ok(source);
     }
+
+    // Ne sauter que si les 4 octets apres la derniere balise forment un en-tete de trame MPEG valide ;
+    // sinon, revenir a 0 pour conserver exactement le comportement de `main` sur les balises a taille fausse.
+    source.seek(SeekFrom::Start(offset))?;
+    let mut frame_head = [0u8; 4];
+    let has_mpeg_frame = match source.read_exact(&mut frame_head) {
+        Ok(()) => is_mpeg_frame_header(frame_head),
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => false,
+        Err(err) => return Err(err),
+    };
+    if !has_mpeg_frame {
+        source.seek(SeekFrom::Start(0))?;
+        return Ok(source);
+    }
+
+    source.seek(SeekFrom::Start(offset))?;
     Ok(Box::new(OffsetMediaSource::new(source, offset, total_len)))
 }
 
@@ -188,5 +216,17 @@ mod tests {
         assert!(src.seek(SeekFrom::Current(-100)).is_err());
         assert!(src.seek(SeekFrom::End(-11)).is_err());
         assert!(src.seek(SeekFrom::Start(u64::MAX)).is_err());
+    }
+
+    #[test]
+    fn mpeg_frame_header_valide_et_champs_reserves_refuses() {
+        assert!(is_mpeg_frame_header([0xFF, 0xFB, 0x90, 0x00])); // MPEG-1 Layer III 128k 44.1k
+        assert!(is_mpeg_frame_header([0xFF, 0xE3, 0x14, 0x44])); // MPEG-2.5 Layer III
+        assert!(!is_mpeg_frame_header([0xFE, 0xFB, 0x90, 0x00])); // mauvaise synchro
+        assert!(!is_mpeg_frame_header([0xFF, 0xDF, 0x90, 0x00])); // synchro 10 bits seulement
+        assert!(!is_mpeg_frame_header([0xFF, 0xEB, 0x90, 0x00])); // version reservee (01)
+        assert!(!is_mpeg_frame_header([0xFF, 0xF9, 0x90, 0x00])); // couche reservee (00)
+        assert!(!is_mpeg_frame_header([0xFF, 0xFB, 0xF0, 0x00])); // debit reserve (1111)
+        assert!(!is_mpeg_frame_header([0xFF, 0xFB, 0x9C, 0x00])); // frequence reservee (11)
     }
 }

@@ -326,6 +326,83 @@ fn critere4_id3v2_multiples_footer_et_plafond() {
     assert_eq!(decode_all(&mut s_v23), ref_samples, "echantillons identiques pour ID3v2.3 bit 0x10");
 }
 
+/// Construit un MP3 precede d'une petite balise ID3v2.3 de `actual_body_len` octets (remplis de 0xAA),
+/// mais dont l'en-tete annonce `declared_body_len` (taille synchsafe potentiellement fausse).
+fn build_small_id3_with_declared_size(actual_body_len: usize, declared_body_len: usize, raw_mp3: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + actual_body_len + raw_mp3.len());
+    out.extend_from_slice(b"ID3\x03\x00\x00");
+    out.extend_from_slice(&encode_synchsafe(declared_body_len));
+    out.resize(10 + actual_body_len, 0xAA);
+    out.extend_from_slice(raw_mp3);
+    out
+}
+
+/// Reprise T2 : petite balise ID3v2 a taille fausse (trop grande au milieu d'une trame, trop grande pres
+/// de la fin, trop petite dans la pochette) -> aucun saut si les 4 octets apres balise ne forment pas un
+/// en-tete MPEG valide ; meme duree, memes echantillons et meme position apres saut/reouverture que la
+/// meme balise a taille correcte.
+#[test]
+fn reprise_t2_fausse_taille_id3v2_ne_saute_pas_sans_entete_mpeg_valide() {
+    let base = fixture("ZZ-TEST-f6b1-32k.mp3");
+    let raw_mp3 = strip_leading_id3v2(&base);
+    let actual_body = 256usize;
+
+    // Reference : meme petite balise avec sa taille correcte.
+    let valid_bytes = build_small_id3_with_declared_size(actual_body, actual_body, raw_mp3);
+    let tmp_ref = TempFile::new("fausse-taille-ref", "mp3");
+    tmp_ref.write_all(&valid_bytes);
+    let mut s_ref = AudioDecoderSession::open(File::open(&tmp_ref.0).expect("open ref"), 0).expect("open ref");
+    let ref_duration = s_ref.duration_us();
+    let ref_samples = decode_all(&mut s_ref);
+    assert!(!ref_samples.is_empty());
+
+    // 1. Taille trop grande qui tombe au milieu de la premiere trame (+40 octets dans la trame de 96 octets).
+    let mid_frame = build_small_id3_with_declared_size(actual_body, actual_body + 40, raw_mp3);
+    let mut s_mid = AudioDecoderSession::open_bytes(mid_frame.clone(), Some("mp3")).expect("open mid-frame");
+    assert_eq!(s_mid.duration_us(), ref_duration, "taille au milieu d'une trame : duree identique");
+    assert_eq!(decode_all(&mut s_mid), ref_samples, "taille au milieu d'une trame : aucun son perdu");
+
+    // 2. Taille trop grande qui tombe pres de la fin du fichier (2 octets avant la fin).
+    let near_end_declared = actual_body + raw_mp3.len() - 2;
+    let near_end = build_small_id3_with_declared_size(actual_body, near_end_declared, raw_mp3);
+    let mut s_end = AudioDecoderSession::open_bytes(near_end, Some("mp3")).expect("open near-end");
+    assert_eq!(s_end.duration_us(), ref_duration, "taille pres de la fin : duree identique");
+    assert_eq!(decode_all(&mut s_end), ref_samples, "taille pres de la fin : memes echantillons");
+
+    // 3. Taille trop petite qui tombe dans la pochette (64 < 256).
+    let too_small = build_small_id3_with_declared_size(actual_body, 64, raw_mp3);
+    let mut s_small = AudioDecoderSession::open_bytes(too_small, Some("mp3")).expect("open too-small");
+    assert_eq!(s_small.duration_us(), ref_duration, "taille trop petite : duree identique");
+    assert_eq!(decode_all(&mut s_small), ref_samples, "taille trop petite : memes echantillons");
+
+    // 4. Premiere taille fausse (milieu de trame) : saut puis reouverture apres EOF -> position et echantillons justes.
+    let tmp_mid = TempFile::new("fausse-taille-mid", "mp3");
+    tmp_mid.write_all(&mid_frame);
+    let mut s_ref2 = AudioDecoderSession::open(File::open(&tmp_ref.0).expect("open ref2"), 0).expect("open ref2");
+    let mut s_mid2 = AudioDecoderSession::open(File::open(&tmp_mid.0).expect("open mid2"), 0).expect("open mid2");
+    let target_us = ref_duration.unwrap_or(500_000) / 2;
+    assert!(target_us > 0);
+
+    s_ref2.seek(target_us).expect("seek ref2");
+    s_mid2.seek(target_us).expect("seek mid2");
+    assert_eq!(s_mid2.position_us(), s_ref2.position_us(), "position juste apres 1er saut");
+    let mut b_ref = Vec::new();
+    let mut b_mid = Vec::new();
+    assert_eq!(s_mid2.next_block(&mut b_mid).expect("next mid"), s_ref2.next_block(&mut b_ref).expect("next ref"));
+    assert_eq!(b_mid, b_ref, "echantillons justes apres 1er saut");
+
+    let _ = decode_all(&mut s_ref2);
+    let _ = decode_all(&mut s_mid2);
+    s_ref2.seek(target_us / 2).expect("2e seek ref2");
+    s_mid2.seek(target_us / 2).expect("2e seek mid2");
+    assert_eq!(s_mid2.position_us(), s_ref2.position_us(), "position juste apres reouverture post-EOF");
+    assert_eq!(
+        s_mid2.next_block(&mut b_mid).expect("2e next mid"),
+        s_ref2.next_block(&mut b_ref).expect("2e next ref")
+    );
+    assert_eq!(b_mid, b_ref, "echantillons justes apres reouverture post-EOF");
+}
+
 /// Critere 5 : fichier qui ne commence pas par `ID3` -> rien ne change.
 #[test]
 fn critere5_fichier_sans_id3_inchange() {
