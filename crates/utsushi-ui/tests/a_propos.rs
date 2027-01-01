@@ -2,7 +2,7 @@
 //! Le rendu écrit des images BMP dans le dossier donné par `UTSUSHI_RENDU` (rien n'est écrit sinon).
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType};
@@ -19,6 +19,9 @@ struct Fake {
     copy_fails: Cell<bool>,
     licenses: RefCell<Option<PathBuf>>,
     asked: Cell<u32>,
+    opened_urls: RefCell<Vec<String>>,
+    opened_files: RefCell<Vec<PathBuf>>,
+    open_fails: Cell<bool>,
 }
 
 impl AboutHost for Fake {
@@ -30,6 +33,16 @@ impl AboutHost for Fake {
     fn licenses(&self) -> Option<PathBuf> {
         self.asked.set(self.asked.get() + 1);
         self.licenses.borrow().clone()
+    }
+
+    fn open_url(&self, url: &str) -> bool {
+        self.opened_urls.borrow_mut().push(url.to_owned());
+        !self.open_fails.get()
+    }
+
+    fn open_text_file(&self, file: &Path) -> bool {
+        self.opened_files.borrow_mut().push(file.to_owned());
+        !self.open_fails.get()
     }
 }
 
@@ -126,6 +139,37 @@ fn given_the_install_folder_when_the_license_file_is_looked_for_then_only_a_real
 }
 
 #[test]
+fn given_windows_attributes_when_the_reparse_point_bit_is_set_then_the_file_is_refused() {
+    const REPARSE_POINT: u32 = 0x400;
+    const ARCHIVE: u32 = 0x20;
+    assert!(about::plain_attributes(ARCHIVE));
+    assert!(!about::plain_attributes(REPARSE_POINT));
+    assert!(!about::plain_attributes(ARCHIVE | REPARSE_POINT));
+}
+
+#[test]
+fn given_the_license_file_is_a_link_when_looked_for_then_it_is_refused() {
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ZZ-TEST-a-propos-lien");
+    std::fs::create_dir_all(&folder).expect("dossier");
+    let target = folder.join("ZZ-TEST-cible.txt");
+    std::fs::write(&target, b"ZZ-TEST").expect("cible");
+    let link = folder.join(about::LICENSES_FILE);
+    if !link.is_symlink() {
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&target, &link);
+        if let Err(error) = created {
+            // Droit de créer un lien absent : la règle reste couverte par le test des attributs.
+            eprintln!("lien symbolique non créé, cas non joué : {error}");
+            return;
+        }
+    }
+
+    assert_eq!(about::licenses_beside(&folder.join("utsushi.exe")), None);
+}
+
+#[test]
 fn given_the_about_window_when_used_then_copy_licenses_and_escape_behave_and_opening_asks_nothing() {
     let stash: Stash = Rc::default();
     slint::platform::set_platform(Box::new(Headless(Rc::clone(&stash)))).expect("plate-forme hors écran");
@@ -147,6 +191,7 @@ fn given_the_about_window_when_used_then_copy_licenses_and_escape_behave_and_ope
     window.show().expect("ouverture");
     window.invoke_close_requested();
     assert_eq!((host.copied.borrow().len(), host.asked.get(), closed.get()), (0, 0, 1), "rien sans clic");
+    assert!(host.opened_urls.borrow().is_empty() && host.opened_files.borrow().is_empty(), "aucune ouverture externe");
 
     window.invoke_copy_requested();
     assert_eq!(*host.copied.borrow(), [about::REPOSITORY_URL]);
@@ -157,9 +202,22 @@ fn given_the_about_window_when_used_then_copy_licenses_and_escape_behave_and_ope
 
     window.invoke_licenses_requested();
     assert_eq!(window.get_notice(), AboutNotice::LicensesMissing.code(), "fichier absent : message");
+    assert!(host.opened_files.borrow().is_empty(), "rien à ouvrir sans fichier");
     *host.licenses.borrow_mut() = Some(PathBuf::from("ZZ-TEST"));
     window.invoke_licenses_requested();
-    assert_eq!(window.get_notice(), AboutNotice::LicensesPresent.code());
+    assert_eq!(*host.opened_files.borrow(), [PathBuf::from("ZZ-TEST")]);
+    assert_eq!(window.get_notice(), AboutNotice::None.code());
+
+    window.invoke_open_repository_requested();
+    assert_eq!(*host.opened_urls.borrow(), [about::REPOSITORY_URL], "l'adresse fixe, sans paramètre");
+    assert_eq!(window.get_notice(), AboutNotice::None.code());
+
+    // Aucun navigateur associé, ou fichier que rien n'ouvre : un message, jamais un plantage.
+    host.open_fails.set(true);
+    window.invoke_open_repository_requested();
+    assert_eq!(window.get_notice(), AboutNotice::RepositoryFailed.code());
+    window.invoke_licenses_requested();
+    assert_eq!(window.get_notice(), AboutNotice::LicensesFailed.code());
 
     assert!(!window.invoke_key_event("a".into(), false, false, false));
     assert!(!window.invoke_key_event("\u{1b}".into(), true, false, false), "Ctrl+Échap n'est pas Échap");

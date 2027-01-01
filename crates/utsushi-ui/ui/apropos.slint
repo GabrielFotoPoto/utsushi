@@ -57,6 +57,7 @@ export component AboutWindow inherits Window {
 
     callback close-requested();
     callback copy-requested();
+    callback open-repository-requested();
     callback licenses-requested();
     callback key-event(string, bool, bool, bool) -> bool;
 
@@ -106,15 +107,16 @@ export component AboutWindow inherits Window {
 
                 if root.notice != 0 : Rectangle {
                     border-width: 2px;
-                    border-color: root.notice == 2 || root.notice == 4 ? Theme.error : Theme.accent;
+                    border-color: root.notice == 1 ? Theme.accent : Theme.error;
                     border-radius: Theme.radius;
                     VerticalLayout {
                         padding: Theme.spacing;
                         Body {
                             text: root.notice == 1 ? Texts.about-copied
                                 : root.notice == 2 ? Texts.properties-copy-failed
-                                : root.notice == 3 ? Texts.about-licenses-present
-                                : Texts.about-licenses-missing;
+                                : root.notice == 3 ? Texts.about-licenses-missing
+                                : root.notice == 4 ? Texts.about-licenses-failed
+                                : Texts.about-repository-failed;
                         }
                     }
                 }
@@ -144,6 +146,13 @@ export component AboutWindow inherits Window {
                         HorizontalLayout {
                             alignment: start;
                             spacing: Theme.spacing;
+                            Button {
+                                name: "about-open-repository";
+                                text: Texts.about-open-repository;
+                                primary: true;
+                                clicked => { root.open-repository-requested(); }
+                                changed has-focus => { if (self.has-focus) { scroller.reveal(self.absolute-position.y, self.height); } }
+                            }
                             Button {
                                 name: "about-copy";
                                 text: Texts.about-copy-link;

@@ -1598,9 +1598,6 @@ msgstr "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
 msgid "Lecteur vidéo libre, confiné et sobre."
 msgstr "Lecteur vidéo libre, confiné et sobre."
 
-msgid "Utsushi ne se connecte pas au réseau et n'envoie aucune télémétrie."
-msgstr "Utsushi ne se connecte pas au réseau et n'envoie aucune télémétrie."
-
 msgid "Licence : GNU GPL version 3 ou ultérieure (GPL-3.0-or-later). Logiciel libre, sans aucune garantie. Le binaire inclut Slint sous GPL-3.0-only."
 msgstr "Licence : GNU GPL version 3 ou ultérieure (GPL-3.0-or-later). Logiciel libre, sans aucune garantie. Le binaire inclut Slint sous GPL-3.0-only."
 
@@ -1625,20 +1622,29 @@ msgstr "Licence"
 msgid "Symphonia (MPL-2.0) : sources disponibles avec la version et sur github.com/pdeljanov/Symphonia. Toutes les licences (textes complets) : fichier THIRD-PARTY-LICENSES."
 msgstr "Symphonia (MPL-2.0) : sources disponibles avec la version et sur github.com/pdeljanov/Symphonia. Toutes les licences (textes complets) : fichier THIRD-PARTY-LICENSES."
 
-msgid "Toutes les licences"
-msgstr "Toutes les licences"
-
 msgid "Lien copié dans le presse-papiers."
 msgstr "Lien copié dans le presse-papiers."
-
-msgid "Les textes complets sont dans le fichier THIRD-PARTY-LICENSES, à côté d'Utsushi."
-msgstr "Les textes complets sont dans le fichier THIRD-PARTY-LICENSES, à côté d'Utsushi."
 
 msgid "Le fichier THIRD-PARTY-LICENSES est introuvable à côté d'Utsushi (version de développement ou dossier incomplet). Les licences sont aussi publiées avec chaque version sur la page du dépôt."
 msgstr "Le fichier THIRD-PARTY-LICENSES est introuvable à côté d'Utsushi (version de développement ou dossier incomplet). Les licences sont aussi publiées avec chaque version sur la page du dépôt."
 
 msgid "Utsushi, version {}"
 msgstr "Utsushi, version {}"
+
+msgid "Utsushi ne se connecte pas au réseau et n'envoie aucune télémétrie. Il n'ouvre une page web que si vous cliquez sur « Ouvrir dans le navigateur »."
+msgstr "Utsushi ne se connecte pas au réseau et n'envoie aucune télémétrie. Il n'ouvre une page web que si vous cliquez sur « Ouvrir dans le navigateur »."
+
+msgid "Ouvrir toutes les licences"
+msgstr "Ouvrir toutes les licences"
+
+msgid "Ouvrir dans le navigateur"
+msgstr "Ouvrir dans le navigateur"
+
+msgid "Le fichier THIRD-PARTY-LICENSES n'a pas pu être ouvert. Il se trouve à côté d'Utsushi."
+msgstr "Le fichier THIRD-PARTY-LICENSES n'a pas pu être ouvert. Il se trouve à côté d'Utsushi."
+
+msgid "Aucun navigateur n'a pu ouvrir la page. Utilisez « Copier le lien »."
+msgstr "Aucun navigateur n'a pu ouvrir la page. Utilisez « Copier le lien »."
 
 msgid "Capturer l'image..."
 msgstr "Capturer l'image..."

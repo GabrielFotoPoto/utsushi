@@ -1,7 +1,7 @@
 //! Fenêtre « À propos » (lot A1) : version, licence, composants, adresse du dépôt et engagement « aucun réseau ».
 //!
-//! Rien ici ne lance de programme ni n'ouvre de connexion : la fenêtre ne demande à son hôte que ce que [`AboutHost`]
-//! énumère. La version vient de la compilation, celles des composants du `Cargo.lock` embarqué : aucune n'est saisie
+//! Rien ici n'ouvre de connexion, et rien n'est ouvert sans un clic : la fenêtre ne demande à son hôte que ce que
+//! [`AboutHost`] énumère. La version vient de la compilation, celles des composants du `Cargo.lock` embarqué : aucune n'est saisie
 //! à la main.
 
 use std::path::{Path, PathBuf};
@@ -64,7 +64,23 @@ pub fn components() -> Vec<Component> {
 /// Le fichier des licences à côté de `executable`, seulement s'il y est : aucun autre emplacement n'est essayé.
 pub fn licenses_beside(executable: &Path) -> Option<PathBuf> {
     let file = executable.parent()?.join(LICENSES_FILE);
-    file.is_file().then_some(file)
+    is_plain_file(&file).then_some(file)
+}
+
+/// Un fichier ordinaire, sans rien suivre : un lien (vers un autre fichier ou un partage réseau) est refusé.
+pub fn is_plain_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else { return false };
+    #[cfg(windows)]
+    if !plain_attributes(std::os::windows::fs::MetadataExt::file_attributes(&metadata)) {
+        return false;
+    }
+    metadata.is_file()
+}
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT` absent des attributs Windows : aucun point de réanalyse, quel qu'il soit.
+pub fn plain_attributes(attributes: u32) -> bool {
+    const REPARSE_POINT: u32 = 0x400;
+    attributes & REPARSE_POINT == 0
 }
 
 /// Le message montré en haut de la fenêtre (`ui/apropos.slint` lit le même code).
@@ -73,8 +89,9 @@ pub enum AboutNotice {
     None,
     Copied,
     CopyFailed,
-    LicensesPresent,
     LicensesMissing,
+    LicensesFailed,
+    RepositoryFailed,
 }
 
 impl AboutNotice {
@@ -83,8 +100,9 @@ impl AboutNotice {
             AboutNotice::None => 0,
             AboutNotice::Copied => 1,
             AboutNotice::CopyFailed => 2,
-            AboutNotice::LicensesPresent => 3,
-            AboutNotice::LicensesMissing => 4,
+            AboutNotice::LicensesMissing => 3,
+            AboutNotice::LicensesFailed => 4,
+            AboutNotice::RepositoryFailed => 5,
         }
     }
 }
@@ -95,6 +113,10 @@ pub trait AboutHost {
     fn copy(&self, text: &str) -> bool;
     /// Le fichier des licences installé, s'il est là.
     fn licenses(&self) -> Option<PathBuf>;
+    /// Confie l'adresse au navigateur ; faux si le système n'a pas pu.
+    fn open_url(&self, url: &str) -> bool;
+    /// Ouvre `file` comme un texte ; faux si le système n'a pas pu.
+    fn open_text_file(&self, file: &Path) -> bool;
 }
 
 /// Remplit la fenêtre et branche ses gestes ; `close` la ferme (bouton ou Échap).
@@ -128,11 +150,22 @@ pub fn wire(window: &AboutWindow, host: Rc<dyn AboutHost>, close: impl Fn() + 's
             }
         }
     });
+    window.on_open_repository_requested({
+        let (weak, host) = (window.as_weak(), Rc::clone(&host));
+        move || {
+            let opened = host.open_url(REPOSITORY_URL);
+            let notice = if opened { AboutNotice::None } else { AboutNotice::RepositoryFailed };
+            if let Some(window) = weak.upgrade() {
+                window.set_notice(notice.code());
+            }
+        }
+    });
     window.on_licenses_requested({
         let weak = window.as_weak();
         move || {
             let notice = match host.licenses() {
-                Some(_) => AboutNotice::LicensesPresent,
+                Some(file) if host.open_text_file(&file) => AboutNotice::None,
+                Some(_) => AboutNotice::LicensesFailed,
                 None => AboutNotice::LicensesMissing,
             };
             if let Some(window) = weak.upgrade() {
