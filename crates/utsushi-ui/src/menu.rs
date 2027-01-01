@@ -487,6 +487,20 @@ impl ContextMenu {
         Self::open_with_audio(playlist, table, Vec::new())
     }
 
+    /// Ajoute l'entrée « Chapitres... » au menu principal (cochée si ouverte, grisée si indisponible),
+    /// avec le raccourci lu dans la table d'actions.
+    pub fn with_chapters(mut self, open: bool, unavailable: bool, table: &ActionTable) -> ContextMenu {
+        let pos = self
+            .main
+            .iter()
+            .position(|it| it.target == MenuTarget::Action(ActionId::TogglePlaylist))
+            .map_or(self.main.len(), |i| i + 1);
+        let shortcut = table.inputs_of(ActionId::ToggleChapters).first().map(ToString::to_string).unwrap_or_default();
+        let item = MenuItem::action(ActionId::ToggleChapters, shortcut, open, unavailable);
+        self.main.insert(pos, item);
+        self
+    }
+
     /// Comme [`Self::open`], avec les pistes audio du fichier (aucune : pas d'entrée « Audio »).
     pub fn open_with_audio(playlist: &PlaylistState, table: &ActionTable, audio: Vec<AudioMenuEntry>) -> ContextMenu {
         let shortcut_of = |action| table.inputs_of(action).first().map(ToString::to_string).unwrap_or_default();
@@ -531,6 +545,22 @@ impl ContextMenu {
             audio_shortcut: shortcut_of(ActionId::NextAudioTrack),
             table_shortcut: shortcut_of(ActionId::NextSubtitleTrack),
         }
+    }
+
+    /// Ajoute les entrees de capture d'image (« Capturer l'image... » et « Copier l'image »), desactivees sans video
+    /// (issue #75, critere 7).
+    pub fn with_capture(mut self, has_video: bool, table: &ActionTable) -> ContextMenu {
+        let shortcut_of = |action| table.inputs_of(action).first().map(ToString::to_string).unwrap_or_default();
+        let insert_at = self
+            .main
+            .iter()
+            .position(|item| item.target == MenuTarget::Action(ActionId::Properties))
+            .map_or(self.main.len(), |pos| pos + 1);
+        let save = MenuItem::action(ActionId::CaptureImage, shortcut_of(ActionId::CaptureImage), false, !has_video);
+        let copy = MenuItem::action(ActionId::CopyImage, shortcut_of(ActionId::CopyImage), false, !has_video);
+        self.main.insert(insert_at, copy);
+        self.main.insert(insert_at, save);
+        self
     }
 
     /// Ajoute la piste audio externe éventuelle et l'entrée « Ouvrir un fichier audio... » dans le sous-menu Audio

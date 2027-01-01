@@ -271,6 +271,63 @@ msgstr "Open in full screen at startup"
 msgid "Bords magnétiques"
 msgstr "Magnetic edges"
 
+msgid "Afficher les repères de chapitres"
+msgstr "Show chapter markers"
+
+msgid "Chapitre"
+msgstr "Chapter"
+
+msgid "Fermer les chapitres"
+msgstr "Close chapters"
+
+msgid "Chapitres..."
+msgstr "Chapters..."
+
+msgid "Aucun chapitre"
+msgstr "No chapters"
+
+msgid "{} / {} : chapitre précédent / suivant. {} : ouvrir ou fermer."
+msgstr "{} / {}: previous / next chapter. {}: open or close."
+
+msgid "Chapitres ({})"
+msgstr "Chapters ({})"
+
+msgid "Afficher la liste des chapitres"
+msgstr "Show chapter list"
+
+msgid "Fermer la liste des chapitres"
+msgstr "Close chapter list"
+
+msgid "Chapitre précédent dans la liste"
+msgstr "Previous chapter in list"
+
+msgid "Chapitre suivant dans la liste"
+msgstr "Next chapter in list"
+
+msgid "Premier chapitre de la liste"
+msgstr "First chapter in list"
+
+msgid "Dernier chapitre de la liste"
+msgstr "Last chapter in list"
+
+msgid "Aller au chapitre sélectionné"
+msgstr "Jump to selected chapter"
+
+msgid "Chapitre précédent (liste)"
+msgstr "Previous chapter (list)"
+
+msgid "Chapitre suivant (liste)"
+msgstr "Next chapter (list)"
+
+msgid "Premier chapitre"
+msgstr "First chapter"
+
+msgid "Dernier chapitre"
+msgstr "Last chapter"
+
+msgid "Lire le chapitre"
+msgstr "Play chapter"
+
 msgid "L'option --fullscreen de la ligne de commande l'emporte sur ce réglage."
 msgstr "The --fullscreen command-line option overrides this setting."
 
@@ -1582,3 +1639,78 @@ msgstr "The THIRD-PARTY-LICENSES file is missing next to Utsushi (development bu
 
 msgid "Utsushi, version {}"
 msgstr "Utsushi version {}"
+
+msgid "Capturer l'image..."
+msgstr "Capture frame..."
+
+msgid "Capturer l'image (PNG)"
+msgstr "Capture frame (PNG)"
+
+msgid "Copier l'image"
+msgstr "Copy frame"
+
+msgid "Capture enregistrée : {}"
+msgstr "Frame saved: {}"
+
+msgid "Image copiée dans le presse-papiers."
+msgstr "Frame copied to clipboard."
+
+msgid "Enregistrement impossible : le dossier choisi est introuvable."
+msgstr "Cannot save: the chosen folder was not found."
+
+msgid "Enregistrement impossible : le dossier choisi est protégé en écriture."
+msgstr "Cannot save: the chosen folder is read-only."
+
+msgid "Enregistrement impossible : espace disque insuffisant."
+msgstr "Cannot save: not enough disk space."
+
+msgid "Copie dans le presse-papiers impossible."
+msgstr "Could not copy frame to clipboard."
+
+msgid "Enregistrement de la capture impossible."
+msgstr "Could not save frame capture."
+
+msgid "Choisir le dossier des captures d'image"
+msgstr "Choose folder for frame captures"
+
+msgid "Captures d'image"
+msgstr "Frame captures"
+
+msgid "Aucun dossier choisi (demandé à la première capture)"
+msgstr "No folder chosen (asked on first capture)"
+
+msgid "Choisir un dossier..."
+msgstr "Choose folder..."
+
+msgid "Oublier le dossier"
+msgstr "Forget folder"
+
+msgid "Capture enregistrée : {} (dossier non retenu en mode privé)"
+msgstr "Frame saved: {} (folder not saved in private mode)"
+
+msgid "Capture enregistrée : {} (dossier non retenu)"
+msgstr "Frame saved: {} (folder not saved)"
+
+msgid "Choisir où enregistrer les captures"
+msgstr "Choose where to save captures"
+
+msgid "Lors de votre première capture, choisissez un dossier. Utsushi le retiendra pour les suivantes (modifiable dans les préférences). Nom neutre : {}"
+msgstr "For your first capture, choose a folder. Utsushi will remember it for the next ones (changeable in preferences). Neutral name: {}"
+
+msgid "Choisir un dossier et enregistrer"
+msgstr "Choose a folder and save"
+
+msgid "Dossier des captures introuvable"
+msgstr "Captures folder not found"
+
+msgid "Le dossier retenu n'existe plus ou ne peut pas être utilisé. Aucun fichier n'a été enregistré."
+msgstr "The remembered folder no longer exists or cannot be used. No file was saved."
+
+msgid "Choisir un autre dossier"
+msgstr "Choose another folder"
+
+msgid "Annuler la capture d'image"
+msgstr "Cancel image capture"
+
+msgid "Bouton suivant de l'écran de capture"
+msgstr "Next button of the capture prompt"
