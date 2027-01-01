@@ -62,6 +62,8 @@ const FILE: &[Item] = &[
     Action(ActionId::PreviousFile),
     Separator,
     Action(ActionId::Properties),
+    Action(ActionId::CaptureImage),
+    Action(ActionId::CopyImage),
     Action(ActionId::OpenLocation),
     Action(ActionId::CloseFile),
 ];
@@ -131,6 +133,8 @@ const CONTEXT: &[Item] = &[
     Action(ActionId::TogglePlaylist),
     Action(ActionId::ToggleChapters),
     Action(ActionId::Properties),
+    Action(ActionId::CaptureImage),
+    Action(ActionId::CopyImage),
     Action(ActionId::Shortcuts),
 ];
 

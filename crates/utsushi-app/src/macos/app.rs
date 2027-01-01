@@ -271,6 +271,8 @@ pub struct App {
     mtm: MainThreadMarker,
     model: RefCell<Model>,
     storage: Storage,
+    capture_in_flight: crate::capture::CaptureInFlight,
+    pending_capture: RefCell<Option<(utsushi_render::Capture, crate::capture::CaptureFlightGuard)>>,
     settings: Cell<Settings>,
     theme: RefCell<Theme>,
     /// Arrêté avant que la vue ne soit libérée.
@@ -360,6 +362,8 @@ impl App {
             window,
             mtm,
             model: RefCell::new(model),
+            capture_in_flight: crate::capture::CaptureInFlight::new(),
+            pending_capture: RefCell::new(None),
             settings: Cell::new(settings),
             theme: RefCell::new(theme),
             engine: RefCell::new(Some(engine)),
@@ -535,6 +539,13 @@ impl App {
         main.on_dismiss_fault(button(|app| app.storage.dismiss(Notice::FaultyFile)));
         main.on_dismiss_storage_notice(button(|app| app.storage.dismiss(Notice::NoFolder)));
         main.on_add_excluded(button(App::exclude_folder));
+        main.on_choose_capture_dir(button(App::choose_capture_dir));
+        main.on_clear_capture_dir(button(|app| {
+            let _ = app.storage.set_capture_dir(None);
+            app.storage.show(&app.main);
+        }));
+        main.on_capture_prompt_choose(button(App::on_capture_prompt_choose));
+        main.on_capture_prompt_cancel(button(App::on_capture_prompt_cancel));
         main.on_retry_excluded(button(|app| {
             app.storage.change_exclusions(|data| {
                 data.reload_exclusions();
@@ -664,6 +675,10 @@ impl App {
     /// Une ligne de menu ou sa touche. ⌘W ferme d'abord ce qui est devant : un panneau, puis le fichier, puis la fenêtre.
     fn on_menu(&self, action: ActionId) {
         self.on_activity();
+        // Les raccourcis ⌘ ne passent pas par la table des touches : l'ecran de capture les arrete ici, sauf ⌘W.
+        if self.model.borrow().is_capture_prompt_shown() && action != ActionId::CloseFile {
+            return;
+        }
         if action != ActionId::CloseFile {
             return self.change(|model| model.perform(action));
         }
@@ -686,6 +701,7 @@ impl App {
         let closing = {
             let model = self.model.borrow();
             match model.screen() {
+                _ if model.is_capture_prompt_shown() => Some(ActionId::CancelCapturePrompt),
                 _ if model.preferences_open() => Some(ActionId::ClosePreferences),
                 _ if model.error().is_some() => Some(ActionId::DismissError),
                 Screen::Empty => None,
@@ -786,7 +802,10 @@ impl App {
                     let is_on_top = self.settings.get().is_always_on_top;
                     self.on_preference("always-on-top", i32::from(!is_on_top));
                 }
-                Effect::OpenPreferences => self.storage.open_panel(&self.main),
+                Effect::OpenPreferences => {
+                    self.cancel_pending_capture();
+                    self.storage.open_panel(&self.main);
+                }
                 Effect::NextFile => self.open_neighbor(Direction::Next),
                 Effect::PreviousFile => self.open_neighbor(Direction::Previous),
                 Effect::OpenLocation => self.open_location(),
@@ -814,6 +833,10 @@ impl App {
                 | Effect::NextSubtitleTrack => {}
                 Effect::ScaleWindow(_) => {}
                 Effect::SetIntro(_) => {}
+                Effect::CaptureImage => self.capture_image_to_file(),
+                Effect::CopyImage => self.copy_image_to_clipboard(),
+                Effect::CancelCapturePrompt => self.cancel_pending_capture(),
+                Effect::CycleCapturePromptFocus => self.main.invoke_cycle_capture_prompt_focus(),
             }
         }
         self.resume_playback();
@@ -880,6 +903,7 @@ impl App {
     }
 
     fn open_file(&self, path: PathBuf) {
+        self.cancel_pending_capture();
         self.clear_folder_notice();
         self.main.set_error_ignored_count(0);
         // Même contrôle que la ligne de commande (C42).
@@ -951,6 +975,7 @@ impl App {
     }
 
     fn close_file(&self) {
+        self.cancel_pending_capture();
         self.leave_file();
         self.send(EngineCommand::Close);
         self.bitrate_timer.stop();
@@ -1149,6 +1174,7 @@ impl App {
     }
 
     fn on_failed(&self, error: UserError) {
+        self.cancel_pending_capture();
         if let Some(index) = self.playlist_opening.take()
             && !self.playlist.borrow().is_empty()
         {
@@ -1272,6 +1298,7 @@ impl App {
             "limited" => texts.invoke_limited(message.amount(), message.requested()),
             "chapter" => texts.invoke_chapter(message.amount(), message.requested(), message.detail().into()),
             "audio-track" => texts.invoke_audio_track(message.detail().into(), message.amount(), message.requested()),
+            "capture-saved" => texts.invoke_capture_saved(message.detail().into(), message.amount()),
             kind => texts.invoke_osd(kind.into(), message.amount()),
         };
         self.osd.borrow_mut().show(message, self.now());
@@ -1400,7 +1427,7 @@ impl App {
     }
 
     fn show_bar(&self) {
-        if !self.is_settled_in_fullscreen() {
+        if !self.is_settled_in_fullscreen() || self.main.get_capture_prompt() != 0 {
             return;
         }
         let frame = bottom_strip(self.window.frame(), BAR_HEIGHT, BAR_MARGIN);
@@ -1460,7 +1487,22 @@ impl App {
         }
     }
 
+    /// Indique si la barre du plein ecran est actuellement la fenetre cle (a lire avant `hide_bar`).
+    fn bar_has_foreground(&self) -> bool {
+        self.bar.borrow().as_ref().is_some_and(ChildWindow::is_key)
+    }
+
+    /// Rend le premier plan a la fenetre du lecteur si la barre etait la fenetre cle avant d'etre masquee.
+    fn return_foreground_from_bar(&self, bar_had_foreground: bool) {
+        if bar_had_foreground {
+            self.window.makeKeyAndOrderFront(None);
+        }
+    }
+
     fn focus_bar(&self) {
+        if self.main.get_capture_prompt() != 0 {
+            return;
+        }
         self.on_activity();
         self.show_bar();
         if let Some(bar) = self.bar.borrow().as_ref() {
@@ -1648,6 +1690,166 @@ impl App {
         system::pick(&self.window, Pick::Folder, &prompt, then);
     }
 
+    fn choose_capture_dir(&self) {
+        let prompt = self.main.global::<Texts>().get_dialog_capture_folder();
+        let then = self.callback(|app, path: PathBuf| {
+            let _ = app.storage.set_capture_dir(Some(path));
+            app.storage.show(&app.main);
+        });
+        system::pick(&self.window, Pick::Folder, &prompt, then);
+    }
+
+    fn capture_image_to_file(&self) {
+        let Some(flight_guard) = self.capture_in_flight.try_acquire() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(EngineCommand::Capture(tx));
+        let _ = std::thread::Builder::new().name("utsushi-capture-wait".into()).spawn(move || {
+            let Ok(result) = rx.recv() else { return };
+            match result {
+                Ok(capture) => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(move |app| app.on_capture_ready_for_file(capture, flight_guard));
+                    });
+                }
+                Err(utsushi_render::RenderError::NothingToShow) => {}
+                Err(_) => {
+                    drop(flight_guard);
+                    let _ = slint::invoke_from_event_loop(|| {
+                        with_app(|app| {
+                            app.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed))
+                        });
+                    });
+                }
+            }
+        });
+    }
+
+    fn open_capture_prompt(
+        &self,
+        kind: i32,
+        sample: Option<String>,
+        capture: utsushi_render::Capture,
+        flight_guard: crate::capture::CaptureFlightGuard,
+    ) {
+        let is_fullscreen = {
+            let mut model = self.model.borrow_mut();
+            if !model.has_video() || model.preferences_open() {
+                return;
+            }
+            model.set_capture_prompt_open(true);
+            model.is_fullscreen()
+        };
+        if let Some(sample) = sample {
+            self.main.set_capture_prompt_sample(sample.into());
+        }
+        *self.pending_capture.borrow_mut() = Some((capture, flight_guard));
+        self.main.set_capture_prompt(kind);
+        if is_fullscreen {
+            let bar_had_foreground = self.bar_has_foreground();
+            self.hide_bar();
+            self.return_foreground_from_bar(bar_had_foreground);
+        }
+        if kind == 2 {
+            self.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::FolderMissing));
+        }
+    }
+
+    fn cancel_pending_capture(&self) {
+        self.model.borrow_mut().set_capture_prompt_open(false);
+        self.main.set_capture_prompt(0);
+        *self.pending_capture.borrow_mut() = None;
+    }
+
+    fn on_capture_ready_for_file(
+        &self,
+        capture: utsushi_render::Capture,
+        flight_guard: crate::capture::CaptureFlightGuard,
+    ) {
+        match self.storage.capture_dir() {
+            None => {
+                let sample = crate::capture::capture_filename(crate::capture::current_local_timestamp(), None);
+                self.open_capture_prompt(1, Some(sample), capture, flight_guard);
+            }
+            Some(dir) if !dir.is_dir() => {
+                self.open_capture_prompt(2, None, capture, flight_guard);
+            }
+            Some(dir) => self.save_captured_frame(capture, dir, 0, flight_guard),
+        }
+    }
+
+    fn save_captured_frame(
+        &self,
+        capture: utsushi_render::Capture,
+        dir: PathBuf,
+        note: u8,
+        flight_guard: crate::capture::CaptureFlightGuard,
+    ) {
+        crate::capture::spawn_capture_save(capture, dir, note, move |outcome| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(move |app| match outcome {
+                    crate::capture::CaptureSaveOutcome::Saved(msg) | crate::capture::CaptureSaveOutcome::Error(msg) => {
+                        drop(flight_guard);
+                        app.show_osd(msg);
+                    }
+                    crate::capture::CaptureSaveOutcome::FolderMissing(cap) => {
+                        app.open_capture_prompt(2, None, cap, flight_guard);
+                    }
+                });
+            });
+        });
+    }
+
+    fn on_capture_prompt_choose(&self) {
+        self.model.borrow_mut().set_capture_prompt_open(false);
+        self.main.set_capture_prompt(0);
+        if self.pending_capture.borrow().is_none() {
+            return;
+        }
+        let prompt = self.main.global::<Texts>().get_dialog_capture_folder();
+        let then = self.callback(|app, choice: Option<PathBuf>| {
+            let Some((capture, flight_guard)) = app.pending_capture.borrow_mut().take() else { return };
+            let Some(dir) = choice else {
+                drop(flight_guard);
+                return;
+            };
+            let saved = app.storage.set_capture_dir(Some(dir.clone()));
+            app.storage.show(&app.main);
+            let note = crate::capture::capture_dir_save_note(saved);
+            app.save_captured_frame(capture, dir, note, flight_guard);
+        });
+        system::pick_optional(&self.window, Pick::Folder, &prompt, then);
+    }
+
+    fn on_capture_prompt_cancel(&self) {
+        self.cancel_pending_capture();
+    }
+
+    fn copy_image_to_clipboard(&self) {
+        let Some(flight_guard) = self.capture_in_flight.try_acquire() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(EngineCommand::Capture(tx));
+        let _ = std::thread::Builder::new().name("utsushi-capture-wait".into()).spawn(move || {
+            let Ok(result) = rx.recv() else { return };
+            match result {
+                Ok(capture) => crate::capture::spawn_capture_copy(capture, move |msg| {
+                    drop(flight_guard);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(move |app| app.show_osd(msg));
+                    });
+                }),
+                Err(utsushi_render::RenderError::NothingToShow) => {}
+                Err(_) => {
+                    drop(flight_guard);
+                    let _ = slint::invoke_from_event_loop(|| {
+                        with_app(|app| {
+                            app.show_osd(OsdMessage::CaptureError(utsushi_ui::osd::CaptureErrorKind::Failed))
+                        });
+                    });
+                }
+            }
+        });
+    }
+
     fn menu_labels(&self) -> impl Fn(&str) -> String {
         let main = self.main.clone_strong();
         move |name| main.global::<Texts>().invoke_mac_menu(name.into()).into()
@@ -1693,6 +1895,7 @@ impl App {
             | ActionId::Properties
             | ActionId::CloseFile
             | ActionId::ToggleAlwaysOnTop => true,
+            ActionId::CaptureImage | ActionId::CopyImage => model.has_video(),
             ActionId::TogglePlaylist => !model.playlist().is_empty(),
             ActionId::ToggleChapters => {
                 model.video_interactive() && !model.is_minimal() && !model.chapters().is_empty()
@@ -1738,6 +1941,7 @@ impl App {
 
     /// Le moteur s'arrête avant que la vue ne disparaisse.
     fn shut_down(&self) {
+        self.cancel_pending_capture();
         self.save_session();
         self.guard.borrow_mut().update(false);
         self.idle_timer.stop();

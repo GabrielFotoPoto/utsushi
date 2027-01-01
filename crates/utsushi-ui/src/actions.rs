@@ -144,10 +144,18 @@ pub enum ActionId {
     WindowScale100,
     WindowScale150,
     WindowScale200,
+    /// Enregistre l'image courante en PNG (Ctrl+S, issue #75).
+    CaptureImage,
+    /// Copie l'image courante dans le presse-papiers (Ctrl+C hors champ texte, issue #75).
+    CopyImage,
+    /// Annule l'ecran de choix du dossier de capture (Echap, sans quitter le plein ecran).
+    CancelCapturePrompt,
+    /// Passe d'un bouton a l'autre de l'ecran de choix du dossier de capture (Tab et Maj+Tab).
+    CycleCapturePromptFocus,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 79] = [
+    pub const ALL: [ActionId; 83] = [
         ActionId::Open,
         ActionId::PlayPause,
         ActionId::Back,
@@ -227,6 +235,10 @@ impl ActionId {
         ActionId::WindowScale100,
         ActionId::WindowScale150,
         ActionId::WindowScale200,
+        ActionId::CaptureImage,
+        ActionId::CopyImage,
+        ActionId::CancelCapturePrompt,
+        ActionId::CycleCapturePromptFocus,
     ];
 
     /// Nom stable (celui d'un futur fichier de réglage des raccourcis).
@@ -311,6 +323,10 @@ impl ActionId {
             ActionId::WindowScale100 => "window-scale-original",
             ActionId::WindowScale150 => "window-scale-larger",
             ActionId::WindowScale200 => "window-scale-double",
+            ActionId::CaptureImage => "capture-image",
+            ActionId::CopyImage => "copy-image",
+            ActionId::CancelCapturePrompt => "cancel-capture-prompt",
+            ActionId::CycleCapturePromptFocus => "cycle-capture-prompt-focus",
         }
     }
 
@@ -520,6 +536,8 @@ pub enum Context {
     ChaptersFocused,
     /// Le panneau des chapitres est ouvert (#76) : Échap le ferme avant le plein écran.
     ChaptersShown,
+    /// L'ecran de choix du dossier de capture est ouvert (issue #75) : il est modal, seules ses liaisons agissent.
+    CapturePromptShown,
     Fullscreen,
     /// Plein écran, focus clavier **hors** de la barre : Tab y entre (dans la barre, Tab parcourt ses contrôles).
     FullscreenOutsideBar,
@@ -547,6 +565,8 @@ pub struct ContextState {
     pub chapters_shown: bool,
     /// La liste des chapitres a le focus clavier (#76).
     pub chapters_focused: bool,
+    /// L'ecran de choix du dossier de capture est ouvert (issue #75).
+    pub capture_prompt_shown: bool,
     pub fullscreen: bool,
     /// Un contrôle de la barre du plein écran a le focus clavier (C37).
     pub bar_focused: bool,
@@ -558,6 +578,8 @@ pub struct ContextState {
 
 impl ContextState {
     fn active(self) -> impl Iterator<Item = Context> {
+        // Ecran modal : rien de ce qui est derriere lui ne recoit de touche ni de geste.
+        let is_modal = self.capture_prompt_shown;
         [
             self.shortcuts_shown.then_some(Context::ShortcutsShown),
             self.properties_shown.then_some(Context::PropertiesShown),
@@ -567,6 +589,7 @@ impl ContextState {
             self.end_choice_shown.then_some(Context::EndChoiceShown),
             (self.playlist_shown && self.playlist_focused).then_some(Context::PlaylistFocused),
             self.playlist_shown.then_some(Context::PlaylistShown),
+            self.capture_prompt_shown.then_some(Context::CapturePromptShown),
             (self.chapters_shown && self.chapters_focused).then_some(Context::ChaptersFocused),
             self.chapters_shown.then_some(Context::ChaptersShown),
             (self.fullscreen && !self.bar_focused).then_some(Context::FullscreenOutsideBar),
@@ -584,6 +607,7 @@ impl ContextState {
         ]
         .into_iter()
         .flatten()
+        .filter(move |&context| !is_modal || context == Context::CapturePromptShown)
     }
 }
 
@@ -624,9 +648,14 @@ pub struct ActionTable {
 }
 
 /// Liaisons par défaut (seule lettre sans modificateur : M pour muet, #70).
-pub const DEFAULT_BINDINGS: [Entry<'static>; 98] = [
+pub const DEFAULT_BINDINGS: [Entry<'static>; 103] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
+    ("Ctrl+S", Context::Always, "capture-image"),
+    ("Ctrl+C", Context::NoControlFocus, "copy-image"),
+    ("Escape", Context::CapturePromptShown, "cancel-capture-prompt"),
+    ("Tab", Context::CapturePromptShown, "cycle-capture-prompt-focus"),
+    ("Shift+Tab", Context::CapturePromptShown, "cycle-capture-prompt-focus"),
     ("Ctrl+P", Context::Always, "properties"),
     ("Ctrl+Shift+P", Context::Always, "toggle-playlist"),
     ("Ctrl+Shift+S", Context::Always, "toggle-playlist-shuffle"),
@@ -729,9 +758,11 @@ pub const DEFAULT_BINDINGS: [Entry<'static>; 98] = [
 
 /// Liaisons de macOS (maquette M.7). « Ctrl » y est la touche ⌘ : Slint la livre ainsi. Le plein
 /// écran, ⌃⌘F, n'est que dans la barre des menus ([`MacShortcut::of`]).
-pub const MACOS_BINDINGS: [Entry<'static>; 76] = [
+pub const MACOS_BINDINGS: [Entry<'static>; 81] = [
     ("Ctrl+O", Context::Always, "open"),
     ("Ctrl+Shift+O", Context::Always, "open-folder"),
+    ("Ctrl+S", Context::Always, "capture-image"),
+    ("Ctrl+C", Context::NoControlFocus, "copy-image"),
     ("Ctrl+Alt+Right", Context::Always, "next-file"),
     ("Ctrl+Alt+Left", Context::Always, "previous-file"),
     ("Ctrl+I", Context::Always, "properties"),
@@ -796,6 +827,9 @@ pub const MACOS_BINDINGS: [Entry<'static>; 76] = [
     ("Left", Context::EndChoiceShown, "end-choice-left"),
     ("Right", Context::EndChoiceShown, "end-choice-right"),
     ("Enter", Context::EndChoiceShown, "end-choice-confirm"),
+    ("Escape", Context::CapturePromptShown, "cancel-capture-prompt"),
+    ("Tab", Context::CapturePromptShown, "cycle-capture-prompt-focus"),
+    ("Shift+Tab", Context::CapturePromptShown, "cycle-capture-prompt-focus"),
     ("Escape", Context::EndChoiceShown, "close-end-choice"),
     ("Escape", Context::ShortcutsShown, "close-shortcuts"),
     ("Escape", Context::PropertiesShown, "close-properties"),
@@ -1040,11 +1074,14 @@ pub fn input_from_slint(text: &str, modifiers: Modifiers) -> Option<Input> {
         (Key::Return, KeyCode::Enter),
         (Key::Escape, KeyCode::Escape),
         (Key::Tab, KeyCode::Tab),
+        (Key::Backtab, KeyCode::Tab),
         (Key::Backspace, KeyCode::Backspace),
         (Key::Menu, KeyCode::Menu),
     ];
-    if let Some((_, code)) = special.iter().find(|(key, _)| char::from(*key) == c) {
-        return Some(Input::Key(*code, modifiers));
+    if let Some((key, code)) = special.iter().find(|(key, _)| char::from(*key) == c) {
+        // Maj+Tab arrive sous son propre caractere : il reste Tab avec Maj.
+        let shift = modifiers.shift || char::from(*key) == char::from(Key::Backtab);
+        return Some(Input::Key(*code, Modifiers { shift, ..modifiers }));
     }
     let function =
         [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12];
@@ -1145,6 +1182,30 @@ mod tests {
         ];
         for (action, key) in mockup {
             assert_eq!(MacShortcut::of(&table, action).map(|key| key.to_string()).as_deref(), Some(key), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn echap_annule_la_capture_sans_quitter_le_plein_ecran_sur_windows_et_macos() {
+        let escape = Input::parse("Escape").expect("touche Escape");
+        let in_fullscreen_prompt =
+            ContextState { capture_prompt_shown: true, fullscreen: true, ..ContextState::default() };
+        let in_windowed_prompt = ContextState { capture_prompt_shown: true, ..ContextState::default() };
+
+        for (label, table) in [
+            ("Windows (DEFAULT_BINDINGS)", ActionTable::standard().expect("table Windows valide")),
+            ("macOS (MACOS_BINDINGS)", ActionTable::macos().expect("table macOS valide")),
+        ] {
+            assert_eq!(
+                table.resolve(escape, in_fullscreen_prompt),
+                Some(ActionId::CancelCapturePrompt),
+                "{label} : Echap pendant l'ecran de choix en plein ecran doit annuler la capture, pas quitter le plein ecran"
+            );
+            assert_eq!(
+                table.resolve(escape, in_windowed_prompt),
+                Some(ActionId::CancelCapturePrompt),
+                "{label} : Echap pendant l'ecran de choix en fenetre doit annuler la capture"
+            );
         }
     }
 

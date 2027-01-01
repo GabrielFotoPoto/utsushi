@@ -169,6 +169,14 @@ pub enum Effect {
     ScaleWindow(u32),
     /// Retenir ce début, en secondes, pour le dossier du fichier affiché (saisie directe du début).
     SetIntro(u32),
+    /// Enregistrer l'image courante en PNG (issue #75).
+    CaptureImage,
+    /// Copier l'image courante dans le presse-papiers (issue #75).
+    CopyImage,
+    /// Annuler l'ecran de choix du dossier de capture (issue #75).
+    CancelCapturePrompt,
+    /// Passer au bouton suivant de l'ecran de choix du dossier de capture.
+    CycleCapturePromptFocus,
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -274,6 +282,7 @@ pub struct Model {
     shortcuts_open: bool,
     bar_focused: bool,
     control_focused: bool,
+    capture_prompt_open: bool,
     seek_serial: u32,
     click: Option<ClickSnapshot>,
     /// Erreur affichée **par-dessus** la vidéo ouverte (2.4, C82) : le fichier reste ouvert, en pause.
@@ -326,6 +335,7 @@ impl Model {
             shortcuts_open: false,
             bar_focused: false,
             control_focused: false,
+            capture_prompt_open: false,
             seek_serial: 0,
             click: None,
             notice: None,
@@ -633,6 +643,16 @@ impl Model {
         self.control_focused = focused;
     }
 
+    /// Indique si l'ecran de choix du dossier de capture est ouvert : Echap l'annule sans quitter le plein ecran.
+    pub fn set_capture_prompt_open(&mut self, open: bool) {
+        self.capture_prompt_open = open;
+    }
+
+    /// Vrai quand l'ecran de choix est affiche : il est modal (les preferences le masquent).
+    pub fn is_capture_prompt_shown(&self) -> bool {
+        self.context().capture_prompt_shown
+    }
+
     /// Entrer ou sortir du plein écran : la barre n'a plus le focus (elle est masquée ou pas encore montrée).
     fn set_fullscreen(&mut self, on: bool) {
         if on {
@@ -658,6 +678,7 @@ impl Model {
             playlist_focused: playlist_visible && self.playlist.is_list_focused(),
             chapters_shown: chapters_visible,
             chapters_focused: chapters_visible && self.chapters_focused,
+            capture_prompt_shown: self.capture_prompt_open && !self.preferences_open,
             fullscreen: self.fullscreen,
             bar_focused: self.bar_focused,
             minimal: self.minimal,
@@ -694,6 +715,8 @@ impl Model {
                     | ActionId::TogglePlaylist
                     | ActionId::TogglePlaylistShuffle
                     | ActionId::ToggleChapters
+                    | ActionId::CaptureImage
+                    | ActionId::CopyImage
             )
         {
             return Vec::new();
@@ -1011,6 +1034,23 @@ impl Model {
             ActionId::WindowScale100 => self.on_video(Effect::ScaleWindow(100)),
             ActionId::WindowScale150 => self.on_video(Effect::ScaleWindow(150)),
             ActionId::WindowScale200 => self.on_video(Effect::ScaleWindow(200)),
+            ActionId::CaptureImage => self.on_video(Effect::CaptureImage),
+            ActionId::CopyImage => self.on_video(Effect::CopyImage),
+            ActionId::CancelCapturePrompt => {
+                if self.capture_prompt_open {
+                    self.capture_prompt_open = false;
+                    vec![Effect::CancelCapturePrompt]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::CycleCapturePromptFocus => {
+                if self.capture_prompt_open {
+                    vec![Effect::CycleCapturePromptFocus]
+                } else {
+                    Vec::new()
+                }
+            }
             ActionId::CloseProperties => Vec::new(),
         }
     }

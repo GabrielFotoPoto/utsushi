@@ -1594,3 +1594,79 @@ msgstr "Ouvrir un fichier audio"
 
 msgid "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
 msgstr "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
+
+
+msgid "Capturer l'image..."
+msgstr "Capturer l'image..."
+
+msgid "Capturer l'image (PNG)"
+msgstr "Capturer l'image (PNG)"
+
+msgid "Copier l'image"
+msgstr "Copier l'image"
+
+msgid "Capture enregistrée : {}"
+msgstr "Capture enregistrée : {}"
+
+msgid "Image copiée dans le presse-papiers."
+msgstr "Image copiée dans le presse-papiers."
+
+msgid "Enregistrement impossible : le dossier choisi est introuvable."
+msgstr "Enregistrement impossible : le dossier choisi est introuvable."
+
+msgid "Enregistrement impossible : le dossier choisi est protégé en écriture."
+msgstr "Enregistrement impossible : le dossier choisi est protégé en écriture."
+
+msgid "Enregistrement impossible : espace disque insuffisant."
+msgstr "Enregistrement impossible : espace disque insuffisant."
+
+msgid "Copie dans le presse-papiers impossible."
+msgstr "Copie dans le presse-papiers impossible."
+
+msgid "Enregistrement de la capture impossible."
+msgstr "Enregistrement de la capture impossible."
+
+msgid "Choisir le dossier des captures d'image"
+msgstr "Choisir le dossier des captures d'image"
+
+msgid "Captures d'image"
+msgstr "Captures d'image"
+
+msgid "Aucun dossier choisi (demandé à la première capture)"
+msgstr "Aucun dossier choisi (demandé à la première capture)"
+
+msgid "Choisir un dossier..."
+msgstr "Choisir un dossier..."
+
+msgid "Oublier le dossier"
+msgstr "Oublier le dossier"
+
+msgid "Capture enregistrée : {} (dossier non retenu en mode privé)"
+msgstr "Capture enregistrée : {} (dossier non retenu en mode privé)"
+
+msgid "Capture enregistrée : {} (dossier non retenu)"
+msgstr "Capture enregistrée : {} (dossier non retenu)"
+
+msgid "Choisir où enregistrer les captures"
+msgstr "Choisir où enregistrer les captures"
+
+msgid "Lors de votre première capture, choisissez un dossier. Utsushi le retiendra pour les suivantes (modifiable dans les préférences). Nom neutre : {}"
+msgstr "Lors de votre première capture, choisissez un dossier. Utsushi le retiendra pour les suivantes (modifiable dans les préférences). Nom neutre : {}"
+
+msgid "Choisir un dossier et enregistrer"
+msgstr "Choisir un dossier et enregistrer"
+
+msgid "Dossier des captures introuvable"
+msgstr "Dossier des captures introuvable"
+
+msgid "Le dossier retenu n'existe plus ou ne peut pas être utilisé. Aucun fichier n'a été enregistré."
+msgstr "Le dossier retenu n'existe plus ou ne peut pas être utilisé. Aucun fichier n'a été enregistré."
+
+msgid "Choisir un autre dossier"
+msgstr "Choisir un autre dossier"
+
+msgid "Annuler la capture d'image"
+msgstr "Annuler la capture d'image"
+
+msgid "Bouton suivant de l'écran de capture"
+msgstr "Bouton suivant de l'écran de capture"

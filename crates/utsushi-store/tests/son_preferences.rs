@@ -64,6 +64,7 @@ audio_remember = false
         subtitle_choice: Some(SubtitleChoice { kind: SubtitleKind::Forced, shown: true }),
         audio_language: Some(SubtitleLanguage::ENGLISH),
         remember_audio: false,
+        capture_dir: None,
         audio_clear_voices: false,
         audio_clear_voices_db: 4,
         audio_night_mode: false,

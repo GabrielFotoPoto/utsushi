@@ -185,6 +185,8 @@ pub enum Command {
     },
     /// Réactive la piste audio externe déjà chargée pour la vidéo en cours (lot Son 0.5).
     SelectExternalAudio,
+    /// Relit l'image affichee a la taille d'origine corrigee du SAR (issue #75) : hors fil d'interface.
+    Capture(Sender<Result<utsushi_render::Capture, RenderError>>),
     Shutdown,
 }
 
@@ -224,6 +226,7 @@ impl std::fmt::Debug for Command {
                 .field("session_serial", session_serial)
                 .finish_non_exhaustive(),
             Self::SelectExternalAudio => f.write_str("SelectExternalAudio"),
+            Self::Capture(_) => f.write_str("Capture"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -993,6 +996,11 @@ impl Worker {
                 if let Err(kind) = self.request_stats() {
                     self.fail(kind);
                 }
+            }
+            Command::Capture(reply) => {
+                let result =
+                    self.renderer.as_mut().ok_or(RenderError::NothingToShow).and_then(Renderer::capture_display);
+                let _ = reply.send(result);
             }
             Command::Shutdown => return false,
         }

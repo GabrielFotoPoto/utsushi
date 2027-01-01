@@ -111,6 +111,8 @@ export component MenuWindow inherits Window {
         : kind == "toggle-playlist" ? Texts.menu-show-playlist
         : kind == "toggle-chapters" ? Texts.menu-show-chapters
         : kind == "properties" ? Texts.menu-properties
+        : kind == "capture-image" ? Texts.menu-capture-image
+        : kind == "copy-image" ? Texts.menu-copy-image
         : Texts.menu-shortcuts
     }
 
@@ -143,7 +145,7 @@ export component MenuWindow inherits Window {
         row.kind == "audio-track" ? Texts.menu-track-note(row.reason, row.detail)
         : row.kind == "subtitles-embedded" ? Texts.menu-subtitle-note(row.reason, row.detail)
         : row.kind == "open-subtitles" ? Texts.menu-subtitles-need-video
-        : row.kind == "intro-submenu" || row.kind == "scale-submenu" ? Texts.menu-subtitles-need-video
+        : row.kind == "intro-submenu" || row.kind == "scale-submenu" || row.kind == "capture-image" || row.kind == "copy-image" ? Texts.menu-subtitles-need-video
         : row.kind == "window-scale-quarter" || row.kind == "window-scale-half" || row.kind == "window-scale-original" || row.kind == "window-scale-larger" || row.kind == "window-scale-double" ? Texts.menu-scale-too-small
         : row.kind == "intro-set" ? Texts.menu-intro-range
         : row.kind == "intro-forget" ? Texts.menu-intro-none
