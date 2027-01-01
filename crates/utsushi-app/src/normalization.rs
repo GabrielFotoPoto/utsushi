@@ -389,8 +389,8 @@ mod tests {
 
     impl MeasureRunner for StubRunner {
         fn measure(&self, _file: File, track_id: Option<u32>, cancelled: Arc<AtomicBool>) -> Option<LoudnessMeasure> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
             self.tracks.lock().expect("lock").push(track_id);
+            self.calls.fetch_add(1, Ordering::SeqCst);
             if !self.delay.is_zero() {
                 let start = Instant::now();
                 while start.elapsed() < self.delay {
@@ -463,6 +463,12 @@ mod tests {
         let file2 = dummy_file();
 
         let _ = ctrl.start_source(&file1, Some(1));
+        // Attendre que le premier fil ait effectivement demarre pour eviter toute course d'ordonnancement.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runner.calls.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < deadline, "timeout en attente du demarrage du premier fil");
+            thread::sleep(Duration::from_millis(2));
+        }
         // On passe au fichier 2 avant que le resultat du fichier 1 n'arrive.
         *runner.reply.lock().expect("lock") = Some(LoudnessMeasure { integrated_lufs: -12.0, true_peak_dbtp: -2.0 });
         let start2 = ctrl.start_source(&file2, Some(2));
