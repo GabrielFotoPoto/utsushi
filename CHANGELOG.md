@@ -4,6 +4,24 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.7.0-rc.1] - 2027-01-01
+
+Première pré-version 0.7.0 pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé (pas de vrai Mac sur cette pré-version), macOS 15 (minimum annoncé) jamais essayé. La version finale en cours reste `v0.6.0`.
+
+**À savoir**
+
+- **Même volume pour tous les fichiers (Windows)** : Utsushi mesure désormais le niveau sonore à l'ouverture d'un fichier (et à chaque changement de piste audio, interne ou externe) puis ajuste le volume en douceur pour garder un niveau homogène d'un fichier à l'autre. Le réglage « Même volume pour tous les fichiers » est **actif par défaut** (avec « Volume visé » à -18 LUFS / « Normal », réglable de -23 à -16 LUFS dans Préférences > Audio, et bascule rapide dans le menu Audio avec l'état « analyse en cours », « sans effet sur ce fichier » ou le gain appliqué en dB). Comme les autres réglages du son, l'interface de ces réglages vise Windows seulement dans cette pré-version (le paquet macOS suit le même numéro de version).
+- **Retour à la `0.6.0` après avoir changé ces réglages** : `preferences.toml` reste en version 4, et les clés `audio_normalize` et `audio_normalize_target` ne sont écrites que si elles diffèrent de leur valeur par défaut (`true` et `-18`). Tant que vous laissez ces réglages par défaut, la `0.6.0` relit le fichier normalement. Après modification de ces réglages, une version plus ancienne refuse le fichier de préférences (clé inconnue), repart des réglages par défaut (mode privé désactivé) et conserve le fichier intact sans l'écraser (rien n'est écrit tant que vous ne choisissez pas de le remplacer). Gardez une copie de `preferences.toml` avant mise à jour si vous comptez revenir en `0.6.0`.
+- **Non vérifié** : non essayé à l'oreille (écoute réelle de la normalisation du volume, des rampes et de la sortie Bluetooth), vrai Mac (compilation et exécution macOS vérifiées par la CI macOS), essais ouvrant la sortie audio WASAPI ou de vraies fenêtres en local sur cette pré-version, retour en `0.6.0` sur un binaire réel (vérifié par lecture du code), scripts d'installateur / nettoyage / release Windows en local (vérifiés par la CI Windows), Windows 10, macOS 15.
+
+### Ajouté
+
+- **Même volume pour tous les fichiers (#7, Windows)** : mesure du niveau sonore à l'ouverture d'un fichier et à chaque changement de piste audio (interne ou externe) dans un processus son confiné lancé en parallèle sans retarder la lecture, puis ajustement progressif du gain (rampe douce de 6 dB/s à la baisse, 1 dB/s à la montée). Actif par défaut ; réglable dans Préférences > Audio (« Même volume pour tous les fichiers » et « Volume visé » de -23 à -16 LUFS, défaut -18 LUFS / « Normal ») et dans le menu Audio (« Même volume pour tous les fichiers », affichant le gain en dB, « analyse en cours » ou « sans effet sur ce fichier »), avec retours à l'écran en français et en anglais.
+
+### Code, tests et cadrage
+
+- Mesure de sonie EBU R128 et de vraie crête (`ebur128` 0.1.11) dans un second processus son confiné à priorité basse (`--measure`), avec échantillonnage en 40 fenêtres de 10 s au-delà de 7 min, contrat IPC v12 borné (`MeasureAudio` / `AudioLoudness`), délai maximal de 30 s et cible de fuzz `ipc_loudness` (#7, #401).
+
 ## [0.6.0] - 2027-01-01
 
 Version finale pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé (pas de vrai Mac sur cette version), macOS 15 (minimum annoncé) jamais essayé. Elle reprend la `0.6.0-rc.2` avec l'étage de gain interne de la normalisation du volume (#400, sans effet sur le son tant qu'aucune mesure ne l'alimente) et regroupe ici, vus depuis la `0.5.0`, les apports des pré-versions `0.6.0-rc.1` et `0.6.0-rc.2` ; le détail de chacune reste dans le journal de son tag.
