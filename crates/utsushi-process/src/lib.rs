@@ -78,7 +78,9 @@ pub use child::{
 };
 pub use failure::Failure;
 #[cfg(windows)]
-pub use launch::{ChildSpec, Confinement, LaunchStage, Policies, SpawnError, reopen_read_only};
+pub use launch::{
+    ChildSpec, Confinement, LaunchStage, Policies, SpawnError, reopen_read_only, reopen_read_only_random_access,
+};
 #[cfg(windows)]
 #[cfg(any(test, all(feature = "test-faults", debug_assertions)))]
 pub use launch::{ConfinementFault, with_confinement_fault};

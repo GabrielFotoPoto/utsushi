@@ -280,7 +280,7 @@ fn given_saved_audio_tracks_and_positions_when_remember_audio_unchecked_then_tra
         .to_owned();
 
     // Decocher la case « retenir ».
-    let mut prefs = *store.preferences();
+    let mut prefs = store.preferences().clone();
     prefs.remember_audio = false;
     prefs.audio_language = None;
     store.set_preferences(prefs).expect("set prefs");
@@ -303,7 +303,7 @@ fn given_saved_audio_tracks_and_positions_when_remember_audio_unchecked_then_tra
 
     // Meme si on recoche la case apres reouverture, les anciennes pistes ne reviennent pas.
     let mut reopened = Store::open(dir.path(), NOW + 100);
-    let mut prefs = *reopened.preferences();
+    let mut prefs = reopened.preferences().clone();
     prefs.remember_audio = true;
     reopened.set_preferences(prefs).expect("recheck");
     assert_eq!(reopened.resume_audio_track(with_pos), None);
@@ -350,11 +350,11 @@ fn given_private_mode_when_remember_audio_unchecked_then_saved_tracks_are_cleare
 
     // 2. Passage en mode prive et decochage de remember_audio.
     let mut store = Store::open(dir.path(), NOW + 30);
-    let mut private_prefs = *store.preferences();
+    let mut private_prefs = store.preferences().clone();
     private_prefs.private_mode = true;
     assert_eq!(store.set_preferences(private_prefs), Ok(SaveOutcome::NotWritten(NotWritten::PrivateMode)));
 
-    let mut unchecked = *store.preferences();
+    let mut unchecked = store.preferences().clone();
     unchecked.remember_audio = false;
     assert_eq!(store.set_preferences(unchecked), Ok(SaveOutcome::NotWritten(NotWritten::PrivateMode)));
     drop(store);
@@ -425,7 +425,7 @@ fn given_faulty_preferences_when_store_opens_or_unchecked_then_resume_dat_stays_
 
     let mut store = Store::open(dir.path(), NOW + 30);
     assert!(store.prefs_fault().is_some());
-    let mut unchecked = *store.preferences();
+    let mut unchecked = store.preferences().clone();
     unchecked.remember_audio = false;
     assert_eq!(store.set_preferences(unchecked), Ok(SaveOutcome::NotWritten(NotWritten::FaultyFileKept)));
     drop(store);
@@ -501,7 +501,7 @@ fn given_readonly_resume_dat_when_remember_audio_unchecked_then_prefs_saved_erro
 
     let mut guard = RestoreGuard::lock(&dir.path());
 
-    let mut unchecked = *store.preferences();
+    let mut unchecked = store.preferences().clone();
     unchecked.remember_audio = false;
     let res = store.set_preferences(unchecked);
     assert!(matches!(res, Err(StoreError::Io(_))), "l'erreur d'ecriture de resume.dat doit etre signalee : {res:?}");

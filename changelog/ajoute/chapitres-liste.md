@@ -1,0 +1,1 @@
+- Liste interactive des chapitres (`Ctrl+Maj+C`, bouton « Chapitres » dans la barre quand le fichier en contient, entrée « Chapitres... » du menu contextuel grisée sans chapitre) avec navigation clavier sans modifier le volume, repère non coloré du chapitre en cours, défilement jusqu'à 128 chapitres, nettoyage des titres et maintien de la barre en plein écran (#76).

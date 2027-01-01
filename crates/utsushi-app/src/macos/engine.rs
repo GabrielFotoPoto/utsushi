@@ -83,6 +83,8 @@ pub enum Command {
     Stats,
     /// Fermer le fichier, sans erreur.
     Close,
+    /// Relit l'image affichee a la taille d'origine corrigee du SAR (issue #75).
+    Capture(mpsc::Sender<Result<utsushi_render::Capture, RenderError>>),
     Shutdown,
 }
 
@@ -102,6 +104,7 @@ impl fmt::Debug for Command {
             Command::NextAudioTrack => "NextAudioTrack",
             Command::Stats => "Stats",
             Command::Close => "Close",
+            Command::Capture(_) => "Capture",
             Command::Shutdown => "Shutdown",
         })
     }
@@ -297,6 +300,12 @@ impl Worker {
             }
             Command::Seek { serial, .. } => self.serial = serial,
             Command::Volume(percent) => self.config.volume = percent.clamp(0, 100),
+            Command::Capture(reply) => {
+                let result =
+                    self.renderer.as_mut().ok_or(RenderError::NothingToShow).and_then(Renderer::capture_display);
+                let _ = reply.send(result);
+                return Ok(());
+            }
             _ => {}
         }
         let Some(play) = &mut self.play else { return Ok(()) };
@@ -673,8 +682,8 @@ impl Play {
     }
 
     fn prepare(&mut self, pool: &PoolInit, renderer: &mut Renderer) -> Result<(), Stop> {
-        map::check_pool(pool)?;
         let info = self.info.take().ok_or(ErrorKind::DecoderFault)?;
+        map::check_pool(pool, info.container, info.video.as_ref().ok_or(ErrorKind::DecoderFault)?)?;
         let report = renderer.import_pool(pool)?;
         let sar = info.video.and_then(|video| video.sar).map(|sar| (u32::from(sar.num), u32::from(sar.den)));
         let aspect = display_aspect(report.width, report.height, sar);

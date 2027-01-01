@@ -41,7 +41,7 @@ pub enum RenderError {
     PoolAlreadyImported,
     /// Aucune image n'a encore été montrée, ou un seek a rendu les textures.
     NothingToShow,
-    /// Le périphérique graphique est perdu ou détruit : au lot 1, erreur lisible et réouverture (#26).
+    /// Le périphérique graphique est perdu ou détruit : le moteur recrée le rendu et reprend, dans une limite d'essais (#26).
     DeviceLost(String),
     /// Échec de la surface ou du GPU, hors des cas ci-dessus.
     Gpu(String),

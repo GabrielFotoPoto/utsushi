@@ -6,7 +6,8 @@ use std::process::Command;
 
 use utsushi_analyze::corpus::*;
 use utsushi_analyze::corpus_mkv::{build_reference_mkv, hvcc_synthetic};
-use utsushi_analyze::{ProbeError, probe};
+use utsushi_analyze::corpus_mov::{SynthMovSpec, build_synth_mov};
+use utsushi_analyze::{DemuxError, MovDemuxer, ProbeError, probe};
 use utsushi_ipc::{ErrorCode, PixelFormat};
 
 fn mkv(hvcc: &[u8]) -> Vec<u8> {
@@ -36,6 +37,20 @@ fn given_un_mp4_et_un_mov_hevc_10_bits_when_on_sonde_then_p010() {
     for brand in [b"isom", b"qt  "] {
         assert_eq!(pixel_format(mp4_or_mov(brand, &hvcc)), Ok(PixelFormat::P010), "{brand:?}");
     }
+}
+
+/// #215 : la sonde ne dit `Unknown` pour un HEVC de profondeur inconnue que sans `hvcC`, et ce fichier ne se lit pas :
+/// le principal peut donc prendre `Unknown` pour du 8 bits.
+#[test]
+fn given_un_mov_hevc_sans_hvcc_when_ouvert_then_profondeur_inconnue_et_demultiplexage_refuse() {
+    let mov = build_synth_mov(&SynthMovSpec {
+        codec_fourcc: *b"hev1",
+        config_fourcc: *b"free",
+        config_bytes: hvcc_synthetic(1, 2, 2),
+        ..SynthMovSpec::default()
+    });
+    assert_eq!(pixel_format(mov.clone()), Ok(PixelFormat::Unknown));
+    assert!(matches!(MovDemuxer::open(Cursor::new(mov)), Err(DemuxError::MissingCodecPrivate)));
 }
 
 #[test]

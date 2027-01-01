@@ -89,6 +89,12 @@ impl Gpu {
         waited.map(drop).map_err(|e| RenderError::Gpu(format!("attente du GPU : {e}")))
     }
 
+    /// Attend la fin des commandes GPU avec un delai borne.
+    pub(super) fn wait_timeout(&self, timeout: std::time::Duration) -> Result<(), RenderError> {
+        let waited = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(timeout) });
+        waited.map(drop).map_err(|e| RenderError::Gpu(format!("attente du GPU : {e}")))
+    }
+
     pub(super) fn create_surface(&self, window: &WindowTarget) -> Result<wgpu::Surface<'static>, RenderError> {
         let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(window.layer_ptr());
         // SAFETY : `window` tient un `CAMetalLayer` vivant, et wgpu en prend sa propre référence.

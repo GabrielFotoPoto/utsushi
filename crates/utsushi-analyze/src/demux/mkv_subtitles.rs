@@ -332,8 +332,10 @@ impl<R: Read + Seek> MkvDemuxer<R> {
                     .cue_clusters
                     .iter()
                     .any(|(t, list)| *t == slot.track.track_number && !list.is_empty())
-        }) {
-            self.ensure_subtitle_expected_frames()?;
+        }) && let Err(error) = self.ensure_subtitle_expected_frames()
+        {
+            let _ = self.rewind_to_first_cluster();
+            return Err(error);
         }
         self.cursor.grouped = true;
         self.cursor.begin_scan_buffer();
