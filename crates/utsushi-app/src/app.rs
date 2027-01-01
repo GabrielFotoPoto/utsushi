@@ -1882,12 +1882,14 @@ impl App {
 
     /// Choisit le dossier des captures d'image dans les preferences (issue #75).
     fn choose_capture_dir(&self) {
-        let title = self.main.global::<Texts>().get_dialog_capture_folder().to_string();
-        if let Ok(Some(dir)) = dialog::pick_folder(Some(self.main_hwnd), &title) {
-            let saved = self.data.borrow_mut().set_capture_dir(Some(dir));
-            self.note.set(PanelNote::from(saved));
-            self.sync_data();
-        }
+        after_redraw_dialog(|app| {
+            let title = app.main.global::<Texts>().get_dialog_capture_folder().to_string();
+            if let Ok(Some(dir)) = dialog::pick_folder(Some(app.main_hwnd), &title) {
+                let saved = app.data.borrow_mut().set_capture_dir(Some(dir));
+                app.note.set(PanelNote::from(saved));
+                app.sync_data();
+            }
+        });
     }
 
     /// Capture l'image affichee D'ABORD, puis demande le dossier si besoin (maquette etats 4 et 6), puis ecrit (issue #75).
@@ -2007,15 +2009,7 @@ impl App {
         self.model.borrow_mut().set_capture_prompt_open(false);
         self.main.set_capture_prompt(0);
         let Some((capture, flight_guard)) = self.pending_capture.borrow_mut().take() else { return };
-        let mut payload = Some((capture, flight_guard));
-        // Laisser winit traiter le WM_PAINT declenche par `set_capture_prompt(0)` hors `call_event_handler` :
-        // ouvrir le dialogue modal pendant qu'un WM_PAINT est en attente fait boucler winit sur RDW_INTERNALPAINT.
-        Timer::single_shot(Duration::from_millis(20), move || {
-            let Some((capture, flight_guard)) = payload.take() else { return };
-            let Some(app) = APP.with(|slot| slot.borrow().clone()) else {
-                drop(flight_guard);
-                return;
-            };
+        after_redraw_dialog(move |app| {
             let title = app.main.global::<Texts>().get_dialog_capture_folder().to_string();
             let Ok(Some(dir)) = dialog::pick_folder(Some(app.main_hwnd), &title) else {
                 drop(flight_guard);
@@ -2065,15 +2059,17 @@ impl App {
     /// « Ajouter un dossier... » : dialogue de dossier de Windows, puis la liste d'exclusion (C93, C95). Le chemin
     /// choisi n'est ni journalisé ni mis dans un message : seul un code est montré.
     fn add_excluded(&self) {
-        let title = self.main.global::<Texts>().get_dialog_pick_folder().to_string();
-        match dialog::pick_folder(Some(self.main_hwnd), &title) {
-            Ok(Some(dir)) => {
-                let note = self.data.borrow_mut().add_exclusion(&dir);
-                self.after_exclusion(note);
+        after_redraw_dialog(|app| {
+            let title = app.main.global::<Texts>().get_dialog_pick_folder().to_string();
+            match dialog::pick_folder(Some(app.main_hwnd), &title) {
+                Ok(Some(dir)) => {
+                    let note = app.data.borrow_mut().add_exclusion(&dir);
+                    app.after_exclusion(note);
+                }
+                Ok(None) => {}
+                Err(_) => app.after_exclusion(ExclusionNote::NotAFolder),
             }
-            Ok(None) => {}
-            Err(_) => self.after_exclusion(ExclusionNote::NotAFolder),
-        }
+        });
     }
 
     fn after_exclusion(&self, note: ExclusionNote) {
@@ -4289,6 +4285,19 @@ fn apply_refuse_open(
     (effects, Some(EngineCommand::Close))
 }
 
+/// Laisse winit traiter le `WM_PAINT` en attente hors `call_event_handler` avant d'ouvrir un dialogue modal Windows :
+/// sans cela, lorsqu'un logiciel tiers remplace le dialogue de fichiers de Windows, la boucle modale peut figer la
+/// fenêtre principale (boucle `RDW_INTERNALPAINT`).
+fn after_redraw_dialog(run: impl FnOnce(&App) + 'static) {
+    let mut run = Some(run);
+    Timer::single_shot(Duration::from_millis(20), move || {
+        let Some(run) = run.take() else { return };
+        if let Some(app) = APP.with(|slot| slot.borrow().clone()) {
+            run(&app);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     /// La saisie directe du début passe par le même enregistrement et le même message que la ligne « ici ».
@@ -5719,27 +5728,48 @@ mod tests {
         assert!(handler.contains("self.cancel_pending_capture();"), "macOS");
     }
 
-    /// Sous Windows, `on_capture_prompt_choose` ferme l'écran de capture (`set_capture_prompt(0)`) puis attend
-    /// que le `WM_PAINT` soit traité avant d'ouvrir le dialogue modal `pick_folder` (sinon winit boucle sur
-    /// `RDW_INTERNALPAINT` pendant la boucle modale). Le propriétaire modal `main_hwnd` reste conservé.
+    /// Sous Windows, ouvrir `pick_folder` depuis un bouton de la fenêtre principale pendant qu'un `WM_PAINT` est en
+    /// attente peut figer la fenêtre lorsqu'un logiciel tiers remplace le dialogue de fichiers de Windows (boucle
+    /// `RDW_INTERNALPAINT`). `on_capture_prompt_choose`, `choose_capture_dir` et `add_excluded` passent tous par
+    /// `after_redraw_dialog` (`Timer::single_shot`), en conservant `main_hwnd` comme propriétaire modal.
     #[test]
-    fn windows_capture_prompt_choose_defers_folder_dialog_after_redraw() {
+    fn windows_folder_dialogs_from_main_window_defer_after_redraw() {
         let source = include_str!("app.rs");
+
+        let helper_start = source.find("fn after_redraw_dialog(").expect("after_redraw_dialog");
+        let helper_body = &source[helper_start..(helper_start + 500).min(source.len())];
+        assert!(helper_body.contains("Timer::single_shot("), "report par Timer::single_shot apres redessin");
+        assert!(
+            !helper_body.contains("invoke_from_event_loop"),
+            "invoke_from_event_loop s'execute avant WM_PAINT et ne leve pas la boucle RDW_INTERNALPAINT"
+        );
+
         let start = source.find("fn on_capture_prompt_choose(&self)").expect("on_capture_prompt_choose");
         let rest = &source[start..];
         let end = rest.find("fn on_capture_prompt_cancel(&self)").expect("fin on_capture_prompt_choose");
         let body = &rest[..end];
         let close_pos = body.find("self.main.set_capture_prompt(0);").expect("fermeture ecran capture");
-        let timer_pos = body.find("Timer::single_shot(").expect("report par Timer::single_shot apres redessin");
+        let defer_pos = body.find("after_redraw_dialog(").expect("report via after_redraw_dialog");
         let pick_pos = body
             .find("dialog::pick_folder(Some(app.main_hwnd), &title)")
             .expect("pick_folder modal avec owner main_hwnd");
-        assert!(close_pos < timer_pos, "set_capture_prompt(0) doit preceder Timer::single_shot");
-        assert!(timer_pos < pick_pos, "pick_folder doit etre ouvert dans Timer::single_shot");
-        assert!(
-            !body.contains("invoke_from_event_loop"),
-            "invoke_from_event_loop s'execute avant WM_PAINT et ne leve pas la boucle RDW_INTERNALPAINT"
-        );
+        assert!(close_pos < defer_pos, "set_capture_prompt(0) doit preceder after_redraw_dialog");
+        assert!(defer_pos < pick_pos, "pick_folder doit etre ouvert dans after_redraw_dialog");
         assert!(body.contains("drop(flight_guard);"), "la garde doit etre liberee en cas d'annulation ou fermeture");
+
+        for (name, next) in [
+            ("fn choose_capture_dir(&self)", "fn capture_image_to_file(&self)"),
+            ("fn add_excluded(&self)", "fn after_exclusion(&self"),
+        ] {
+            let s = source.find(name).expect(name);
+            let r = &source[s..];
+            let e = r.find(next).expect(next);
+            let b = &r[..e];
+            assert!(b.contains("after_redraw_dialog("), "{name} doit passer par after_redraw_dialog");
+            assert!(
+                b.contains("dialog::pick_folder(Some(app.main_hwnd), &title)"),
+                "{name} doit garder main_hwnd comme proprietaire modal"
+            );
+        }
     }
 }
