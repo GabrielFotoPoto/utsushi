@@ -5737,7 +5737,9 @@ mod tests {
         let source = include_str!("app.rs");
 
         let helper_start = source.find("fn after_redraw_dialog(").expect("after_redraw_dialog");
-        let helper_body = &source[helper_start..(helper_start + 500).min(source.len())];
+        let helper_rest = &source[helper_start..];
+        let helper_end = helper_rest.find("\n}").expect("fin after_redraw_dialog");
+        let helper_body = &helper_rest[..helper_end];
         assert!(helper_body.contains("Timer::single_shot("), "report par Timer::single_shot apres redessin");
         assert!(
             !helper_body.contains("invoke_from_event_loop"),
