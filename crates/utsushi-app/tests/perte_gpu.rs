@@ -13,6 +13,7 @@ use commun::*;
 use f2d4_commun::direct_children;
 use utsushi_app::audio::last_audio_block_telemetry;
 use utsushi_app::engine::{Command, Event};
+use utsushi_render::RenderError;
 use utsushi_ui::ErrorKind;
 
 fn play(harness: &mut Harness, path: &Path) {
@@ -103,6 +104,35 @@ fn given_a_paused_video_when_the_gpu_is_lost_then_the_same_image_comes_back_and_
     assert_eq!(positions(&events), vec![8_000_000], "l'image de la pause, une seule fois");
     harness.engine.send(Command::Resume);
     assert!(position_after(&harness, Duration::from_secs(1)) > 8_000_000);
+}
+
+/// Capture d'image (#75) autour d'une perte : elle ne retient pas l'ancien périphérique, celle demandée juste après la
+/// perte échoue sans arrêter la reprise, et la suivante rend la même image.
+#[test]
+#[ignore = "exige un GPU et les fils construits (scripts/verify.ps1)"]
+fn given_captures_around_a_loss_when_the_gpu_is_lost_then_playback_recovers_and_captures_the_same_image() {
+    let mut harness = Harness::new();
+    play(&mut harness, &video(LONG));
+    harness.engine.send(Command::Pause);
+    harness.seek(8_000_000);
+    harness.collect(Duration::from_millis(1500));
+    let capture = |harness: &Harness| {
+        let (reply, result) = std::sync::mpsc::channel();
+        harness.engine.send(Command::Capture(reply));
+        result.recv_timeout(WAIT).expect("réponse à la capture")
+    };
+    let before = capture(&harness).expect("capture avant la perte");
+    assert!(before.bgra.chunks(4).any(|pixel| pixel != &before.bgra[..4]), "image unie");
+
+    harness.engine.send(Command::LoseGpu);
+    let during = capture(&harness);
+    assert!(matches!(during, Err(RenderError::DeviceLost(_) | RenderError::NothingToShow)), "capture pendant la perte");
+    let events = harness.collect(Duration::from_secs(3));
+    assert!(!events.iter().any(is_failed), "{events:?}");
+    assert_eq!(positions(&events), vec![8_000_000]);
+
+    let after = capture(&harness).expect("capture après la reprise");
+    assert!((after.width, after.height) == (before.width, before.height) && after.bgra == before.bgra, "autre image");
 }
 
 #[test]
