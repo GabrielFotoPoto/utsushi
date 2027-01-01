@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use utsushi_ipc::mpeg4::{VolInfo, adapt_bvop_resync_markers, find_and_parse_vol};
+use utsushi_ipc::mpeg4::{VolInfo, adapt_bvop_resync_markers, find_and_parse_vol, validate_packet_vols};
 
 struct BitWriter {
     bytes: Vec<u8>,
@@ -76,7 +76,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn build_vol(width: u16, height: u16, resync_marker_disable: bool, data_partitioned: bool) -> VolInfo {
+fn build_vol_bytes(width: u16, height: u16, resync_marker_disable: bool, data_partitioned: bool) -> Vec<u8> {
     let mut out = vec![0x00, 0x00, 0x01, 0x20];
     let mut bw = BitWriter::new();
     bw.write_bits(0, 1); // random_accessible_vol
@@ -112,6 +112,11 @@ fn build_vol(width: u16, height: u16, resync_marker_disable: bool, data_partitio
     bw.write_bits(0, 1); // reduced_resolution_vop_enable = 0
     bw.write_bits(0, 1); // scalability = 0
     out.extend_from_slice(&bw.finish_zero_pad());
+    out
+}
+
+fn build_vol(width: u16, height: u16, resync_marker_disable: bool, data_partitioned: bool) -> VolInfo {
+    let out = build_vol_bytes(width, height, resync_marker_disable, data_partitioned);
     find_and_parse_vol(&out).expect("VOL synthetique valide")
 }
 
@@ -438,4 +443,84 @@ fn given_8_slices_bvop_4kib_when_adapted_then_fast_and_bounded() {
     let us_per_bvop = (t0.elapsed().as_secs_f64() * 1_000_000.0) / (rounds as f64);
     assert!(acc > 0);
     eprintln!("cout B-VOP 8 tranches ({} octets) : {us_per_bvop:.2} us/image B", pkt.len());
+}
+
+// ---- Securite : la reecriture ne doit jamais faire apparaitre un nouveau 00 00 01 ----
+
+#[test]
+fn given_hidden_shifted_vol_in_bvop_slice_when_adapted_then_unchanged_and_no_new_start_code() {
+    let vol_320 = build_vol(320, 240, false, false);
+    let vol_640_bytes = build_vol_bytes(640, 480, false, false);
+    assert_eq!(&vol_640_bytes[..4], &[0x00, 0x00, 0x01, 0x20]);
+
+    // Decale le VOL 640x480 d'1 bit a droite : 00 00 01 20 ... -> 00 00 00 90 ...
+    let mut shifted_vol = Vec::with_capacity(vol_640_bytes.len() + 1);
+    let mut carry = 0u8;
+    for &b in &vol_640_bytes {
+        shifted_vol.push((carry << 7) | (b >> 1));
+        carry = b & 1;
+    }
+    shifted_vol.push(carry << 7);
+    assert_eq!(&shifted_vol[..4], &[0x00, 0x00, 0x00, 0x90]);
+
+    let mut bw = start_vop(2, 1, 1, 1, (0b1011, 4));
+    // En-tete de tranche 1 (18 + 9 + 5 + 1 = 33 bits) + 7 bits pour retomber sur une frontiere d'octet.
+    bw.write_bits(0, 17);
+    bw.write_bits(1, 1);
+    bw.write_bits(40, 9);
+    bw.write_bits(5, 5);
+    bw.write_bits(0, 1);
+    bw.write_bits(0b101_0101, 7);
+    for &b in &shifted_vol {
+        bw.write_bits(u32::from(b), 8);
+    }
+    bw.byte_align_stuffing();
+    let pkt = bw.into_bytes();
+
+    // Avant reecriture : aucun 00 00 01 dans la charge utile, validate_packet_vols passe.
+    assert_eq!(validate_packet_vols(&vol_320, &pkt), Ok(()));
+    let before_sc = pkt.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count();
+    assert_eq!(before_sc, 1);
+
+    let out = adapt_bvop_resync_markers(&vol_320, &pkt);
+    assert!(matches!(out, Cow::Borrowed(_)), "un paquet qui creerait un 00 00 01 doit rester emprunte");
+    assert_eq!(out.as_ref(), pkt.as_slice());
+    let after_sc = out.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count();
+    assert_eq!(after_sc, before_sc);
+    assert_eq!(validate_packet_vols(&vol_320, &out), Ok(()));
+}
+
+#[test]
+fn given_slice_boundary_forming_start_code_after_shift_when_adapted_then_unchanged() {
+    let vol_320 = build_vol(320, 240, false, false);
+    let mut bw = start_vop(2, 1, 1, 1, (0b1011, 4));
+    // Tranche 1 alignee suivie de 00 00 00 juste avant la tranche 2 :
+    // decaler tranche 1 transformerait 00 00 00 en 00 00 01 a la jonction avec 00 00 8x...
+    push_bvop_slice_18(&mut bw, 40, 9, 5, None, (0b10101, 5));
+    bw.write_bits(0x00, 8);
+    bw.write_bits(0x00, 8);
+    bw.write_bits(0x00, 8);
+    push_bvop_slice_18(&mut bw, 120, 9, 6, None, (0b11001, 5));
+    let pkt = bw.into_bytes();
+
+    assert_eq!(validate_packet_vols(&vol_320, &pkt), Ok(()));
+    let before_sc = pkt.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count();
+    assert_eq!(before_sc, 1);
+
+    let out = adapt_bvop_resync_markers(&vol_320, &pkt);
+    assert!(matches!(out, Cow::Borrowed(_)), "un 00 00 01 a la jonction entre tranches doit etre bloque");
+    assert_eq!(out.as_ref(), pkt.as_slice());
+    let after_sc = out.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count();
+    assert_eq!(after_sc, before_sc);
+}
+
+// ---- Critere 4 : 32x16 + retrait des zeros finaux laissant 3 octets -> aucune panique en debug ----
+
+#[test]
+fn given_32x16_vol_and_trailing_zero_slice_of_4_bytes_when_adapted_then_no_debug_panic_and_unchanged() {
+    let vol_32x16 = build_vol(32, 16, false, false);
+    let pkt = [0x00, 0x00, 0x01, 0xB6, 0x90, 0xE0, 0x84, 0xBF, 0x00, 0x00, 0x61, 0x00];
+    let out = adapt_bvop_resync_markers(&vol_32x16, &pkt);
+    assert!(matches!(out, Cow::Borrowed(_)));
+    assert_eq!(out.as_ref(), pkt.as_slice());
 }

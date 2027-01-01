@@ -230,17 +230,17 @@ const MPEG4_RESYNC_FALLBACK_VOL: &[u8] =
     &[0x00, 0x00, 0x01, 0x20, 0x00, 0xC8, 0x88, 0x80, 0x0C, 0xD0, 0xA0, 0x41, 0xE1, 0x41, 0x00];
 
 fn mpeg4_resync_seeds() -> Vec<Vec<u8>> {
-    // B-VOP fcode=(1,1) avec un resync_marker 18 bits valide (mb=40, q=5, hec=0).
-    let bvop_18 = vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xBC, 0x48, 0x6F, 0x00, 0x00, 0x45, 0x02, 0xAF];
+    // B-VOP fcode=(1,1) effectivement reecrit (mb=40, q=5, hec=0) pour le VOL 320x240 res=25.
+    let bvop_18 = vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xE0, 0x84, 0xBF, 0x00, 0x00, 0x45, 0x05, 0x5F];
     let mut vol_and_bvop = MPEG4_RESYNC_FALLBACK_VOL.to_vec();
     vol_and_bvop.extend_from_slice(&bvop_18);
     vec![
         vol_and_bvop,
         bvop_18,
         // Faux positif precede de 0xFF.
-        vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xBC, 0x48, 0xFF, 0x00, 0x00, 0x45, 0x02, 0xAF],
+        vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xE0, 0x84, 0xFF, 0x00, 0x00, 0x45, 0x05, 0x5F],
         // Paquet tronque en plein marqueur.
-        vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xBC, 0x48, 0x00, 0x00, 0x40],
+        vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xE0, 0x84, 0xBF, 0x00, 0x00, 0x40],
         // Paquet vide.
         Vec::new(),
     ]
@@ -248,16 +248,24 @@ fn mpeg4_resync_seeds() -> Vec<Vec<u8>> {
 
 /// Aucune panique sur `adapt_bvop_resync_markers` ; invariants :
 /// - la sortie ne depasse jamais la taille d'entree (`out.len() <= bytes.len()`) ;
+/// - meme nombre exact de codes de debut `00 00 01` avant et apres reecriture ;
 /// - si `vol.resync_marker_disable` est vrai, le paquet est toujours renvoye emprunte et inchange ;
-/// - la re-application sur la sortie ne panique jamais et respecte la meme borne de taille.
+/// - la re-application sur la sortie ne panique jamais et respecte les memes invariants.
 pub fn mpeg4_resync_check(bytes: &[u8]) -> Result<(), String> {
     let vol = utsushi_ipc::mpeg4::find_and_parse_vol(bytes)
         .or_else(|_| utsushi_ipc::mpeg4::find_and_parse_vol(MPEG4_RESYNC_FALLBACK_VOL))
         .map_err(|e| format!("VOL de secours invalide : {e:?}"))?;
 
+    let start_codes_in = bytes.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count();
     let out = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, bytes);
     if out.len() > bytes.len() {
         return Err(format!("adapt_bvop_resync_markers a grandi le paquet : {} > {}", out.len(), bytes.len()));
+    }
+    let start_codes_out = out.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count();
+    if start_codes_out != start_codes_in {
+        return Err(format!(
+            "nombre de codes de debut 00 00 01 modifie par la reecriture : {start_codes_in} -> {start_codes_out}"
+        ));
     }
     if vol.resync_marker_disable && (out.as_ref() != bytes || matches!(out, std::borrow::Cow::Owned(_))) {
         return Err("paquet modifie malgre resync_marker_disable = 1".to_owned());
@@ -265,6 +273,12 @@ pub fn mpeg4_resync_check(bytes: &[u8]) -> Result<(), String> {
     let out2 = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, out.as_ref());
     if out2.len() > out.len() {
         return Err(format!("seconde passe a grandi le paquet : {} > {}", out2.len(), out.len()));
+    }
+    let start_codes_out2 = out2.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count();
+    if start_codes_out2 != start_codes_out {
+        return Err(format!(
+            "nombre de codes de debut 00 00 01 modifie par la seconde passe : {start_codes_out} -> {start_codes_out2}"
+        ));
     }
     Ok(())
 }
@@ -1503,5 +1517,17 @@ mod tests {
         let seed = synth_avi_mpeg4_opendml_2seg_seed();
         assert_eq!(probe_check(&seed), Ok(()));
         assert_eq!(demux_avi_check(&seed), Ok(()));
+    }
+
+    #[test]
+    fn given_graines_mpeg4_resync_when_adaptees_then_au_moins_une_est_effectivement_reecrite() {
+        let fallback_vol =
+            utsushi_ipc::mpeg4::find_and_parse_vol(MPEG4_RESYNC_FALLBACK_VOL).expect("VOL de secours valide");
+        let rewritten = mpeg4_resync_seeds().iter().any(|seed| {
+            let vol = utsushi_ipc::mpeg4::find_and_parse_vol(seed).unwrap_or_else(|_| fallback_vol.clone());
+            let out = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, seed);
+            matches!(out, std::borrow::Cow::Owned(_)) && out.as_ref() != seed.as_slice()
+        });
+        assert!(rewritten, "au moins une graine mpeg4_resync doit declencher une reecriture effective");
     }
 }

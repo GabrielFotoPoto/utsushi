@@ -680,6 +680,12 @@ pub fn adapt_bvop_resync_markers<'a>(vol: &VolInfo, packet: &'a [u8]) -> Cow<'a,
         let unit_end = next_sc.map(|p| (p - 4).max(body_start)).unwrap_or(bound);
         if code == VOP_START_CODE {
             let body = &packet[body_start..unit_end];
+            // Un prefixe `00 00 01` terminal sans 4e octet n'est pas borne par `find_start_code_in` :
+            // on s'abstient de reecrire ce VOP pour garantir qu'aucun `00 00 01` ne disparait.
+            if body.ends_with(&[0x00, 0x00, 0x01]) {
+                sc_pos = next_sc;
+                continue;
+            }
             let positions = find_bvop_resync_positions(vol, body, total_mbs, mb_num_bits);
             if !positions.is_empty() {
                 let buf = out.get_or_insert_with(|| Vec::with_capacity(packet.len()));
@@ -688,7 +694,9 @@ pub fn adapt_bvop_resync_markers<'a>(vol: &VolInfo, packet: &'a [u8]) -> Cow<'a,
                 for (idx, &rel_start) in positions.iter().enumerate() {
                     let is_last = idx + 1 == positions.len();
                     let rel_end = if is_last { body.len() } else { positions[idx + 1] };
-                    rewrite_bvop_slice(&body[rel_start..rel_end], is_last, buf);
+                    if !rewrite_bvop_slice(&body[rel_start..rel_end], is_last, buf) {
+                        return Cow::Borrowed(packet);
+                    }
                 }
                 copied = unit_end;
             }
@@ -699,10 +707,19 @@ pub fn adapt_bvop_resync_markers<'a>(vol: &VolInfo, packet: &'a [u8]) -> Cow<'a,
     match out {
         Some(mut buf) => {
             buf.extend_from_slice(&packet[copied..]);
+            // Refuse toute reecriture qui ferait apparaitre (ou disparaitre) un code de debut
+            // `00 00 01` dans une tranche ou a une jonction, ce qui contournerait `validate_packet_vols`.
+            if count_start_code_prefixes(&buf) != count_start_code_prefixes(packet) {
+                return Cow::Borrowed(packet);
+            }
             Cow::Owned(buf)
         }
         None => Cow::Borrowed(packet),
     }
+}
+
+fn count_start_code_prefixes(data: &[u8]) -> usize {
+    data.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count()
 }
 
 fn read_modulo_time_base(br: &mut BitReader<'_>) -> Result<(), VolError> {
@@ -833,7 +850,9 @@ fn validate_bvop_slice_header(
 /// - sinon (`0 1^k`, `0 <= k <= 6`), un bit `1` est ajoute en LSB (meme longueur).
 ///
 /// Les eventuels octets `0x00` de padding apres la derniere tranche sont conserves intacts.
-fn rewrite_bvop_slice(slice: &[u8], is_last_slice: bool, out: &mut Vec<u8>) {
+/// Retourne `false` si le corps utile apres retrait du padding est trop court pour etre decale
+/// sans tronquer l'en-tete de tranche (`core.len() < 4`).
+fn rewrite_bvop_slice(slice: &[u8], is_last_slice: bool, out: &mut Vec<u8>) -> bool {
     let mut core_end = slice.len();
     if is_last_slice {
         while core_end > 3 && slice[core_end - 1] == 0x00 {
@@ -841,12 +860,14 @@ fn rewrite_bvop_slice(slice: &[u8], is_last_slice: bool, out: &mut Vec<u8>) {
         }
     }
     let core = &slice[..core_end];
+    if core.len() < 4 {
+        return false;
+    }
     let trailing_zeros = slice.len() - core_end;
 
     out.push(0x00);
     out.push(0x00);
     let rest = &core[2..];
-    debug_assert!(rest.len() >= 2);
     for pair in rest.windows(2) {
         out.push((pair[0] << 1) | (pair[1] >> 7));
     }
@@ -857,4 +878,5 @@ fn rewrite_bvop_slice(slice: &[u8], is_last_slice: bool, out: &mut Vec<u8>) {
     if trailing_zeros > 0 {
         out.resize(out.len() + trailing_zeros, 0x00);
     }
+    true
 }
