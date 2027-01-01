@@ -107,6 +107,7 @@ export component MenuWindow inherits Window {
         : kind == "intro-choose" ? Texts.menu-intro-choose
         : kind == "subtitles-off" ? Texts.menu-subtitles-off
         : kind == "scale-submenu" ? Texts.menu-scale
+        : kind == "about" ? Texts.about-title
         : kind == "window-scale-quarter" || kind == "window-scale-half" || kind == "window-scale-original" || kind == "window-scale-larger" || kind == "window-scale-double" ? Texts.menu-scale-size(kind)
         : kind == "toggle-playlist" ? Texts.menu-show-playlist
         : kind == "toggle-chapters" ? Texts.menu-show-chapters

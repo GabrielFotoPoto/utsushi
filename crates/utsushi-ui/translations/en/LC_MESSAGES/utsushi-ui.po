@@ -1595,6 +1595,56 @@ msgstr "Open an audio file"
 msgid "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
 msgstr "Audio files (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
 
+msgid "Lecteur vidéo libre, confiné et sobre."
+msgstr "A free, sandboxed, no-frills video player."
+
+msgid "Licence : GNU GPL version 3 ou ultérieure (GPL-3.0-or-later). Logiciel libre, sans aucune garantie. Le binaire inclut Slint sous GPL-3.0-only."
+msgstr "License: GNU GPL version 3 or later (GPL-3.0-or-later). Free software, with no warranty at all. The binary includes Slint under GPL-3.0-only."
+
+msgid "Le logo et le nom « Utsushi » ne sont pas sous GPL : © 2026 Gabriel Chollet, tous droits réservés."
+msgstr "The Utsushi logo and name are not under the GPL: © 2026 Gabriel Chollet, all rights reserved."
+
+msgid "Copier le lien"
+msgstr "Copy link"
+
+msgid "Composants principaux et licences"
+msgstr "Main components and licenses"
+
+msgid "Composant"
+msgstr "Component"
+
+msgid "Version utilisée"
+msgstr "Version used"
+
+msgid "Licence"
+msgstr "License"
+
+msgid "Symphonia (MPL-2.0) : sources disponibles avec la version et sur github.com/pdeljanov/Symphonia. Toutes les licences (textes complets) : fichier THIRD-PARTY-LICENSES."
+msgstr "Symphonia (MPL-2.0): sources available with the release and at github.com/pdeljanov/Symphonia. All licenses (full texts): THIRD-PARTY-LICENSES file."
+
+msgid "Lien copié dans le presse-papiers."
+msgstr "Link copied to the clipboard."
+
+msgid "Le fichier THIRD-PARTY-LICENSES est introuvable à côté d'Utsushi (version de développement ou dossier incomplet). Les licences sont aussi publiées avec chaque version sur la page du dépôt."
+msgstr "The THIRD-PARTY-LICENSES file is missing next to Utsushi (development build or incomplete folder). The licenses are also published with each release on the repository page."
+
+msgid "Utsushi, version {}"
+msgstr "Utsushi version {}"
+
+msgid "Utsushi ne se connecte pas au réseau et n'envoie aucune télémétrie. Il n'ouvre une page web que si vous cliquez sur « Ouvrir dans le navigateur »."
+msgstr "Utsushi does not connect to the network and sends no telemetry. It only opens a web page when you click “Open in browser”."
+
+msgid "Ouvrir toutes les licences"
+msgstr "Open all licenses"
+
+msgid "Ouvrir dans le navigateur"
+msgstr "Open in browser"
+
+msgid "Le fichier THIRD-PARTY-LICENSES n'a pas pu être ouvert. Il se trouve à côté d'Utsushi."
+msgstr "The THIRD-PARTY-LICENSES file could not be opened. It is next to Utsushi."
+
+msgid "Aucun navigateur n'a pu ouvrir la page. Utilisez « Copier le lien »."
+msgstr "No browser could open the page. Use “Copy link”."
 
 msgid "Capturer l'image..."
 msgstr "Capture frame..."

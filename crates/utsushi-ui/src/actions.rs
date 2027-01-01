@@ -1035,6 +1035,11 @@ impl ShortcutsPress {
     }
 }
 
+/// Échap seul : ce qui ferme « À propos » depuis la fenêtre du lecteur (lot A1).
+pub fn is_plain_escape(input: Input) -> bool {
+    input == Input::Key(KeyCode::Escape, Modifiers::NONE)
+}
+
 // --- Du texte de Slint vers une entrée -----------------------------------------------------------------------
 
 /// Convertit l'événement de touche de Slint (texte et modificateurs) en [`Input`]. `None` : touche sans effet

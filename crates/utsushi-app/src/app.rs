@@ -21,7 +21,7 @@ use slint::{CloseRequestResponse, ComponentHandle, ModelRc, Timer, TimerMode, Ve
 use utsushi_render::{ColorSetting, LogicalRect, VideoWindow, to_physical};
 use utsushi_store::prefs::NightStrength;
 use utsushi_store::{ColorChoice, WindowPlacement};
-use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, input_from_slint};
+use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, input_from_slint, is_plain_escape};
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
 use utsushi_ui::menu::{
@@ -47,6 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
 };
 
+use crate::about_window::AboutPopup;
 use crate::audio::AudioProcessing;
 use crate::clock::{local_date, unix_now};
 use crate::current::CurrentFile;
@@ -411,6 +412,7 @@ fn build(setup: Setup) -> Result<(), StartError> {
         menu: RefCell::new(None),
         menu_unavailable: Cell::new(false),
         shortcuts: RefCell::new(None),
+        about: RefCell::new(None),
         shortcuts_unavailable: Cell::new(false),
         menu_state: RefCell::new(None),
         audio_entries: RefCell::new(Vec::new()),
@@ -587,6 +589,7 @@ struct App {
     menu_unavailable: Cell<bool>,
     /// Fenêtre flottante des raccourcis clavier : créée à la première ouverture, cachée entre deux ouvertures.
     shortcuts: RefCell<Option<ShortcutsPopup>>,
+    about: RefCell<Option<AboutPopup>>,
     shortcuts_unavailable: Cell<bool>,
     /// Le menu ouvert : son contenu et sa ligne sélectionnée (`None` : fermé).
     menu_state: RefCell<Option<ContextMenu>>,
@@ -939,6 +942,9 @@ impl App {
     fn on_key(&self, text: &str, ctrl: bool, alt: bool, shift: bool, repeat: bool, from_bar: bool) -> bool {
         self.on_activity();
         let Some(input) = input_from_slint(text, Modifiers { ctrl, alt, shift }) else { return false };
+        if is_plain_escape(input) && self.close_about() {
+            return true;
+        }
         {
             let mut model = self.model.borrow_mut();
             model.set_bar_focused(from_bar);
@@ -1757,6 +1763,15 @@ impl App {
                 }
             }
         });
+        self.main.set_about_available(true);
+        self.main.on_open_about({
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = with(&weak) {
+                    app.open_about();
+                }
+            }
+        });
         self.main.on_open_data_folder({
             let weak = weak.clone();
             move || {
@@ -2160,6 +2175,9 @@ impl App {
             }
             if let Some(shortcuts) = self.shortcuts.borrow().as_ref() {
                 shortcuts.set_theme(&theme);
+            }
+            if let Some(about) = self.about.borrow().as_ref() {
+                about.set_theme(&theme);
             }
             if let Some(properties) = self.properties.borrow().as_ref() {
                 properties.set_theme(&theme);
@@ -2608,6 +2626,9 @@ impl App {
             self.shortcuts_unavailable.set(true);
             self.model.borrow_mut().close_shortcuts();
         }
+        if self.about.borrow().as_ref().is_some_and(AboutPopup::has_failed) {
+            self.about.borrow_mut().take();
+        }
         let properties_failed = self.properties.borrow().as_ref().is_some_and(PropertiesPopup::has_failed);
         if properties_failed {
             self.properties.borrow_mut().take();
@@ -2781,6 +2802,7 @@ impl App {
             menu.with_subtitles(has_video.then(|| self.subtitle_menu()))
                 .with_intro(self.intro_menu(&model))
                 .with_scale(model.video_interactive().then(|| self.scale_choices(model.is_fullscreen())))
+                .with_about()
         };
         if self.menu.borrow().is_none() && !self.create_menu() {
             return;
@@ -3063,6 +3085,10 @@ impl App {
                 }
             }
             MenuStep::Close => self.close_menu(true),
+            MenuStep::About => {
+                self.close_menu(true);
+                self.open_about();
+            }
             // Niveau changé (M.2) : nouvelles lignes, donc nouvelle taille ; le menu est reposé à son ancrage.
             MenuStep::Reshape => {
                 if let (Some(popup), Some(menu)) = (self.menu.borrow().as_ref(), self.menu_state.borrow().as_ref()) {
@@ -3169,6 +3195,61 @@ impl App {
             let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
             self.main.invoke_focus_window();
         }
+    }
+
+    // --- Fenêtre flottante « À propos » --------------------------------------------------------------------------
+
+    fn open_about(&self) {
+        if self.about.borrow().is_none() {
+            let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+            let close = move || {
+                if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                    app.close_about();
+                }
+            };
+            // Sans fenêtre, le lecteur continue : la ligne du menu ne fait rien.
+            *self.about.borrow_mut() = AboutPopup::create(self.main_hwnd, &self.theme.borrow(), close).ok();
+        }
+        let owner = rect_of(self.main_hwnd);
+        let work = work_area_near(owner).unwrap_or((
+            owner.0,
+            owner.1,
+            owner.0.saturating_add(i32::try_from(owner.2).unwrap_or(800)),
+            owner.1.saturating_add(i32::try_from(owner.3).unwrap_or(600)),
+        ));
+        let rect = centered_rect(owner, work, self.main.window().scale_factor());
+        if let Some(popup) = self.about.borrow().as_ref() {
+            popup.open(rect);
+        }
+        self.settle_about(0);
+    }
+
+    /// La fenêtre système n'existe qu'après un tour de la boucle d'événements à sa création.
+    fn settle_about(&self, tries: u32) {
+        let ready = self.about.borrow().as_ref().is_none_or(|popup| !popup.is_open() || popup.settle());
+        if ready || tries >= 200 {
+            return;
+        }
+        let weak = APP.with(|slot| slot.borrow().as_ref().map(Rc::downgrade));
+        Timer::single_shot(Duration::from_millis(u64::from(tries.clamp(1, 10))), move || {
+            if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
+                app.settle_about(tries + 1);
+            }
+        });
+    }
+
+    /// Ferme « À propos » et rend le clavier au lecteur ; faux si elle n'était pas ouverte.
+    fn close_about(&self) -> bool {
+        let open = self.about.borrow().as_ref().is_some_and(AboutPopup::is_open);
+        if open {
+            if let Some(popup) = self.about.borrow().as_ref() {
+                popup.hide();
+            }
+            // SAFETY : fenêtre du lecteur, vivante ; l'utilisateur vient d'agir dans ce processus.
+            let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+            self.main.invoke_focus_window();
+        }
+        open
     }
 
     // --- Fenêtre flottante « Raccourcis clavier » ---------------------------------------------------------------
@@ -3911,6 +3992,7 @@ impl App {
         self.menu_state.borrow_mut().take();
         self.menu.borrow_mut().take();
         self.shortcuts.borrow_mut().take();
+        self.about.borrow_mut().take();
         self.properties_pending.set(false);
         self.properties.borrow_mut().take();
         if let Some(bar) = self.bar.borrow_mut().take() {
