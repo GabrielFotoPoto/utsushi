@@ -14,3 +14,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
 publish = false
+
+# Infos de debogage limitees aux numeros de ligne : les traces gardent fichier et ligne, les dossiers de compilation sont bien plus petits.
+[profile.dev]
+debug = "line-tables-only"

@@ -19,6 +19,8 @@ pub mod app;
 pub mod audio;
 #[cfg(any(windows, target_os = "macos"))]
 mod audio_sync;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod capture;
 #[cfg(windows)]
 pub mod clock;
 #[cfg(windows)]

@@ -456,7 +456,8 @@ jobs:
           - Commande :
 
           ```powershell
-          $env:RUSTFLAGS = "-C control-flow-guard --remap-path-prefix=$((Get-Location).Path)=/utsushi -C link-arg=/Brepro"
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $env:RUSTFLAGS = "-C control-flow-guard --remap-path-prefix=$((Get-Location).Path)=/utsushi --remap-path-prefix=$cargoHome=/cargo -C link-arg=/Brepro"
           cargo build --workspace --release --locked
           ```
 

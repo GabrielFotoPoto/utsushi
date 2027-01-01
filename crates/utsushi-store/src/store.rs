@@ -223,19 +223,19 @@ impl Store {
     /// effacer n'écrit rien).
     pub fn set_preferences(&mut self, new: Preferences) -> Result<SaveOutcome, StoreError> {
         let old = std::mem::replace(&mut self.prefs, new);
-        if old.recents && !new.recents {
+        if old.recents && !self.prefs.recents {
             self.clear_recents()?;
         }
-        if old.resume && !new.resume {
+        if old.resume && !self.prefs.resume {
             self.clear_resume()?;
         }
         let audio_clear =
-            if old.remember_audio && !new.remember_audio { self.clear_all_audio_tracks() } else { Ok(()) };
+            if old.remember_audio && !self.prefs.remember_audio { self.clear_all_audio_tracks() } else { Ok(()) };
         if self.fault.is_some() {
             audio_clear?;
             return Ok(SaveOutcome::NotWritten(NotWritten::FaultyFileKept));
         }
-        if new.private_mode {
+        if self.prefs.private_mode {
             audio_clear?;
             return Ok(SaveOutcome::NotWritten(NotWritten::PrivateMode));
         }
@@ -243,6 +243,14 @@ impl Store {
         self.first_use = false;
         audio_clear?;
         Ok(SaveOutcome::Written)
+    }
+
+    /// Retient ou efface le dossier de destination des captures d'image (issue #75).
+    /// Applique en memoire dans tous les cas ; ecrit dans `preferences.toml` sauf en mode prive ou fichier refuse.
+    pub fn set_capture_dir(&mut self, dir: Option<PathBuf>) -> Result<SaveOutcome, StoreError> {
+        let mut next = self.prefs.clone();
+        next.capture_dir = dir;
+        self.set_preferences(next)
     }
 
     /// Retient la position et la taille de la fenêtre à sa fermeture (sous-lot 2.6, D18). Toujours appliquées en
@@ -292,7 +300,7 @@ impl Store {
     /// Acquitte le message de première utilisation : écrit le fichier de préférences (donc le message ne
     /// revient plus). En mode privé rien n'est écrit : le message reviendra à la session suivante.
     pub fn acknowledge_first_use(&mut self) -> Result<SaveOutcome, StoreError> {
-        let current = self.prefs;
+        let current = self.prefs.clone();
         self.set_preferences(current)
     }
 

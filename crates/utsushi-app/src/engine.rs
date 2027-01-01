@@ -224,6 +224,8 @@ pub enum Command {
     /// Simule la perte du GPU dans ce processus (#26).
     #[cfg(feature = "test-hooks")]
     LoseGpu,
+    /// Relit l'image affichee a la taille d'origine corrigee du SAR (issue #75) : hors fil d'interface.
+    Capture(Sender<Result<utsushi_render::Capture, RenderError>>),
     Shutdown,
 }
 
@@ -265,6 +267,7 @@ impl std::fmt::Debug for Command {
             Self::SelectExternalAudio => f.write_str("SelectExternalAudio"),
             #[cfg(feature = "test-hooks")]
             Self::LoseGpu => f.write_str("LoseGpu"),
+            Self::Capture(_) => f.write_str("Capture"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -1050,6 +1053,11 @@ impl Worker {
                 if let Some(renderer) = &self.renderer {
                     renderer.remove_device_for_test();
                 }
+            }
+            Command::Capture(reply) => {
+                let result =
+                    self.renderer.as_mut().ok_or(RenderError::NothingToShow).and_then(Renderer::capture_display);
+                let _ = reply.send(result);
             }
             Command::Shutdown => return false,
         }
