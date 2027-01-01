@@ -3266,8 +3266,8 @@ dependencies = [
 
 [[package]]
 name = "oxideav-ac3"
-version = "0.0.13"
-source = "git+https://github.com/GabrielFotoPoto/oxideav-ac3?rev=a1aee47e354975cd557a0d72517a567157a704ba#a1aee47e354975cd557a0d72517a567157a704ba"
+version = "0.0.14"
+source = "git+https://github.com/GabrielFotoPoto/oxideav-ac3?rev=601c196f78ec98656f4442dcfdf3b9ceebb0a5ec#601c196f78ec98656f4442dcfdf3b9ceebb0a5ec"
 dependencies = [
  "oxideav-core",
 ]
