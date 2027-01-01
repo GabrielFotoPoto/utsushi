@@ -861,32 +861,6 @@ mod avi_mp3_coarse {
         }
     }
 
-    /// Mesure de reference utilisant le `seek` public (`SeekMode::Accurate`) sur les 40 memes fenetres.
-    fn measure_with_accurate_seeks(session: &mut AudioDecoderSession) -> utsushi_audio::LoudnessMeasure {
-        let duration_us = session.duration_us().expect("duration_us");
-        let sr = session.sample_rate();
-        let ch = usize::from(session.channels());
-        let window_frames = ((u128::from(SAMPLE_WINDOW_US as u64) * u128::from(sr)) / 1_000_000) as u64;
-        let mut meter =
-            ebur128::EbuR128::new(2, sr, ebur128::Mode::I | ebur128::Mode::TRUE_PEAK | ebur128::Mode::HISTOGRAM)
-                .expect("meter");
-        let mut raw = Vec::new();
-        for start_us in window_starts_us(duration_us) {
-            session.seek(start_us).expect("accurate seek");
-            let mut read_frames = 0u64;
-            while read_frames < window_frames {
-                let Some((frames, _)) = session.next_block(&mut raw).expect("next_block") else { break };
-                let need = (window_frames - read_frames).min(u64::from(frames)) as usize;
-                meter.add_frames_f32(&raw[..need * ch]).expect("add_frames");
-                read_frames += need as u64;
-            }
-        }
-        let lufs = meter.loudness_global().expect("lufs") as f32;
-        let tp = (0..2).map(|c| meter.true_peak(c).unwrap_or(0.0)).fold(0.0f64, f64::max);
-        let tp_db = if tp > 0.0 { (20.0 * tp.log10()) as f32 } else { -90.0 };
-        revalidate_measure(lufs, tp_db).expect("valid reference measure")
-    }
-
     #[test]
     fn test1_avi_mp3_long_octets_lus_proches_de_index_plus_40_fenetres() {
         // 15 min = 900 s = 37 500 trames de 24 ms (~15,3 Mo) : contraste net entre Coarse (~7-8 Mo) et Accurate (~290 Mo).
@@ -912,39 +886,9 @@ mod avi_mp3_coarse {
         );
     }
 
-    #[test]
-    fn test2_avi_mp3_coarse_egal_accurate_a_0_5_lu_pres_dw_sample_size_zero_et_non_nul() {
-        // 8 min = 480 s = 20 000 trames de 24 ms.
-        let frames = make_patterned_mp3_frames(20_000);
-
-        // a) dwSampleSize = 0 (un chunk par trame)
-        let (avi_zero, _) = build_avi_mp3(1152, 48_000, 0, &frames);
-        let mut s_coarse_0 = AudioDecoderSession::open_bytes(avi_zero.clone(), Some("avi")).expect("open coarse 0");
-        let mut s_acc_0 = AudioDecoderSession::open_bytes(avi_zero, Some("avi")).expect("open acc 0");
-        let m_coarse_0 = measure_session(&mut s_coarse_0).expect("measure coarse 0").expect("some coarse 0");
-        let m_acc_0 = measure_with_accurate_seeks(&mut s_acc_0);
-        let diff_0 = (m_coarse_0.integrated_lufs - m_acc_0.integrated_lufs).abs();
-        eprintln!(
-            "[test2a-dwSampleSize=0] coarse={:.2} LUFS accurate={:.2} LUFS ecart={:.3} LU",
-            m_coarse_0.integrated_lufs, m_acc_0.integrated_lufs, diff_0
-        );
-        assert!(diff_0 <= 0.5, "ecart dwSampleSize=0 trop grand : {diff_0:.3} LU");
-
-        // b) dwSampleSize = 1 avec chunks de 1 000 octets (coupe les trames de 384 octets en plein milieu).
-        let raw_stream: Vec<u8> = frames.into_iter().flatten().collect();
-        let split_chunks: Vec<Vec<u8>> = raw_stream.chunks(1_000).map(|c| c.to_vec()).collect();
-        let (avi_split, _) = build_avi_mp3(1, 16_000, 1, &split_chunks);
-        let mut s_coarse_nz = AudioDecoderSession::open_bytes(avi_split.clone(), Some("avi")).expect("open coarse nz");
-        let mut s_acc_nz = AudioDecoderSession::open_bytes(avi_split, Some("avi")).expect("open acc nz");
-        let m_coarse_nz = measure_session(&mut s_coarse_nz).expect("measure coarse nz").expect("some coarse nz");
-        let m_acc_nz = measure_with_accurate_seeks(&mut s_acc_nz);
-        let diff_nz = (m_coarse_nz.integrated_lufs - m_acc_nz.integrated_lufs).abs();
-        eprintln!(
-            "[test2b-dwSampleSize=1-coupe] coarse={:.2} LUFS accurate={:.2} LUFS ecart={:.3} LU",
-            m_coarse_nz.integrated_lufs, m_acc_nz.integrated_lufs, diff_nz
-        );
-        assert!(diff_nz <= 0.5, "ecart dwSampleSize!=0 trop grand : {diff_nz:.3} LU");
-    }
+    // La precision de positionnement (`seek_for_measure` vs `seek` a 100 ms pres, pour
+    // `dwSampleSize = 0` et `dwSampleSize = 1` avec chunks coupes) est couverte dans les
+    // tests unitaires du crate (`src/decode.rs`), ou `seek_for_measure` reste `pub(crate)`.
 
     #[test]
     fn test3_avi_mp3_strh_aberrants_et_chunks_invalides_sans_panique_ni_boucle() {
