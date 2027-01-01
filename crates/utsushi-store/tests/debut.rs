@@ -20,7 +20,7 @@ fn neighbour() -> String {
 }
 
 fn private(store: &mut Store, on: bool) {
-    let prefs = Preferences { private_mode: on, ..*store.preferences() };
+    let prefs = Preferences { private_mode: on, ..store.preferences().clone() };
     store.set_preferences(prefs).expect("préférences");
 }
 
@@ -146,7 +146,7 @@ fn d11_tout_effacement_de_la_reprise_efface_les_debuts_disque_et_session() {
         ("effacer l'historique", Store::erase_playback_data),
         ("réinitialiser", |s| s.reset_preferences(NOW)),
         ("reprise coupée", |s| {
-            let prefs = Preferences { resume: false, ..*s.preferences() };
+            let prefs = Preferences { resume: false, ..s.preferences().clone() };
             s.set_preferences(prefs).map(drop)
         }),
     ];
@@ -277,7 +277,7 @@ fn purge_d_une_date_a_plus_d_un_jour_dans_le_futur() {
 fn reinitialiser_va_au_bout_meme_si_intro_dat_ne_peut_pas_etre_supprime() {
     let dir = TempDir::new();
     let mut store = with_intro(&dir);
-    store.set_preferences(Preferences { volume: 40, ..*store.preferences() }).expect("préférences");
+    store.set_preferences(Preferences { volume: 40, ..store.preferences().clone() }).expect("préférences");
     // Un dossier à la place du fichier : aucune suppression de fichier ne le retire.
     std::fs::remove_file(dir.file(FILE)).expect("retrait");
     std::fs::create_dir(dir.file(FILE)).expect("dossier");
