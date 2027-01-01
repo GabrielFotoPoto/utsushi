@@ -1062,6 +1062,7 @@ impl App {
                 Effect::SelectSubtitleTrack(track_id) => self.choose_subtitle_track(track_id),
                 Effect::NextSubtitleTrack => self.next_subtitle_track(),
                 Effect::ScaleWindow(percent) => self.ask_scale(percent),
+                Effect::SetIntro(secs) => self.apply_intro(secs),
             }
         }
         self.refresh();
@@ -2826,10 +2827,13 @@ impl App {
             }
             MenuStep::SetIntro(secs) => {
                 self.close_menu(true);
-                let written = self.on_shown_file(|data, path| data.set_intro(path, secs, unix_now()));
-                if let Some(written) = written {
-                    self.show_osd(OsdMessage::IntroSet { secs, session: !written });
-                }
+                self.apply_intro(secs);
+            }
+            MenuStep::ChooseIntro => {
+                self.close_menu(true);
+                let retained = self.on_shown_file(|data, path| data.intro_start(path));
+                let effects = self.model.borrow_mut().open_intro_input(retained);
+                self.apply(effects);
             }
             MenuStep::ForgetIntro => {
                 self.close_menu(true);
@@ -2851,6 +2855,14 @@ impl App {
     fn on_shown_file<T>(&self, change: impl FnOnce(&mut Data, &Path) -> Option<T>) -> Option<T> {
         let path = self.file.borrow().path().map(Path::to_path_buf)?;
         change(&mut self.data.borrow_mut(), &path)
+    }
+
+    /// Retient `secs` comme début du dossier du fichier affiché et montre le même message que la ligne du menu.
+    fn apply_intro(&self, secs: u32) {
+        let written = self.on_shown_file(|data, path| data.set_intro(path, secs, unix_now()));
+        if let Some(written) = written {
+            self.show_osd(OsdMessage::IntroSet { secs, session: !written });
+        }
     }
 
     /// Cache le menu. `give_back` : le premier plan et le clavier reviennent à la fenêtre du lecteur.
@@ -3867,6 +3879,29 @@ fn apply_refuse_open(
 
 #[cfg(test)]
 mod tests {
+    /// La saisie directe du début passe par le même enregistrement et le même message que la ligne « ici ».
+    /// Garde de régression sur la source (`App` n'est pas constructible sans fenêtre).
+    #[test]
+    fn given_the_intro_input_or_menu_when_validated_then_both_save_through_the_same_path_with_an_osd() {
+        let source = include_str!("app.rs").replace("\r\n", "\n");
+        let source = &source[..source.find("#[cfg(test)]\nmod").expect("modules d'essais")];
+        let from = source.find("MenuStep::ChooseIntro =>").expect("la ligne du menu ouvre la saisie");
+        let choose: String = source[from..].chars().take(320).collect();
+        assert!(choose.contains("data.intro_start(path)"), "le début retenu préremplit la saisie");
+        assert!(choose.contains("open_intro_input(retained)"), "la saisie du début s'ouvre");
+        for needle in ["MenuStep::SetIntro(secs) =>", "Effect::SetIntro(secs) =>"] {
+            let from = source.find(needle).expect(needle);
+            let tail: String = source[from..].chars().take(200).collect();
+            assert!(tail.contains("self.apply_intro(secs)"), "{needle}");
+        }
+        let from = source.find("fn apply_intro(&self, secs: u32)").expect("enregistrement commun");
+        let body = &source[from..];
+        let end = body[1..].find("\n    fn ").map_or(body.len(), |i| i + 1);
+        let body = &body[..end];
+        assert!(body.contains(".set_intro(path, secs, unix_now())"), "même appel à set_intro");
+        assert!(body.contains("OsdMessage::IntroSet { secs, session: !written }"), "même message à l'écran");
+    }
+
     /// Lot Z3 : un menu ouvert décrit le fichier affiché ; il se ferme quand ce fichier part (suivant, fermeture,
     /// échec). Garde de régression sur la source.
     #[test]

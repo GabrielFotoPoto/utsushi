@@ -60,6 +60,8 @@ pub fn show_model(main: &MainWindow, model: &Model) {
     main.set_requested_rate(model.requested_rate);
     main.set_volume(model.volume());
     main.set_muted(model.is_muted());
+    main.set_goto_intro(model.goto_is_intro());
+    main.set_goto_prefill(model.goto_prefill().into());
     main.set_goto_open(model.goto_open());
     main.set_goto_duration_text(format_time(duration).into());
     let goto_error = model.goto_error();

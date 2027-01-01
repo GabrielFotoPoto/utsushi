@@ -57,14 +57,14 @@ fn d13_un_autre_dossier_ou_un_sous_dossier_demarre_a_zero() {
 }
 
 #[test]
-fn d8_hors_de_5_a_300_secondes_la_valeur_est_refusee() {
+fn d8_hors_de_1_a_300_secondes_la_valeur_est_refusee() {
     let dir = TempDir::new();
     let mut store = Store::open(dir.path(), NOW);
-    for secs in [0, 4, 301] {
+    for secs in [0, 301] {
         assert_eq!(store.set_intro(a(), secs, NOW), Err(StoreError::OutOfRange), "{secs}");
     }
     assert!(!dir.exists(FILE));
-    for secs in [5, 300] {
+    for secs in [1, 2, 300] {
         assert_eq!(store.set_intro(a(), secs, NOW), Ok(true));
         assert_eq!(store.intro_start(a()), Some(secs));
     }
@@ -187,7 +187,7 @@ fn d12_un_fichier_abime_ou_forge_est_jete_et_journalise_sans_chemin() {
     let cases = [
         "n'importe quoi".to_owned(),
         format!("utsushi-intro 1\n{id} 301 {NOW}\n"),
-        format!("utsushi-intro 1\n{id} 4 {NOW}\n"),
+        format!("utsushi-intro 1\n{id} 0 {NOW}\n"),
         format!("utsushi-intro 1\n{id} 42 {NOW}\n{id} 43 {NOW}\n"),
         format!("utsushi-intro 1\n{id} 42 {NOW} de-trop\n"),
         format!("utsushi-intro 1\n{}", "x".repeat(intro::MAX_FILE_BYTES)),
