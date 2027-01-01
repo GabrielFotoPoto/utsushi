@@ -19,6 +19,7 @@ Deuxième pré-version 0.6.0 pour Windows (64 bits) et macOS (Apple Silicon). Bi
 
 ### Corrigé
 
+- **Choix de dossier sous Windows** : cliquer sur « Choisir un dossier... » (écran de capture ou Préférences) ou « Ajouter un dossier... » (exclusions) ne fige plus la fenêtre lorsqu'un logiciel tiers remplace le dialogue de fichiers de Windows ; le dialogue s'affiche normalement au premier plan.
 - Les AVI DivX ou Xvid découpés en tranches n'affichent plus de bande d'image décalée sous Windows.
 - Correction de lecture audio : certains sons AC-3 pouvaient être fortement saturés (`oxideav-ac3` 0.0.14).
 - **Son abîmé trop fort à bas volume** : en mono et en stéréo, ou à l'instant où le Mode nuit ou l'égaliseur s'active, une trame abîmée pouvait sortir au niveau maximal même avec un volume réduit. Ses crêtes sont maintenant bornées à 2 fois le maximum normal avant le volume ; un son normal n'est pas modifié.
