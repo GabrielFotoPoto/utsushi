@@ -1,0 +1,255 @@
+//! Son AAC des fichiers AVI : AAC brut (configuration dans `strf`) et ADTS.
+//!
+//! Données fictives (`ZZ-TEST-*`, salves de sinus à 0,5 s, 3 s et 5,5 s générées par ffmpeg), aucun son joué.
+#![cfg(any(windows, target_os = "macos"))]
+
+use std::path::PathBuf;
+
+use utsushi_audio::AudioDecoderSession;
+use utsushi_ipc::ErrorCode;
+
+const BURSTS_S: [f64; 3] = [0.5, 3.0, 5.5];
+const TOLERANCE_S: f64 = 0.040;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+}
+
+fn fixture_bytes(name: &str) -> Vec<u8> {
+    std::fs::read(fixture(name)).unwrap()
+}
+
+fn open(name: &str) -> AudioDecoderSession {
+    AudioDecoderSession::open(std::fs::File::open(fixture(name)).unwrap(), 0).expect("ouverture AVI AAC")
+}
+
+/// PCM restant : `(pts en secondes, échantillon du canal gauche)` par trame.
+fn drain(session: &mut AudioDecoderSession) -> Vec<(f64, f32)> {
+    let rate = f64::from(session.sample_rate());
+    let channels = usize::from(session.channels());
+    let mut block = Vec::new();
+    let mut out = Vec::new();
+    while let Some((_, pts_us)) = session.next_block(&mut block).expect("décodage") {
+        for (i, frame) in block.chunks(channels).enumerate() {
+            out.push((pts_us as f64 / 1e6 + i as f64 / rate, frame[0]));
+        }
+    }
+    out
+}
+
+/// Début de chaque salve : premier échantillon au-dessus du seuil après au moins 0,5 s de silence.
+fn onsets(pcm: &[(f64, f32)]) -> Vec<f64> {
+    let mut found = Vec::new();
+    let mut last_loud = f64::NEG_INFINITY;
+    for &(t, s) in pcm {
+        if s.abs() > 0.2 {
+            if t - last_loud > 0.5 {
+                found.push(t);
+            }
+            last_loud = t;
+        }
+    }
+    found
+}
+
+fn assert_onsets(pcm: &[(f64, f32)], expected: &[f64]) {
+    let found = onsets(pcm);
+    assert_eq!(found.len(), expected.len(), "salves trouvées : {found:?}");
+    for (f, e) in found.iter().zip(expected) {
+        assert!((f - e).abs() <= TOLERANCE_S, "salve à {f:.4} s, attendue à {e} s");
+    }
+}
+
+/// Charges utiles des chunks son (`01wb`) d'une fixture.
+fn audio_chunks(name: &str) -> Vec<Vec<u8>> {
+    let data = fixture_bytes(name);
+    let movi = data.windows(4).position(|w| w == b"movi").unwrap();
+    let movi_len = u32::from_le_bytes(data[movi - 4..movi].try_into().unwrap()) as usize;
+    let end = movi + movi_len;
+    let mut pos = movi + 4;
+    let mut chunks = Vec::new();
+    while pos + 8 <= end {
+        let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        // Les chunks vides (bourrage de ffmpeg) ne portent ni son ni temps, comme pour le MP3.
+        if &data[pos..pos + 4] == b"01wb" && len > 0 {
+            chunks.push(data[pos + 8..pos + 8 + len].to_vec());
+        }
+        pos += 8 + len + (len & 1);
+    }
+    assert!(!chunks.is_empty());
+    chunks
+}
+
+fn push_chunk(dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+    dst.extend_from_slice(id);
+    dst.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+    dst.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        dst.push(0);
+    }
+}
+
+fn list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut payload = kind.to_vec();
+    payload.extend_from_slice(body);
+    let mut out = Vec::new();
+    push_chunk(&mut out, b"LIST", &payload);
+    out
+}
+
+/// `WAVEFORMATEX` ; `extra` est précédé de sa taille `cbSize`.
+fn wfx(tag: u16, channels: u16, rate: u32, extra: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&12_000u32.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 16, 0]);
+    out.extend_from_slice(&u16::try_from(extra.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(extra);
+    out
+}
+
+/// AVI de synthèse à une seule piste son (`00wb`), sans index.
+fn avi(strf: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"auds");
+    strh[20..24].copy_from_slice(&1024u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    let mut strl = Vec::new();
+    push_chunk(&mut strl, b"strh", &strh);
+    push_chunk(&mut strl, b"strf", strf);
+    let mut hdrl = Vec::new();
+    push_chunk(&mut hdrl, b"avih", &[0u8; 56]);
+    hdrl.extend(list(b"strl", &strl));
+    let mut movi = Vec::new();
+    for chunk in chunks {
+        push_chunk(&mut movi, b"00wb", chunk);
+    }
+    let mut riff = b"AVI ".to_vec();
+    riff.extend(list(b"hdrl", &hdrl));
+    riff.extend(list(b"movi", &movi));
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&u32::try_from(riff.len()).unwrap().to_le_bytes());
+    out.extend(riff);
+    out
+}
+
+const ASC_LC_48K_STEREO: [u8; 2] = [0x11, 0x90];
+
+fn open_err(strf: &[u8], chunks: &[Vec<u8>]) -> ErrorCode {
+    match AudioDecoderSession::open_bytes(avi(strf, chunks), Some("avi")) {
+        Ok(_) => panic!("ouverture acceptée"),
+        Err(code) => code,
+    }
+}
+
+fn open_synthetic(strf: &[u8], chunks: &[Vec<u8>]) -> AudioDecoderSession {
+    AudioDecoderSession::open_bytes(avi(strf, chunks), Some("avi")).expect("ouverture AVI AAC de synthèse")
+}
+
+fn check_full_read_and_seeks(name: &str) {
+    let mut session = open(name);
+    assert_eq!((session.sample_rate(), session.channels()), (48_000, 2));
+    let frames = audio_chunks(name).len() * 1024;
+    let continuous = drain(&mut session);
+    assert_eq!(continuous.len(), frames, "un bloc de 1024 trames par chunk");
+    assert_onsets(&continuous, &BURSTS_S);
+
+    // Avant, arrière, puis de nouveau avant, y compris après la fin de flux.
+    for (target, expected) in [(2.9, &BURSTS_S[1..]), (0.25, &BURSTS_S[..]), (5.4, &BURSTS_S[2..])] {
+        session.seek((target * 1e6) as i64).expect("saut");
+        let pcm = drain(&mut session);
+        assert!((pcm[0].0 - target).abs() < 0.001, "premier PTS {} pour la cible {target}", pcm[0].0);
+        assert_onsets(&pcm, expected);
+        // Même son que la lecture continue au même instant.
+        let start = (target * 48_000.0) as usize;
+        for (i, &(_, s)) in pcm.iter().take(9_600).enumerate() {
+            assert!((s - continuous[start + i].1).abs() < 0.01, "écart au saut {target}, trame {i}");
+        }
+    }
+    session.seek(60_000_000).expect("saut hors plage");
+    assert_eq!(session.next_block(&mut Vec::new()).unwrap(), None);
+}
+
+#[test]
+fn given_avi_aac_lc_stereo_when_read_and_seeked_then_synchronised() {
+    check_full_read_and_seeks("ZZ-TEST-aac-avi-lc.avi");
+}
+
+#[test]
+fn given_avi_adts_tag_1610_when_read_and_seeked_then_synchronised() {
+    check_full_read_and_seeks("ZZ-TEST-aac-avi-adts.avi");
+}
+
+#[test]
+fn given_other_headers_when_opened_then_read() {
+    let raw = audio_chunks("ZZ-TEST-aac-avi-lc.avi");
+    let adts = audio_chunks("ZZ-TEST-aac-avi-adts.avi");
+    let mut heaac_raw = vec![0u8; 12];
+    heaac_raw.extend_from_slice(&ASC_LC_48K_STEREO);
+    for (name, strf, chunks) in [
+        ("0x00FF avec configuration", wfx(0x00FF, 2, 48_000, &ASC_LC_48K_STEREO), &raw),
+        ("0x00FF sans configuration, ADTS", wfx(0x00FF, 2, 48_000, &[]), &adts),
+        ("0x1600 ADTS", wfx(0x1600, 2, 48_000, &[]), &adts),
+        ("0x1610 brut", wfx(0x1610, 2, 48_000, &heaac_raw), &raw),
+    ] {
+        let mut session = open_synthetic(&strf, chunks);
+        let pcm = drain(&mut session);
+        assert_eq!(pcm.len(), chunks.len() * 1024, "{name}");
+        assert_onsets(&pcm, &BURSTS_S);
+    }
+}
+
+#[test]
+fn given_missing_truncated_or_inconsistent_config_when_opened_then_typed_error() {
+    let raw = audio_chunks("ZZ-TEST-aac-avi-lc.avi");
+    let adts = audio_chunks("ZZ-TEST-aac-avi-adts.avi");
+    let mut short_1610 = vec![0u8; 12];
+    short_1610.truncate(6);
+    let mut latm = vec![0u8; 12];
+    latm[0] = 3;
+    let mut lying_cb = wfx(0x00FF, 2, 48_000, &ASC_LC_48K_STEREO);
+    lying_cb[16..18].copy_from_slice(&u16::MAX.to_le_bytes());
+
+    for (name, strf) in [
+        ("brut sans configuration", wfx(0x00FF, 2, 48_000, &[])),
+        ("configuration tronquée", wfx(0x00FF, 2, 48_000, &[0x11])),
+        ("fréquence incohérente", wfx(0x00FF, 2, 44_100, &ASC_LC_48K_STEREO)),
+        ("canaux incohérents", wfx(0x00FF, 1, 48_000, &ASC_LC_48K_STEREO)),
+        ("fréquence réservée", wfx(0x00FF, 2, 48_000, &[0x16, 0x90])),
+        ("fréquence explicite tronquée", wfx(0x00FF, 2, 48_000, &[0x17, 0x80])),
+        ("canaux en PCE", wfx(0x00FF, 2, 48_000, &[0x11, 0x80])),
+        ("type d'objet inconnu", wfx(0x00FF, 2, 48_000, &[0x01, 0x90])),
+        ("canaux nuls", wfx(0x00FF, 0, 48_000, &ASC_LC_48K_STEREO)),
+        ("fréquence démesurée", wfx(0x00FF, 2, u32::MAX, &ASC_LC_48K_STEREO)),
+        ("extension 0x1610 tronquée", wfx(0x1610, 2, 48_000, &short_1610)),
+        ("0x1610 LATM", wfx(0x1610, 2, 48_000, &latm)),
+        ("cbSize mensonger", lying_cb),
+    ] {
+        let code = open_err(&strf, &raw);
+        assert!(matches!(code, ErrorCode::UnsupportedAudio | ErrorCode::CorruptMedia), "{name} : {code:?}");
+    }
+
+    // ADTS : en-tête incohérent avec `strf`, plusieurs trames ou trame tronquée dans un chunk.
+    let two_frames = [adts[0].clone(), adts[1].clone()].concat();
+    let truncated = adts[0][..adts[0].len() - 1].to_vec();
+    for (name, strf, chunks) in [
+        ("canaux", wfx(0x1600, 1, 48_000, &[]), adts.clone()),
+        ("fréquence", wfx(0x1600, 2, 44_100, &[]), adts.clone()),
+        ("deux trames par chunk", wfx(0x1600, 2, 48_000, &[]), vec![two_frames]),
+        ("trame tronquée", wfx(0x1600, 2, 48_000, &[]), vec![truncated]),
+        ("en-tête tronqué", wfx(0x1600, 2, 48_000, &[]), vec![vec![0xFF, 0xF1, 0x4C]]),
+        ("pas d'ADTS", wfx(0x1600, 2, 48_000, &[]), raw.clone()),
+    ] {
+        let code = open_err(&strf, &chunks);
+        assert!(matches!(code, ErrorCode::UnsupportedAudio | ErrorCode::CorruptMedia), "{name} : {code:?}");
+    }
+}
+
+#[test]
+fn given_oversized_chunk_when_read_then_refused() {
+    let strf = wfx(0x00FF, 2, 48_000, &ASC_LC_48K_STEREO);
+    let code = open_err(&strf, &[vec![0u8; 64 * 1024]]);
+    assert_eq!(code, ErrorCode::CorruptMedia);
+}
