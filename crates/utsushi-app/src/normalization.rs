@@ -205,6 +205,18 @@ impl NormalizationController {
         NormalizationUpdate { gain_db: 0.0, status: self.status }
     }
 
+    /// Annule toute analyse en cours sans bloquer et efface la source et la mesure courantes
+    /// (gain 0 dB, statut `NoEffect` si activé ou `Off` sinon).
+    pub fn clear_source(&mut self) -> NormalizationUpdate {
+        self.retire_active_job();
+        self.reap_retiring();
+        self.epoch = self.epoch.wrapping_add(1);
+        self.source = None;
+        self.measured = None;
+        self.status = if self.settings.enabled { NormalizationStatus::NoEffect } else { NormalizationStatus::Off };
+        NormalizationUpdate { gain_db: 0.0, status: self.status }
+    }
+
     /// Annule toute analyse en cours et attend la fin réelle de tous les fils de mesure (fermeture fichier / Utsushi).
     pub fn cancel_and_wait(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
