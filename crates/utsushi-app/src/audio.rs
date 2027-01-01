@@ -367,6 +367,17 @@ fn stretch_then_resample(
     resampler.process_validated(stretched).map_err(|_| ErrorKind::AudioStopped)
 }
 
+/// Crête maximale laissée au volume sans limiteur : +6 dB, pour garder intactes les crêtes légères des MP3 et AAC. La
+/// file de sortie n'écrête à 1,0 qu'après le volume : sans cette borne, une trame abîmée (22 fois le maximum) ressort à
+/// plein niveau même à 10 %.
+const MAX_PEAK_BEFORE_VOLUME: f32 = 2.0;
+
+fn bound_peaks(samples: &mut [f32]) {
+    for sample in samples {
+        *sample = sample.clamp(-MAX_PEAK_BEFORE_VOLUME, MAX_PEAK_BEFORE_VOLUME);
+    }
+}
+
 /// Applique le volume (0 à 100 pour cent) aux échantillons PCM déjà adaptés au format de sortie (2.13).
 fn apply_gain(samples: &mut [f32], volume_percent: i32) {
     let gain = volume_percent.clamp(0, 100) as f32 / 100.0;
@@ -1566,6 +1577,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                 self.pending_pcm.extend_from_slice(&self.adapt_scratch);
             }
             let block_clock_pts = if self.pending_pcm.is_empty() { None } else { self.resampler_first_pts.take() };
+            if !need_limiter {
+                bound_peaks(&mut self.pending_pcm);
+            }
             apply_gain(&mut self.pending_pcm, self.volume);
             self.pending_pos = 0;
             self.pending_clock_pts = block_clock_pts;
@@ -1600,6 +1614,8 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         if self.limiter_flush_scratch.is_empty() {
             return Ok(());
         }
+        // Flux fini pendant la rampe d'engagement du limiteur : il ne tient pas encore son plafond.
+        bound_peaks(&mut self.limiter_flush_scratch);
         apply_gain(&mut self.limiter_flush_scratch, self.volume);
         if self.pending_pos >= self.pending_pcm.len() {
             self.pending_pcm.clear();
@@ -2814,6 +2830,180 @@ mod tests {
         }
         let delta = heard.windows(2).fold(0.0f32, |max, w| max.max((w[1] - w[0]).abs()));
         assert!(delta < 0.06, "claquement : {delta}");
+    }
+
+    // --- Borne des crêtes avant le volume ----------------------------------------------------------------------
+
+    /// Anneau dont l'échantillon de la trame `n` vaut `self.1(n)`, sur toutes les voies.
+    struct WaveRing(MockRing, fn(i64) -> f32);
+
+    impl AudioRing for WaveRing {
+        fn accept_init(&mut self, ring: &AudioRingInit, expected: u64) -> Result<PcmFormat, RingError> {
+            self.0.accept_init(ring, expected)
+        }
+
+        fn read_block<'a>(
+            &mut self,
+            _offset_bytes: u32,
+            frames: u32,
+            pts_us: i64,
+            out: &'a mut Vec<f32>,
+        ) -> Result<ValidatedPcmBlock<'a>, RingError> {
+            let format = self.0.format.expect("init");
+            let first = pts_us * 48 / 1_000;
+            out.clear();
+            out.extend(
+                (first..first + i64::from(frames))
+                    .flat_map(|n| std::iter::repeat_n(self.1(n), usize::from(format.channels()))),
+            );
+            ValidatedPcmBlock::validate(format, out.as_slice()).map_err(|_| RingError::NonFiniteSample)
+        }
+
+        fn reset_pts(&mut self) {}
+    }
+
+    /// Joue des blocs de 20 ms à `channels` voies, le dernier de `last_frames` trames, puis la fin du flux.
+    /// `processing` donne les réglages avant chaque bloc. Rend les deux voies entendues, ou l'erreur de lecture.
+    fn play_wave(
+        channels: u8,
+        volume: i32,
+        wave: fn(i64) -> f32,
+        last_frames: u32,
+        processing: impl Fn(u32) -> AudioProcessing,
+    ) -> (Vec<f32>, Result<(), ErrorKind>) {
+        const BLOCKS: u32 = 20;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        CAPTURED.with(|c| *c.borrow_mut() = Arc::clone(&captured));
+        let open: fn() -> Result<CaptureOutput, AudioOutputError> =
+            || Ok(CaptureOutput(CAPTURED.with(|c| Arc::clone(&c.borrow()))));
+        let init = ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+            epoch: 1,
+            handle: 42,
+            capacity_bytes: 256 * 1024,
+            sample_rate: 48_000,
+            channels,
+            decoder: "test".to_string(),
+        }));
+        let blocks = (0..BLOCKS)
+            .map(|n| block_ready(1, 0, if n + 1 == BLOCKS { last_frames } else { 960 }, i64::from(n) * 20_000));
+        let eos = std::iter::once(ChildEvent::Message(Message::Eos { epoch: 1 }));
+        let peer = OneByOne(MockAudioPeer::new(std::iter::once(init).chain(blocks).chain(eos)), false);
+        let mut pipeline = AudioPipeline::from_parts(peer, WaveRing(MockRing::new(), wave), 42, open, 0, false);
+        pipeline.set_volume(volume);
+        pipeline.set_processing(processing(0));
+        let file = dummy_file();
+        let mut played = pipeline.poll(&file);
+        for n in 0..=BLOCKS {
+            pipeline.set_processing(processing(n.min(BLOCKS - 1)));
+            played = played.and_then(|()| pipeline.poll(&file));
+        }
+        let heard = captured.lock().expect("capture").clone();
+        (heard, played)
+    }
+
+    /// Trame abîmée : 22 fois le maximum, des deux signes.
+    fn broken(n: i64) -> f32 {
+        if n % 2 == 0 { 22.0 } else { -22.0 }
+    }
+
+    #[test]
+    fn given_mono_or_stereo_peaks_up_to_2_when_playing_then_the_sound_is_bit_exact() {
+        const PEAKS: [f32; 8] = [2.0, -2.0, 1.05, -1.05, 1.0, -1.0, 0.123, -0.0];
+        for channels in [1, 2] {
+            for (volume, gain) in [(100, 1.0f32), (10, 0.1)] {
+                let (heard, played) =
+                    play_wave(channels, volume, |n| PEAKS[n as usize % 8], 960, |_| AudioProcessing::default());
+                played.expect("lecture");
+                assert_eq!(heard.len(), 20 * 960 * 2);
+                for (i, s) in heard.iter().enumerate() {
+                    let expected = PEAKS[i / 2 % 8] * gain;
+                    assert_eq!(s.to_bits(), expected.to_bits(), "{channels} voies, {volume} %, échantillon {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_broken_frame_when_the_volume_is_low_then_the_sound_stays_within_twice_the_volume() {
+        for channels in [1, 2] {
+            // À 100 %, la file de sortie ramène ensuite ces 2,0 à 1,0 (`output.rs`).
+            for (volume, limit) in [(10, 0.2f32), (100, 2.0)] {
+                let (heard, played) = play_wave(channels, volume, broken, 960, |_| AudioProcessing::default());
+                played.expect("lecture");
+                assert_eq!(heard.len(), 20 * 960 * 2);
+                for (i, s) in heard.iter().enumerate() {
+                    let expected = if i / 2 % 2 == 0 { limit } else { -limit };
+                    assert_eq!(*s, expected, "{channels} voies, {volume} %, échantillon {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_broken_sound_when_the_equalizer_goes_flat_then_the_way_out_of_the_limiter_is_bounded_too() {
+        let (heard, played) =
+            play_wave(2, 10, broken, 960, |n| equalized(if n < 10 { CUT_MIDS } else { [0; 5] }, false));
+        played.expect("lecture");
+        assert_eq!(heard.len(), 20 * 960 * 2);
+        assert_eq!(peak(&heard), 0.2);
+    }
+
+    #[test]
+    fn given_a_broken_sound_when_the_film_ends_as_the_limiter_engages_then_its_last_frames_are_bounded() {
+        let night_at_last_block = |n| equalized([0; 5], n == 19);
+        let (heard, played) = play_wave(2, 10, broken, 100, night_at_last_block);
+        played.expect("lecture");
+        assert_eq!(heard.len(), (19 * 960 + 100) * 2);
+        assert!(peak(&heard[19 * 960 * 2..]) <= 0.2, "fin : {}", peak(&heard[19 * 960 * 2..]));
+    }
+
+    /// Les étages existants, appelés à la main sans aucune borne, donnent exactement le son entendu.
+    #[test]
+    fn given_5_1_night_mode_or_equalizer_when_the_sound_is_broken_then_nothing_changes() {
+        let cases = [(6, [0; 5], false), (2, [0; 5], true), (2, CUT_MIDS, false), (1, CUT_MIDS, true)];
+        for (channels, gains, night_mode) in cases {
+            let processing = equalized(gains, night_mode);
+            let (heard, played) = play_wave(channels, 10, broken, 960, |_| processing);
+            played.expect("lecture");
+
+            let mut equalizer = Equalizer::new(48_000, 2).expect("égaliseur");
+            equalizer.set_source_rate(48_000);
+            equalizer.set_gains(gains.map(f32::from));
+            let mut night = NightCompressor::new(48_000, 2).expect("nuit");
+            night.set_enabled(night_mode);
+            night.set_strength(processing.night_strength);
+            let mut limiter = TruePeakLimiter::new(48_000, 2).expect("limiteur");
+            let (mut expected, mut stereo, mut limited) = (Vec::new(), Vec::new(), Vec::new());
+            for block in 0..20 {
+                let input: Vec<f32> = (block * 960..(block + 1) * 960)
+                    .flat_map(|n| std::iter::repeat_n(broken(n), usize::from(channels)))
+                    .collect();
+                if channels > 2 {
+                    let mut downmixer = Downmixer::with_center_boost_db(channels, 0.0).expect("mixage");
+                    downmixer.process_interleaved_unclipped_mut(&input, &mut stereo).expect("mixage");
+                } else {
+                    adapt_channels(&input, channels, 2, &mut stereo).expect("voies");
+                }
+                equalizer.process_in_place(&mut stereo).expect("égaliseur");
+                night.process_in_place(&mut stereo).expect("nuit");
+                limiter.process_interleaved(&stereo, &mut limited).expect("limiteur");
+                expected.extend(limited.iter().map(|s| s * 0.1));
+            }
+            limiter.flush_interleaved(&mut limited);
+            expected.extend(limited.iter().map(|s| s * 0.1));
+            let bits = |samples: &[f32]| samples.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+            assert!(bits(&heard) == bits(&expected), "{channels} voies, {gains:?}, nuit {night_mode}");
+        }
+    }
+
+    #[test]
+    fn given_a_nan_or_infinite_sample_when_playing_then_the_block_is_still_refused() {
+        let waves: [fn(i64) -> f32; 3] = [|_| f32::NAN, |_| f32::INFINITY, |_| f32::NEG_INFINITY];
+        for wave in waves {
+            let (heard, played) = play_wave(2, 10, wave, 960, |_| AudioProcessing::default());
+            assert_eq!(played, Err(ErrorKind::AudioStopped));
+            assert!(heard.is_empty());
+        }
     }
 
     /// Anneau multicanal : le même 440 Hz sur toutes les voies, assez fort pour que le mixage approche le plafond.

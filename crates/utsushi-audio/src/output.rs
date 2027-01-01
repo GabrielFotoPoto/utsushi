@@ -692,6 +692,17 @@ mod tests {
     }
 
     #[test]
+    fn given_samples_far_above_full_scale_when_queued_then_they_come_out_at_full_scale() {
+        let fmt = PcmFormat::new(48_000, 2).expect("format valide");
+        let (mut prod, mut cons) = spsc_channel();
+        let block = ValidatedPcmBlock::validate(fmt, &[22.0, -22.0, f32::MAX, f32::MIN]).expect("bloc valide");
+        assert_eq!(prod.push(block), 4);
+        let mut out = [0.0f32; 4];
+        cons.pop_into(&mut out, 2);
+        assert_eq!(out, [1.0, -1.0, 1.0, -1.0]);
+    }
+
+    #[test]
     fn spsc_latence_du_rappel_est_publiee_au_producteur() {
         let fmt = PcmFormat::new(48_000, 2).expect("format valide");
         let (mut prod, mut cons) = spsc_channel();
