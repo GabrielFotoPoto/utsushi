@@ -609,6 +609,39 @@ export global Texts {
     out property <string> capture-missing-detail: @tr("" => "Le dossier retenu n'existe plus ou ne peut pas être utilisé. Aucun fichier n'a été enregistré.");
     out property <string> capture-missing-choose: @tr("" => "Choisir un autre dossier");
 
+    out property <string> menu-equalizer: @tr("" => "Égaliseur...");
+
+    // Fenêtre Égaliseur (lot E3). Les fréquences sont des unités, identiques dans les deux langues.
+    out property <string> eq-title: @tr("" => "Égaliseur");
+    out property <string> eq-close: @tr("" => "Fermer (Échap)");
+    out property <string> eq-reset: @tr("" => "Remettre à plat");
+    out property <string> eq-neutral: @tr("" => "Neutre : le son n'est pas modifié");
+    out property <string> eq-no-margin: @tr("" => "Aucune marge nécessaire");
+    out property <string> eq-no-audio: @tr("" => "Ce fichier n'a pas de son. Les réglages sont gardés et s'appliqueront au prochain fichier avec du son.");
+
+    // Fréquences des bandes : des unités, sans traduction.
+    public pure function eq-band(band: int) -> string {
+        if (band == 0) { return "60 Hz"; }
+        if (band == 1) { return "250 Hz"; }
+        if (band == 2) { return "1 kHz"; }
+        if (band == 3) { return "4 kHz"; }
+        return "12 kHz";
+    }
+    public pure function eq-margin(db: int) -> string {
+        return @tr("" => "Marge automatique : -{} dB (évite la saturation)", db);
+    }
+    public pure function eq-preset(id: string) -> string {
+        if (id == "flat") { return @tr("" => "Plat"); }
+        if (id == "voice") { return @tr("" => "Voix"); }
+        if (id == "bass") { return @tr("" => "Graves"); }
+        if (id == "soft-treble") { return @tr("" => "Aigus doux"); }
+        if (id == "small-speakers") { return @tr("" => "Petits haut-parleurs"); }
+        return @tr("" => "Personnalisé");
+    }
+    public pure function eq-selected(name: string) -> string { return @tr("" => "{} (sélectionné)", name); }
+    public pure function eq-lower(band: string) -> string { return @tr("" => "Baisser {}", band); }
+    public pure function eq-raise(band: string) -> string { return @tr("" => "Monter {}", band); }
+
     // --- Fenetre Proprietes (lot T2) ---
     out property <string> properties-title: @tr("" => "Propriétés");
     out property <string> properties-file: @tr("" => "Fichier");
@@ -717,6 +750,13 @@ export global Texts {
         if (kind == "context-menu") { return @tr("" => "Menu contextuel"); }
         if (kind == "shortcuts") { return @tr("" => "Afficher les raccourcis clavier"); }
         if (kind == "close-shortcuts") { return @tr("" => "Fermer les raccourcis clavier"); }
+        if (kind == "equalizer") { return @tr("" => "Égaliseur"); }
+        if (kind == "close-equalizer") { return @tr("" => "Fermer l'égaliseur"); }
+        if (kind == "eq-band-up") { return @tr("" => "Égaliseur : monter la bande de 1 dB"); }
+        if (kind == "eq-band-down") { return @tr("" => "Égaliseur : baisser la bande de 1 dB"); }
+        if (kind == "eq-band-up-more") { return @tr("" => "Égaliseur : monter la bande de 3 dB"); }
+        if (kind == "eq-band-down-more") { return @tr("" => "Égaliseur : baisser la bande de 3 dB"); }
+        if (kind == "eq-band-zero") { return @tr("" => "Égaliseur : remettre la bande à 0"); }
         if (kind == "window-scale-quarter") { return @tr("" => "Fenêtre à 25 % de la vidéo"); }
         if (kind == "window-scale-half") { return @tr("" => "Fenêtre à 50 % de la vidéo"); }
         if (kind == "window-scale-original") { return @tr("" => "Fenêtre à 100 % de la vidéo"); }

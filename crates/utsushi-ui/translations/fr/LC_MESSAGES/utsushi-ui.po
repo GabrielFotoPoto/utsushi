@@ -1595,6 +1595,72 @@ msgstr "Ouvrir un fichier audio"
 msgid "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
 msgstr "Fichiers audio (*.m4a;*.mka;*.flac;*.wav;*.ogg;*.oga;*.mp3)"
 
+msgid "Égaliseur..."
+msgstr "Égaliseur..."
+
+msgid "Égaliseur"
+msgstr "Égaliseur"
+
+msgid "Fermer l'égaliseur"
+msgstr "Fermer l'égaliseur"
+
+msgid "Remettre à plat"
+msgstr "Remettre à plat"
+
+msgid "Neutre : le son n'est pas modifié"
+msgstr "Neutre : le son n'est pas modifié"
+
+msgid "Aucune marge nécessaire"
+msgstr "Aucune marge nécessaire"
+
+msgid "Ce fichier n'a pas de son. Les réglages sont gardés et s'appliqueront au prochain fichier avec du son."
+msgstr "Ce fichier n'a pas de son. Les réglages sont gardés et s'appliqueront au prochain fichier avec du son."
+
+msgid "Marge automatique : -{} dB (évite la saturation)"
+msgstr "Marge automatique : -{} dB (évite la saturation)"
+
+msgid "Plat"
+msgstr "Plat"
+
+msgid "Voix"
+msgstr "Voix"
+
+msgid "Graves"
+msgstr "Graves"
+
+msgid "Aigus doux"
+msgstr "Aigus doux"
+
+msgid "Petits haut-parleurs"
+msgstr "Petits haut-parleurs"
+
+msgid "Personnalisé"
+msgstr "Personnalisé"
+
+msgid "{} (sélectionné)"
+msgstr "{} (sélectionné)"
+
+msgid "Baisser {}"
+msgstr "Baisser {}"
+
+msgid "Monter {}"
+msgstr "Monter {}"
+
+msgid "Égaliseur : monter la bande de 1 dB"
+msgstr "Égaliseur : monter la bande de 1 dB"
+
+msgid "Égaliseur : baisser la bande de 1 dB"
+msgstr "Égaliseur : baisser la bande de 1 dB"
+
+msgid "Égaliseur : monter la bande de 3 dB"
+msgstr "Égaliseur : monter la bande de 3 dB"
+
+msgid "Égaliseur : baisser la bande de 3 dB"
+msgstr "Égaliseur : baisser la bande de 3 dB"
+
+msgid "Égaliseur : remettre la bande à 0"
+msgstr "Égaliseur : remettre la bande à 0"
+
 msgid "Lecteur vidéo libre, confiné et sobre."
 msgstr "Lecteur vidéo libre, confiné et sobre."
 

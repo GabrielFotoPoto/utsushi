@@ -109,7 +109,8 @@ impl EqualizerSetting {
         }
     }
 
-    fn name(self) -> &'static str {
+    /// Identifiant enregistré (« flat », « voice »… ou « custom »), aussi celui des boutons de la fenêtre.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Flat => "flat",
             Self::Voice => "voice",

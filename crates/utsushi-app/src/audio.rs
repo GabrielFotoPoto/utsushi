@@ -68,7 +68,7 @@ impl AudioProcessing {
     }
 }
 /// Gains d'un réglage enregistré : ceux du préréglage, ou ceux choisis.
-fn equalizer_db_of(setting: utsushi_store::prefs::EqualizerSetting) -> [i8; EQ_BANDS] {
+pub(crate) fn equalizer_db_of(setting: utsushi_store::prefs::EqualizerSetting) -> [i8; EQ_BANDS] {
     use utsushi_store::prefs::EqualizerSetting as Setting;
     let preset = match setting {
         Setting::Custom(gains) => return gains,
@@ -2773,6 +2773,119 @@ mod tests {
         assert!(!pipeline.equalizer.as_ref().expect("égaliseur").is_bypassed());
         pipeline.adopt_track_format(8_000, 2).expect("autre piste");
         assert!(pipeline.equalizer.as_ref().expect("égaliseur").is_bypassed());
+    }
+
+    #[test]
+    fn given_an_equalized_playback_when_seeking_then_the_filters_and_the_limiter_start_from_zero() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        CAPTURED.with(|c| *c.borrow_mut() = Arc::clone(&captured));
+        let open: fn() -> Result<CaptureOutput, AudioOutputError> =
+            || Ok(CaptureOutput(CAPTURED.with(|c| Arc::clone(&c.borrow()))));
+        let peer = MockAudioPeer::new([ChildEvent::Message(Message::Hello { role: Role::Audio }), ring_init(1)]);
+        let mut pipeline = AudioPipeline::from_parts(peer, SineRing(MockRing::new()), 42, open, 0, false);
+        pipeline.set_processing(equalized([12, 0, -12, 0, 6], false));
+        let file = dummy_file();
+        pipeline.poll(&file).expect("init");
+        for n in 0..5 {
+            pipeline.child.events.push_back(block_ready(1, 0, 960, i64::from(n) * 20_000));
+            pipeline.poll(&file).expect("bloc");
+        }
+        let first_block = captured.lock().expect("capture")[..].to_vec();
+        let first_len = first_block.len() / 5;
+        pipeline.seek(0).expect("saut");
+        assert!(!pipeline.limiter_engaged, "le limiteur repart de zéro");
+        captured.lock().expect("capture").clear();
+        pipeline.child.events.push_back(block_ready(2, 0, 960, 0));
+        pipeline.poll(&file).expect("bloc après saut");
+        let replayed = captured.lock().expect("capture");
+        // Aucun reste des filtres : le même bloc sonne au bit près comme au tout début.
+        assert!(!replayed.is_empty() && replayed.len() <= first_len + 1_000);
+        assert_eq!(replayed[..], first_block[..replayed.len()]);
+    }
+
+    #[test]
+    fn given_a_playing_equalizer_when_back_to_flat_then_the_sound_returns_bit_exact_without_losing_frames() {
+        let (heard, engaged) = play_processed(40, 48_000, |n| equalized(if n < 20 { CUT_MIDS } else { [0; 5] }, false));
+        assert!(!engaged, "le limiteur se retire avec l'égaliseur");
+        assert_eq!(heard.len(), 40 * 960, "aucune trame perdue ni ajoutée");
+        for (n, s) in heard.iter().enumerate().skip(30 * 960) {
+            let expected = (0.5 * (std::f64::consts::TAU * 440.0 * n as f64 / 48_000.0).sin()) as f32;
+            assert_eq!(s.to_bits(), expected.to_bits(), "échantillon {n}");
+        }
+        let delta = heard.windows(2).fold(0.0f32, |max, w| max.max((w[1] - w[0]).abs()));
+        assert!(delta < 0.06, "claquement : {delta}");
+    }
+
+    /// Anneau multicanal : le même 440 Hz sur toutes les voies, assez fort pour que le mixage approche le plafond.
+    struct SurroundRing(MockRing);
+
+    impl AudioRing for SurroundRing {
+        fn accept_init(&mut self, ring: &AudioRingInit, expected: u64) -> Result<PcmFormat, RingError> {
+            self.0.accept_init(ring, expected)
+        }
+
+        fn read_block<'a>(
+            &mut self,
+            _offset_bytes: u32,
+            frames: u32,
+            pts_us: i64,
+            out: &'a mut Vec<f32>,
+        ) -> Result<ValidatedPcmBlock<'a>, RingError> {
+            let format = self.0.format.expect("init");
+            let first = pts_us * 48 / 1_000;
+            out.clear();
+            out.extend((0..i64::from(frames)).flat_map(|n| {
+                let value = (0.3 * (std::f64::consts::TAU * 440.0 * (first + n) as f64 / 48_000.0).sin()) as f32;
+                std::iter::repeat_n(value, usize::from(format.channels()))
+            }));
+            ValidatedPcmBlock::validate(format, out.as_slice()).map_err(|_| RingError::OutOfBounds)
+        }
+
+        fn reset_pts(&mut self) {}
+    }
+
+    /// Joue 30 blocs de 20 ms à `channels` voies vers une sortie stéréo et rend les deux voies entendues.
+    fn play_surround(channels: u8, gains: [i8; 5]) -> Vec<f32> {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        CAPTURED.with(|c| *c.borrow_mut() = Arc::clone(&captured));
+        let open: fn() -> Result<CaptureOutput, AudioOutputError> =
+            || Ok(CaptureOutput(CAPTURED.with(|c| Arc::clone(&c.borrow()))));
+        let init = ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+            epoch: 1,
+            handle: 42,
+            capacity_bytes: 256 * 1024,
+            sample_rate: 48_000,
+            channels,
+            decoder: "test".to_string(),
+        }));
+        let events = std::iter::once(init).chain((0..30).map(|n| block_ready(1, 0, 960, i64::from(n) * 20_000)));
+        let peer = OneByOne(MockAudioPeer::new(events), false);
+        let mut pipeline = AudioPipeline::from_parts(peer, SurroundRing(MockRing::new()), 42, open, 0, false);
+        pipeline.set_processing(equalized(gains, false));
+        let file = dummy_file();
+        for _ in 0..31 {
+            pipeline.poll(&file).expect("bloc");
+        }
+        assert!(pipeline.limiter_engaged, "{channels} voies : le limiteur reste engagé");
+        let heard = captured.lock().expect("capture");
+        heard.clone()
+    }
+
+    #[test]
+    fn given_5_1_and_7_1_sound_when_equalized_then_the_cut_is_heard_and_the_peak_stays_bounded() {
+        for channels in [6, 8] {
+            let flat = play_surround(channels, [0; 5]);
+            let cut = play_surround(channels, CUT_MIDS);
+            let boosted = play_surround(channels, [12; 5]);
+            assert_eq!(cut.len(), flat.len(), "{channels} voies");
+            assert_eq!(boosted.len(), flat.len(), "{channels} voies");
+            let tail = flat.len() / 2;
+            assert!(peak(&cut[tail..]) < 0.5 * peak(&flat[tail..]), "{channels} voies : {}", peak(&cut[tail..]));
+            for heard in [&flat, &cut, &boosted] {
+                // -1 dBTP ; l'échantillon ne dépasse pas ce plafond.
+                assert!(heard.iter().all(|s| s.is_finite() && s.abs() <= 0.892), "{channels} voies : {}", peak(heard));
+            }
+        }
     }
 
     fn recording_like_pipeline(

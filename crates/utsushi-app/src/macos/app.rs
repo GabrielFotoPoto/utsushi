@@ -817,6 +817,8 @@ impl App {
                     }
                 }
                 Effect::SetShortcutsOpen(is_open) => self.set_shortcuts_open(is_open),
+                // Fenêtre Égaliseur : Windows seul en 0.6, aucune touche ne l'ouvre ici.
+                Effect::SetEqualizerOpen(_) => {}
                 Effect::OpenProperties => self.open_properties(),
                 Effect::Volume(percent) => {
                     self.send(EngineCommand::Volume(percent));

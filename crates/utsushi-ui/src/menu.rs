@@ -39,8 +39,14 @@ pub fn display_label(raw: &str) -> String {
 }
 
 /// Les entrées d'action du premier niveau, dans l'ordre d'affichage (la ligne « Audio » vient après).
-const ENTRIES: [ActionId; 5] =
-    [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist, ActionId::Properties, ActionId::Shortcuts];
+const ENTRIES: [ActionId; 6] = [
+    ActionId::Open,
+    ActionId::OpenFolder,
+    ActionId::TogglePlaylist,
+    ActionId::Equalizer,
+    ActionId::Properties,
+    ActionId::Shortcuts,
+];
 
 /// Pourquoi une piste audio n'est pas activable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

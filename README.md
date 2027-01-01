@@ -126,6 +126,7 @@ Tout se fait au clavier ; `M` (muet) est la seule lettre seule liée (les autres
 | `Ctrl+Maj+O` | ouvrir un dossier comme liste de lecture |
 | `Ctrl+Maj+P` | afficher ou replier la liste de lecture |
 | `Clic droit`, `Menu`, `Maj+F10` | menu contextuel |
+| `Ctrl+Maj+E` | égaliseur 5 bandes (Windows) : préréglages et réglage par bande (`Haut` / `Bas`, `Page`, `Suppr`), la lecture continue |
 | `Espace`, clic sur l'image | lecture ou pause |
 | `Gauche`, `Droite`, `Maj+molette`, molette horizontale | reculer, avancer de 5 s |
 | Molette (verticale), `↑` / `↓`, `Ctrl+Haut` / `Ctrl+Bas` | volume +5 % ou -5 % par cran (0 à 100 %, mémorisé après un court délai ou à la fermeture). `↑` / `↓` seuls laissent les flèches au menu, à la liste de lecture ou à un champ qui a le focus ; `Ctrl+Haut` / `Ctrl+Bas` restent liés. |
