@@ -59,6 +59,19 @@ mod windows {
         path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    fn version_value<'a>(data: &'a [u8], query: &str, unit_size: usize) -> Option<&'a [u8]> {
+        let query = wide(query);
+        let mut buffer: *mut c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        let ok = unsafe { VerQueryValueW(data.as_ptr().cast(), query.as_ptr(), &mut buffer, &mut len) };
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let start = (buffer as usize).checked_sub(data.as_ptr() as usize)?;
+        let bytes = (len as usize).checked_mul(unit_size)?;
+        data.get(start..start.checked_add(bytes)?)
+    }
+
     fn version_strings(path: &Path) -> BTreeMap<String, String> {
         let file = path_wide(path);
         let mut handle = 0u32;
@@ -68,25 +81,17 @@ mod windows {
         let ok = unsafe { GetFileVersionInfoW(file.as_ptr(), 0, size, data.as_mut_ptr().cast()) };
         assert!(ok != 0, "lecture des informations de version impossible");
 
-        let translation: Vec<u16> = wide(r"\VarFileInfo\Translation");
-        let mut buffer: *mut c_void = std::ptr::null_mut();
-        let mut len = 0u32;
-        let ok = unsafe { VerQueryValueW(data.as_ptr().cast(), translation.as_ptr(), &mut buffer, &mut len) };
-        assert!(ok != 0 && len >= 4, "table de traduction absente");
-        assert!(!buffer.is_null(), "pointeur de la table de traduction nul");
-        let language = unsafe { *(buffer.cast::<u16>()) };
-        let code_page = unsafe { *(buffer.cast::<u16>().add(1)) };
+        let translation = version_value(&data, r"\VarFileInfo\Translation", 1).expect("table de traduction absente");
+        assert!(translation.len() >= 4, "table de traduction absente");
+        let language = u16::from_le_bytes([translation[0], translation[1]]);
+        let code_page = u16::from_le_bytes([translation[2], translation[3]]);
         let block = format!(r"\StringFileInfo\{language:04x}{code_page:04x}");
 
         let mut values = BTreeMap::new();
         for key in ["FileDescription", "ProductName", "OriginalFilename", "FileVersion", "ProductVersion"] {
-            let query: Vec<u16> = wide(&format!(r"{block}\{key}"));
-            let mut buffer: *mut c_void = std::ptr::null_mut();
-            let mut len = 0u32;
-            let ok = unsafe { VerQueryValueW(data.as_ptr().cast(), query.as_ptr(), &mut buffer, &mut len) };
-            assert!(ok != 0 && len > 0, "champ {key} absent des informations de version");
-            assert!(!buffer.is_null(), "pointeur du champ {key} nul");
-            let units = unsafe { std::slice::from_raw_parts(buffer.cast::<u16>(), len as usize) };
+            let bytes = version_value(&data, &format!(r"{block}\{key}"), 2)
+                .unwrap_or_else(|| panic!("champ {key} absent des informations de version"));
+            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
             let text = String::from_utf16_lossy(&units[..units.iter().position(|&u| u == 0).unwrap_or(units.len())]);
             values.insert(key.to_string(), text);
         }
@@ -108,13 +113,10 @@ mod windows {
         let mut data = vec![0u8; size as usize];
         let ok = unsafe { GetFileVersionInfoW(file.as_ptr(), 0, size, data.as_mut_ptr().cast()) };
         assert!(ok != 0, "lecture des informations de version impossible");
-        let root: Vec<u16> = wide(r"\");
-        let mut buffer: *mut c_void = std::ptr::null_mut();
-        let mut len = 0u32;
-        let ok = unsafe { VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), &mut buffer, &mut len) };
-        assert!(ok != 0 && len >= 52, "VS_FIXEDFILEINFO absent");
-        assert!(!buffer.is_null(), "pointeur de VS_FIXEDFILEINFO nul");
-        let fields = unsafe { std::slice::from_raw_parts(buffer.cast::<u32>(), 6) };
+        let fixed = version_value(&data, r"\", 1).expect("VS_FIXEDFILEINFO absent");
+        assert!(fixed.len() >= 52, "VS_FIXEDFILEINFO absent");
+        let fields: Vec<u32> =
+            fixed.as_chunks::<4>().0.iter().take(6).map(|field| u32::from_le_bytes(*field)).collect();
         let parts = |high: u32, low: u32| (high >> 16, high & 0xffff, low >> 16, low & 0xffff);
         (parts(fields[2], fields[3]), parts(fields[4], fields[5]))
     }
@@ -174,6 +176,19 @@ mod windows {
         let (file_version, product_version) = fixed_version_parts(exe);
         assert_eq!(file_version, expected, "partie numerique de FileVersion");
         assert_eq!(product_version, expected, "partie numerique de ProductVersion");
+    }
+
+    #[test]
+    fn given_an_unknown_version_query_when_reading_it_then_version_value_returns_none() {
+        let exe = Path::new(env!("CARGO_BIN_EXE_utsushi"));
+        let file = path_wide(exe);
+        let mut handle = 0u32;
+        let size = unsafe { GetFileVersionInfoSizeW(file.as_ptr(), &mut handle) };
+        assert!(size > 0, "aucune information de version dans {}", exe.display());
+        let mut data = vec![0u8; size as usize];
+        let ok = unsafe { GetFileVersionInfoW(file.as_ptr(), 0, size, data.as_mut_ptr().cast()) };
+        assert!(ok != 0, "lecture des informations de version impossible");
+        assert!(version_value(&data, r"\StringFileInfo\00000000\ZZ-TEST", 2).is_none());
     }
 
     #[test]
