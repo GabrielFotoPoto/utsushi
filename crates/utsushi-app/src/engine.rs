@@ -737,9 +737,17 @@ fn external_audio_error_kind(kind: ErrorKind) -> ErrorKind {
     }
 }
 
+fn pending_measure_for_external(cloned: std::io::Result<File>) -> Option<PendingMeasure> {
+    Some(match cloned {
+        Ok(file) => PendingMeasure::External { file },
+        Err(_) => PendingMeasure::Cancel,
+    })
+}
+
 enum PendingMeasure {
     Internal { track_id: Option<u32> },
     External { file: File },
+    Cancel,
 }
 
 fn sync_normalization<C: DecodeChild, D: DemuxPeer, S: AudioControl>(
@@ -749,18 +757,13 @@ fn sync_normalization<C: DecodeChild, D: DemuxPeer, S: AudioControl>(
     serial: u32,
 ) {
     if let Some(req) = play.pending_measure.take() {
-        match req {
-            PendingMeasure::Internal { track_id } => {
-                let update = normalization.start_source(&play._file, track_id);
-                play.set_normalization_gain_db(update.gain_db);
-                sink(Event::AudioNormalization { status: update.status, serial });
-            }
-            PendingMeasure::External { file } => {
-                let update = normalization.start_source(&file, None);
-                play.set_normalization_gain_db(update.gain_db);
-                sink(Event::AudioNormalization { status: update.status, serial });
-            }
-        }
+        let update = match req {
+            PendingMeasure::Internal { track_id } => normalization.start_source(&play._file, track_id),
+            PendingMeasure::External { file } => normalization.start_source(&file, None),
+            PendingMeasure::Cancel => normalization.clear_source(),
+        };
+        play.set_normalization_gain_db(update.gain_db);
+        sink(Event::AudioNormalization { status: update.status, serial });
     }
     if play.pending_switch.is_none()
         && let Some(update) = normalization.poll()
@@ -1793,6 +1796,8 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     }
                     if !self.start_same_audio(None, pending.start_us) {
                         self.relaunches.pending = None;
+                        self.normalization_gain_db = 0.0;
+                        self.pending_measure = Some(PendingMeasure::Cancel);
                         sink(Event::AudioNotice { error: UserError::new(ErrorKind::AudioStopped), serial });
                     }
                     return;
@@ -1999,7 +2004,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             SwapTarget::External(src) => {
                 let label = src.label.clone();
                 self.normalized_track = None;
-                self.pending_measure = src.file.try_clone().ok().map(|file| PendingMeasure::External { file });
+                self.pending_measure = pending_measure_for_external(src.file.try_clone());
                 self.external_audio = Some(src);
                 self.external_audio_active = true;
                 self.audio_tracks.clear_active();
@@ -9807,8 +9812,9 @@ mod son_s3_tests {
         }
         play.poll_audio(&sink, 1);
         assert!(play.audio.is_none());
-        assert!(play.pending_measure.is_none());
-        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: -4 });
+        assert!(matches!(play.pending_measure, Some(PendingMeasure::Cancel)));
+        sync_normalization(&mut play, &mut ctrl, &sink, 1);
+        assert_eq!(ctrl.status(), NormalizationStatus::NoEffect);
 
         // L'utilisateur reclique sur A lorsque le lancement redevient possible.
         play.audio_retry = saved_retry;
@@ -9877,6 +9883,106 @@ mod son_s3_tests {
             play.audio.as_ref().unwrap().normalization_gains.last().copied(),
             Some(6.0),
             "la piste active relancée doit conserver son gain connu (+6 dB), pas repartir à 0 dB"
+        );
+    }
+
+    /// Defaut 1 : si la copie du descripteur d'un fichier audio externe echoue, l'ancienne mesure est annulee,
+    /// tout resultat tardif de l'ancienne piste est ignore, le gain reste a 0 dB et le menu n'affiche plus l'ancien gain.
+    #[test]
+    fn given_external_audio_when_descriptor_clone_fails_then_previous_measure_cancelled_and_menu_reset() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_sound(&starts);
+        let (sink, events) = test_sink();
+
+        let runner = RecordedMeasureRunner::new(-24.0); // +6 dB
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        runner.set_gate(Some(Arc::clone(&gate)));
+        let mut ctrl = NormalizationController::new(NormalizationSettings::default(), runner);
+
+        // 1. Piste interne deja mesuree a +6 dB, puis seconde mesure interne en cours (bloquee sur gate).
+        let init = ctrl.start_source(&play._file, Some(2));
+        play.set_normalization_gain_db(init.gain_db);
+        assert_eq!(ctrl.status(), NormalizationStatus::Analyzing);
+
+        // 2. Bascule vers un fichier audio externe dont `try_clone()` echoue.
+        play.normalization_gain_db = 0.0;
+        play.normalized_track = None;
+        play.pending_measure = pending_measure_for_external(Err(std::io::Error::other("clone failed")));
+        sync_normalization(&mut play, &mut ctrl, &sink, 1);
+
+        // 3. Le resultat tardif de l'ancienne piste arrive apres le changement vers la piste externe.
+        gate.store(true, std::sync::atomic::Ordering::Release);
+        std::thread::sleep(Duration::from_millis(30));
+        sync_normalization(&mut play, &mut ctrl, &sink, 1);
+
+        assert_eq!(
+            ctrl.status(),
+            NormalizationStatus::NoEffect,
+            "l'ancienne mesure doit etre annulee et le menu remis a NoEffect"
+        );
+        assert_eq!(
+            norm_events(&events).last().copied(),
+            Some(NormalizationStatus::NoEffect),
+            "le menu doit recevoir NoEffect quand la copie du descripteur externe echoue"
+        );
+        assert_eq!(play.normalization_gain_db, 0.0, "aucun gain de l'ancienne piste ne doit s'appliquer");
+    }
+
+    /// Defaut 2 : si la piste demandee pendant une relance est refusee et que la relance de l'ancienne echoue aussi,
+    /// aucun son ne joue et le menu ne doit plus afficher le gain de la piste refusee.
+    #[test]
+    fn given_refused_switch_during_relaunch_when_fallback_relaunch_fails_then_menu_clears_gain() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_sound(&starts);
+        let (sink, events) = test_sink();
+
+        let runner = RecordedMeasureRunner::new(-24.0);
+        runner.set_track_lufs(Some(2), -24.0); // piste 0 (id 2) -> +6 dB
+        runner.set_track_lufs(Some(3), -14.0); // piste 1 (id 3) -> -4 dB
+        let mut ctrl = NormalizationController::new(NormalizationSettings::default(), runner);
+        let init = ctrl.start_source(&play._file, Some(2));
+        play.set_normalization_gain_db(init.gain_db);
+        wait_normalization_sync(&mut play, &mut ctrl, &sink, 1);
+        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: 6 });
+
+        // Le son se coince et se relance (0 bloc recu).
+        {
+            let audio = play.audio.as_mut().unwrap();
+            audio.stuck = true;
+            audio.fail_poll = true;
+        }
+        play.poll_audio(&sink, 1);
+
+        // Bascule sur la piste 1 (id 3) avant le 1er bloc -> mesure de la piste 1 (-4 dB).
+        play.begin_switch(1);
+        wait_normalization_sync(&mut play, &mut ctrl, &sink, 1);
+        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: -4 });
+
+        // La relance de l'ancienne piste echouera aussi (`audio_retry` retire).
+        play.audio_retry = None;
+        play.audio_spawner = None;
+
+        // La piste 1 demandee est refusee avant son premier bloc -> relance de l'ancienne echoue aussi.
+        {
+            let audio = play.audio.as_mut().unwrap();
+            audio.blocks = 0;
+            audio.fail_poll = true;
+            audio.failure = Some(ErrorKind::UnsupportedAudio);
+        }
+        play.poll_audio(&sink, 1);
+        sync_normalization(&mut play, &mut ctrl, &sink, 1);
+
+        assert!(play.audio.is_none(), "aucun son ne joue apres double echec");
+        assert_eq!(play.normalization_gain_db, 0.0, "gain remis a 0 dB");
+        assert_eq!(
+            ctrl.status(),
+            NormalizationStatus::NoEffect,
+            "le controleur ne doit plus garder le gain (-4 dB) de la piste refusee"
+        );
+        assert_eq!(
+            norm_events(&events).last().copied(),
+            Some(NormalizationStatus::NoEffect),
+            "le menu ne doit plus afficher le gain de la piste refusee"
         );
     }
 }
