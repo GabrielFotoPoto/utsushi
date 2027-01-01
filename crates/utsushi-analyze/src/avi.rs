@@ -699,7 +699,7 @@ fn parse_waveformatex<R: Read + Seek>(
         0x0001 | 0x0003 => Codec::Pcm,
         0x0050 => Codec::Mp3,
         0x2000 => Codec::Ac3,
-        0x00FF => Codec::Aac,
+        0x00FF | 0x1600 | 0x1610 => Codec::Aac,
         _ => Codec::Unknown,
     };
     let channels = if n_channels <= u16::from(MAX_AUDIO_CHANNELS) { n_channels as u8 } else { 0 };

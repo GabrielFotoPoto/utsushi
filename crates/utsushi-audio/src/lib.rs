@@ -19,6 +19,7 @@ pub mod ac3;
 #[cfg(target_os = "macos")]
 pub mod audio_toolbox_aac;
 pub mod avi;
+mod avi_aac;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod child_main;
 pub mod decode;

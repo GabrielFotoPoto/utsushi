@@ -29,3 +29,9 @@ Depuis la racine du dépôt :
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File crates/utsushi-audio/tests/fixtures/generate.ps1
 ```
+
+## Son AAC des AVI (`tests/avi_aac.rs`)
+
+`ZZ-TEST-aac-avi-lc.avi` (AAC-LC brut, étiquette 0x00FF) et `ZZ-TEST-aac-avi-adts.avi` (ADTS, étiquette 0x1610) : image fictive 64x64 H.264 de 6 s et salves de 1 kHz à 0,5 s, 3 s et 5,5 s, stéréo 48 kHz. Commandes dans `generate.ps1`.
+
+`ZZ-TEST-aac-avi-441.avi` : son seul, sinus 1 kHz de 0,5 s à 44,1 kHz, cadence de conteneur écrite par ffmpeg (256/11025).
