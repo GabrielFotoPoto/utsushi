@@ -205,14 +205,6 @@ impl NormalizationController {
         NormalizationUpdate { gain_db: 0.0, status: self.status }
     }
 
-    /// Annule toute analyse en cours sans bloquer (ex. début de bascule de piste interne en attente de confirmation).
-    pub fn cancel_pending(&mut self) {
-        self.retire_active_job();
-        self.reap_retiring();
-        self.epoch = self.epoch.wrapping_add(1);
-        self.measured = None;
-    }
-
     /// Annule toute analyse en cours et attend la fin réelle de tous les fils de mesure (fermeture fichier / Utsushi).
     pub fn cancel_and_wait(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);

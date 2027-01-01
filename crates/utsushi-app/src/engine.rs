@@ -807,6 +807,9 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     audio_processing: AudioProcessing,
     /// Dernier gain de normalisation (#7) connu pour la piste active, réappliqué avant le premier son lors d'une relance.
     normalization_gain_db: f32,
+    /// Piste interne (index dans `audio_tracks`) à laquelle appartiennent `normalization_gain_db` et l'analyse courante ;
+    /// `None` renvoie à `audio_tracks.active()` (ou à la piste externe lorsqu'elle joue).
+    normalized_track: Option<usize>,
     /// Événement de mesure de sonie (#7) à traiter par `Worker` (nouvelle piste interne ou externe).
     pending_measure: Option<PendingMeasure>,
     pending_audio_notice: Option<ErrorKind>,
@@ -1289,6 +1292,7 @@ impl Worker {
         };
         let initial_tracks = audio_tracks.menu_entries();
         let initial_multichannel = audio_tracks.active_is_multichannel();
+        let initial_normalized_track = audio_tracks.active();
         self.phase = Phase::Playing(Box::new(Play {
             child,
             container: info.container,
@@ -1310,6 +1314,7 @@ impl Worker {
             audio_volume: self.volume,
             audio_processing: self.audio_processing,
             normalization_gain_db: 0.0,
+            normalized_track: initial_normalized_track,
             pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
@@ -1726,6 +1731,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                         Ok(track_id) => {
                             announce_track(&mut self.audio_tracks, index, sink, serial);
                             self.normalization_gain_db = 0.0;
+                            self.normalized_track = Some(index);
                             self.pending_measure = Some(PendingMeasure::Internal { track_id: Some(track_id) });
                         }
                         Err(kind) => {
@@ -1779,14 +1785,13 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                         multichannel: self.audio_tracks.active_is_multichannel(),
                         serial,
                     });
-                    // L'ancien gain éventuel appartenait à la piste refusée : on repart à 0 dB et on ré-analyse la piste active.
+                    // L'ancien gain éventuel appartenait à la piste refusée : on repart à 0 dB et `start_same_audio`
+                    // reprogramme la mesure de la piste active (ou laisse `normalized_track` sur la piste refusée en
+                    // cas d'échec, pour que la prochaine relance ré-analyse bien la piste active).
                     self.normalization_gain_db = 0.0;
                     if !self.start_same_audio(None, pending.start_us) {
                         self.relaunches.pending = None;
                         sink(Event::AudioNotice { error: UserError::new(ErrorKind::AudioStopped), serial });
-                    } else {
-                        self.pending_measure =
-                            Some(PendingMeasure::Internal { track_id: self.audio_tracks.active_track_id() });
                     }
                     return;
                 }
@@ -1823,6 +1828,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                             serial,
                         });
                     }
+                    self.normalized_track = self.audio_tracks.active();
                     self.pending_measure =
                         Some(PendingMeasure::Internal { track_id: self.audio_tracks.active_track_id() });
                     return;
@@ -1990,6 +1996,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         match pending.target {
             SwapTarget::External(src) => {
                 let label = src.label.clone();
+                self.normalized_track = None;
                 self.pending_measure = src.file.try_clone().ok().map(|file| PendingMeasure::External { file });
                 self.external_audio = Some(src);
                 self.external_audio_active = true;
@@ -2005,12 +2012,14 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 self.external_audio_active = false;
                 announce_track(&mut self.audio_tracks, index, sink, serial);
                 let track_id = self.audio_tracks.entries()[index].track_id;
+                self.normalized_track = Some(index);
                 self.pending_measure = Some(PendingMeasure::Internal { track_id });
             }
             SwapTarget::Initial { rank, track_id } => {
                 self.external_audio_active = false;
                 self.audio_tracks.set_active_rank(rank);
                 let track_id = self.audio_tracks.active_track_id().or(track_id);
+                self.normalized_track = self.audio_tracks.active();
                 self.pending_measure = Some(PendingMeasure::Internal { track_id });
                 sink(Event::AudioTracks {
                     entries: self.audio_tracks.menu_entries(),
@@ -2025,6 +2034,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 }
             }
             SwapTarget::InitialRetry { .. } => {
+                self.normalized_track = self.audio_tracks.active();
                 self.pending_measure = Some(PendingMeasure::Internal { track_id: self.audio_tracks.active_track_id() });
             }
         }
@@ -2232,12 +2242,15 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if percent != 100 {
             audio.set_rate(percent as i32);
         }
-        let switching_track = !relaunch_external && announce.is_some_and(|idx| self.audio_tracks.active() != Some(idx));
+        let target_index = if relaunch_external { None } else { announce.or(self.audio_tracks.active()) };
+        let current_normalized = self.normalized_track.or(self.audio_tracks.active());
+        let switching_track = !relaunch_external && target_index.is_some() && current_normalized != target_index;
         if switching_track {
             self.normalization_gain_db = 0.0;
         }
         self.set_active_audio(audio);
         if switching_track {
+            self.normalized_track = target_index;
             self.pending_measure = Some(PendingMeasure::Internal { track_id });
         }
         self.relaunches.pending = Some(Pending { announce, start_us: Some(start_us) });
@@ -3557,6 +3570,7 @@ mod recyclage_fils_tests {
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
             normalization_gain_db: 0.0,
+            normalized_track: None,
             pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
@@ -4187,6 +4201,7 @@ mod recyclage_fils_tests {
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
             normalization_gain_db: 0.0,
+            normalized_track: None,
             pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
@@ -4964,6 +4979,7 @@ mod son_s3_tests {
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
             normalization_gain_db: 0.0,
+            normalized_track: None,
             pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
@@ -6399,6 +6415,7 @@ mod son_s3_tests {
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
             normalization_gain_db: 0.0,
+            normalized_track: None,
             pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
@@ -6618,6 +6635,7 @@ mod son_s3_tests {
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
             normalization_gain_db: 0.0,
+            normalized_track: None,
             pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
@@ -6712,6 +6730,7 @@ mod son_s3_tests {
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
             normalization_gain_db: 0.0,
+            normalized_track: None,
             pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
@@ -7908,6 +7927,7 @@ mod son_s3_tests {
             held_after_end: false,
             audio_volume: 80,
             normalization_gain_db: 0.0,
+            normalized_track: None,
             pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
@@ -9677,5 +9697,134 @@ mod son_s3_tests {
         assert_eq!(runner.tracks(), vec![None]);
         assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: 9 });
         assert_eq!(play.audio.as_ref().unwrap().normalization_gains.last().copied(), Some(9.0));
+    }
+
+    /// Cas A : piste A active, relance, bascule vers B avant le premier bloc, B mesurée, puis B retombe et
+    /// `relaunch_stuck_audio` abandonne -> reclic sur A doit rejouer A à 0 dB, mesurer A et appliquer son gain.
+    #[test]
+    fn given_abandoned_relaunch_after_switch_when_user_reclicks_active_track_then_it_replays_at_zero_db_and_is_remeasured()
+     {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_sound(&starts);
+        let (sink, _events) = test_sink();
+
+        let runner = RecordedMeasureRunner::new(-24.0);
+        runner.set_track_lufs(Some(2), -24.0); // piste A (index 0, id 2) -> +6 dB
+        runner.set_track_lufs(Some(3), -14.0); // piste B (index 1, id 3) -> -4 dB
+        let mut ctrl = NormalizationController::new(NormalizationSettings::default(), runner.clone());
+        let init = ctrl.start_source(&play._file, Some(2));
+        play.set_normalization_gain_db(init.gain_db);
+        wait_normalization_sync(&mut play, &mut ctrl, &sink, 1);
+        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: 6 });
+
+        // Décodeur coincé sur A -> relance sans bloc reçu.
+        {
+            let audio = play.audio.as_mut().unwrap();
+            audio.stuck = true;
+            audio.fail_poll = true;
+        }
+        play.poll_audio(&sink, 1);
+        assert_eq!(play.audio.as_ref().unwrap().blocks, 0);
+
+        // Bascule vers B avant le premier bloc -> B est mesurée (-4 dB).
+        play.begin_switch(1);
+        wait_normalization_sync(&mut play, &mut ctrl, &sink, 1);
+        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: -4 });
+        assert_eq!(play.audio.as_ref().unwrap().normalization_gains.last().copied(), Some(-4.0));
+
+        // B retombe sans bloc et `relaunch_stuck_audio` abandonne immédiatement (lancement impossible) :
+        // `normalization_gain_db` vaut toujours -4 dB (celui de B).
+        let saved_retry = play.audio_retry.take();
+        {
+            let audio = play.audio.as_mut().unwrap();
+            audio.blocks = 0;
+            audio.fail_poll = true;
+            audio.failure = Some(ErrorKind::AudioStopped);
+        }
+        play.poll_audio(&sink, 1);
+        assert!(play.audio.is_none(), "relaunch_stuck_audio doit abandonner");
+        assert_eq!(play.audio_tracks.active_track_id(), Some(2));
+
+        // Reclic sur A : doit repartir à 0 dB (pas -4 dB de B), programmer la mesure de A, puis appliquer +6 dB.
+        play.audio_retry = saved_retry;
+        play.request_audio_track(2, &sink, 1);
+        assert!(play.audio.is_some(), "le reclic sur A doit relancer le son");
+        assert!(
+            play.audio.as_ref().unwrap().normalization_gains.iter().all(|&g| g == 0.0),
+            "A ne doit pas rejouer avec le gain de B : {:?}",
+            play.audio.as_ref().unwrap().normalization_gains
+        );
+        assert!(
+            matches!(play.pending_measure, Some(PendingMeasure::Internal { track_id: Some(2) })),
+            "pending_measure doit cibler A (Some(2))"
+        );
+
+        wait_normalization_sync(&mut play, &mut ctrl, &sink, 1);
+        assert_eq!(runner.tracks().last().copied(), Some(Some(2)), "c'est bien A qui doit être mesurée");
+        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: 6 });
+        assert_eq!(play.audio.as_ref().unwrap().normalization_gains.last().copied(), Some(6.0));
+    }
+
+    /// Cas B : dans `poll_audio`, branche "refusée, et la piste active repart", si `start_same_audio(None, ..)`
+    /// échoue, le contrôleur garde la source refusée B -> un reclic ultérieur sur A doit repartir à 0 dB,
+    /// mesurer A et appliquer son gain.
+    #[test]
+    fn given_refused_switch_when_relaunch_of_active_track_fails_then_reclick_replays_at_zero_db_and_measures_active_track()
+     {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut play = play_with_sound(&starts);
+        let (sink, _events) = test_sink();
+
+        let runner = RecordedMeasureRunner::new(-24.0);
+        runner.set_track_lufs(Some(2), -24.0); // piste A (index 0, id 2) -> +6 dB
+        runner.set_track_lufs(Some(3), -14.0); // piste B (index 1, id 3) -> -4 dB
+        let mut ctrl = NormalizationController::new(NormalizationSettings::default(), runner.clone());
+        let init = ctrl.start_source(&play._file, Some(2));
+        play.set_normalization_gain_db(init.gain_db);
+        wait_normalization_sync(&mut play, &mut ctrl, &sink, 1);
+        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: 6 });
+
+        // Décodeur coincé sur A -> relance, puis bascule vers B avant le premier bloc -> B mesurée (-4 dB).
+        {
+            let audio = play.audio.as_mut().unwrap();
+            audio.stuck = true;
+            audio.fail_poll = true;
+        }
+        play.poll_audio(&sink, 1);
+        play.begin_switch(1);
+        wait_normalization_sync(&mut play, &mut ctrl, &sink, 1);
+        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: -4 });
+
+        // B est refusée avant son premier bloc, mais la relance de A (`start_same_audio(None, ..)`) échoue.
+        let saved_retry = play.audio_retry.take();
+        {
+            let audio = play.audio.as_mut().unwrap();
+            audio.blocks = 0;
+            audio.fail_poll = true;
+            audio.failure = Some(ErrorKind::UnsupportedAudio);
+        }
+        play.poll_audio(&sink, 1);
+        assert!(play.audio.is_none());
+        assert!(play.pending_measure.is_none());
+        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: -4 });
+
+        // L'utilisateur reclique sur A lorsque le lancement redevient possible.
+        play.audio_retry = saved_retry;
+        play.request_audio_track(2, &sink, 1);
+        assert!(play.audio.is_some(), "le reclic sur A doit relancer le son");
+        assert!(
+            play.audio.as_ref().unwrap().normalization_gains.iter().all(|&g| g == 0.0),
+            "A doit repartir à 0 dB : {:?}",
+            play.audio.as_ref().unwrap().normalization_gains
+        );
+        assert!(
+            matches!(play.pending_measure, Some(PendingMeasure::Internal { track_id: Some(2) })),
+            "pending_measure doit cibler A (Some(2))"
+        );
+
+        wait_normalization_sync(&mut play, &mut ctrl, &sink, 1);
+        assert_eq!(runner.tracks().last().copied(), Some(Some(2)), "c'est bien A qui doit être mesurée");
+        assert_eq!(ctrl.status(), NormalizationStatus::Applied { gain_db: 6 });
+        assert_eq!(play.audio.as_ref().unwrap().normalization_gains.last().copied(), Some(6.0));
     }
 }
