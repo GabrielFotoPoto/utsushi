@@ -49,6 +49,8 @@ pub mod map;
 pub mod media_controls;
 #[cfg(windows)]
 pub mod menu_window;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod normalization;
 #[cfg(windows)]
 pub mod osd;
 #[cfg(any(windows, target_os = "macos"))]

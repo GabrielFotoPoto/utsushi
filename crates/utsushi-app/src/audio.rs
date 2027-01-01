@@ -181,6 +181,10 @@ pub trait AudioControl {
     fn set_volume(&mut self, percent: i32);
     /// Met à jour les réglages de traitement audio temps réel (Voix claires, Mode nuit).
     fn set_processing(&mut self, _processing: AudioProcessing) {}
+    /// Règle le gain de normalisation entre fichiers (#7), en dB.
+    fn set_normalization_gain_db(&mut self, _gain_db: f32) {}
+    /// Remet le gain de normalisation à 0 dB immédiatement (nouvelle piste).
+    fn reset_normalization(&mut self) {}
     /// Vitesse à laquelle le son est joué désormais, en pour cent. Toujours suivie d'un saut : ce qui attendait dans la
     /// sortie avait été préparé à l'ancienne vitesse.
     fn set_rate(&mut self, _percent: i32) {}
@@ -995,6 +999,11 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         self.normalization.set_target_db(gain_db);
     }
 
+    /// Remet le gain de normalisation à 0 dB immédiat (changement de piste).
+    pub fn reset_normalization(&mut self) {
+        self.normalization = NormalizationGain::default();
+    }
+
     /// Met à jour les réglages Voix claires, Mode nuit et égaliseur à la volée sans claquement ni allocation.
     pub fn set_processing(&mut self, processing: AudioProcessing) {
         self.processing = processing;
@@ -1428,6 +1437,8 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             _ => clock_us,
         };
         (init.sample_rate, init.channels) = (sample_rate, channels);
+        // Nouvelle piste : le premier son sort à 0 dB en attendant sa propre mesure (#7).
+        self.normalization = NormalizationGain::default();
         let format = match self.ring.accept_init(&init, self.expected_handle) {
             Ok(format) => format,
             Err(_) => {
@@ -1722,6 +1733,14 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioControl for AudioPipeline<
         AudioPipeline::set_processing(self, processing);
     }
 
+    fn set_normalization_gain_db(&mut self, gain_db: f32) {
+        AudioPipeline::set_normalization_gain_db(self, gain_db);
+    }
+
+    fn reset_normalization(&mut self) {
+        AudioPipeline::reset_normalization(self);
+    }
+
     fn poll(&mut self, file: &File) -> Result<(), ErrorKind> {
         AudioPipeline::poll(self, file)
     }
@@ -1773,6 +1792,8 @@ enum AudioCmd {
     Seek { target_us: i64, generation: u64 },
     SetVolume(i32),
     SetProcessing(AudioProcessing),
+    SetNormalizationGain(f32),
+    ResetNormalization,
     SetRate(i32),
     SelectTrack { track_id: u32, shown_us: Option<i64> },
     Stop,
@@ -2279,6 +2300,8 @@ fn drain_audio_cmds<A: AudioPeer, R: AudioRing, O: AudioOutput>(
             AudioCmd::Seek { target_us, generation } => pending_seek = Some((target_us, generation)),
             AudioCmd::SetVolume(percent) => pipeline.set_volume(percent),
             AudioCmd::SetProcessing(processing) => pipeline.set_processing(processing),
+            AudioCmd::SetNormalizationGain(gain_db) => pipeline.set_normalization_gain_db(gain_db),
+            AudioCmd::ResetNormalization => pipeline.reset_normalization(),
             AudioCmd::SetRate(percent) => pipeline.set_rate(percent),
             AudioCmd::SelectTrack { track_id, shown_us: Some(shown_us) } => {
                 pipeline.select_track_at(track_id, shown_us);
@@ -2369,6 +2392,14 @@ impl AudioControl for AudioThread {
 
     fn set_processing(&mut self, processing: AudioProcessing) {
         let _ = self.cmd_tx.send(AudioCmd::SetProcessing(processing));
+    }
+
+    fn set_normalization_gain_db(&mut self, gain_db: f32) {
+        let _ = self.cmd_tx.send(AudioCmd::SetNormalizationGain(gain_db));
+    }
+
+    fn reset_normalization(&mut self) {
+        let _ = self.cmd_tx.send(AudioCmd::ResetNormalization);
     }
 
     fn set_rate(&mut self, percent: i32) {
@@ -3078,6 +3109,20 @@ mod tests {
         pipeline.set_normalization_gain_db(-6.0);
         pipeline.set_rate(150);
         assert_eq!(pipeline.normalization.current_db(), -6.0);
+    }
+
+    #[test]
+    fn given_a_gain_when_reset_for_new_track_then_it_returns_to_zero_immediately() {
+        let peer = MockAudioPeer::new([]);
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, false);
+        pipeline.set_normalization_gain_db(12.0);
+        assert_eq!(pipeline.normalization.current_db(), 12.0);
+        pipeline.reset_normalization();
+        assert_eq!(pipeline.normalization.current_db(), 0.0);
+        assert!(!pipeline.normalization.may_boost());
+        // Avant le premier son de la nouvelle piste, un nouveau gain s'applique immédiatement.
+        pipeline.set_normalization_gain_db(-4.0);
+        assert_eq!(pipeline.normalization.current_db(), -4.0);
     }
 
     /// Rampe d'engagement comprise : même référence, sans aucune borne, que pour l'essai suivant.

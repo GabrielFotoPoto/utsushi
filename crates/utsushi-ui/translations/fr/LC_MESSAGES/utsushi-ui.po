@@ -1786,3 +1786,45 @@ msgstr "Annuler la capture d'image"
 
 msgid "Bouton suivant de l'écran de capture"
 msgstr "Bouton suivant de l'écran de capture"
+
+msgid "Même volume pour tous les fichiers"
+msgstr "Même volume pour tous les fichiers"
+
+msgid "Chaque fichier ouvert est analysé pour être joué au même niveau que les autres. Rien n'est enregistré."
+msgstr "Chaque fichier ouvert est analysé pour être joué au même niveau que les autres. Rien n'est enregistré."
+
+msgid "Volume visé"
+msgstr "Volume visé"
+
+msgid "Diminuer le volume visé"
+msgstr "Diminuer le volume visé"
+
+msgid "Augmenter le volume visé"
+msgstr "Augmenter le volume visé"
+
+msgid "Plus doux"
+msgstr "Plus doux"
+
+msgid "Normal"
+msgstr "Normal"
+
+msgid "Plus fort"
+msgstr "Plus fort"
+
+msgid "analyse en cours"
+msgstr "analyse en cours"
+
+msgid "Même volume : désactivé"
+msgstr "Même volume : désactivé"
+
+msgid "Même volume : analyse en cours"
+msgstr "Même volume : analyse en cours"
+
+msgid "Même volume : sans effet sur ce fichier"
+msgstr "Même volume : sans effet sur ce fichier"
+
+msgid "Même volume : +{} dB"
+msgstr "Même volume : +{} dB"
+
+msgid "Même volume : -{} dB"
+msgstr "Même volume : -{} dB"

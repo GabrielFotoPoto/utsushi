@@ -228,7 +228,21 @@ impl MenuNightStrength {
     }
 }
 
-/// État des réglages Voix claires et Mode nuit montrés dans le sous-menu Audio (lot Son 0.5).
+/// État de la normalisation entre fichiers (#7) montré dans le sous-menu Audio et l'OSD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuNormalizationStatus {
+    /// Case décochée : aucune mention.
+    #[default]
+    Off,
+    /// Analyse confinée en cours.
+    Analyzing,
+    /// Gain appliqué en dB entiers (non nul).
+    Applied(i8),
+    /// Analyse terminée sans effet sur ce fichier.
+    NoEffect,
+}
+
+/// État des réglages Voix claires, Mode nuit et Même volume montrés dans le sous-menu Audio (lot Son / #7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioProcessingMenu {
     pub clear_voices: bool,
@@ -237,6 +251,8 @@ pub struct AudioProcessingMenu {
     pub multichannel: bool,
     pub night_mode: bool,
     pub night_strength: MenuNightStrength,
+    pub normalize: bool,
+    pub normalize_status: MenuNormalizationStatus,
 }
 
 /// Ce qu'une ligne déclenche.
@@ -255,6 +271,8 @@ pub enum MenuTarget {
     ToggleClearVoices,
     /// La ligne « Mode nuit » dans le sous-menu Audio.
     ToggleNightMode,
+    /// La ligne « Même volume pour tous les fichiers » dans le sous-menu Audio (#7).
+    ToggleNormalize,
     /// La ligne « Sous-titres » : ouvre le sous-menu (ST.11).
     SubtitleSubmenu,
     /// La ligne « Début des vidéos du dossier » : ouvre le sous-menu (lot D-b3).
@@ -386,6 +404,7 @@ impl MenuItem {
             MenuTarget::AudioDelaySubmenu => "audio-delay-submenu",
             MenuTarget::ToggleClearVoices => "audio-clear-voices",
             MenuTarget::ToggleNightMode => "audio-night-mode",
+            MenuTarget::ToggleNormalize => "audio-normalize",
             MenuTarget::SubtitleSubmenu => "subtitles-submenu",
             MenuTarget::IntroSubmenu => "intro-submenu",
             MenuTarget::IntroSet(_) => "intro-set",
@@ -433,6 +452,8 @@ pub enum MenuStep {
     ToggleClearVoices,
     /// Fermer le menu et basculer « Mode nuit ».
     ToggleNightMode,
+    /// Fermer le menu et basculer « Même volume pour tous les fichiers » (#7).
+    ToggleNormalize,
     /// Fermer le menu et réactiver la piste audio externe chargée (lot Son 0.5).
     SelectExternalAudio,
     /// Fermer le menu et montrer ou cacher la piste de sous-titres externe.
@@ -630,6 +651,21 @@ impl ContextMenu {
         let mut night = MenuItem::row(MenuTarget::ToggleNightMode, String::new(), opts.night_mode, false);
         night.detail = opts.night_strength.id().to_owned();
         self.audio.push(night);
+
+        let mut normalize = MenuItem::row(MenuTarget::ToggleNormalize, String::new(), opts.normalize, false);
+        if opts.normalize {
+            match opts.normalize_status {
+                MenuNormalizationStatus::Off => {}
+                MenuNormalizationStatus::Analyzing => normalize.detail = "analyzing".to_owned(),
+                MenuNormalizationStatus::NoEffect | MenuNormalizationStatus::Applied(0) => {
+                    normalize.detail = "no-effect".to_owned();
+                }
+                MenuNormalizationStatus::Applied(db) => {
+                    normalize.shortcut = if db > 0 { format!("+{db} dB") } else { format!("{db} dB") };
+                }
+            }
+        }
+        self.audio.push(normalize);
         self
     }
 
@@ -849,6 +885,7 @@ impl ContextMenu {
                     MenuTarget::AudioTrack(track_id) => MenuStep::SelectAudioTrack(track_id),
                     MenuTarget::ToggleClearVoices => MenuStep::ToggleClearVoices,
                     MenuTarget::ToggleNightMode => MenuStep::ToggleNightMode,
+                    MenuTarget::ToggleNormalize => MenuStep::ToggleNormalize,
                     MenuTarget::ExternalAudioTrack => MenuStep::SelectExternalAudio,
                     MenuTarget::SubtitleEmbedded(track_id) => MenuStep::SelectSubtitleTrack(track_id),
                     MenuTarget::SubtitleOff => MenuStep::DisableSubtitles,

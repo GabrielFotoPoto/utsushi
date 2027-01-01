@@ -106,6 +106,8 @@ fn given_son_pr3_screens_when_rendered_in_fr_and_en_then_menu_and_preferences_di
     main.set_pref_audio_night_mode(true);
     main.set_pref_audio_night_strength(1);
     main.set_pref_audio_delay_step(50);
+    main.set_pref_audio_normalize(true);
+    main.set_pref_audio_normalize_target(-18);
     main.set_pref_subtitle(SubtitleStyleView {
         size: 50,
         color: 0,
@@ -171,6 +173,8 @@ fn given_son_pr3_screens_when_rendered_in_fr_and_en_then_menu_and_preferences_di
             multichannel: false,
             night_mode: true,
             night_strength: MenuNightStrength::Medium,
+            normalize: true,
+            normalize_status: utsushi_ui::menu::MenuNormalizationStatus::Applied(6),
         });
     menu.on_key(MenuPress::Last);
     menu.on_key(MenuPress::Right);

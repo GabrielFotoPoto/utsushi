@@ -53,12 +53,12 @@ pub use downmix::{
 };
 pub use equalizer::{EQ_BAND_FREQUENCIES_HZ, EQ_BANDS, EQ_MAX_GAIN_DB, Equalizer, EqualizerPreset};
 pub use limiter::{DEFAULT_CEILING_DBTP, DEFAULT_LOOKAHEAD_MS, TruePeakLimiter};
-#[cfg(any(windows, target_os = "macos"))]
-pub use measure::measure_file_confined;
 pub use measure::{
     FULL_MEASURE_LIMIT_US, SAMPLE_WINDOW_COUNT, SAMPLE_WINDOW_US, measure_file, measure_session, measure_session_full,
     revalidate_measure, window_starts_us,
 };
+#[cfg(any(windows, target_os = "macos"))]
+pub use measure::{measure_file_confined, measure_file_confined_cancellable};
 pub use night::{MAX_MAKEUP_DB, NightCompressor, NightStrength};
 pub use normalize::{DEFAULT_TARGET_LUFS, LoudnessMeasure, NormalizationGain, normalization_gain_db};
 #[cfg(any(windows, target_os = "macos"))]

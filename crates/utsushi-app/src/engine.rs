@@ -37,6 +37,9 @@ use crate::audio_sync::{
 };
 use crate::data::{intro_target_us, resume_target_us};
 use crate::map;
+use crate::normalization::{
+    ConfinedMeasureRunner, NormalizationController, NormalizationSettings, NormalizationStatus,
+};
 use crate::piste_audio::{
     AudioRetry, AudioStart, AudioTracks, NextTrack, Pending, Relaunches, SKIP_PAST_STUCK_US, SKIPPED_NOTICE,
     plan_audio_with_preferences,
@@ -211,6 +214,8 @@ pub enum Command {
     ResetAudioDelay,
     /// Met à jour les réglages de traitement audio temps réel (Voix claires, Mode nuit).
     SetAudioProcessing(AudioProcessing),
+    /// Met à jour les réglages de normalisation entre fichiers (#7).
+    SetAudioNormalization(NormalizationSettings),
     /// Ouvre un fichier audio externe en lecture seule (poignée déjà vérifiée, nom assaini sans chemin, lot Son 0.5).
     /// `session_serial` identifie la vidéo pour laquelle le fichier a été choisi : si une autre vidéo est ouverte entre-temps,
     /// la commande est ignorée et la poignée est immédiatement fermée.
@@ -259,6 +264,7 @@ impl std::fmt::Debug for Command {
             }
             Self::ResetAudioDelay => f.write_str("ResetAudioDelay"),
             Self::SetAudioProcessing(p) => f.debug_tuple("SetAudioProcessing").field(p).finish(),
+            Self::SetAudioNormalization(n) => f.debug_tuple("SetAudioNormalization").field(n).finish(),
             Self::OpenExternalAudio { label, session_serial, .. } => f
                 .debug_struct("OpenExternalAudio")
                 .field("label", label)
@@ -318,6 +324,8 @@ pub enum Event {
     /// Piste audio externe activée par l'utilisateur (lot Son 0.5) : distinct de [`Event::AudioTrack`] afin de ne
     /// jamais modifier `audio_language` ni `resume.dat` (CB7). `label` est le nom assaini sans chemin.
     ExternalAudioTrack { label: utsushi_ui::osd::HiddenText, serial: u32 },
+    /// État courant de la normalisation entre fichiers (#7) pour le menu Audio et l'OSD.
+    AudioNormalization { status: NormalizationStatus, serial: u32 },
 }
 
 /// Debug sans langue ni titre de piste/chapitre (C29).
@@ -371,6 +379,9 @@ impl std::fmt::Debug for Event {
             }
             Self::ExternalAudioTrack { label, serial } => {
                 f.debug_struct("ExternalAudioTrack").field("label", label).field("serial", serial).finish()
+            }
+            Self::AudioNormalization { status, serial } => {
+                f.debug_struct("AudioNormalization").field("status", status).field("serial", serial).finish()
             }
         }
     }
@@ -726,6 +737,12 @@ fn external_audio_error_kind(kind: ErrorKind) -> ErrorKind {
     }
 }
 
+enum PendingMeasure {
+    Cancel,
+    Internal { track_id: Option<u32> },
+    External { file: File },
+}
+
 struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     child: C,
     /// Ce que la sonde a dit du fichier et de l'image : référence des contrôles du pool annoncé par le décodeur.
@@ -761,6 +778,8 @@ struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     audio_volume: i32,
     /// Derniers réglages de traitement audio demandés (Voix claires, Mode nuit), conservés lors des relances.
     audio_processing: AudioProcessing,
+    /// Événement de mesure de sonie (#7) à traiter par `Worker` (annulation ou nouvelle piste).
+    pending_measure: Option<PendingMeasure>,
     pending_audio_notice: Option<ErrorKind>,
     /// Le démultiplexeur est sorti avec le code 0 : fin normale, pas une panne (il ne masque plus le décodeur).
     demux_finished: bool,
@@ -873,6 +892,8 @@ struct Worker {
     volume: i32,
     /// Réglages de traitement audio de la session (Voix claires, Mode nuit) ; transmis à chaque ouverture.
     audio_processing: AudioProcessing,
+    /// Mesure de sonie confinée en parallèle (#7), annulée au changement de fichier/piste et à la fermeture.
+    normalization: NormalizationController,
     /// Langue audio retenue pour l'ouverture des fichiers.
     audio_language: Option<SubtitleLanguage>,
     /// Piste audio sans langue retenue pour le fichier en cours d'ouverture (consommée une fois).
@@ -884,6 +905,7 @@ struct Worker {
 impl Worker {
     fn new(config: EngineConfig, sink: Sink, supervisor: std::sync::Arc<Supervisor>) -> Worker {
         let size = config.window.map_or((1280, 720), |w| (w.width, w.height));
+        let measure_runner = Arc::new(ConfinedMeasureRunner::new(Arc::clone(&supervisor), config.audio_exe.clone()));
         Worker {
             config,
             sink,
@@ -897,6 +919,7 @@ impl Worker {
             origin: Instant::now(),
             volume: 100,
             audio_processing: AudioProcessing::default(),
+            normalization: NormalizationController::new(NormalizationSettings::default(), measure_runner),
             audio_language: None,
             audio_track_id: None,
             stopping_audio: StoppingAudio::default(),
@@ -1002,6 +1025,14 @@ impl Worker {
                 self.audio_processing = processing;
                 if let Phase::Playing(play) = &mut self.phase {
                     play.set_audio_processing(processing);
+                }
+            }
+            Command::SetAudioNormalization(settings) => {
+                if let Some(update) = self.normalization.update_settings(settings)
+                    && let Phase::Playing(play) = &mut self.phase
+                {
+                    play.set_normalization_gain_db(update.gain_db);
+                    (self.sink)(Event::AudioNormalization { status: update.status, serial: self.serial });
                 }
             }
             Command::OpenExternalAudio { file, label, session_serial } => {
@@ -1249,6 +1280,7 @@ impl Worker {
             held_after_end: false,
             audio_volume: self.volume,
             audio_processing: self.audio_processing,
+            pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
             _file: analysis.file,
@@ -1289,6 +1321,17 @@ impl Worker {
                 multichannel: initial_multichannel,
                 serial: self.serial,
             });
+        }
+        if let Phase::Playing(play) = &mut self.phase {
+            if play.audio.is_some() {
+                let track_id = play.audio_tracks.active_track_id();
+                let update = self.normalization.start_source(&play._file, track_id);
+                play.set_normalization_gain_db(update.gain_db);
+                (self.sink)(Event::AudioNormalization { status: update.status, serial: self.serial });
+            } else if play.queued_audio_swap.is_none() {
+                self.normalization.cancel_and_wait();
+                (self.sink)(Event::AudioNormalization { status: self.normalization.status(), serial: self.serial });
+            }
         }
         Ok(())
     }
@@ -1345,12 +1388,32 @@ impl Worker {
     }
 
     fn step_play(&mut self) {
-        let Worker { phase, renderer, sink, serial, origin, .. } = self;
+        let Worker { phase, renderer, sink, serial, origin, normalization, .. } = self;
         let (Phase::Playing(play), Some(renderer)) = (phase, renderer.as_mut()) else { return };
         let ready = !play.paused && !play.queue.is_empty();
         let wait = if ready { Duration::from_millis(1) } else { POLL };
         if let Err(stop) = play.step_once(renderer, sink, *serial, *origin, wait) {
             self.fail_play(stop);
+            return;
+        }
+        if let Some(req) = play.pending_measure.take() {
+            match req {
+                PendingMeasure::Cancel => normalization.cancel_pending(),
+                PendingMeasure::Internal { track_id } => {
+                    let update = normalization.start_source(&play._file, track_id);
+                    play.set_normalization_gain_db(update.gain_db);
+                    sink(Event::AudioNormalization { status: update.status, serial: *serial });
+                }
+                PendingMeasure::External { file } => {
+                    let update = normalization.start_source(&file, None);
+                    play.set_normalization_gain_db(update.gain_db);
+                    sink(Event::AudioNormalization { status: update.status, serial: *serial });
+                }
+            }
+        }
+        if let Some(update) = normalization.poll() {
+            play.set_normalization_gain_db(update.gain_db);
+            sink(Event::AudioNormalization { status: update.status, serial: *serial });
         }
     }
 
@@ -1447,6 +1510,7 @@ impl Worker {
 
     /// Libère le fils courant et le pool du rendu (sans événement).
     fn close_session(&mut self) {
+        self.normalization.cancel_and_wait();
         self.retire_session_audio();
         if let Some(renderer) = &mut self.renderer {
             let _ = renderer.release_pool();
@@ -1647,7 +1711,10 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     && let Some(index) = self.pending_switch.take()
                 {
                     match result {
-                        Ok(_) => announce_track(&mut self.audio_tracks, index, sink, serial),
+                        Ok(track_id) => {
+                            announce_track(&mut self.audio_tracks, index, sink, serial);
+                            self.pending_measure = Some(PendingMeasure::Internal { track_id: Some(track_id) });
+                        }
                         Err(kind) => {
                             if std::mem::take(&mut self.held_after_end) {
                                 audio.set_paused(self.speed_mute.paused(self.paused));
@@ -1898,6 +1965,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         match pending.target {
             SwapTarget::External(src) => {
                 let label = src.label.clone();
+                self.pending_measure = src.file.try_clone().ok().map(|file| PendingMeasure::External { file });
                 self.external_audio = Some(src);
                 self.external_audio_active = true;
                 self.audio_tracks.clear_active();
@@ -1911,10 +1979,13 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             SwapTarget::Internal { index } => {
                 self.external_audio_active = false;
                 announce_track(&mut self.audio_tracks, index, sink, serial);
+                let track_id = self.audio_tracks.entries()[index].track_id;
+                self.pending_measure = Some(PendingMeasure::Internal { track_id });
             }
-            SwapTarget::Initial { rank, .. } => {
+            SwapTarget::Initial { rank, track_id } => {
                 self.external_audio_active = false;
                 self.audio_tracks.set_active_rank(rank);
+                self.pending_measure = Some(PendingMeasure::Internal { track_id });
                 sink(Event::AudioTracks {
                     entries: self.audio_tracks.menu_entries(),
                     multichannel: self.active_audio_multichannel(),
@@ -1927,7 +1998,9 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                     sink(Event::AudioNotice { error: UserError::new(SKIPPED_NOTICE), serial });
                 }
             }
-            SwapTarget::InitialRetry { .. } => {}
+            SwapTarget::InitialRetry { .. } => {
+                self.pending_measure = Some(PendingMeasure::Internal { track_id: self.audio_tracks.active_track_id() });
+            }
         }
     }
 
@@ -2472,6 +2545,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             }
             audio.select_track_at(track_id, shown_us);
             self.pending_switch = Some(index);
+            self.pending_measure = Some(PendingMeasure::Cancel);
         }
     }
 
@@ -2501,6 +2575,13 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
         if let Some(pending) = self.pending_audio_swap.as_mut() {
             pending.audio.set_processing(processing);
+        }
+    }
+
+    /// Applique le gain de normalisation (#7) au pipeline actif.
+    fn set_normalization_gain_db(&mut self, gain_db: f32) {
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_normalization_gain_db(gain_db);
         }
     }
 
@@ -3442,6 +3523,7 @@ mod recyclage_fils_tests {
             held_after_end: false,
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
+            pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -4070,6 +4152,7 @@ mod recyclage_fils_tests {
             held_after_end: false,
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
+            pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -4839,6 +4922,7 @@ mod son_s3_tests {
             held_after_end: false,
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
+            pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -6272,6 +6356,7 @@ mod son_s3_tests {
             held_after_end: false,
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
+            pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -6489,6 +6574,7 @@ mod son_s3_tests {
             held_after_end: false,
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
+            pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -6581,6 +6667,7 @@ mod son_s3_tests {
             held_after_end: false,
             audio_volume: 100,
             audio_processing: AudioProcessing::default(),
+            pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
             _file: file,
@@ -7775,6 +7862,7 @@ mod son_s3_tests {
             relaunches: Relaunches::default(),
             held_after_end: false,
             audio_volume: 80,
+            pending_measure: None,
             pending_audio_notice: None,
             demux_finished: false,
             _file: dummy_ro_file("video"),

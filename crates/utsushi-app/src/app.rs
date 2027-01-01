@@ -25,8 +25,8 @@ use utsushi_ui::actions::{ActionId, ActionTable, Gesture, Input, Modifiers, inpu
 use utsushi_ui::cmdline::{Command, checked_path};
 use utsushi_ui::idle::{IDLE_DELAY, IdleTimer};
 use utsushi_ui::menu::{
-    AudioMenuEntry, AudioProcessingMenu, ContextMenu, ExternalAudioMenuEntry, IntroMenu, MenuNightStrength, MenuPress,
-    MenuStep, ScaleChoice, SubtitleMenu, SubtitleMenuEntry, display_label,
+    AudioMenuEntry, AudioProcessingMenu, ContextMenu, ExternalAudioMenuEntry, IntroMenu, MenuNightStrength,
+    MenuNormalizationStatus, MenuPress, MenuStep, ScaleChoice, SubtitleMenu, SubtitleMenuEntry, display_label,
 };
 use utsushi_ui::model::{Effect, Model, Screen};
 use utsushi_ui::osd::{Osd, OsdMessage};
@@ -58,6 +58,7 @@ use crate::factory::{self, Rect, WindowSpec};
 use crate::folder::{self, Direction};
 use crate::location;
 use crate::menu_window::{Anchor, MenuPopup, place_in, work_area_near};
+use crate::normalization::{NormalizationSettings, NormalizationStatus};
 use crate::osd::Overlay;
 use crate::panels::{self, from_probe};
 use crate::piste_soustitres::{
@@ -128,6 +129,16 @@ fn menu_night_strength_of(strength: NightStrength) -> MenuNightStrength {
         NightStrength::Light => MenuNightStrength::Light,
         NightStrength::Medium => MenuNightStrength::Medium,
         NightStrength::Strong => MenuNightStrength::Strong,
+    }
+}
+
+/// Convertit l'état moteur de la normalisation vers l'état d'affichage du menu Audio et de l'OSD (#7).
+fn menu_normalization_status_of(status: NormalizationStatus) -> MenuNormalizationStatus {
+    match status {
+        NormalizationStatus::Off => MenuNormalizationStatus::Off,
+        NormalizationStatus::Analyzing => MenuNormalizationStatus::Analyzing,
+        NormalizationStatus::Applied { gain_db } => MenuNormalizationStatus::Applied(gain_db),
+        NormalizationStatus::NoEffect => MenuNormalizationStatus::NoEffect,
     }
 }
 
@@ -423,6 +434,8 @@ fn build(setup: Setup) -> Result<(), StartError> {
         menu_state: RefCell::new(None),
         audio_entries: RefCell::new(Vec::new()),
         audio_multichannel: Cell::new(false),
+        audio_normalization_status: Cell::new(NormalizationStatus::Off),
+        announce_normalize_osd: Cell::new(false),
         external_audio_entry: RefCell::new(None),
         audio_delay_ms: Cell::new(0),
         audio_delay_reset_osd: Cell::new(false),
@@ -608,6 +621,8 @@ struct App {
     audio_entries: RefCell<Vec<AudioMenuEntry>>,
     /// Vrai si la piste audio active est multicanal (> 2 canaux) : Voix claires y a un effet.
     audio_multichannel: Cell<bool>,
+    audio_normalization_status: Cell<NormalizationStatus>,
+    announce_normalize_osd: Cell<bool>,
     /// Piste audio externe chargée pour la vidéo en cours (lot Son 0.5, oubliée au changement de vidéo).
     external_audio_entry: RefCell<Option<ExternalAudioMenuEntry>>,
     /// Décalage audio/vidéo courant en ms (remis à 0 à chaque nouveau fichier, jamais écrit sur disque).
@@ -1315,6 +1330,8 @@ impl App {
         self.main.set_audio_track_index(0);
         self.audio_entries.borrow_mut().clear();
         self.audio_multichannel.set(false);
+        self.audio_normalization_status.set(NormalizationStatus::Off);
+        self.announce_normalize_osd.set(false);
         *self.external_audio_entry.borrow_mut() = None;
     }
 
@@ -1606,6 +1623,14 @@ impl App {
             // Piste audio externe (lot Son 0.5) : ne touche jamais `audio_language` ni `resume.dat` (CB7).
             Event::ExternalAudioTrack { label, serial } => {
                 self.dispatch_external_audio_track_event(label, serial);
+            }
+            Event::AudioNormalization { status, serial } => {
+                if self.opening.borrow().accepts_failure(serial) {
+                    self.audio_normalization_status.set(status);
+                    if self.announce_normalize_osd.replace(false) {
+                        self.show_osd(OsdMessage::Normalize { status: menu_normalization_status_of(status) });
+                    }
+                }
             }
             Event::AudioTrackSingle { serial } => {
                 if self.opening.borrow().accepts_failure(serial) {
@@ -2213,6 +2238,7 @@ impl App {
         self.send(EngineCommand::SetColor(color_setting_of(prefs.color_matrix)));
         self.send(EngineCommand::SetAudioLanguage(self.preferred_audio_language()));
         self.send(EngineCommand::SetAudioProcessing(AudioProcessing::from_prefs(&prefs)));
+        self.send(EngineCommand::SetAudioNormalization(NormalizationSettings::from_prefs(&prefs)));
         // La langue change à chaud, sans redémarrage (C23) : en cas d'échec le texte courant reste lisible.
         if Language::resolve(language_of(prefs.language), system_language()).apply().is_err() {
             self.data.borrow_mut().language_not_applied();
@@ -2261,6 +2287,8 @@ impl App {
             NightStrength::Strong => 2,
         });
         main.set_pref_audio_delay_step(i32::from(prefs.audio_delay_step_ms));
+        main.set_pref_audio_normalize(prefs.audio_normalize);
+        main.set_pref_audio_normalize_target(i32::from(prefs.audio_normalize_target));
         main.set_pref_capture_dir(
             prefs.capture_dir.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()).into(),
         );
@@ -2826,6 +2854,8 @@ impl App {
                     multichannel: self.audio_multichannel.get(),
                     night_mode: prefs.audio_night_mode,
                     night_strength: menu_night_strength_of(prefs.audio_night_strength),
+                    normalize: prefs.audio_normalize,
+                    normalize_status: menu_normalization_status_of(self.audio_normalization_status.get()),
                 };
                 menu = menu
                     .with_audio_delay(self.audio_delay_ms.get(), self.audio_delay_step_ms())
@@ -3167,6 +3197,18 @@ impl App {
                 let strength = menu_night_strength_of(prefs.audio_night_strength);
                 self.on_pref_set("audio-night-mode", i32::from(next));
                 self.show_osd(OsdMessage::NightMode { enabled: next, strength });
+            }
+            MenuStep::ToggleNormalize => {
+                self.close_menu(true);
+                let next = !self.data.borrow().preferences().audio_normalize;
+                if next {
+                    self.announce_normalize_osd.set(true);
+                } else {
+                    self.announce_normalize_osd.set(false);
+                    self.audio_normalization_status.set(NormalizationStatus::Off);
+                    self.show_osd(OsdMessage::Normalize { status: MenuNormalizationStatus::Off });
+                }
+                self.on_pref_set("audio-normalize", i32::from(next));
             }
             MenuStep::SelectExternalAudio => {
                 self.close_menu(true);

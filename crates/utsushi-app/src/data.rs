@@ -11,9 +11,10 @@ use utsushi_ui::menu::IntroMenu;
 
 use utsushi_store::intro;
 use utsushi_store::prefs::{
-    AUDIO_DELAY_STEPS_MS, EqualizerSetting, MAX_AUDIO_CLEAR_VOICES_DB, MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE,
-    MIN_AUDIO_CLEAR_VOICES_DB, MIN_SUBTITLE_SIZE, NightStrength, SubtitleBackColor, SubtitleChoice, SubtitleFill,
-    SubtitleKind, SubtitleLanguage, SubtitlePosition, SubtitleStyle, SubtitleTextColor,
+    AUDIO_DELAY_STEPS_MS, EqualizerSetting, MAX_AUDIO_CLEAR_VOICES_DB, MAX_AUDIO_NORMALIZE_TARGET, MAX_SUBTITLE_MARGIN,
+    MAX_SUBTITLE_SIZE, MIN_AUDIO_CLEAR_VOICES_DB, MIN_AUDIO_NORMALIZE_TARGET, MIN_SUBTITLE_SIZE, NightStrength,
+    SubtitleBackColor, SubtitleChoice, SubtitleFill, SubtitleKind, SubtitleLanguage, SubtitlePosition, SubtitleStyle,
+    SubtitleTextColor,
 };
 use utsushi_store::{
     ColorChoice, Event, ExclusionError, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError,
@@ -133,6 +134,10 @@ pub enum Change {
     AudioEqualizer(EqualizerSetting),
     /// Pas du décalage audio en ms (10, 25, 50 ou 100) ; le décalage lui-même n'est jamais retenu.
     AudioDelayStep(u16),
+    /// Même volume pour tous les fichiers (#7).
+    AudioNormalize(bool),
+    /// Volume visé en LUFS pour la normalisation (#7), de -23 à -16.
+    AudioNormalizeTarget(i8),
     /// « Réinitialiser le style » : le style revient au défaut (la langue préférée n'est pas touchée).
     SubtitleReset,
 }
@@ -221,6 +226,11 @@ impl Change {
             "audio-delay-step" => {
                 u16::try_from(value).ok().filter(|v| AUDIO_DELAY_STEPS_MS.contains(v)).map(Change::AudioDelayStep)
             }
+            "audio-normalize" => flag().map(Change::AudioNormalize),
+            "audio-normalize-target" => i8::try_from(value)
+                .ok()
+                .filter(|v| (MIN_AUDIO_NORMALIZE_TARGET..=MAX_AUDIO_NORMALIZE_TARGET).contains(v))
+                .map(Change::AudioNormalizeTarget),
             "sub-reset" => Some(Change::SubtitleReset),
             _ => None,
         }
@@ -270,6 +280,8 @@ impl Change {
             Change::AudioNightStrength(strength) => prefs.audio_night_strength = strength,
             Change::AudioEqualizer(setting) => prefs.audio_equalizer = setting.normalized(),
             Change::AudioDelayStep(step) => prefs.audio_delay_step_ms = step,
+            Change::AudioNormalize(on) => prefs.audio_normalize = on,
+            Change::AudioNormalizeTarget(target) => prefs.audio_normalize_target = target,
             Change::SubtitleReset => prefs.subtitle = SubtitleStyle::default(),
         }
     }

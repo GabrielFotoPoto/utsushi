@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use crate::menu::MenuNightStrength;
+use crate::menu::{MenuNightStrength, MenuNormalizationStatus};
 
 /// Combien de temps un retour reste affiché (maquette de l'OSD, valeur validée).
 pub const OSD_DURATION: Duration = Duration::from_millis(1500);
@@ -57,6 +57,8 @@ pub enum OsdMessage {
     ClearVoices { enabled: bool },
     /// Bascule « Mode nuit » depuis le menu Audio (lot Son 0.5).
     NightMode { enabled: bool, strength: MenuNightStrength },
+    /// Bascule « Même volume pour tous les fichiers » depuis le menu Audio (#7).
+    Normalize { status: MenuNormalizationStatus },
     /// Piste de sous-titres choisie (lot ST.11) ; `label` est l'intitulé brut, déjà assaini et tronqué (texte brut, jamais
     /// interprété ni journalisé).
     SubtitleTrack { label: String },
@@ -139,6 +141,7 @@ impl std::fmt::Debug for OsdMessage {
             Self::NightMode { enabled, strength } => {
                 f.debug_struct("NightMode").field("enabled", enabled).field("strength", strength).finish()
             }
+            Self::Normalize { status } => f.debug_struct("Normalize").field("status", status).finish(),
             Self::SubtitleTrack { label } => {
                 f.debug_struct("SubtitleTrack").field("label_bytes", &label.len()).finish()
             }
@@ -199,6 +202,13 @@ impl OsdMessage {
             Self::NightMode { enabled: true, strength: MenuNightStrength::Light } => "audio-night-light",
             Self::NightMode { enabled: true, strength: MenuNightStrength::Medium } => "audio-night-medium",
             Self::NightMode { enabled: true, strength: MenuNightStrength::Strong } => "audio-night-strong",
+            Self::Normalize { status: MenuNormalizationStatus::Off } => "audio-normalize-off",
+            Self::Normalize { status: MenuNormalizationStatus::Analyzing } => "audio-normalize-analyzing",
+            Self::Normalize { status: MenuNormalizationStatus::NoEffect | MenuNormalizationStatus::Applied(0) } => {
+                "audio-normalize-no-effect"
+            }
+            Self::Normalize { status: MenuNormalizationStatus::Applied(db) } if *db > 0 => "audio-normalize-plus",
+            Self::Normalize { status: MenuNormalizationStatus::Applied(_) } => "audio-normalize-minus",
             Self::SubtitleTrack { .. } => "subtitle-track",
             Self::SubtitlesOff => "subtitle-off",
             Self::NoSubtitleTrack => "subtitle-none",
@@ -264,6 +274,8 @@ impl OsdMessage {
             Self::Chapter { index, .. } => i32::from(*index),
             Self::AudioTrack { index, .. } => i32::from(*index),
             Self::AudioDelay { ms, .. } => i32::try_from(ms.unsigned_abs()).unwrap_or(i32::MAX),
+            Self::Normalize { status: MenuNormalizationStatus::Applied(db) } => i32::from(db.unsigned_abs()),
+            Self::Normalize { .. } => 0,
         }
     }
 

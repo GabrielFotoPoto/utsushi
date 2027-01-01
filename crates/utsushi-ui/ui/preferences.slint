@@ -128,6 +128,7 @@ component Choice inherits Rectangle {
 component Stepper inherits Rectangle {
     in property <string> label;
     in property <string> value-text;
+    in property <string> value-subtext: "";
     in property <string> less-label;
     in property <string> more-label;
     in property <bool> enabled: true;
@@ -152,14 +153,25 @@ component Stepper inherits Rectangle {
             // Au Tab, le defilement du panneau suit le bouton (comme les autres controles).
             changed has-focus => { if (self.has-focus) { root.focused(self.absolute-position.y, self.height); } }
         }
-        Text {
-            text: root.value-text;
-            color: Theme.text;
-            font-size: Theme.font-size;
-            min-width: 64px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            accessible-role: AccessibleRole.text;
+        VerticalLayout {
+            alignment: center;
+            min-width: root.value-subtext != "" ? 88px : 64px;
+            Text {
+                text: root.value-text;
+                color: Theme.text;
+                font-size: Theme.font-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+            }
+            if root.value-subtext != "" : Text {
+                text: root.value-subtext;
+                color: Theme.text-muted;
+                font-size: Theme.font-size * 0.875;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+            }
         }
         Button {
             text: Texts.stepper-plus;
@@ -319,6 +331,8 @@ export component PreferencesPanel inherits Rectangle {
     in property <int> audio-clear-voices-db: 4;
     in property <bool> audio-night-mode: false;
     in property <int> audio-night-strength: 1;
+    in property <bool> audio-normalize: true;
+    in property <int> audio-normalize-target: -18;
     in property <int> audio-delay-step: 50;
     in property <string> capture-dir: "";
     callback choose-capture-dir();
@@ -671,6 +685,22 @@ export component PreferencesPanel inherits Rectangle {
                                 chosen => { root.set("audio-night-strength", 2); }
                                 focused(y, h) => { scroller.reveal(y, h); }
                             }
+                        }
+                        Toggle {
+                            text: Texts.audio-normalize;
+                            checked: root.audio-normalize;
+                            toggled => { root.set("audio-normalize", root.audio-normalize ? 0 : 1); }
+                            focused(y, h) => { scroller.reveal(y, h); }
+                        }
+                        Hint { text: Texts.audio-normalize-hint; }
+                        Stepper {
+                            label: Texts.audio-normalize-target;
+                            value-text: Texts.audio-normalize-level(root.audio-normalize-target);
+                            value-subtext: Texts.audio-lufs(root.audio-normalize-target);
+                            less-label: Texts.audio-normalize-target-less;
+                            more-label: Texts.audio-normalize-target-more;
+                            step(delta) => { root.set("audio-normalize-target", clamp(root.audio-normalize-target + delta, -23, -16)); }
+                            focused(y, h) => { scroller.reveal(y, h); }
                         }
                         Text {
                             text: Texts.audio-delay-step;

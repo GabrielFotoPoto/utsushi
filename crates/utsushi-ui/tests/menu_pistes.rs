@@ -284,10 +284,10 @@ fn given_audio_tracks_when_audio_delay_is_attached_then_menu_shows_value_and_ope
 /// et Mode nuit dans le menu Audio, sans aucun raccourci clavier.
 #[test]
 fn given_audio_tracks_when_audio_processing_is_attached_then_clear_voices_and_night_mode_are_checkable() {
-    use utsushi_ui::menu::{AudioProcessingMenu, MenuNightStrength};
+    use utsushi_ui::menu::{AudioProcessingMenu, MenuNightStrength, MenuNormalizationStatus};
 
     let m = model();
-    // 1. Piste multicanal (5.1) : Voix claires affiche « +4 dB », Mode nuit affiche « moyenne ».
+    // 1. Piste multicanal (5.1) : Voix claires affiche « +4 dB », Mode nuit affiche « moyenne », Même volume « +6 dB ».
     let mut menu = ContextMenu::open_with_audio(m.playlist(), m.table(), three_tracks())
         .with_audio_delay(0, 50)
         .with_audio_processing(AudioProcessingMenu {
@@ -296,10 +296,12 @@ fn given_audio_tracks_when_audio_processing_is_attached_then_clear_voices_and_ni
             multichannel: true,
             night_mode: false,
             night_strength: MenuNightStrength::Medium,
+            normalize: true,
+            normalize_status: MenuNormalizationStatus::Applied(6),
         });
     menu.on_key(MenuPress::Last);
     assert_eq!(menu.on_key(MenuPress::Right), MenuStep::Reshape);
-    assert_eq!(menu.items().len(), 6);
+    assert_eq!(menu.items().len(), 7);
 
     let voices = &menu.items()[4];
     assert_eq!(voices.target, MenuTarget::ToggleClearVoices);
@@ -316,6 +318,14 @@ fn given_audio_tracks_when_audio_processing_is_attached_then_clear_voices_and_ni
     assert_eq!(night.detail, "medium");
     assert_eq!(menu.activate(5), MenuStep::ToggleNightMode);
 
+    let norm = &menu.items()[6];
+    assert_eq!(norm.target, MenuTarget::ToggleNormalize);
+    assert!(norm.checked);
+    assert!(!norm.unavailable);
+    assert_eq!(norm.shortcut, "+6 dB");
+    assert_eq!(norm.detail, "");
+    assert_eq!(menu.activate(6), MenuStep::ToggleNormalize);
+
     // 2. Piste mono/stéréo (`multichannel: false`) : Voix claires reste cochable avec mention « sans effet ».
     let mut stereo_menu = ContextMenu::open_with_audio(m.playlist(), m.table(), three_tracks())
         .with_audio_delay(0, 50)
@@ -325,6 +335,8 @@ fn given_audio_tracks_when_audio_processing_is_attached_then_clear_voices_and_ni
             multichannel: false,
             night_mode: true,
             night_strength: MenuNightStrength::Strong,
+            normalize: true,
+            normalize_status: MenuNormalizationStatus::Analyzing,
         });
     stereo_menu.on_key(MenuPress::Last);
     stereo_menu.on_key(MenuPress::Right);
@@ -339,6 +351,38 @@ fn given_audio_tracks_when_audio_processing_is_attached_then_clear_voices_and_ni
     let night_st = &stereo_menu.items()[5];
     assert!(night_st.checked);
     assert_eq!(night_st.detail, "strong");
+
+    let norm_analyzing = &stereo_menu.items()[6];
+    assert_eq!(norm_analyzing.target, MenuTarget::ToggleNormalize);
+    assert!(norm_analyzing.checked);
+    assert_eq!(norm_analyzing.shortcut, "");
+    assert_eq!(norm_analyzing.detail, "analyzing");
+
+    // 2b. Autres états de Même volume : sans effet, gain négatif, décoché.
+    for (normalize, status, exp_shortcut, exp_detail) in [
+        (true, MenuNormalizationStatus::NoEffect, "", "no-effect"),
+        (true, MenuNormalizationStatus::Applied(0), "", "no-effect"),
+        (true, MenuNormalizationStatus::Applied(-4), "-4 dB", ""),
+        (false, MenuNormalizationStatus::Applied(6), "", ""),
+    ] {
+        let mut m2 = ContextMenu::open_with_audio(m.playlist(), m.table(), three_tracks())
+            .with_audio_delay(0, 50)
+            .with_audio_processing(AudioProcessingMenu {
+                clear_voices: false,
+                clear_voices_db: 4,
+                multichannel: false,
+                night_mode: false,
+                night_strength: MenuNightStrength::Medium,
+                normalize,
+                normalize_status: status,
+            });
+        m2.on_key(MenuPress::Last);
+        m2.on_key(MenuPress::Right);
+        let row = &m2.items()[6];
+        assert_eq!(row.checked, normalize);
+        assert_eq!(row.shortcut, exp_shortcut, "status={status:?}");
+        assert_eq!(row.detail, exp_detail, "status={status:?}");
+    }
 
     // 3. Aucun raccourci clavier pour Voix claires ni Mode nuit.
     for action in ActionId::ALL {

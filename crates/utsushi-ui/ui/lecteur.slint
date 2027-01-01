@@ -200,6 +200,8 @@ export component MainWindow inherits Window {
     in property <int> pref-audio-clear-voices-db: 4;
     in property <bool> pref-audio-night-mode: false;
     in property <int> pref-audio-night-strength: 1;
+    in property <bool> pref-audio-normalize: true;
+    in property <int> pref-audio-normalize-target: -18;
     in property <int> pref-audio-delay-step: 50;
     in property <string> pref-capture-dir: "";
     callback choose-capture-dir();
@@ -893,6 +895,8 @@ export component MainWindow inherits Window {
             audio-clear-voices-db: root.pref-audio-clear-voices-db;
             audio-night-mode: root.pref-audio-night-mode;
             audio-night-strength: root.pref-audio-night-strength;
+            audio-normalize: root.pref-audio-normalize;
+            audio-normalize-target: root.pref-audio-normalize-target;
             audio-delay-step: root.pref-audio-delay-step;
             capture-dir: root.pref-capture-dir;
             choose-capture-dir => { root.choose-capture-dir(); }

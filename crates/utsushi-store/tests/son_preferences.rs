@@ -71,6 +71,8 @@ audio_remember = false
         audio_night_strength: NightStrength::Medium,
         audio_equalizer: Default::default(),
         audio_delay_step_ms: 50,
+        audio_normalize: true,
+        audio_normalize_target: -18,
     };
     assert_eq!(prefs::parse(text.as_bytes()), Ok(expected));
 }
@@ -170,5 +172,50 @@ fn given_audio_settings_written_when_reread_then_identical_and_defaults_stay_out
                 assert_eq!(prefs::parse(prefs::render(&p).as_bytes()), Ok(p));
             }
         }
+    }
+}
+
+#[test]
+fn given_normalize_defaults_when_rendered_then_absent_and_version_4_kept() {
+    let defaults = Preferences::default();
+    assert!(defaults.audio_normalize);
+    assert_eq!(defaults.audio_normalize_target, -18);
+    let text = prefs::render(&defaults);
+    assert!(text.contains("\nversion = 4\n"), "{text}");
+    assert!(!text.contains("audio_normalize ="), "{text}");
+    assert!(!text.contains("audio_normalize_target ="), "{text}");
+    assert_eq!(prefs::parse(text.as_bytes()), Ok(defaults));
+}
+
+#[test]
+fn given_normalize_changed_when_rendered_and_reread_then_preserved_in_version_4() {
+    for target in -23i8..=-16 {
+        let p = Preferences { audio_normalize: false, audio_normalize_target: target, ..Preferences::default() };
+        let text = prefs::render(&p);
+        assert!(text.contains("\nversion = 4\n"), "{text}");
+        assert!(text.contains("audio_normalize = false\n"), "{text}");
+        if target == -18 {
+            assert!(!text.contains("audio_normalize_target ="), "{text}");
+        } else {
+            assert!(text.contains(&format!("audio_normalize_target = {target}\n")), "{text}");
+        }
+        assert_eq!(prefs::parse(text.as_bytes()), Ok(p));
+    }
+}
+
+#[test]
+fn given_invalid_normalize_values_when_read_then_only_that_key_falls_back_to_default() {
+    let p = with_lines("audio_normalize = \"false\"\naudio_normalize_target = -20\n");
+    assert!(p.audio_normalize);
+    assert_eq!(p.audio_normalize_target, -20);
+
+    let p = with_lines("audio_normalize = 0\naudio_normalize_target = -16\n");
+    assert!(p.audio_normalize);
+    assert_eq!(p.audio_normalize_target, -16);
+
+    for bad in ["-24", "-15", "0", "18", "\"-18\"", "true"] {
+        let p = with_lines(&format!("audio_normalize = false\naudio_normalize_target = {bad}\n"));
+        assert!(!p.audio_normalize, "valeur {bad}");
+        assert_eq!(p.audio_normalize_target, -18, "valeur {bad}");
     }
 }

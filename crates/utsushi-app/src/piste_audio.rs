@@ -309,6 +309,11 @@ impl AudioTracks {
         self.active
     }
 
+    /// Identifiant de conteneur de la piste active, si une piste est active et désignable.
+    pub fn active_track_id(&self) -> Option<u32> {
+        self.active.and_then(|i| self.entries.get(i)).and_then(|e| e.track_id)
+    }
+
     /// Vrai si la piste active est multicanal (> 2 canaux, ex. 5.1 ou 7.1) : Voix claires y a un effet.
     pub fn active_is_multichannel(&self) -> bool {
         self.active.and_then(|i| self.entries.get(i)).is_some_and(|e| e.channels > 2)

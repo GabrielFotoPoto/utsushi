@@ -163,6 +163,11 @@ export global Texts {
         if (kind == "audio-night-medium") { return @tr("" => "Mode nuit : moyenne"); }
         if (kind == "audio-night-strong") { return @tr("" => "Mode nuit : forte"); }
         if (kind == "audio-night-off") { return @tr("" => "Mode nuit : désactivé"); }
+        if (kind == "audio-normalize-off") { return @tr("" => "Même volume : désactivé"); }
+        if (kind == "audio-normalize-analyzing") { return @tr("" => "Même volume : analyse en cours"); }
+        if (kind == "audio-normalize-no-effect") { return @tr("" => "Même volume : sans effet sur ce fichier"); }
+        if (kind == "audio-normalize-plus") { return @tr("" => "Même volume : +{} dB", amount); }
+        if (kind == "audio-normalize-minus") { return @tr("" => "Même volume : -{} dB", amount); }
         if (kind == "subtitle-off") { return @tr("" => "Sous-titres : désactivés"); }
         if (kind == "subtitle-loading") { return @tr("" => "Chargement des sous-titres..."); }
         if (kind == "subtitle-none") { return @tr("" => "Aucun sous-titre dans ce fichier"); }
@@ -486,7 +491,21 @@ export global Texts {
     out property <string> audio-night-medium: @tr("" => "Moyenne");
     out property <string> audio-night-strong: @tr("" => "Forte");
     out property <string> audio-delay-step: @tr("" => "Pas du décalage audio");
+    out property <string> audio-normalize: @tr("" => "Même volume pour tous les fichiers");
+    out property <string> audio-normalize-hint: @tr("" => "Chaque fichier ouvert est analysé pour être joué au même niveau que les autres. Rien n'est enregistré.");
+    out property <string> audio-normalize-target: @tr("" => "Volume visé");
+    out property <string> audio-normalize-target-less: @tr("" => "Diminuer le volume visé");
+    out property <string> audio-normalize-target-more: @tr("" => "Augmenter le volume visé");
+    out property <string> menu-audio-analyzing: @tr("" => "analyse en cours");
     out property <string> menu-audio-no-effect: @tr("" => "sans effet sur ce fichier");
+    public pure function audio-normalize-level(lufs: int) -> string {
+        if (lufs <= -19) { return @tr("" => "Plus doux"); }
+        if (lufs >= -17) { return @tr("" => "Plus fort"); }
+        return @tr("" => "Normal");
+    }
+    public pure function audio-lufs(lufs: int) -> string {
+        return lufs + " LUFS";
+    }
     public pure function audio-db(db: int) -> string {
         return "+" + db + " dB";
     }
