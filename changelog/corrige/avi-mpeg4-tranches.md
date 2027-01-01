@@ -1,0 +1,1 @@
+- AVI MPEG-4 Part 2 (Xvid / DivX) sous Windows : adaptation des marqueurs de resynchronisation (`resync_marker` 18 bits vers 17 bits) des images B (`max(fcode_fwd, fcode_bwd) == 1`) avant `mp4sdecd.dll`, supprimant la corruption des flux decoupes en tranches.

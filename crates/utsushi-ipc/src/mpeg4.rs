@@ -7,6 +7,8 @@
 //! Zero `unsafe`, zero panique : toutes les lectures bit a bit et recherches de start codes sont bornees,
 //! et chaque unite est bornee au prochain code de debut `00 00 01`.
 
+use std::borrow::Cow;
+
 use crate::limits::MAX_DIMENSION;
 
 /// Borne maximale de recherche d'un start code VOL ou VOP dans un tampon (64 Kio, egal a `MAX_CODEC_PRIVATE_LEN`).
@@ -71,6 +73,15 @@ pub struct VolInfo {
     /// Dernier `visual_object_verid` (`00 00 01 B5`) herite a la fin de `codec_private` (`1` par defaut).
     pub visual_object_verid: u8,
     pub vop_time_increment_resolution: u16,
+    /// Largeur en bits de `vop_quant` / `quant_scale` (`5` par defaut quand `not_8_bit == 0`).
+    pub quant_precision: u8,
+    pub complexity_estimation_disable: bool,
+    pub resync_marker_disable: bool,
+    pub data_partitioned: bool,
+    pub reversible_vlc: bool,
+    pub newpred_enable: bool,
+    pub reduced_resolution_vop_enable: bool,
+    pub scalability: bool,
     /// Octets bruts du corps du VOL jusqu'au dernier octet lu (masque aux bits consommes) :
     /// garantit que toute difference influant sur le decodage (cadence fixe, matrices, PAR, VBV,
     /// QPel, GMC, dimensions) est detectee par [`Self::same_stream_params`].
@@ -507,10 +518,11 @@ fn parse_vol_body(body: &[u8], inherited_verid: u8) -> Result<VolInfo, VolError>
         }
     }
 
+    let mut quant_precision = 5u8;
     let mut bits_per_pixel = 8u8;
     if br.read_bool()? {
         // not_8_bit
-        let _quant_precision = br.read_bits(4)?;
+        quant_precision = br.read_bits(4)? as u8;
         bits_per_pixel = br.read_bits(4)? as u8;
     }
 
@@ -531,18 +543,19 @@ fn parse_vol_body(body: &[u8], inherited_verid: u8) -> Result<VolInfo, VolError>
     if !complexity_estimation_disable {
         skip_complexity_estimation_header(&mut br)?;
     }
-    let _resync_marker_disable = br.read_bool()?;
+    let resync_marker_disable = br.read_bool()?;
     let data_partitioned = br.read_bool()?;
-    if data_partitioned {
-        let _reversible_vlc = br.read_bool()?;
-    }
-    if verid != 1 {
-        let newpred_enable = br.read_bool()?;
-        if newpred_enable {
+    let reversible_vlc = if data_partitioned { br.read_bool()? } else { false };
+    let (newpred_enable, reduced_resolution_vop_enable) = if verid != 1 {
+        let newpred = br.read_bool()?;
+        if newpred {
             br.skip_bits(3)?; // requested_upstream_message_type (2) + newpred_segment_type (1)
         }
-        let _reduced_resolution_vop_enable = br.read_bool()?;
-    }
+        let reduced = br.read_bool()?;
+        (newpred, reduced)
+    } else {
+        (false, false)
+    };
     let scalability = br.read_bool()?;
     if scalability {
         // hierarchy_type(1) + ref_layer_id(4) + ref_layer_sampling_direc(1)
@@ -564,6 +577,14 @@ fn parse_vol_body(body: &[u8], inherited_verid: u8) -> Result<VolInfo, VolError>
         verid,
         visual_object_verid: inherited_verid,
         vop_time_increment_resolution,
+        quant_precision,
+        complexity_estimation_disable,
+        resync_marker_disable,
+        data_partitioned,
+        reversible_vlc,
+        newpred_enable,
+        reduced_resolution_vop_enable,
+        scalability,
         vol_bytes,
     })
 }
@@ -608,4 +629,232 @@ fn skip_complexity_estimation_header(br: &mut BitReader<'_>) -> Result<(), VolEr
         }
     }
     Ok(())
+}
+
+/// Adapte les `resync_marker` des B-VOP MPEG-4 Part 2 pour `System32\mp4sdecd.dll`.
+///
+/// ISO/IEC 14496-2 (tableau 6-24) ecrit `max(16 + max(fcode_fwd, fcode_bwd), 18)` bits pour un B-VOP,
+/// soit 18 bits (`17` zeros + `1`) lorsque `max(fcode_fwd, fcode_bwd) == 1`. Windows `mp4sdecd.dll`
+/// attend `16 + max(fcode_fwd, fcode_bwd)` bits sans plancher a 18, soit 17 bits (`16` zeros + `1`).
+///
+/// Ne modifie le paquet que dans le seul cas touche :
+/// - `vol.resync_marker_disable == false`, forme rectangulaire, sans `complexity_estimation` / `scalability` / `newpred` ;
+/// - B-VOP code avec `vop_fcode_forward == 1` et `vop_fcode_backward == 1` ;
+/// - chaque marqueur candidat est valide par son en-tete de tranche (`macroblock_number` strictement
+///   croissant dans `1..total_mbs`, `quant_scale != 0`, `HEC == 1` coherent si present, octet precedent `!= 0xFF`).
+///
+/// Retourne `Cow::Borrowed(packet)` sans aucune allocation lorsqu'aucune reecriture n'est necessaire
+/// ou si le paquet est tronque/malforme. La sortie a toujours une taille inferieure ou egale a `packet.len()`.
+pub fn adapt_bvop_resync_markers<'a>(vol: &VolInfo, packet: &'a [u8]) -> Cow<'a, [u8]> {
+    if vol.resync_marker_disable
+        || vol.shape != 0
+        || !vol.complexity_estimation_disable
+        || vol.scalability
+        || vol.newpred_enable
+        || vol.reduced_resolution_vop_enable
+        || vol.width == 0
+        || vol.height == 0
+        || !(3..=9).contains(&vol.quant_precision)
+        || packet.len() < 8
+    {
+        return Cow::Borrowed(packet);
+    }
+
+    let mb_w = vol.width.div_ceil(16);
+    let mb_h = vol.height.div_ceil(16);
+    let Some(total_mbs) = mb_w.checked_mul(mb_h) else {
+        return Cow::Borrowed(packet);
+    };
+    if total_mbs <= 1 {
+        return Cow::Borrowed(packet);
+    }
+    let mb_num_bits = (32 - (total_mbs - 1).leading_zeros()) as usize;
+
+    let mut out: Option<Vec<u8>> = None;
+    let mut copied = 0usize;
+    let bound = packet.len();
+    let mut sc_pos = find_start_code_in(packet, 0, bound, |_| true);
+    while let Some(body_start) = sc_pos {
+        let code = packet[body_start - 1];
+        let next_sc = find_start_code_in(packet, body_start - 1, bound, |_| true);
+        let unit_end = next_sc.map(|p| (p - 4).max(body_start)).unwrap_or(bound);
+        if code == VOP_START_CODE {
+            let body = &packet[body_start..unit_end];
+            let positions = find_bvop_resync_positions(vol, body, total_mbs, mb_num_bits);
+            if !positions.is_empty() {
+                let buf = out.get_or_insert_with(|| Vec::with_capacity(packet.len()));
+                let first_abs = body_start + positions[0];
+                buf.extend_from_slice(&packet[copied..first_abs]);
+                for (idx, &rel_start) in positions.iter().enumerate() {
+                    let is_last = idx + 1 == positions.len();
+                    let rel_end = if is_last { body.len() } else { positions[idx + 1] };
+                    rewrite_bvop_slice(&body[rel_start..rel_end], is_last, buf);
+                }
+                copied = unit_end;
+            }
+        }
+        sc_pos = next_sc;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.extend_from_slice(&packet[copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(packet),
+    }
+}
+
+fn read_modulo_time_base(br: &mut BitReader<'_>) -> Result<(), VolError> {
+    let mut ones = 0usize;
+    while br.read_bool()? {
+        ones += 1;
+        if ones > MAX_MODULO_TIME_BASE_ONES {
+            return Err(VolError::Malformed);
+        }
+    }
+    Ok(())
+}
+
+/// Parcourt l'en-tete d'un B-VOP (avec `max(fcode_fwd, fcode_bwd) == 1`) puis collecte les offsets
+/// d'octets des `resync_marker` 18 bits valides dans `body`.
+fn find_bvop_resync_positions(vol: &VolInfo, body: &[u8], total_mbs: u32, mb_num_bits: usize) -> Vec<usize> {
+    let mut br = BitReader::new(body);
+    // vop_coding_type == B (2)
+    let Ok(2) = br.read_bits(2) else {
+        return Vec::new();
+    };
+    if read_modulo_time_base(&mut br).is_err() || br.expect_marker().is_err() {
+        return Vec::new();
+    }
+    let inc_bits = vol.vop_time_increment_bits();
+    let Ok(time_inc) = br.read_bits(inc_bits) else {
+        return Vec::new();
+    };
+    if time_inc >= u32::from(vol.vop_time_increment_resolution) || br.expect_marker().is_err() {
+        return Vec::new();
+    }
+    // vop_coded == 1 (un N-VOP n'a pas de tranches).
+    if !matches!(br.read_bool(), Ok(true)) {
+        return Vec::new();
+    }
+    // intra_dc_vlc_thr (3 bits)
+    if br.skip_bits(3).is_err() {
+        return Vec::new();
+    }
+    if vol.interlaced && br.skip_bits(2).is_err() {
+        return Vec::new();
+    }
+    // vop_quant (`quant_precision` bits, non nul).
+    let q_bits = usize::from(vol.quant_precision);
+    let Ok(vop_quant) = br.read_bits(q_bits) else {
+        return Vec::new();
+    };
+    if vop_quant == 0 {
+        return Vec::new();
+    }
+    // vop_fcode_forward (3 bits) et vop_fcode_backward (3 bits) : seul max(fcode) == 1 est touche.
+    let (Ok(fcode_fwd), Ok(fcode_bwd)) = (br.read_bits(3), br.read_bits(3)) else {
+        return Vec::new();
+    };
+    if fcode_fwd != 1 || fcode_bwd != 1 {
+        return Vec::new();
+    }
+
+    let header_end_byte = br.bit_pos / 8;
+    let mut pos = header_end_byte.saturating_add(1);
+    let mut prev_mb = 0u32;
+    let mut positions = Vec::new();
+
+    while pos + 3 <= body.len() {
+        if body[pos] == 0x00 && body[pos + 1] == 0x00 && (body[pos + 2] & 0xC0) == 0x40 && body[pos - 1] != 0xFF {
+            let mut sbr = BitReader { data: body, bit_pos: (pos + 2) * 8 + 2 };
+            if let Some(mb_num) = validate_bvop_slice_header(vol, &mut sbr, prev_mb, total_mbs, mb_num_bits, q_bits) {
+                positions.push(pos);
+                prev_mb = mb_num;
+                pos = (sbr.bit_pos / 8).max(pos + 3);
+                continue;
+            }
+        }
+        pos += 1;
+    }
+
+    positions
+}
+
+/// Valide strictement `video_packet_header` (ISO/IEC 14496-2 6.2.5.2) pour un B-VOP `fcode=(1,1)` :
+/// - `macroblock_number` strictement croissant et `< total_mbs` ;
+/// - `quant_scale != 0` ;
+/// - si `HEC == 1` : `modulo_time_base`, marqueurs, `vop_time_increment < res`, `coding_type == B`,
+///   `fcode_fwd == 1`, `fcode_bwd == 1`.
+fn validate_bvop_slice_header(
+    vol: &VolInfo,
+    br: &mut BitReader<'_>,
+    prev_mb: u32,
+    total_mbs: u32,
+    mb_num_bits: usize,
+    q_bits: usize,
+) -> Option<u32> {
+    let mb_num = br.read_bits(mb_num_bits).ok()?;
+    if mb_num <= prev_mb || mb_num >= total_mbs {
+        return None;
+    }
+    let quant_scale = br.read_bits(q_bits).ok()?;
+    if quant_scale == 0 {
+        return None;
+    }
+    let hec = br.read_bool().ok()?;
+    if hec {
+        read_modulo_time_base(br).ok()?;
+        br.expect_marker().ok()?;
+        let time_inc = br.read_bits(vol.vop_time_increment_bits()).ok()?;
+        if time_inc >= u32::from(vol.vop_time_increment_resolution) {
+            return None;
+        }
+        br.expect_marker().ok()?;
+        let coding_type = br.read_bits(2).ok()?;
+        if coding_type != 2 {
+            return None;
+        }
+        br.skip_bits(3).ok()?; // intra_dc_vlc_thr
+        let fcode_fwd = br.read_bits(3).ok()?;
+        let fcode_bwd = br.read_bits(3).ok()?;
+        if fcode_fwd != 1 || fcode_bwd != 1 {
+            return None;
+        }
+    }
+    Some(mb_num)
+}
+
+/// Reecrit une tranche B-VOP dont le `resync_marker` passe de 18 bits (`00 00 01...`) a 17 bits
+/// (`00 00 1...`) en decalant le corps de 1 bit vers la gauche et en realignant le stuffing `0 1*` :
+/// - si le dernier octet utile vaut `0x7F` (`0 1^7`), son bit `0` tombe en LSB de l'octet precedent
+///   et l'octet `0x7F` est absorbe (tranche raccourcie d'1 octet) ;
+/// - sinon (`0 1^k`, `0 <= k <= 6`), un bit `1` est ajoute en LSB (meme longueur).
+///
+/// Les eventuels octets `0x00` de padding apres la derniere tranche sont conserves intacts.
+fn rewrite_bvop_slice(slice: &[u8], is_last_slice: bool, out: &mut Vec<u8>) {
+    let mut core_end = slice.len();
+    if is_last_slice {
+        while core_end > 3 && slice[core_end - 1] == 0x00 {
+            core_end -= 1;
+        }
+    }
+    let core = &slice[..core_end];
+    let trailing_zeros = slice.len() - core_end;
+
+    out.push(0x00);
+    out.push(0x00);
+    let rest = &core[2..];
+    debug_assert!(rest.len() >= 2);
+    for pair in rest.windows(2) {
+        out.push((pair[0] << 1) | (pair[1] >> 7));
+    }
+    let last = rest[rest.len() - 1];
+    if last != 0x7F {
+        out.push((last << 1) | 1);
+    }
+    if trailing_zeros > 0 {
+        out.resize(out.len() + trailing_zeros, 0x00);
+    }
 }

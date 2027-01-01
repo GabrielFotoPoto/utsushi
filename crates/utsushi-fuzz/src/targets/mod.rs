@@ -67,6 +67,7 @@ pub const ALL: &[Target] = &[
     SPS,
     HVCC,
     MPEG4_VOL,
+    MPEG4_RESYNC,
     srt::SRT,
     webvtt::WEBVTT,
     ass::ASS,
@@ -92,6 +93,8 @@ const INTRO: Target = Target { name: "intro", seeds: intro_seeds, check: intro_c
 const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check, skeleton: false };
 const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check, skeleton: false };
 const MPEG4_VOL: Target = Target { name: "mpeg4_vol", seeds: mpeg4_vol_seeds, check: mpeg4_vol_check, skeleton: false };
+const MPEG4_RESYNC: Target =
+    Target { name: "mpeg4_resync", seeds: mpeg4_resync_seeds, check: mpeg4_resync_check, skeleton: false };
 
 // --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
 
@@ -216,6 +219,52 @@ pub fn mpeg4_vol_check(bytes: &[u8]) -> Result<(), String> {
             }
             let _ = utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes);
         }
+    }
+    Ok(())
+}
+
+// --- Adaptation resync_marker B-VOP MPEG-4 Part 2 (mp4sdecd.dll) ------------------------------------
+
+/// VOL valide 320x240 progressif 4:2:0 8 bits, `resync_marker_disable = 0`, `res = 25`.
+const MPEG4_RESYNC_FALLBACK_VOL: &[u8] =
+    &[0x00, 0x00, 0x01, 0x20, 0x00, 0xC8, 0x88, 0x80, 0x0C, 0xD0, 0xA0, 0x41, 0xE1, 0x41, 0x00];
+
+fn mpeg4_resync_seeds() -> Vec<Vec<u8>> {
+    // B-VOP fcode=(1,1) avec un resync_marker 18 bits valide (mb=40, q=5, hec=0).
+    let bvop_18 = vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xBC, 0x48, 0x6F, 0x00, 0x00, 0x45, 0x02, 0xAF];
+    let mut vol_and_bvop = MPEG4_RESYNC_FALLBACK_VOL.to_vec();
+    vol_and_bvop.extend_from_slice(&bvop_18);
+    vec![
+        vol_and_bvop,
+        bvop_18,
+        // Faux positif precede de 0xFF.
+        vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xBC, 0x48, 0xFF, 0x00, 0x00, 0x45, 0x02, 0xAF],
+        // Paquet tronque en plein marqueur.
+        vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xBC, 0x48, 0x00, 0x00, 0x40],
+        // Paquet vide.
+        Vec::new(),
+    ]
+}
+
+/// Aucune panique sur `adapt_bvop_resync_markers` ; invariants :
+/// - la sortie ne depasse jamais la taille d'entree (`out.len() <= bytes.len()`) ;
+/// - si `vol.resync_marker_disable` est vrai, le paquet est toujours renvoye emprunte et inchange ;
+/// - la re-application sur la sortie ne panique jamais et respecte la meme borne de taille.
+pub fn mpeg4_resync_check(bytes: &[u8]) -> Result<(), String> {
+    let vol = utsushi_ipc::mpeg4::find_and_parse_vol(bytes)
+        .or_else(|_| utsushi_ipc::mpeg4::find_and_parse_vol(MPEG4_RESYNC_FALLBACK_VOL))
+        .map_err(|e| format!("VOL de secours invalide : {e:?}"))?;
+
+    let out = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, bytes);
+    if out.len() > bytes.len() {
+        return Err(format!("adapt_bvop_resync_markers a grandi le paquet : {} > {}", out.len(), bytes.len()));
+    }
+    if vol.resync_marker_disable && (out.as_ref() != bytes || matches!(out, std::borrow::Cow::Owned(_))) {
+        return Err("paquet modifie malgre resync_marker_disable = 1".to_owned());
+    }
+    let out2 = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, out.as_ref());
+    if out2.len() > out.len() {
+        return Err(format!("seconde passe a grandi le paquet : {} > {}", out2.len(), out.len()));
     }
     Ok(())
 }

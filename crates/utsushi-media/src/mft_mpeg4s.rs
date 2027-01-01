@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use utsushi_ipc::ErrorCode;
 use utsushi_ipc::limits::MAX_DIMENSION;
-use utsushi_ipc::mpeg4::{VolError, VolInfo, VolReject, validate_packet_vols};
+use utsushi_ipc::mpeg4::{VolError, VolInfo, VolReject, adapt_bvop_resync_markers, validate_packet_vols};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFMediaBuffer, IMFMediaType, IMFSample, IMFShutdown, IMFTransform, MF_E_NO_MORE_TYPES,
@@ -621,8 +621,10 @@ impl Mpeg4sMft {
             return Err(Fail::new(ErrorCode::CorruptMedia, "mpeg4 reference vol missing"));
         };
         validate_packet_vols(expected, packet).map_err(map_vol_error)?;
+        let adapted = adapt_bvop_resync_markers(expected, packet);
+        let payload = adapted.as_ref();
 
-        let len_u32 = u32::try_from(packet.len()).map_err(|_| Fail::new(ErrorCode::LimitExceeded, "packet > u32"))?;
+        let len_u32 = u32::try_from(payload.len()).map_err(|_| Fail::new(ErrorCode::LimitExceeded, "packet > u32"))?;
         #[cfg(any(test, feature = "test-hooks"))]
         {
             self.process_input_calls = self.process_input_calls.saturating_add(1);
@@ -646,7 +648,7 @@ impl Mpeg4sMft {
                 at: "buffer Lock mp4s",
                 hresult: Some(e.code().0),
             })?;
-            ptr::copy_nonoverlapping(packet.as_ptr(), dst, packet.len());
+            ptr::copy_nonoverlapping(payload.as_ptr(), dst, payload.len());
             buffer.Unlock().map_err(|e| Fail {
                 code: ErrorCode::DecoderFailed,
                 at: "buffer Unlock mp4s",

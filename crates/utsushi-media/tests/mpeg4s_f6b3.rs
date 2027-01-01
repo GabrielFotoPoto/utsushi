@@ -1351,3 +1351,178 @@ fn given_non_mod16_and_mod16_xvid_dimensions_when_decoded_then_exact_nv12_and_mo
         }
     }
 }
+
+// ---- Correctif resync_marker B-VOP (8 tranches, 3 images B, Y et UV) ----
+
+/// Critere 1 : une video fictive a 8 tranches et 3 images B decodee par `mp4sdecd.dll`
+/// ne doit perdre aucune image ni presenter d'image B fausse (luma Y et chroma UV).
+#[test]
+fn given_mpeg4_avi_8_slices_3_bframes_when_decoded_by_mp4sdecd_then_all_frames_match_y_and_uv() {
+    let w = 320u32;
+    let h = 240u32;
+    let dir = std::env::temp_dir().join(format!("utsushi-bvop-resync-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    struct CleanDir(PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = CleanDir(dir.clone());
+
+    let avi_path = dir.join("ZZ-TEST-8slices-3b.avi");
+    let raw_path = dir.join("ZZ-TEST-8slices-3b-ref.nv12");
+
+    let enc = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=25:duration=1",
+            "-c:v",
+            "mpeg4",
+            "-vtag",
+            "XVID",
+            "-bf",
+            "3",
+            "-slices",
+            "8",
+            "-g",
+            "25",
+            "-b:v",
+            "800k",
+            "-an",
+        ])
+        .arg(&avi_path)
+        .status();
+    let Ok(enc_status) = enc else {
+        eprintln!("ffmpeg absent : test resync_marker B-VOP ignore");
+        return;
+    };
+    assert!(enc_status.success(), "encodage ffmpeg 8 tranches 3 B-frames echoue");
+
+    let dec = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(&avi_path)
+        .args(["-f", "rawvideo", "-pix_fmt", "nv12"])
+        .arg(&raw_path)
+        .status()
+        .expect("decodage reference ffmpeg");
+    assert!(dec.success(), "decodage reference ffmpeg echoue");
+
+    let avi = std::fs::read(&avi_path).expect("read avi");
+    let ref_nv12 = std::fs::read(&raw_path).expect("read ref nv12");
+    let packets = parse_synth_avi_video_packets(&avi);
+    assert!(!packets.is_empty(), "aucun paquet video AVI");
+
+    let vol = utsushi_ipc::mpeg4::find_and_parse_vol(&packets[0].data).expect("VOL valide");
+    assert_eq!((vol.width, vol.height), (w, h));
+
+    let b_vop_count = packets
+        .iter()
+        .filter(|p| {
+            utsushi_ipc::mpeg4::parse_vop_header(&vol, &p.data)
+                .is_some_and(|h| h.coding_type == utsushi_ipc::mpeg4::VopType::B && h.coded)
+        })
+        .count();
+    assert!(b_vop_count >= 12, "attendu au moins 12 B-VOP codes, obtenu {b_vop_count}");
+
+    let frame_bytes = (w * h * 3 / 2) as usize;
+    assert_eq!(ref_nv12.len() % frame_bytes, 0);
+    let ref_frame_count = ref_nv12.len() / frame_bytes;
+    assert_eq!(ref_frame_count, 25, "attendu 25 images de reference");
+
+    let _rt = Runtime::start().expect("MF runtime");
+    let mut mft = Mpeg4sMft::open(w, h).expect("Mpeg4sMft::open");
+    mft.set_reference_vol(&vol).expect("set_reference_vol");
+
+    let mut decoded = Vec::new();
+    for pkt in &packets {
+        let pts_us = (pkt.index as i64) * 40_000;
+        loop {
+            if mft.try_push_input(&pkt.data, pts_us).expect("try_push_input") {
+                break;
+            }
+            if let Some(frame) = mft.pull_one_output().expect("pull_one_output") {
+                decoded.push(frame);
+            }
+        }
+        while let Some(frame) = mft.pull_one_output().expect("pull_one_output") {
+            decoded.push(frame);
+        }
+    }
+    mft.begin_drain().expect("begin_drain");
+    while let Some(frame) = mft.pull_one_output().expect("pull_one_output drain") {
+        decoded.push(frame);
+    }
+
+    assert_eq!(
+        decoded.len(),
+        ref_frame_count,
+        "perte d'images : decode={}, reference={}",
+        decoded.len(),
+        ref_frame_count
+    );
+
+    let y_len = (w * h) as usize;
+    let uv_rows = (h / 2) as usize;
+    let mut max_mae_y = 0.0f64;
+    let mut max_mae_uv = 0.0f64;
+    for (idx, frame) in decoded.iter().enumerate() {
+        let ref_slice = &ref_nv12[idx * frame_bytes..(idx + 1) * frame_bytes];
+        let ref_y = &ref_slice[..y_len];
+        let ref_uv = &ref_slice[y_len..];
+        let stride = frame.row_pitch as usize;
+
+        let mut sum_y = 0u64;
+        for row in 0..(h as usize) {
+            let dec_row = &frame.data[row * stride..row * stride + (w as usize)];
+            let r_row = &ref_y[row * (w as usize)..(row + 1) * (w as usize)];
+            for (&a, &b) in dec_row.iter().zip(r_row.iter()) {
+                sum_y += u64::from(a.abs_diff(b));
+            }
+        }
+        let mae_y = sum_y as f64 / (y_len as f64);
+
+        let uv_offset = (h as usize) * stride;
+        let mut sum_uv = 0u64;
+        for row in 0..uv_rows {
+            let dec_row = &frame.data[uv_offset + row * stride..uv_offset + row * stride + (w as usize)];
+            let r_row = &ref_uv[row * (w as usize)..(row + 1) * (w as usize)];
+            for (&a, &b) in dec_row.iter().zip(r_row.iter()) {
+                sum_uv += u64::from(a.abs_diff(b));
+            }
+        }
+        let mae_uv = sum_uv as f64 / ((w as usize * uv_rows) as f64);
+
+        max_mae_y = max_mae_y.max(mae_y);
+        max_mae_uv = max_mae_uv.max(mae_uv);
+
+        assert!(
+            mae_y < 2.0 && mae_uv < 2.0,
+            "image {idx} corrompue (8 tranches / 3 B-frames) : MAE Y={mae_y:.2}, MAE UV={mae_uv:.2}"
+        );
+    }
+
+    // Mesure du cout CPU de `adapt_bvop_resync_markers` sur les vrais paquets (par paquet et par image B).
+    let rounds = 200usize;
+    let t0 = Instant::now();
+    let mut adapted_bytes = 0usize;
+    for _ in 0..rounds {
+        for pkt in &packets {
+            let out = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, &pkt.data);
+            adapted_bytes = adapted_bytes.wrapping_add(out.len());
+        }
+    }
+    let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+    let us_per_pkt = elapsed_us / ((rounds * packets.len()) as f64);
+    let us_per_bvop = elapsed_us / ((rounds * b_vop_count) as f64);
+    assert!(adapted_bytes > 0);
+    eprintln!(
+        "8 tranches / 3 B-frames : {} images decodees ({b_vop_count} B-VOP), max MAE Y={max_mae_y:.3}, max MAE UV={max_mae_uv:.3}, cout={us_per_pkt:.2} us/paquet ({us_per_bvop:.2} us/B-VOP)",
+        decoded.len()
+    );
+}
