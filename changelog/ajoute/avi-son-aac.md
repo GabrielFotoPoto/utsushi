@@ -1,0 +1,1 @@
+- Le son AAC des fichiers AVI (AAC brut avec sa configuration, ou ADTS) est lu ; une configuration absente ou incohérente laisse l’image et signale le son illisible.

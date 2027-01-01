@@ -67,6 +67,7 @@ pub const ALL: &[Target] = &[
     SPS,
     HVCC,
     MPEG4_VOL,
+    MPEG4_RESYNC,
     srt::SRT,
     webvtt::WEBVTT,
     ass::ASS,
@@ -92,6 +93,8 @@ const INTRO: Target = Target { name: "intro", seeds: intro_seeds, check: intro_c
 const SPS: Target = Target { name: "sps", seeds: sps_seeds, check: sps_check, skeleton: false };
 const HVCC: Target = Target { name: "hvcc", seeds: hvcc_seeds, check: hvcc_check, skeleton: false };
 const MPEG4_VOL: Target = Target { name: "mpeg4_vol", seeds: mpeg4_vol_seeds, check: mpeg4_vol_check, skeleton: false };
+const MPEG4_RESYNC: Target =
+    Target { name: "mpeg4_resync", seeds: mpeg4_resync_seeds, check: mpeg4_resync_check, skeleton: false };
 
 // --- SPS H.264 (bloc `avcC` et unité NAL, partagé par la sonde et le décodeur) ----------------------
 
@@ -216,6 +219,66 @@ pub fn mpeg4_vol_check(bytes: &[u8]) -> Result<(), String> {
             }
             let _ = utsushi_ipc::mpeg4::validate_packet_vols(&vol, bytes);
         }
+    }
+    Ok(())
+}
+
+// --- Adaptation resync_marker B-VOP MPEG-4 Part 2 (mp4sdecd.dll) ------------------------------------
+
+/// VOL valide 320x240 progressif 4:2:0 8 bits, `resync_marker_disable = 0`, `res = 25`.
+const MPEG4_RESYNC_FALLBACK_VOL: &[u8] =
+    &[0x00, 0x00, 0x01, 0x20, 0x00, 0xC8, 0x88, 0x80, 0x0C, 0xD0, 0xA0, 0x41, 0xE1, 0x41, 0x00];
+
+fn mpeg4_resync_seeds() -> Vec<Vec<u8>> {
+    // B-VOP fcode=(1,1) effectivement reecrit (mb=40, q=5, hec=0) pour le VOL 320x240 res=25.
+    let bvop_18 = vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xE0, 0x84, 0xBF, 0x00, 0x00, 0x45, 0x05, 0x5F];
+    let mut vol_and_bvop = MPEG4_RESYNC_FALLBACK_VOL.to_vec();
+    vol_and_bvop.extend_from_slice(&bvop_18);
+    vec![
+        vol_and_bvop,
+        bvop_18,
+        // Faux positif precede de 0xFF.
+        vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xE0, 0x84, 0xFF, 0x00, 0x00, 0x45, 0x05, 0x5F],
+        // Paquet tronque en plein marqueur.
+        vec![0x00, 0x00, 0x01, 0xB6, 0x90, 0xE0, 0x84, 0xBF, 0x00, 0x00, 0x40],
+        // Paquet vide.
+        Vec::new(),
+    ]
+}
+
+/// Aucune panique sur `adapt_bvop_resync_markers` ; invariants :
+/// - la sortie ne depasse jamais la taille d'entree (`out.len() <= bytes.len()`) ;
+/// - meme nombre exact de codes de debut `00 00 01` avant et apres reecriture ;
+/// - si `vol.resync_marker_disable` est vrai, le paquet est toujours renvoye emprunte et inchange ;
+/// - la re-application sur la sortie ne panique jamais et respecte les memes invariants.
+pub fn mpeg4_resync_check(bytes: &[u8]) -> Result<(), String> {
+    let vol = utsushi_ipc::mpeg4::find_and_parse_vol(bytes)
+        .or_else(|_| utsushi_ipc::mpeg4::find_and_parse_vol(MPEG4_RESYNC_FALLBACK_VOL))
+        .map_err(|e| format!("VOL de secours invalide : {e:?}"))?;
+
+    let start_codes_in = bytes.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count();
+    let out = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, bytes);
+    if out.len() > bytes.len() {
+        return Err(format!("adapt_bvop_resync_markers a grandi le paquet : {} > {}", out.len(), bytes.len()));
+    }
+    let start_codes_out = out.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count();
+    if start_codes_out != start_codes_in {
+        return Err(format!(
+            "nombre de codes de debut 00 00 01 modifie par la reecriture : {start_codes_in} -> {start_codes_out}"
+        ));
+    }
+    if vol.resync_marker_disable && (out.as_ref() != bytes || matches!(out, std::borrow::Cow::Owned(_))) {
+        return Err("paquet modifie malgre resync_marker_disable = 1".to_owned());
+    }
+    let out2 = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, out.as_ref());
+    if out2.len() > out.len() {
+        return Err(format!("seconde passe a grandi le paquet : {} > {}", out2.len(), out.len()));
+    }
+    let start_codes_out2 = out2.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count();
+    if start_codes_out2 != start_codes_out {
+        return Err(format!(
+            "nombre de codes de debut 00 00 01 modifie par la seconde passe : {start_codes_out} -> {start_codes_out2}"
+        ));
     }
     Ok(())
 }
@@ -913,10 +976,74 @@ fn decode_mp3_seeds() -> Vec<Vec<u8>> {
     // 6. Conteneur AVI fictif (ZZ-TEST-avi-mp3) avec piste audio MP3 0x0055 et idx1 (F.6b.1).
     let avi_mp3 = minimal_avi_mp3_seed();
 
-    vec![valid, nested_id3, complex_id3, fake_headers, giant_id3, avi_mp3]
+    // 7 et 8. AVI à une piste AAC, brut puis ADTS.
+    let avi_aac_raw = minimal_avi_aac_seed(false);
+    let avi_aac_adts = minimal_avi_aac_seed(true);
+
+    vec![valid, nested_id3, complex_id3, fake_headers, giant_id3, avi_mp3, avi_aac_raw, avi_aac_adts]
+}
+
+/// AVI à une piste AAC-LC 48 kHz stéréo de trois chunks fictifs (`ZZ-TEST`), sans index.
+fn minimal_avi_aac_seed(adts: bool) -> Vec<u8> {
+    let chunk = |dst: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]| {
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        dst.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            dst.push(0);
+        }
+    };
+    let list = |kind: &[u8; 4], body: &[u8]| {
+        let mut out = Vec::new();
+        chunk(&mut out, b"LIST", &[kind.as_slice(), body].concat());
+        out
+    };
+
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"auds");
+    strh[20..24].copy_from_slice(&1024u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    // `WAVEFORMATEX` : étiquette 0x1600 (ADTS) ou 0x00FF avec `AudioSpecificConfig`.
+    let mut strf = vec![0u8; 18];
+    strf[0..2].copy_from_slice(&(if adts { 0x1600u16 } else { 0x00FF }).to_le_bytes());
+    strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    strf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    if !adts {
+        strf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        strf.extend_from_slice(&[0x11, 0x90]);
+    }
+    let mut strl = Vec::new();
+    chunk(&mut strl, b"strh", &strh);
+    chunk(&mut strl, b"strf", &strf);
+    let mut hdrl = Vec::new();
+    chunk(&mut hdrl, b"avih", &[0u8; 56]);
+    hdrl.extend(list(b"strl", &strl));
+
+    let body = b"ZZ-TEST-aac";
+    let mut frame = Vec::new();
+    if adts {
+        let len = body.len() + 7;
+        frame.extend_from_slice(&[0xFF, 0xF1, 0x4C, 0x80, (len >> 3) as u8, ((len & 7) << 5) as u8 | 0x1F, 0xFC]);
+    }
+    frame.extend_from_slice(body);
+    let mut movi = Vec::new();
+    for _ in 0..3 {
+        chunk(&mut movi, b"00wb", &frame);
+    }
+
+    let mut payload = b"AVI ".to_vec();
+    payload.extend(list(b"hdrl", &hdrl));
+    payload.extend(list(b"movi", &movi));
+    let mut out = Vec::new();
+    chunk(&mut out, b"RIFF", &payload);
+    out
 }
 
 pub fn decode_mp3_check(bytes: &[u8]) -> Result<(), String> {
+    // Le démultiplexeur AVI est parcouru sans décodeur : sous Linux, la session refuse l'AAC avant tout paquet.
+    if utsushi_audio::avi::is_avi_header(bytes) {
+        utsushi_audio::avi::walk_for_fuzz(bytes.to_vec(), 64)?;
+    }
     let mut session = match AudioDecoderSession::open_bytes(bytes.to_vec(), Some("mp3")) {
         Ok(s) => s,
         Err(_) => return Ok(()),
@@ -1392,6 +1519,16 @@ mod tests {
     }
 
     #[test]
+    fn given_graines_avi_aac_when_parcourues_then_trois_paquets_avant_et_apres_saut() {
+        let seeds = decode_mp3_seeds();
+        for seed in &seeds[6..] {
+            // Trois paquets, puis trois de nouveau après le saut (pré-roll depuis le début).
+            assert_eq!(utsushi_audio::avi::walk_for_fuzz(seed.clone(), 64), Ok(6));
+        }
+        assert_eq!(utsushi_audio::avi::walk_for_fuzz(seeds[6].clone(), 1), Ok(2), "plafond d'itérations");
+    }
+
+    #[test]
     fn given_graines_mp3_when_comparees_au_corpus_libfuzzer_then_identiques_octet_a_octet() {
         let seeds = decode_mp3_seeds();
         let names = [
@@ -1401,6 +1538,8 @@ mod tests {
             "04-fake-headers.bin",
             "05-giant-id3.bin",
             "06-avi-mp3.bin",
+            "07-avi-aac-brut.bin",
+            "08-avi-aac-adts.bin",
         ];
         assert_eq!(seeds.len(), names.len(), "nombre de graines MP3 différent des fichiers attendus");
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/decode_mp3");
@@ -1454,5 +1593,17 @@ mod tests {
         let seed = synth_avi_mpeg4_opendml_2seg_seed();
         assert_eq!(probe_check(&seed), Ok(()));
         assert_eq!(demux_avi_check(&seed), Ok(()));
+    }
+
+    #[test]
+    fn given_graines_mpeg4_resync_when_adaptees_then_au_moins_une_est_effectivement_reecrite() {
+        let fallback_vol =
+            utsushi_ipc::mpeg4::find_and_parse_vol(MPEG4_RESYNC_FALLBACK_VOL).expect("VOL de secours valide");
+        let rewritten = mpeg4_resync_seeds().iter().any(|seed| {
+            let vol = utsushi_ipc::mpeg4::find_and_parse_vol(seed).unwrap_or_else(|_| fallback_vol.clone());
+            let out = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, seed);
+            matches!(out, std::borrow::Cow::Owned(_)) && out.as_ref() != seed.as_slice()
+        });
+        assert!(rewritten, "au moins une graine mpeg4_resync doit declencher une reecriture effective");
     }
 }

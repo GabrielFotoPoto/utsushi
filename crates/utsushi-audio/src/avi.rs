@@ -1,4 +1,4 @@
-//! Demultiplexeur AVI audio borne (lot F.6b.1, MP3 `0x0055` CBR/ABR/VBR, 0 `unsafe`).
+//! Demultiplexeur AVI audio borne (MP3 `0x0055` CBR/ABR/VBR et AAC brut ou ADTS, 0 `unsafe`).
 //!
 //! Implemente `symphonia::core::formats::FormatReader` pour alimenter directement le decodeur MP3
 //! Symphonia existant dans `AudioDecoderSession`, sans nouvelle dependance Cargo ni changement IPC.
@@ -16,6 +16,8 @@ use std::collections::VecDeque;
 use std::io::{self, SeekFrom};
 use std::sync::{Arc, Mutex};
 
+use crate::avi_aac::{self, AacConfig, AacStream, MAX_AAC_CHUNK_BYTES, SAMPLES_PER_FRAME};
+use crate::decode::check_aac_config;
 use utsushi_riff::{
     MAX_RIFF_SEGMENTS, MAX_TAIL_SCAN_CHUNKS, RiffError, RiffSegment, index_covers_strh_length,
     parse_opendml_index_with_budget, parse_riff_segments, verify_movi_tails,
@@ -24,7 +26,7 @@ use utsushi_riff::{
 use symphonia::core::audio::Channels;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::AudioCodecParameters;
-use symphonia::core::codecs::audio::well_known::CODEC_ID_MP3;
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_MP3};
 use symphonia::core::common::FourCc;
 use symphonia::core::errors::{Error as SymphoniaError, Result as SymphoniaResult, SeekErrorKind};
 use symphonia::core::formats::{FormatId, FormatInfo, FormatReader, MediaInfo, SeekMode, SeekTo, SeekedTo, Track};
@@ -41,6 +43,10 @@ const MAX_BOX_DEPTH: usize = 32;
 const MAX_HEADER_CHUNKS: u32 = 4_096;
 /// Taille maximale d'un chunk `strf` audio (`WAVEFORMATEX`, 64 Kio).
 const MAX_AUDIO_STRF_BYTES: u64 = 64 * 1024;
+/// Suite de `WAVEFORMATEX` retenue pour l'AAC (`HEAACWAVEINFO` et sa configuration).
+const MAX_AAC_EXTRA_BYTES: u16 = 256;
+/// Trames AAC relues avant la cible d'un saut (recouvrement de la MDCT).
+const AAC_PREROLL_FRAMES: u64 = 2;
 /// Taille maximale acceptee pour l'index `idx1` (16 Mio -> 1 048 576 entrees de 16 octets).
 const MAX_IDX1_BYTES: u64 = 16 * 1024 * 1024;
 /// Nombre maximal de chunks audio retenus pour une piste.
@@ -65,7 +71,7 @@ const MP3_MAX_BIT_RESERVOIR_BYTES: usize = 511;
 const FORMAT_INFO_AVI: FormatInfo = FormatInfo {
     format: FormatId::new(FourCc::new(*b"AVI ")),
     short_name: "avi",
-    long_name: "Audio Video Interleave (MP3)",
+    long_name: "Audio Video Interleave (MP3, AAC)",
 };
 
 /// Detecte un en-tete RIFF AVI (`RIFF....AVI `) dans les 12 premiers octets.
@@ -127,7 +133,9 @@ struct AviAudioStream {
     strh_sample_size: u32,
     /// Plage `(payload_start, payload_len)` du chunk `indx` OpenDML dans `strl`, si present.
     indx: Option<(u64, u64)>,
-    /// `None` si la piste audio est lisible (MP3 `0x0055` valide), sinon erreur limitee a cette piste.
+    /// `None` pour une piste MP3.
+    aac: Option<AacStream>,
+    /// `None` si la piste audio est lisible (MP3 ou AAC valide), sinon erreur limitee a cette piste.
     rejection: Option<ErrorCode>,
 }
 
@@ -155,6 +163,32 @@ struct StreamPos {
     sample_ts: u64,
 }
 
+/// Parcours borne pour le fuzzing : ouverture, paquets, saut, paquets, sans decodeur (donc aussi sous Linux).
+/// Au plus `max_packets` paquets avant et apres le saut. Renvoie leur nombre ; `Err` : un invariant est viole.
+#[doc(hidden)]
+pub fn walk_for_fuzz(bytes: Vec<u8>, max_packets: usize) -> Result<usize, String> {
+    let Ok(mut reader) = AviAudioReader::open(Box::new(io::Cursor::new(bytes)), None) else { return Ok(0) };
+    let max_len = if reader.aac.is_some() { MAX_AAC_CHUNK_BYTES } else { MAX_RESYNC_BYTES };
+    let track_id = reader.track_id;
+    let mut read = 0usize;
+    for seek_to in [None, Some(SAMPLES_PER_FRAME)] {
+        if let Some(target) = seek_to {
+            let Ok(ts) = Timestamp::try_from(target) else { break };
+            if reader.seek(SeekMode::Accurate, SeekTo::Timestamp { ts, track_id }).is_err() {
+                break;
+            }
+        }
+        for _ in 0..max_packets {
+            let Ok(Some(packet)) = reader.next_packet() else { break };
+            if packet.data.len() > max_len {
+                return Err(format!("paquet AVI de {} octets", packet.data.len()));
+            }
+            read = read.saturating_add(1);
+        }
+    }
+    Ok(read)
+}
+
 /// Demultiplexeur AVI audio borne implementant `FormatReader` (Symphonia 0.6).
 pub struct AviAudioReader {
     source: Box<dyn MediaSource>,
@@ -172,6 +206,8 @@ pub struct AviAudioReader {
     strh_scale: u32,
     strh_rate: u32,
     strh_sample_size: u32,
+    /// Piste AAC : les chunks portent un en-tete ADTS a retirer.
+    aac: Option<(AacStream, bool)>,
     stream_locked: bool,
     frames_read: u64,
     total_frame_bytes: u64,
@@ -194,7 +230,7 @@ pub struct AviAudioReader {
 }
 
 impl AviAudioReader {
-    /// Ouvre et valide le conteneur AVI, puis indexe les chunks de la piste audio MP3 choisie.
+    /// Ouvre et valide le conteneur AVI, puis indexe les chunks de la piste audio (MP3 ou AAC) choisie.
     pub fn open(mut source: Box<dyn MediaSource>, wanted_track: Option<u32>) -> Result<Self, ErrorCode> {
         let file_len = source.seek(SeekFrom::End(0)).map_err(|_| ErrorCode::OpenFailed)?;
         if file_len < 12 {
@@ -353,6 +389,7 @@ impl AviAudioReader {
             strh_scale: chosen.strh_scale,
             strh_rate: chosen.strh_rate,
             strh_sample_size: chosen.strh_sample_size,
+            aac: None,
             stream_locked: false,
             frames_read: 0,
             total_frame_bytes: 0,
@@ -367,6 +404,11 @@ impl AviAudioReader {
             current_sample: 0,
             buf_chunks: Vec::new(),
         };
+
+        if let Some(aac) = chosen.aac {
+            reader.start_aac(chosen, aac)?;
+            return Ok(reader);
+        }
 
         // Recoupe frequence et canaux declares dans WAVEFORMATEX avec la premiere trame MP3 :
         // s'ils different, la trame MP3 fait foi pour les parametres et horodatages.
@@ -388,21 +430,88 @@ impl AviAudioReader {
         reader.stream_locked = true;
         reader.reset_stream();
 
-        reader.tracks = reader
-            .index
+        reader.tracks = reader.build_tracks(chosen);
+        Ok(reader)
+    }
+
+    /// Pistes lisibles ; `chosen` porte les parametres constates de la piste active.
+    fn build_tracks(&self, chosen: AviAudioStream) -> Vec<Track> {
+        self.index
             .streams
             .iter()
             .copied()
             .filter(|s| s.rejection.is_none())
-            .map(|mut s| {
-                if s.track_id == chosen.track_id {
-                    s.sample_rate = chosen.sample_rate;
-                    s.channels = chosen.channels;
-                }
-                build_mp3_track(s)
-            })
-            .collect();
-        Ok(reader)
+            .map(|s| build_track(if s.track_id == chosen.track_id { chosen } else { s }))
+            .collect()
+    }
+
+    /// Lit le premier chunk AAC pour savoir s'il porte un en-tete ADTS, puis fixe la configuration de la piste.
+    fn start_aac(&mut self, mut chosen: AviAudioStream, mut aac: AacStream) -> Result<(), ErrorCode> {
+        let first = self.read_aac_chunk(0).map_err(|_| ErrorCode::CorruptMedia)?.ok_or(ErrorCode::CorruptMedia)?;
+        let adts = match avi_aac::parse_adts(&first) {
+            Some(header) => {
+                aac.config = aac.config_from_adts(header)?;
+                true
+            }
+            None if aac.needs_adts => return Err(ErrorCode::UnsupportedAudio),
+            None => false,
+        };
+        // Un chunk vaut 1 024 trames : la cadence du conteneur (`dwRate / dwScale`) doit le dire aussi.
+        if !is_paced_per_frame(chosen.strh_rate, chosen.strh_scale, aac.config.sample_rate) {
+            return Err(ErrorCode::UnsupportedAudio);
+        }
+        chosen.aac = Some(aac);
+        chosen.sample_rate = aac.config.sample_rate;
+        chosen.channels = aac.config.channels;
+        self.sample_rate = chosen.sample_rate;
+        self.channels = chosen.channels;
+        self.aac = Some((aac, adts));
+        self.tracks = self.build_tracks(chosen);
+        Ok(())
+    }
+
+    fn read_aac_chunk(&mut self, idx: usize) -> SymphoniaResult<Option<Vec<u8>>> {
+        let Some(&chunk) = self.track_chunks().get(idx) else { return Ok(None) };
+        utsushi_riff::read_verified_chunk(
+            &mut self.source,
+            chunk.chunk_pos,
+            self.chunk_id,
+            chunk.size,
+            MAX_AAC_CHUNK_BYTES,
+        )
+        .map(Some)
+        .map_err(|_| corrupt_io())
+    }
+
+    /// Une trame AAC par chunk : le rang du chunk donne l'horodatage.
+    fn next_aac_packet(&mut self, adts: bool, config: AacConfig) -> SymphoniaResult<Option<Packet>> {
+        let Some(mut data) = self.read_aac_chunk(self.chunk_idx)? else { return Ok(None) };
+        if adts {
+            let header = avi_aac::parse_adts(&data).ok_or_else(corrupt_io)?;
+            let stream = self.aac.map(|(stream, _)| stream).ok_or_else(corrupt_io)?;
+            let found = stream.config_from_adts(header).map_err(|_| corrupt_io())?;
+            if found.asc() != config.asc() {
+                return Err(SymphoniaError::DecodeError("avi aac changement de frequence ou de canaux"));
+            }
+            data.drain(..header.header_len);
+        }
+        let ts = u64::try_from(self.chunk_idx).map_err(|_| corrupt_io())?.saturating_mul(SAMPLES_PER_FRAME);
+        let pts = Timestamp::try_from(ts).map_err(|_| corrupt_io())?;
+        self.chunk_idx = self.chunk_idx.saturating_add(1);
+        Ok(Some(Packet::new(self.track_id, pts, SymphoniaDuration::from(SAMPLES_PER_FRAME), data)))
+    }
+
+    /// Acces direct au chunk qui precede la cible de `AAC_PREROLL_FRAMES` trames.
+    fn seek_aac(&mut self, target_sample: u64) -> SymphoniaResult<SeekedTo> {
+        let frame = target_sample / SAMPLES_PER_FRAME;
+        if usize::try_from(frame).map_or(true, |f| f >= self.track_chunks().len()) {
+            return Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange));
+        }
+        let landing = frame.saturating_sub(AAC_PREROLL_FRAMES);
+        self.chunk_idx = usize::try_from(landing).map_err(|_| corrupt_io())?;
+        let required_ts = Timestamp::try_from(target_sample).map_err(|_| corrupt_io())?;
+        let actual_ts = Timestamp::try_from(landing.saturating_mul(SAMPLES_PER_FRAME)).map_err(|_| corrupt_io())?;
+        Ok(SeekedTo { track_id: self.track_id, required_ts, actual_ts })
     }
 
     /// Renvoie une reference partagee vers l'index AVI deja calcule (pour `reopen` / changement de piste).
@@ -752,6 +861,9 @@ impl FormatReader for AviAudioReader {
             SeekTo::Timestamp { ts, .. } => u64::try_from(ts.get().max(0)).unwrap_or(0),
         };
 
+        if self.aac.is_some() {
+            return self.seek_aac(target_sample);
+        }
         self.reset_stream();
         if target_sample == 0 {
             let zero = Timestamp::try_from(0u64).map_err(|_| corrupt_io())?;
@@ -804,6 +916,9 @@ impl FormatReader for AviAudioReader {
     }
 
     fn next_packet(&mut self) -> SymphoniaResult<Option<Packet>> {
+        if let Some((stream, adts)) = self.aac {
+            return self.next_aac_packet(adts, stream.config);
+        }
         loop {
             if self.pending_silence_samples > 0 {
                 let chunk_samples = self.pending_silence_samples.min(SILENCE_PACKET_MAX_FRAMES);
@@ -850,10 +965,15 @@ fn select_preroll_pos(history: &VecDeque<(StreamPos, usize)>, target_pos: Stream
     landing
 }
 
-fn build_mp3_track(stream: AviAudioStream) -> Track {
+fn build_track(stream: AviAudioStream) -> Track {
     let mut params = AudioCodecParameters::new();
     params.for_codec(CODEC_ID_MP3).with_sample_rate(stream.sample_rate);
-    let channels = if stream.channels == 1 {
+    if let Some(aac) = stream.aac {
+        params.for_codec(CODEC_ID_AAC).with_extra_data(aac.config.asc().into());
+    }
+    let channels = if stream.channels > 2 {
+        Channels::Discrete(u16::from(stream.channels))
+    } else if stream.channels == 1 {
         Channels::Positioned(symphonia::core::audio::Position::FRONT_LEFT)
     } else {
         Channels::Positioned(
@@ -886,6 +1006,12 @@ fn select_audio_stream(streams: &[AviAudioStream], wanted_track: Option<u32>) ->
             Err(streams.first().and_then(|s| s.rejection).unwrap_or(ErrorCode::UnsupportedAudio))
         }
     }
+}
+
+/// La cadence du conteneur (`dwRate / dwScale`) vaut un chunk pour 1 024 trames à `sample_rate`.
+fn is_paced_per_frame(strh_rate: u32, strh_scale: u32, sample_rate: u32) -> bool {
+    u64::from(strh_rate).saturating_mul(SAMPLES_PER_FRAME)
+        == u64::from(sample_rate).saturating_mul(u64::from(strh_scale))
 }
 
 fn set_rejection(slot: &mut Option<ErrorCode>, err: ErrorCode) {
@@ -950,6 +1076,7 @@ fn parse_audio_strl(
     let mut strh_sample_size = 0u32;
     let mut parsed_strf: Option<(u16, u8, u32, u16)> = None;
     let mut indx: Option<(u64, u64)> = None;
+    let mut aac: Option<AacStream> = None;
     let mut track_rejection: Option<ErrorCode> = None;
 
     while let Some(chunk) = next_chunk(source, pos, end, file_len, chunk_count, MAX_HEADER_CHUNKS)? {
@@ -998,9 +1125,26 @@ fn parse_audio_strl(
                         set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
                     }
                 }
-                if format_tag != 0x0055 {
+                if avi_aac::is_aac_tag(format_tag) {
+                    if !cb_fits || cb_size > MAX_AAC_EXTRA_BYTES {
+                        set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
+                    } else {
+                        let extra = if cb_size == 0 {
+                            Vec::new()
+                        } else {
+                            let extra_off = chunk.payload_start.checked_add(18).ok_or(ErrorCode::CorruptMedia)?;
+                            read_exact_at(source, extra_off, file_len, usize::from(cb_size))?
+                        };
+                        match avi_aac::parse_strf(format_tag, n_channels, sample_rate, &extra) {
+                            Ok(stream) => aac = Some(stream),
+                            Err(code) => set_rejection(&mut track_rejection, code),
+                        }
+                    }
+                } else if format_tag != 0x0055 {
                     set_rejection(&mut track_rejection, ErrorCode::UnsupportedAudio);
                 } else {
+                    // Un `strf` AAC précédent de la même piste ne compte plus.
+                    aac = None;
                     if chunk.payload_len < 18
                         || !(1..=2).contains(&n_channels)
                         || !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate)
@@ -1041,6 +1185,16 @@ fn parse_audio_strl(
     if format_tag == 0x0055 && strh_sample_size != 0 && strh_sample_size != u32::from(n_block_align) {
         set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
     }
+    // Configuration déjà connue (hors ADTS) : écartée ici, une piste illisible ne cache pas la suivante.
+    if let Some(stream) = aac.filter(|stream| !stream.needs_adts) {
+        let config = stream.config;
+        if let Err(code) = check_aac_config(config.asc(), config.channels, config.sample_rate) {
+            set_rejection(&mut track_rejection, code);
+        }
+        if !is_paced_per_frame(strh_rate, strh_scale, config.sample_rate) {
+            set_rejection(&mut track_rejection, ErrorCode::UnsupportedAudio);
+        }
+    }
     let chunk_id = stream_chunk_id(stream_index, b"wb")?;
     let track_id = u32::try_from(stream_index.saturating_add(1)).map_err(|_| ErrorCode::LimitExceeded)?;
     Ok(Some(AviAudioStream {
@@ -1053,6 +1207,7 @@ fn parse_audio_strl(
         strh_length,
         strh_sample_size,
         indx,
+        aac,
         rejection: track_rejection,
     }))
 }

@@ -1351,3 +1351,274 @@ fn given_non_mod16_and_mod16_xvid_dimensions_when_decoded_then_exact_nv12_and_mo
         }
     }
 }
+
+// ---- Correctif resync_marker B-VOP (8 tranches, 3 images B, Y et UV) ----
+
+/// Critere 1 : une video fictive a 8 tranches et 3 images B decodee par `mp4sdecd.dll`
+/// ne doit perdre aucune image ni presenter d'image B fausse (luma Y et chroma UV).
+#[test]
+fn given_mpeg4_avi_8_slices_3_bframes_when_decoded_by_mp4sdecd_then_all_frames_match_y_and_uv() {
+    let w = 320u32;
+    let h = 240u32;
+    let dir = std::env::temp_dir().join(format!("utsushi-bvop-resync-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    struct CleanDir(PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = CleanDir(dir.clone());
+
+    let avi_path = dir.join("ZZ-TEST-8slices-3b.avi");
+    let raw_path = dir.join("ZZ-TEST-8slices-3b-ref.nv12");
+
+    let enc = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=25:duration=1",
+            "-c:v",
+            "mpeg4",
+            "-vtag",
+            "XVID",
+            "-bf",
+            "3",
+            "-slices",
+            "8",
+            "-g",
+            "25",
+            "-b:v",
+            "800k",
+            "-an",
+        ])
+        .arg(&avi_path)
+        .status();
+    let Ok(enc_status) = enc else {
+        eprintln!("ffmpeg absent : test resync_marker B-VOP ignore");
+        return;
+    };
+    assert!(enc_status.success(), "encodage ffmpeg 8 tranches 3 B-frames echoue");
+
+    let dec = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(&avi_path)
+        .args(["-f", "rawvideo", "-pix_fmt", "nv12"])
+        .arg(&raw_path)
+        .status()
+        .expect("decodage reference ffmpeg");
+    assert!(dec.success(), "decodage reference ffmpeg echoue");
+
+    let avi = std::fs::read(&avi_path).expect("read avi");
+    let ref_nv12 = std::fs::read(&raw_path).expect("read ref nv12");
+    let packets = parse_synth_avi_video_packets(&avi);
+    assert!(!packets.is_empty(), "aucun paquet video AVI");
+
+    let vol = utsushi_ipc::mpeg4::find_and_parse_vol(&packets[0].data).expect("VOL valide");
+    assert_eq!((vol.width, vol.height), (w, h));
+
+    let b_vop_count = packets
+        .iter()
+        .filter(|p| {
+            utsushi_ipc::mpeg4::parse_vop_header(&vol, &p.data)
+                .is_some_and(|h| h.coding_type == utsushi_ipc::mpeg4::VopType::B && h.coded)
+        })
+        .count();
+    assert!(b_vop_count >= 12, "attendu au moins 12 B-VOP codes, obtenu {b_vop_count}");
+
+    let frame_bytes = (w * h * 3 / 2) as usize;
+    assert_eq!(ref_nv12.len() % frame_bytes, 0);
+    let ref_frame_count = ref_nv12.len() / frame_bytes;
+    assert_eq!(ref_frame_count, 25, "attendu 25 images de reference");
+
+    let _rt = Runtime::start().expect("MF runtime");
+    let mut mft = Mpeg4sMft::open(w, h).expect("Mpeg4sMft::open");
+    mft.set_reference_vol(&vol).expect("set_reference_vol");
+
+    let mut decoded = Vec::new();
+    for pkt in &packets {
+        let pts_us = (pkt.index as i64) * 40_000;
+        loop {
+            if mft.try_push_input(&pkt.data, pts_us).expect("try_push_input") {
+                break;
+            }
+            if let Some(frame) = mft.pull_one_output().expect("pull_one_output") {
+                decoded.push(frame);
+            }
+        }
+        while let Some(frame) = mft.pull_one_output().expect("pull_one_output") {
+            decoded.push(frame);
+        }
+    }
+    mft.begin_drain().expect("begin_drain");
+    while let Some(frame) = mft.pull_one_output().expect("pull_one_output drain") {
+        decoded.push(frame);
+    }
+
+    assert_eq!(
+        decoded.len(),
+        ref_frame_count,
+        "perte d'images : decode={}, reference={}",
+        decoded.len(),
+        ref_frame_count
+    );
+
+    let y_len = (w * h) as usize;
+    let uv_rows = (h / 2) as usize;
+    let mut max_mae_y = 0.0f64;
+    let mut max_mae_uv = 0.0f64;
+    for (idx, frame) in decoded.iter().enumerate() {
+        let ref_slice = &ref_nv12[idx * frame_bytes..(idx + 1) * frame_bytes];
+        let ref_y = &ref_slice[..y_len];
+        let ref_uv = &ref_slice[y_len..];
+        let stride = frame.row_pitch as usize;
+
+        let mut sum_y = 0u64;
+        for row in 0..(h as usize) {
+            let dec_row = &frame.data[row * stride..row * stride + (w as usize)];
+            let r_row = &ref_y[row * (w as usize)..(row + 1) * (w as usize)];
+            for (&a, &b) in dec_row.iter().zip(r_row.iter()) {
+                sum_y += u64::from(a.abs_diff(b));
+            }
+        }
+        let mae_y = sum_y as f64 / (y_len as f64);
+
+        let uv_offset = (h as usize) * stride;
+        let mut sum_uv = 0u64;
+        for row in 0..uv_rows {
+            let dec_row = &frame.data[uv_offset + row * stride..uv_offset + row * stride + (w as usize)];
+            let r_row = &ref_uv[row * (w as usize)..(row + 1) * (w as usize)];
+            for (&a, &b) in dec_row.iter().zip(r_row.iter()) {
+                sum_uv += u64::from(a.abs_diff(b));
+            }
+        }
+        let mae_uv = sum_uv as f64 / ((w as usize * uv_rows) as f64);
+
+        max_mae_y = max_mae_y.max(mae_y);
+        max_mae_uv = max_mae_uv.max(mae_uv);
+
+        assert!(
+            mae_y < 2.0 && mae_uv < 2.0,
+            "image {idx} corrompue (8 tranches / 3 B-frames) : MAE Y={mae_y:.2}, MAE UV={mae_uv:.2}"
+        );
+    }
+
+    // Mesure du cout CPU de `adapt_bvop_resync_markers` sur les vrais paquets (par paquet et par image B).
+    let rounds = 200usize;
+    let t0 = Instant::now();
+    let mut adapted_bytes = 0usize;
+    for _ in 0..rounds {
+        for pkt in &packets {
+            let out = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, &pkt.data);
+            adapted_bytes = adapted_bytes.wrapping_add(out.len());
+        }
+    }
+    let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+    let us_per_pkt = elapsed_us / ((rounds * packets.len()) as f64);
+    let us_per_bvop = elapsed_us / ((rounds * b_vop_count) as f64);
+    assert!(adapted_bytes > 0);
+    eprintln!(
+        "8 tranches / 3 B-frames : {} images decodees ({b_vop_count} B-VOP), max MAE Y={max_mae_y:.3}, max MAE UV={max_mae_uv:.3}, cout={us_per_pkt:.2} us/paquet ({us_per_bvop:.2} us/B-VOP)",
+        decoded.len()
+    );
+}
+
+/// Retour T2 (update_tail) :
+/// GIVEN un paquet B-VOP reecrit dont le stuffing terminal `0x7F` est absorbe pour finir par `00 00`
+/// WHEN le paquet suivant commence par `01 20` (VOL), puis par `01 B5` (Visual Object)
+/// THEN `try_push_input` refuse avec `mpeg4 split header across packets`.
+#[test]
+fn given_rewritten_bvop_ending_with_00_00_when_next_packet_starts_with_vol_or_b5_then_split_header_refused() {
+    let _rt = Runtime::start().expect("MF runtime");
+
+    let mut vol_bytes = vec![0x00, 0x00, 0x01, 0x20];
+    let mut vb = VolBits::new();
+    vb.put(0, 1);
+    vb.put(1, 8);
+    vb.put(1, 1);
+    vb.put(2, 4); // verid = 2
+    vb.put(1, 3);
+    vb.put(1, 4);
+    vb.put(0, 1); // vol_control_parameters = 0
+    vb.put(0, 2); // rectangular
+    vb.put(1, 1);
+    vb.put(25, 16); // vop_time_increment_resolution = 25 (5 bits)
+    vb.put(1, 1);
+    vb.put(0, 1); // fixed_vop_rate = 0
+    vb.put(1, 1);
+    vb.put(320, 13);
+    vb.put(1, 1);
+    vb.put(240, 13);
+    vb.put(1, 1);
+    vb.put(0, 1); // interlaced = 0
+    vb.put(1, 1); // obmc_disable = 1
+    vb.put(0, 2); // sprite_enable = 0
+    vb.put(0, 1); // not_8_bit = 0 (quant_precision = 5)
+    vb.put(0, 1); // quant_type = 0
+    vb.put(0, 1); // quarter_sample = 0
+    vb.put(1, 1); // complexity_estimation_disable = 1
+    vb.put(0, 1); // resync_marker_disable = 0
+    vb.put(0, 1); // data_partitioned = 0
+    vb.put(0, 1); // newpred_enable = 0
+    vb.put(0, 1); // reduced_resolution_vop_enable = 0
+    vb.put(0, 1); // scalability = 0
+    vol_bytes.extend_from_slice(&vb.finish());
+    let vol = utsushi_ipc::mpeg4::find_and_parse_vol(&vol_bytes).expect("parse VOL");
+    assert!(!vol.resync_marker_disable);
+
+    // B-VOP fcode=(1,1) avec 1 tranche finissant par `81 00 00 7F` :
+    // apres reecriture (decalage 1 bit + absorption de `7F`), le payload finit par `02 00 00`.
+    let mut bw = VolBits::new();
+    bw.put(0x0000_01B6, 32);
+    bw.put(2, 2); // B-VOP
+    bw.put(0, 1); // modulo_time_base = 0
+    bw.put(1, 1); // marker
+    bw.put(1, 5); // vop_time_increment
+    bw.put(1, 1); // marker
+    bw.put(1, 1); // vop_coded = 1
+    bw.put(0, 3); // intra_dc_vlc_thr
+    bw.put(4, 5); // vop_quant = 4
+    bw.put(1, 3); // fcode_fwd = 1
+    bw.put(1, 3); // fcode_bwd = 1
+    bw.put(0b1011, 4);
+    bw.put(0, 1);
+    while bw.bits != 0 {
+        bw.put(1, 1);
+    }
+    // Tranche 1 : 18 + 9 + 5 + 1 + 7 = 40 bits (aligne sur octet).
+    bw.put(0, 17);
+    bw.put(1, 1);
+    bw.put(40, 9);
+    bw.put(5, 5);
+    bw.put(0, 1);
+    bw.put(0b101_0101, 7);
+    bw.put(0x81, 8);
+    bw.put(0x00, 8);
+    bw.put(0x00, 8);
+    bw.put(0x7F, 8);
+    let pkt1 = bw.finish();
+
+    assert!(pkt1.ends_with(&[0x00, 0x00, 0x7F]), "pkt1 doit finir par 00 00 7F");
+    let adapted = utsushi_ipc::mpeg4::adapt_bvop_resync_markers(&vol, &pkt1);
+    assert!(matches!(adapted, std::borrow::Cow::Owned(_)), "pkt1 doit etre reecrit (Cow::Owned)");
+    assert!(adapted.ends_with(&[0x00, 0x00]), "le payload reecrit doit finir par 00 00");
+
+    for (label, next_pkt) in
+        [("VOL 01 20", &[0x01u8, 0x20, 0x00, 0x00][..]), ("VisualObject 01 B5", &[0x01u8, 0xB5, 0x09, 0x00][..])]
+    {
+        let mut mft = Mpeg4sMft::open(320, 240).expect("open Mpeg4sMft");
+        mft.set_reference_vol(&vol).expect("set_reference_vol");
+        let pushed = mft.try_push_input(&pkt1, 0).expect("pkt1 doit etre accepte par ProcessInput");
+        assert!(pushed, "pkt1 doit etre accepte (Ok(true))");
+
+        let err = mft
+            .try_push_input(next_pkt, 40_000)
+            .expect_err(&format!("{label} a cheval sur 00 00 reecrit doit etre refuse"));
+        assert_eq!(err.code, ErrorCode::CorruptMedia, "{label}: mauvais code erreur");
+        assert_eq!(err.at, "mpeg4 split header across packets", "{label}: mauvais motif erreur");
+    }
+}
