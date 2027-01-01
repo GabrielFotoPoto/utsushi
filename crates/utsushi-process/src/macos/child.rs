@@ -123,6 +123,16 @@ impl Launcher {
         Ok((child, RING_FROM_CHANNEL))
     }
 
+    /// Lance le fils audio en mode mesure de volume (#7, sans anneau PCM partagé).
+    pub fn supervise_audio_measure(&self, spec: &ChildSpec, timeouts: Timeouts) -> Result<Child, SpawnError> {
+        if spec.role != ChildRole::Audio {
+            return Err(SpawnError::InvalidExecutable);
+        }
+        let mut process = self.spawn(spec)?;
+        let (to_child, from_child) = process.take_io().ok_or(SpawnError::NotReady)?;
+        Child::start(process, to_child, from_child, Peer::AudioMeasure, timeouts)
+    }
+
     /// `prepare` s'exécute une fois le fils prouvé confiné, avant la poignée de main.
     pub(super) fn supervise_with(
         &self,

@@ -35,7 +35,7 @@ use symphonia::core::meta::{Metadata, MetadataLog};
 use symphonia::core::packet::Packet;
 use symphonia::core::units::{Duration as SymphoniaDuration, TimeBase, Timestamp};
 use utsushi_ipc::ErrorCode;
-use utsushi_ipc::limits::{MAX_AUDIO_SAMPLE_RATE, MAX_TRACKS, MIN_AUDIO_SAMPLE_RATE};
+use utsushi_ipc::limits::{MAX_AUDIO_SAMPLE_RATE, MAX_POSITION_US, MAX_TRACKS, MIN_AUDIO_SAMPLE_RATE};
 
 /// Profondeur maximale d'imbrication de listes `LIST`.
 const MAX_BOX_DEPTH: usize = 32;
@@ -431,6 +431,7 @@ impl AviAudioReader {
         reader.reset_stream();
 
         reader.tracks = reader.build_tracks(chosen);
+        reader.media_info = build_media_info(chosen, &reader.chunks);
         Ok(reader)
     }
 
@@ -467,6 +468,7 @@ impl AviAudioReader {
         self.channels = chosen.channels;
         self.aac = Some((aac, adts));
         self.tracks = self.build_tracks(chosen);
+        self.media_info = build_media_info(chosen, &self.chunks);
         Ok(())
     }
 
@@ -963,6 +965,41 @@ fn select_preroll_pos(history: &VecDeque<(StreamPos, usize)>, target_pos: Stream
         }
     }
     landing
+}
+
+fn build_media_info(stream: AviAudioStream, chunks: &[CachedAudioChunk]) -> MediaInfo {
+    let mut info = MediaInfo::new();
+    let max_pos = u128::try_from(MAX_POSITION_US).unwrap_or(0);
+    let duration_us: Option<u128> = if stream.aac.is_some() {
+        let frames = u128::try_from(chunks.len()).ok().and_then(|n| n.checked_mul(u128::from(SAMPLES_PER_FRAME)));
+        let sr = u128::from(stream.sample_rate);
+        frames.and_then(|f| f.checked_mul(1_000_000)).and_then(|v| v.checked_div(sr)).map(|us| us.min(max_pos))
+    } else {
+        // MP3 : calcul depuis l'index réel et la cadence `strh` (non fiable), strictement borné par le débit
+        // minimal MPEG (8 kbps = 1 000 octets/s, marge 5 % -> 1 050 us/octet) et `MAX_POSITION_US`.
+        let total_bytes = chunks.iter().fold(0u64, |acc, c| acc.saturating_add(u64::from(c.size)));
+        let units = if stream.strh_sample_size == 0 {
+            u128::try_from(chunks.len()).ok()
+        } else {
+            u128::from(total_bytes).checked_div(u128::from(stream.strh_sample_size))
+        };
+        let raw_us = units
+            .and_then(|u| u.checked_mul(u128::from(stream.strh_scale)))
+            .and_then(|v| v.checked_mul(1_000_000))
+            .and_then(|v| v.checked_div(u128::from(stream.strh_rate)));
+        let max_by_bytes = u128::from(total_bytes).saturating_mul(1_050).min(max_pos);
+        raw_us.map(|us| us.min(max_by_bytes))
+    };
+
+    if let Some(us) = duration_us
+        && us > 0
+        && let Ok(us_u64) = u64::try_from(us)
+        && let Some(tb) = TimeBase::try_from_recip(1_000_000)
+    {
+        info.with_time_base(tb);
+        info.with_duration(SymphoniaDuration::new(us_u64));
+    }
+    info
 }
 
 fn build_track(stream: AviAudioStream) -> Track {

@@ -130,11 +130,6 @@ fn measure_session_windowed(
             // Saut impossible au-delà de 7 min : aucune mesure (ne jamais mesurer le début seul).
             return Ok(None);
         }
-        // Si le démultiplexeur accepte `seek` sans avancer réellement vers la cible (ex. index absent),
-        // on refuse plutôt que de remesurer le début du fichier.
-        if start_us >= 60_000_000 && session.position_us() < start_us / 4 {
-            return Ok(None);
-        }
 
         let mut read_frames = 0u64;
         while read_frames < window_frames {
@@ -223,33 +218,51 @@ fn finalize_meter(meter: &EbuR128) -> Option<LoudnessMeasure> {
     revalidate_measure(lufs as f32, tp_dbtp as f32)
 }
 
-/// Lance un second processus `utsushi-audio --measure` confiné (AppContainer `utsushi.audio`, `Policies::STRICT`,
-/// Job Object 32 Mio, priorité basse) pour mesurer le volume de `file` (poignée en lecture seule, sans chemin).
-/// Retourne `None` en cas d'échec, de mesure hors bornes ou de délai dépassé (> 30 s).
 #[cfg(windows)]
+type MeasureHost = utsushi_process::Supervisor;
+#[cfg(target_os = "macos")]
+type MeasureHost = utsushi_process::Launcher;
+
+/// Lance un second processus `utsushi-audio --measure` confiné (AppContainer `utsushi.audio` + Job Object 32 Mio
+/// sous Windows, Seatbelt `ChildRole::Audio` sous macOS, priorité basse) pour mesurer le volume de `file` (poignée en
+/// lecture seule, sans chemin). Retourne `None` en cas d'échec, de mesure hors bornes ou de délai dépassé (> 30 s).
+#[cfg(any(windows, target_os = "macos"))]
 pub fn measure_file_confined(
-    supervisor: &utsushi_process::Supervisor,
+    supervisor: &MeasureHost,
     audio_exe: &Path,
     file: &File,
     track_id: Option<u32>,
     timeout: Duration,
 ) -> Option<LoudnessMeasure> {
     use utsushi_ipc::limits::AUDIO_MEASURE_TIMEOUT;
-    use utsushi_ipc::{Message, Peer, Role};
-    use utsushi_process::{AppContainerProfile, ChildSpec, Confinement, Event, Policies, Timeouts};
+    use utsushi_ipc::{Message, Role};
+    use utsushi_process::{ChildSpec, Event, Timeouts};
 
     let budget = timeout.min(AUDIO_MEASURE_TIMEOUT);
     let timeouts =
         Timeouts { handshake: budget.min(Timeouts::default().handshake), audio_measure: budget, ..Timeouts::default() };
-    let spec = ChildSpec {
-        exe: audio_exe.to_path_buf(),
-        args: vec!["--measure".into()],
-        work_dir: None,
-        policies: Policies::STRICT,
-        confinement: Confinement::AppContainer(AppContainerProfile::AUDIO),
+
+    #[cfg(windows)]
+    let mut child = {
+        use utsushi_ipc::Peer;
+        use utsushi_process::{AppContainerProfile, Confinement, Policies};
+        let spec = ChildSpec {
+            exe: audio_exe.to_path_buf(),
+            args: vec!["--measure".into()],
+            work_dir: None,
+            policies: Policies::STRICT,
+            confinement: Confinement::AppContainer(AppContainerProfile::AUDIO),
+        };
+        supervisor.spawn(&spec, Peer::AudioMeasure, timeouts).ok()?
     };
 
-    let mut child = supervisor.spawn(&spec, Peer::AudioMeasure, timeouts).ok()?;
+    #[cfg(target_os = "macos")]
+    let mut child = {
+        use utsushi_process::ChildRole;
+        let spec = ChildSpec { exe: audio_exe.to_path_buf(), args: vec!["--measure".into()], role: ChildRole::Audio };
+        supervisor.supervise_audio_measure(&spec, timeouts).ok()?
+    };
+
     let deadline = Instant::now() + budget;
 
     // 1. Attendre Hello(Audio).
@@ -269,52 +282,6 @@ pub fn measure_file_confined(
     }
 
     // 3. Attendre AudioLoudness dans le budget restant (<= 30 s) et revalider côté principal.
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let result = match child.next_event(remaining)? {
-        Event::Message(Message::AudioLoudness { epoch: 1, integrated_lufs, true_peak_dbtp }) => {
-            revalidate_measure(integrated_lufs, true_peak_dbtp)
-        }
-        _ => None,
-    };
-    child.stop();
-    result
-}
-
-/// Variante macOS (Seatbelt `ChildRole::Audio`, priorité basse côté fils).
-#[cfg(target_os = "macos")]
-pub fn measure_file_confined(
-    supervisor: &utsushi_process::Supervisor,
-    audio_exe: &Path,
-    file: &File,
-    track_id: Option<u32>,
-    timeout: Duration,
-) -> Option<LoudnessMeasure> {
-    use utsushi_ipc::limits::AUDIO_MEASURE_TIMEOUT;
-    use utsushi_ipc::{Message, Peer, Role};
-    use utsushi_process::{ChildRole, ChildSpec, Event, Timeouts};
-
-    let budget = timeout.min(AUDIO_MEASURE_TIMEOUT);
-    let timeouts =
-        Timeouts { handshake: budget.min(Timeouts::default().handshake), audio_measure: budget, ..Timeouts::default() };
-    let spec = ChildSpec { exe: audio_exe.to_path_buf(), args: vec!["--measure".into()], role: ChildRole::Audio };
-
-    let mut child = supervisor.spawn(&spec, Peer::AudioMeasure, timeouts).ok()?;
-    let deadline = Instant::now() + budget;
-
-    let hello_wait = deadline.saturating_duration_since(Instant::now());
-    match child.next_event(hello_wait)? {
-        Event::Message(Message::Hello { role: Role::Audio }) => {}
-        _ => {
-            child.stop();
-            return None;
-        }
-    }
-
-    if child.open_measure(file, 1, track_id).is_err() {
-        child.stop();
-        return None;
-    }
-
     let remaining = deadline.saturating_duration_since(Instant::now());
     let result = match child.next_event(remaining)? {
         Event::Message(Message::AudioLoudness { epoch: 1, integrated_lufs, true_peak_dbtp }) => {

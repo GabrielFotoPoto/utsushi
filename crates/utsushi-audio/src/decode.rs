@@ -21,7 +21,7 @@ use symphonia::core::codecs::audio::well_known::{
 use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackType};
+use symphonia::core::formats::{FormatOptions, FormatReader, MediaInfo, SeekMode, SeekTo, Track, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
@@ -119,16 +119,20 @@ pub fn detect_unsupported_raw_header(head: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn track_duration_us(track: &Track, sample_rate: u32) -> Option<i64> {
-    if let (Some(tb), Some(dur)) = (track.time_base, track.duration)
-        && let Some(time) = tb.calc_duration(dur)
-    {
-        let us = time.as_nanos() / 1_000;
-        if let Ok(us) = i64::try_from(us)
-            && us > 0
-        {
-            return Some(us.min(MAX_POSITION_US));
-        }
+fn duration_from_time_base(
+    time_base: Option<TimeBase>,
+    duration: Option<symphonia::core::units::Duration>,
+) -> Option<i64> {
+    let (tb, dur) = (time_base?, duration?);
+    let time = tb.calc_duration(dur)?;
+    let us = time.as_nanos() / 1_000;
+    let us = i64::try_from(us).ok()?;
+    (us > 0).then(|| us.min(MAX_POSITION_US))
+}
+
+fn track_duration_us(track: &Track, media_info: &MediaInfo, sample_rate: u32) -> Option<i64> {
+    if let Some(us) = duration_from_time_base(track.time_base, track.duration) {
+        return Some(us);
     }
     if let Some(frames) = track.num_frames
         && frames > 0
@@ -140,7 +144,8 @@ fn track_duration_us(track: &Track, sample_rate: u32) -> Option<i64> {
             return Some(us.min(MAX_POSITION_US));
         }
     }
-    None
+    // Repli sur `media_info` : Symphonia 0.6.1 renseigne la durée globale MKV (et notre lecteur AVI) ici.
+    duration_from_time_base(media_info.time_base, media_info.duration)
 }
 
 impl AudioDecoderSession {
@@ -212,7 +217,7 @@ impl AudioDecoderSession {
         let track_id = track.id;
         let time_base = track.time_base;
         let (backend, decoder_name, actual_rate, actual_channels) = build_backend(track)?;
-        let duration_us = track_duration_us(track, actual_rate);
+        let duration_us = track_duration_us(track, format.media_info(), actual_rate);
         // Le délai d'amorçage (priming) est porté par `packet.trim_start` / `packet.trim_end` dans Symphonia 0.6.
         // Pour AAC raw via MFT, si aucun `trim_start` n'est indiqué, le décodeur MF retire déjà l'amorçage standard.
         let priming_remaining = 0u64;
