@@ -159,6 +159,10 @@ pub const MAX_AUDIO_CLEAR_VOICES_DB: u8 = 9;
 /// Pas du décalage audio (lot Son), en millisecondes : liste fermée.
 pub const AUDIO_DELAY_STEPS_MS: [u16; 4] = [10, 25, 50, 100];
 pub const DEFAULT_AUDIO_DELAY_STEP_MS: u16 = 50;
+/// Volume visé par la normalisation entre fichiers (#7), en LUFS.
+pub const MIN_AUDIO_NORMALIZE_TARGET: i8 = -23;
+pub const DEFAULT_AUDIO_NORMALIZE_TARGET: i8 = -18;
+pub const MAX_AUDIO_NORMALIZE_TARGET: i8 = -16;
 
 /// Couleur du texte des sous-titres : quatre choix, jamais une valeur libre (moins de valeurs à valider dans un fichier
 /// que l'utilisateur peut éditer).
@@ -478,6 +482,10 @@ pub struct Preferences {
     pub audio_equalizer: EqualizerSetting,
     /// Pas du décalage audio en ms : 10, 25, 50 ou 100 (défaut 50). Le décalage lui-même n'est jamais retenu.
     pub audio_delay_step_ms: u16,
+    /// Même volume pour tous les fichiers (#7) : normalisation EBU R128, activée par défaut.
+    pub audio_normalize: bool,
+    /// Volume visé en LUFS pour la normalisation (#7), de -23 à -16 (défaut -18).
+    pub audio_normalize_target: i8,
     /// Dossier choisi par l'utilisateur pour enregistrer les captures d'image (issue #75). `None` : demandé au premier usage.
     pub capture_dir: Option<std::path::PathBuf>,
 }
@@ -508,6 +516,8 @@ impl fmt::Debug for Preferences {
             .field("audio_night_strength", &self.audio_night_strength)
             .field("audio_equalizer", &self.audio_equalizer)
             .field("audio_delay_step_ms", &self.audio_delay_step_ms)
+            .field("audio_normalize", &self.audio_normalize)
+            .field("audio_normalize_target", &self.audio_normalize_target)
             .field("has_capture_dir", &self.capture_dir.is_some())
             .finish()
     }
@@ -540,6 +550,8 @@ impl Default for Preferences {
             audio_night_strength: NightStrength::Medium,
             audio_equalizer: EqualizerSetting::Flat,
             audio_delay_step_ms: DEFAULT_AUDIO_DELAY_STEP_MS,
+            audio_normalize: true,
+            audio_normalize_target: DEFAULT_AUDIO_NORMALIZE_TARGET,
             capture_dir: None,
         }
     }
@@ -948,7 +960,9 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
                 | "audio_clear_voices_db"
                 | "audio_night_mode"
                 | "audio_night_strength"
-                | "audio_delay_step_ms",
+                | "audio_delay_step_ms"
+                | "audio_normalize"
+                | "audio_normalize_target",
                 value,
             ) => apply_audio_key(&mut prefs, key, value),
             // Égaliseur : lu après la boucle, le préréglage et les bandes allant ensemble.
@@ -1103,6 +1117,17 @@ fn apply_audio_key(prefs: &mut Preferences, key: &str, value: &Value) {
                 _ => DEFAULT_AUDIO_DELAY_STEP_MS,
             };
         }
+        "audio_normalize" => prefs.audio_normalize = !matches!(value, Value::Flag(false)),
+        "audio_normalize_target" => {
+            prefs.audio_normalize_target = match value {
+                Value::Negative(n) => i8::try_from(*n)
+                    .ok()
+                    .map(|n| -n)
+                    .filter(|n| (MIN_AUDIO_NORMALIZE_TARGET..=MAX_AUDIO_NORMALIZE_TARGET).contains(n))
+                    .unwrap_or(DEFAULT_AUDIO_NORMALIZE_TARGET),
+                _ => DEFAULT_AUDIO_NORMALIZE_TARGET,
+            };
+        }
         _ => {}
     }
 }
@@ -1141,6 +1166,12 @@ fn audio_lines(prefs: &Preferences) -> String {
     }
     if prefs.audio_delay_step_ms != defaults.audio_delay_step_ms {
         out.push_str(&format!("audio_delay_step_ms = {}\n", prefs.audio_delay_step_ms));
+    }
+    if !prefs.audio_normalize {
+        out.push_str("audio_normalize = false\n");
+    }
+    if prefs.audio_normalize_target != defaults.audio_normalize_target {
+        out.push_str(&format!("audio_normalize_target = {}\n", prefs.audio_normalize_target));
     }
     out
 }

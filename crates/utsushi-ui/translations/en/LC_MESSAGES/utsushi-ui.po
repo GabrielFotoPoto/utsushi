@@ -1786,3 +1786,45 @@ msgstr "Cancel image capture"
 
 msgid "Bouton suivant de l'écran de capture"
 msgstr "Next button of the capture prompt"
+
+msgid "Même volume pour tous les fichiers"
+msgstr "Same volume for all files"
+
+msgid "Chaque fichier ouvert est analysé pour être joué au même niveau que les autres. Rien n'est enregistré."
+msgstr "Each opened file is analyzed to play at the same level as others. Nothing is saved."
+
+msgid "Volume visé"
+msgstr "Target volume"
+
+msgid "Diminuer le volume visé"
+msgstr "Decrease target volume"
+
+msgid "Augmenter le volume visé"
+msgstr "Increase target volume"
+
+msgid "Plus doux"
+msgstr "Softer"
+
+msgid "Normal"
+msgstr "Normal"
+
+msgid "Plus fort"
+msgstr "Louder"
+
+msgid "analyse en cours"
+msgstr "analyzing"
+
+msgid "Même volume : désactivé"
+msgstr "Same volume: off"
+
+msgid "Même volume : analyse en cours"
+msgstr "Same volume: analyzing"
+
+msgid "Même volume : sans effet sur ce fichier"
+msgstr "Same volume: no effect on this file"
+
+msgid "Même volume : +{} dB"
+msgstr "Same volume: +{} dB"
+
+msgid "Même volume : -{} dB"
+msgstr "Same volume: -{} dB"

@@ -12,6 +12,8 @@ use std::fs::File;
 #[cfg(any(windows, target_os = "macos"))]
 use std::path::Path;
 #[cfg(any(windows, target_os = "macos"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(windows, target_os = "macos"))]
 use std::time::{Duration, Instant};
 
 use ebur128::{EbuR128, Mode};
@@ -236,9 +238,30 @@ pub fn measure_file_confined(
     track_id: Option<u32>,
     timeout: Duration,
 ) -> Option<LoudnessMeasure> {
+    let never = AtomicBool::new(false);
+    measure_file_confined_cancellable(supervisor, audio_exe, file, track_id, timeout, &never)
+}
+
+/// Comme [`measure_file_confined`], en interrompant immédiatement l'attente et en arrêtant le fils dès que `cancelled`
+/// passe à `true` (changement de fichier, changement de piste ou fermeture du lecteur).
+#[cfg(any(windows, target_os = "macos"))]
+pub fn measure_file_confined_cancellable(
+    supervisor: &MeasureHost,
+    audio_exe: &Path,
+    file: &File,
+    track_id: Option<u32>,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Option<LoudnessMeasure> {
     use utsushi_ipc::limits::AUDIO_MEASURE_TIMEOUT;
     use utsushi_ipc::{Message, Role};
     use utsushi_process::{ChildSpec, Event, Timeouts};
+
+    const POLL_SLICE: Duration = Duration::from_millis(50);
+
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
 
     let budget = timeout.min(AUDIO_MEASURE_TIMEOUT);
     let timeouts =
@@ -267,14 +290,32 @@ pub fn measure_file_confined(
 
     let deadline = Instant::now() + budget;
 
-    // 1. Attendre Hello(Audio).
-    let hello_wait = deadline.saturating_duration_since(Instant::now());
-    match child.next_event(hello_wait)? {
-        Event::Message(Message::Hello { role: Role::Audio }) => {}
-        _ => {
-            child.stop();
-            return None;
+    let wait_message = |child: &mut utsushi_process::Child| -> Option<Message> {
+        loop {
+            if cancelled.load(Ordering::Acquire) || !child.is_running() {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match child.next_event(remaining.min(POLL_SLICE)) {
+                Some(Event::Message(msg)) => return Some(msg),
+                Some(_) => return None,
+                None => {}
+            }
         }
+    };
+
+    // 1. Attendre Hello(Audio).
+    if !matches!(wait_message(&mut child), Some(Message::Hello { role: Role::Audio })) {
+        child.stop();
+        return None;
+    }
+
+    if cancelled.load(Ordering::Acquire) {
+        child.stop();
+        return None;
     }
 
     // 2. Envoyer MeasureAudio (poignée RO dupliquée, sans chemin).
@@ -284,9 +325,8 @@ pub fn measure_file_confined(
     }
 
     // 3. Attendre AudioLoudness dans le budget restant (<= 30 s) et revalider côté principal.
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let result = match child.next_event(remaining)? {
-        Event::Message(Message::AudioLoudness { epoch: 1, integrated_lufs, true_peak_dbtp }) => {
+    let result = match wait_message(&mut child) {
+        Some(Message::AudioLoudness { epoch: 1, integrated_lufs, true_peak_dbtp }) => {
             revalidate_measure(integrated_lufs, true_peak_dbtp)
         }
         _ => None,

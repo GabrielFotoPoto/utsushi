@@ -102,6 +102,7 @@ export component MenuWindow inherits Window {
         : kind == "audio-delay-reset" ? Texts.menu-audio-delay-reset
         : kind == "audio-clear-voices" ? Texts.audio-clear-voices
         : kind == "audio-night-mode" ? Texts.audio-night-mode
+        : kind == "audio-normalize" ? Texts.audio-normalize
         : kind == "subtitles-submenu" ? Texts.menu-subtitles
         : kind == "intro-submenu" ? Texts.menu-intro
         : kind == "intro-choose" ? Texts.menu-intro-choose
@@ -140,6 +141,8 @@ export component MenuWindow inherits Window {
         + (row.adapted ? ", " + Texts.menu-scale-adapted : "")
         + (row.kind == "audio-clear-voices" && row.detail == "no-effect" ? ", " + Texts.menu-audio-no-effect : "")
         + (row.kind == "audio-night-mode" && row.detail != "" ? ", " + Texts.audio-night-strength-tag(row.detail) : "")
+        + (row.kind == "audio-normalize" && row.detail == "analyzing" ? ", " + Texts.menu-audio-analyzing : "")
+        + (row.kind == "audio-normalize" && row.detail == "no-effect" ? ", " + Texts.menu-audio-no-effect : "")
     }
 
     // Ligne de raison sous une ligne non activable.
@@ -157,7 +160,7 @@ export component MenuWindow inherits Window {
 
     // Les lignes a case (cochee quand la piste ou le reglage est actif).
     pure function checkable(kind: string) -> bool {
-        kind == "toggle-playlist" || kind == "toggle-chapters" || kind == "audio-track" || kind == "audio-external-track" || kind == "audio-clear-voices" || kind == "audio-night-mode" || kind == "subtitles-track" || kind == "subtitles-off" || kind == "subtitles-embedded"
+        kind == "toggle-playlist" || kind == "toggle-chapters" || kind == "audio-track" || kind == "audio-external-track" || kind == "audio-clear-voices" || kind == "audio-night-mode" || kind == "audio-normalize" || kind == "subtitles-track" || kind == "subtitles-off" || kind == "subtitles-embedded"
     }
 
     public function take-focus() { scope.focus(); }
@@ -269,6 +272,8 @@ export component MenuWindow inherits Window {
                                 text: row.kind == "audio-submenu" || row.kind == "audio-delay-submenu" || row.kind == "subtitles-submenu" || ((row.kind == "intro-submenu" || row.kind == "scale-submenu") && !row.unavailable) ? row.shortcut + "  >"
                                     : row.kind == "audio-clear-voices" && row.detail == "no-effect" ? Texts.menu-audio-no-effect
                                     : row.kind == "audio-night-mode" && row.detail != "" ? Texts.audio-night-strength-tag(row.detail)
+                                    : row.kind == "audio-normalize" && row.detail == "analyzing" ? Texts.menu-audio-analyzing
+                                    : row.kind == "audio-normalize" && row.detail == "no-effect" ? Texts.menu-audio-no-effect
                                     : row.shortcut;
                                 color: index == root.selected ? Theme.on-accent : Theme.text-muted;
                                 font-size: Theme.font-size;

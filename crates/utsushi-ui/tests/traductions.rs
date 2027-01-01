@@ -154,7 +154,7 @@ fn given_the_french_file_when_read_then_it_repeats_the_source_text_and_english_r
     let same: Vec<_> = english.iter().filter(|(id, value)| id == value).map(|(id, _)| id.as_str()).collect();
     assert_eq!(
         same,
-        ["Audio", "Cyan", "NAVIGATION", "Opaque", "Pause", "Position", "SDH", "Semi-transparent", "{}x"],
+        ["Audio", "Cyan", "NAVIGATION", "Normal", "Opaque", "Pause", "Position", "SDH", "Semi-transparent", "{}x"],
         "textes non traduits en anglais : {same:?}"
     );
 }
