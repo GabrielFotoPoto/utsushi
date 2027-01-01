@@ -1,1 +1,0 @@
-- Repères de chapitres sur la barre de lecture (en fenêtre et en plein écran) avec titre du chapitre nettoyé dans la bulle de survol, désactivables dans les préférences (« Afficher les repères de chapitres », activé par défaut), et correction du débordement haut de la bulle en plein écran (#76).
