@@ -1,0 +1,1 @@
+- Normalisation du volume (#7), première partie : calcul du gain et étage de traitement, sans mesure pour les alimenter ; le son ne change pas.

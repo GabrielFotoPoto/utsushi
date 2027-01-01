@@ -30,6 +30,7 @@ pub mod limiter;
 pub mod mft_aac;
 mod mp4_mask;
 pub mod night;
+pub mod normalize;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod output;
 pub mod pcm;
@@ -52,6 +53,7 @@ pub use downmix::{
 pub use equalizer::{EQ_BAND_FREQUENCIES_HZ, EQ_BANDS, EQ_MAX_GAIN_DB, Equalizer, EqualizerPreset};
 pub use limiter::{DEFAULT_CEILING_DBTP, DEFAULT_LOOKAHEAD_MS, TruePeakLimiter};
 pub use night::{MAX_MAKEUP_DB, NightCompressor, NightStrength};
+pub use normalize::{DEFAULT_TARGET_LUFS, LoudnessMeasure, NormalizationGain, normalization_gain_db};
 #[cfg(any(windows, target_os = "macos"))]
 pub use output::{AudioOutputError, MAX_OUTPUT_LATENCY_US, StopGate, WasapiOutput};
 pub use pcm::{PcmError, PcmFormat, ValidatedPcmBlock};

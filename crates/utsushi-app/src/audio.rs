@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use utsushi_audio::{
     AudioOutputError, CENTER_BOOST_DEFAULT_DB, Downmixer, EQ_BANDS, Equalizer, EqualizerPreset, MAX_OUTPUT_LATENCY_US,
-    NightCompressor, NightStrength, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate, TimeStretch,
-    TruePeakLimiter, ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
+    NightCompressor, NightStrength, NormalizationGain, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError,
+    StopGate, TimeStretch, TruePeakLimiter, ValidatedPcmBlock, WasapiOutput, downmix_to_stereo,
+    is_supported_channel_count,
 };
 
 /// Réglages de traitement audio appliqués dans la chaîne PCM (lot Son 0.5).
@@ -662,6 +663,8 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     equalizer: Option<Equalizer>,
     limiter: Option<TruePeakLimiter>,
     limiter_engaged: bool,
+    /// Gain constant du fichier (#7), sans effet tant qu'aucune mesure ne lui donne de cible.
+    normalization: NormalizationGain,
     blocks_received: u64,
     received_end_us: Option<i64>,
     output_state: AudioOutputState,
@@ -824,6 +827,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             equalizer: None,
             limiter: None,
             limiter_engaged: false,
+            normalization: NormalizationGain::default(),
             blocks_received: 0,
             received_end_us: None,
             output_state: AudioOutputState::Pending,
@@ -984,6 +988,11 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
     /// Règle le volume, borné à [0, 100] pour cent : les blocs PCM suivants sont mis à l'échelle (2.13).
     pub fn set_volume(&mut self, percent: i32) {
         self.volume = percent.clamp(0, 100);
+    }
+
+    /// Règle le gain de normalisation, borné par l'étage : immédiat avant le premier son, par rampe ensuite.
+    pub fn set_normalization_gain_db(&mut self, gain_db: f32) {
+        self.normalization.set_target_db(gain_db);
     }
 
     /// Met à jour les réglages Voix claires, Mode nuit et égaliseur à la volée sans claquement ni allocation.
@@ -1527,6 +1536,8 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             } else {
                 true
             };
+            // Normalisation, avant le Mode nuit : ses seuils fixes agissent alors pareil d'un fichier à l'autre.
+            self.normalization.process_in_place(&mut self.adapt_scratch, output.sample_rate(), out_ch);
             // Mode nuit (D) : court-circuité bit-exact quand inactif et rampe revenue à 1,0.
             let night_bypassed = if let Some(night) = self.night.as_mut() {
                 if night.process_in_place(&mut self.adapt_scratch).is_err() {
@@ -1537,9 +1548,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             } else {
                 true
             };
-            // Limiteur vraie crête -1,0 dBTP : actif en 5.1/7.1 (remplace soft_clip), quand Mode nuit agit ou quand
-            // l'égaliseur n'est pas plat ; court-circuité bit-exact sinon.
-            let need_limiter = in_ch > 2 || !night_bypassed || !equalizer_bypassed;
+            // Limiteur vraie crête -1,0 dBTP : actif en 5.1/7.1 (remplace soft_clip), quand Mode nuit agit, quand
+            // l'égaliseur n'est pas plat ou quand la normalisation relève le son ; court-circuité bit-exact sinon.
+            let need_limiter = in_ch > 2 || !night_bypassed || !equalizer_bypassed || self.normalization.may_boost();
             if let Some(limiter) = self.limiter.as_mut() {
                 match (self.limiter_engaged, need_limiter) {
                     (false, false) => {
@@ -2869,6 +2880,18 @@ mod tests {
         last_frames: u32,
         processing: impl Fn(u32) -> AudioProcessing,
     ) -> (Vec<f32>, Result<(), ErrorKind>) {
+        play_normalized(channels, volume, wave, last_frames, processing, |_| None)
+    }
+
+    /// Comme `play_wave`, `gain` donnant le gain de normalisation à appliquer avant chaque bloc.
+    fn play_normalized(
+        channels: u8,
+        volume: i32,
+        wave: fn(i64) -> f32,
+        last_frames: u32,
+        processing: impl Fn(u32) -> AudioProcessing,
+        gain: impl Fn(u32) -> Option<f32>,
+    ) -> (Vec<f32>, Result<(), ErrorKind>) {
         const BLOCKS: u32 = 20;
         let captured = Arc::new(Mutex::new(Vec::new()));
         CAPTURED.with(|c| *c.borrow_mut() = Arc::clone(&captured));
@@ -2889,10 +2912,16 @@ mod tests {
         let mut pipeline = AudioPipeline::from_parts(peer, WaveRing(MockRing::new(), wave), 42, open, 0, false);
         pipeline.set_volume(volume);
         pipeline.set_processing(processing(0));
+        if let Some(gain) = gain(0) {
+            pipeline.set_normalization_gain_db(gain);
+        }
         let file = dummy_file();
         let mut played = pipeline.poll(&file);
         for n in 0..=BLOCKS {
             pipeline.set_processing(processing(n.min(BLOCKS - 1)));
+            if let Some(gain) = gain(n.min(BLOCKS - 1)) {
+                pipeline.set_normalization_gain_db(gain);
+            }
             played = played.and_then(|()| pipeline.poll(&file));
         }
         let heard = captured.lock().expect("capture").clone();
@@ -2965,6 +2994,90 @@ mod tests {
             peak(&heard)
         });
         assert!(peaks.iter().all(|p| *p <= 0.2), "mode nuit, égaliseur : {peaks:?}");
+    }
+
+    // --- Normalisation (#7) ----------------------------------------------------------------------------------
+
+    fn flat(_: u32) -> AudioProcessing {
+        AudioProcessing::default()
+    }
+
+    #[test]
+    fn given_no_loudness_source_when_playing_then_the_sound_is_bit_exact_as_before() {
+        const PEAKS: [f32; 8] = [2.0, -2.0, 1.05, -1.05, 1.0, -1.0, 0.123, -0.0];
+        for channels in [1, 2] {
+            for (volume, scale) in [(100, 1.0f32), (10, 0.1)] {
+                // Jamais de gain, puis des valeurs inexploitables : même son.
+                for given in [None, Some(0.0), Some(f32::NAN), Some(f32::INFINITY)] {
+                    let (heard, played) =
+                        play_normalized(channels, volume, |n| PEAKS[n as usize % 8], 960, flat, |_| given);
+                    played.expect("lecture");
+                    assert_eq!(heard.len(), 20 * 960 * 2);
+                    for (i, s) in heard.iter().enumerate() {
+                        let expected = PEAKS[i / 2 % 8] * scale;
+                        assert_eq!(s.to_bits(), expected.to_bits(), "{channels} voies, {given:?}, échantillon {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn quiet(n: i64) -> f32 {
+        if n % 96 < 48 { 0.1 } else { -0.1 }
+    }
+
+    #[test]
+    fn given_a_gain_before_the_first_sound_when_playing_then_the_first_block_already_has_it() {
+        let (heard, played) = play_normalized(2, 100, quiet, 960, flat, |_| Some(-6.0));
+        played.expect("lecture");
+        assert!((peak(&heard[..960]) - 0.1 * 10f32.powf(-0.3)).abs() < 1e-6, "{}", peak(&heard[..960]));
+        assert_eq!(heard.len(), 20 * 960 * 2);
+    }
+
+    #[test]
+    fn given_a_boost_of_a_quiet_sound_when_playing_then_it_is_heard_louder() {
+        let (heard, played) = play_normalized(2, 100, quiet, 960, flat, |_| Some(6.0));
+        played.expect("lecture");
+        let settled = peak(&heard[heard.len() / 2..]);
+        assert!((0.18..=0.22).contains(&settled), "crête : {settled}");
+    }
+
+    #[test]
+    fn given_a_boost_that_passes_full_scale_when_playing_then_the_limiter_holds_the_ceiling() {
+        let loud = |n: i64| if n % 96 < 48 { 0.9 } else { -0.9 };
+        let (heard, played) = play_normalized(2, 100, loud, 960, flat, |_| Some(12.0));
+        played.expect("lecture");
+        assert!(peak(&heard) <= 0.892, "crête : {}", peak(&heard));
+        assert!(peak(&heard) > 0.6, "crête : {}", peak(&heard));
+    }
+
+    #[test]
+    fn given_a_broken_sound_when_a_boost_applies_then_a_low_volume_stays_low() {
+        for channels in [1, 2] {
+            // Dès le premier son, en cours de lecture, puis à la dernière trame.
+            for (from, last_frames) in [(0, 960), (5, 960), (19, 100)] {
+                let (heard, played) =
+                    play_normalized(channels, 10, broken, last_frames, flat, |n| (n >= from).then_some(12.0));
+                played.expect("lecture");
+                assert!(peak(&heard) <= 0.2, "{channels} voies, depuis {from} : {}", peak(&heard));
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_broken_sound_when_a_cut_applies_then_a_low_volume_stays_low() {
+        let (heard, played) = play_normalized(2, 10, broken, 960, flat, |_| Some(-15.0));
+        played.expect("lecture");
+        assert!(peak(&heard) <= 0.2, "crête : {}", peak(&heard));
+    }
+
+    #[test]
+    fn given_a_gain_when_the_speed_changes_then_the_gain_does_not_move() {
+        let peer = MockAudioPeer::new([]);
+        let mut pipeline = AudioPipeline::from_parts(peer, MockRing::new(), 42, open_mock_output, 0, false);
+        pipeline.set_normalization_gain_db(-6.0);
+        pipeline.set_rate(150);
+        assert_eq!(pipeline.normalization.current_db(), -6.0);
     }
 
     /// Rampe d'engagement comprise : même référence, sans aucune borne, que pour l'essai suivant.
