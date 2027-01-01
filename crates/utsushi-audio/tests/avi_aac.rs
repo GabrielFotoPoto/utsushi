@@ -71,7 +71,7 @@ fn audio_chunks(name: &str) -> Vec<Vec<u8>> {
     while pos + 8 <= end {
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
         // Les chunks vides (bourrage de ffmpeg) ne portent ni son ni temps, comme pour le MP3.
-        if &data[pos..pos + 4] == b"01wb" && len > 0 {
+        if &data[pos + 2..pos + 4] == b"wb" && len > 0 {
             chunks.push(data[pos + 8..pos + 8 + len].to_vec());
         }
         pos += 8 + len + (len & 1);
@@ -255,6 +255,49 @@ fn given_missing_truncated_or_inconsistent_config_when_opened_then_typed_error()
     }
 }
 
+/// Même AVI, avec la cadence `strh` (`dwScale`, `dwRate`) donnée.
+fn paced(strf: &[u8], chunks: &[Vec<u8>], scale: u32, rate: u32) -> Vec<u8> {
+    let mut out = avi(strf, chunks);
+    let strh = out.windows(4).position(|w| w == b"auds").unwrap();
+    out[strh + 20..strh + 24].copy_from_slice(&scale.to_le_bytes());
+    out[strh + 24..strh + 28].copy_from_slice(&rate.to_le_bytes());
+    out
+}
+
+#[test]
+fn given_container_rate_of_1024_samples_per_chunk_when_opened_then_read() {
+    let raw = audio_chunks("ZZ-TEST-aac-avi-lc.avi");
+    let strf = wfx(0x00FF, 2, 48_000, &ASC_LC_48K_STEREO);
+    // 8/375 est la cadence écrite par ffmpeg à 48 kHz.
+    for (scale, rate) in [(1024, 48_000), (8, 375)] {
+        let bytes = paced(&strf, &raw, scale, rate);
+        let mut session = AudioDecoderSession::open_bytes(bytes, Some("avi")).expect("cadence juste");
+        assert_onsets(&drain(&mut session), &BURSTS_S);
+    }
+}
+
+#[test]
+fn given_container_rate_other_than_1024_samples_per_chunk_when_opened_then_unsupported() {
+    let raw = audio_chunks("ZZ-TEST-aac-avi-lc.avi");
+    let adts = audio_chunks("ZZ-TEST-aac-avi-adts.avi");
+    let lc = wfx(0x00FF, 2, 48_000, &ASC_LC_48K_STEREO);
+    for (strf, chunks) in [(&lc, &raw), (&wfx(0x1600, 2, 48_000, &[]), &adts)] {
+        for (scale, rate) in [(2048, 48_000), (1024, 96_000), (1024, 44_100), (u32::MAX, u32::MAX)] {
+            match AudioDecoderSession::open_bytes(paced(strf, chunks, scale, rate), Some("avi")) {
+                Ok(_) => panic!("cadence {scale}/{rate} acceptée"),
+                Err(code) => assert_eq!(code, ErrorCode::UnsupportedAudio, "{scale}/{rate}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn given_44100_hz_avi_made_by_ffmpeg_when_read_then_accepted() {
+    let mut session = open("ZZ-TEST-aac-avi-441.avi");
+    assert_eq!(session.sample_rate(), 44_100);
+    assert_eq!(drain(&mut session).len(), audio_chunks("ZZ-TEST-aac-avi-441.avi").len() * 1024);
+}
+
 #[test]
 fn given_oversized_chunk_when_read_then_refused() {
     let strf = wfx(0x00FF, 2, 48_000, &ASC_LC_48K_STEREO);
@@ -282,4 +325,6 @@ fn given_two_tracks_when_one_is_unreadable_or_selected_then_the_other_plays() {
     session.select_track(2).expect("changement de piste");
     assert_eq!(session.track_id(), 2);
     assert_onsets(&drain(&mut session), &BURSTS_S);
+    drop(session);
+    let _ = std::fs::remove_file(&path);
 }

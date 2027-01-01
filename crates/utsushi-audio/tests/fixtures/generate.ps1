@@ -33,6 +33,12 @@ try {
         "-map_metadata", "-1", "-fflags", "+bitexact", (Join-Path $Dir "ZZ-TEST-aac-avi-adts.avi")
     )
 
+    # AVI AAC 44,1 kHz sans image : cadence du conteneur écrite par ffmpeg.
+    Invoke-Ffmpeg @(
+        "-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*1000*t):s=44100:d=0.5:c=stereo",
+        "-c:a", "aac", "-b:a", "96k", "-map_metadata", "-1", "-fflags", "+bitexact", (Join-Path $Dir "ZZ-TEST-aac-avi-441.avi")
+    )
+
     # Signal de référence : sinus pur 440 Hz, amplitude 0.5, stéréo 48 kHz, 0.25 s (12 000 trames, 99 périodes exactes sur 90 %).
     # Le WAV n'est pas versionné : il est généré en Rust pur dans son_s2.rs.
     Invoke-Ffmpeg @(

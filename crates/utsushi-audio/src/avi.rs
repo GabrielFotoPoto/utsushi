@@ -162,6 +162,32 @@ struct StreamPos {
     sample_ts: u64,
 }
 
+/// Parcours borne pour le fuzzing : ouverture, paquets, saut, paquets, sans decodeur (donc aussi sous Linux).
+/// Au plus `max_packets` paquets avant et apres le saut. Renvoie leur nombre ; `Err` : un invariant est viole.
+#[doc(hidden)]
+pub fn walk_for_fuzz(bytes: Vec<u8>, max_packets: usize) -> Result<usize, String> {
+    let Ok(mut reader) = AviAudioReader::open(Box::new(io::Cursor::new(bytes)), None) else { return Ok(0) };
+    let max_len = if reader.aac.is_some() { MAX_AAC_CHUNK_BYTES } else { MAX_RESYNC_BYTES };
+    let track_id = reader.track_id;
+    let mut read = 0usize;
+    for seek_to in [None, Some(SAMPLES_PER_FRAME)] {
+        if let Some(target) = seek_to {
+            let Ok(ts) = Timestamp::try_from(target) else { break };
+            if reader.seek(SeekMode::Accurate, SeekTo::Timestamp { ts, track_id }).is_err() {
+                break;
+            }
+        }
+        for _ in 0..max_packets {
+            let Ok(Some(packet)) = reader.next_packet() else { break };
+            if packet.data.len() > max_len {
+                return Err(format!("paquet AVI de {} octets", packet.data.len()));
+            }
+            read = read.saturating_add(1);
+        }
+    }
+    Ok(read)
+}
+
 /// Demultiplexeur AVI audio borne implementant `FormatReader` (Symphonia 0.6).
 pub struct AviAudioReader {
     source: Box<dyn MediaSource>,
@@ -429,6 +455,11 @@ impl AviAudioReader {
             None if aac.needs_adts => return Err(ErrorCode::UnsupportedAudio),
             None => false,
         };
+        // Un chunk vaut 1 024 trames : la cadence du conteneur (`dwRate / dwScale`) doit le dire aussi.
+        let declared = u64::from(chosen.strh_rate).saturating_mul(SAMPLES_PER_FRAME);
+        if declared != u64::from(aac.config.sample_rate).saturating_mul(u64::from(chosen.strh_scale)) {
+            return Err(ErrorCode::UnsupportedAudio);
+        }
         chosen.aac = Some(aac);
         chosen.sample_rate = aac.config.sample_rate;
         chosen.channels = aac.config.channels;
