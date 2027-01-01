@@ -137,6 +137,8 @@ pub enum Effect {
     PlayPlaylistIndex(usize),
     /// Placer le focus clavier dans la liste de lecture (Ctrl+Maj+P).
     FocusPlaylist,
+    /// Placer le focus clavier dans la liste des chapitres (Ctrl+Maj+C, #76).
+    FocusChapters,
     /// Rendre le focus clavier à la fenêtre principale (Échap sur la liste).
     FocusWindow,
     /// Ouvrir le menu contextuel (lot M.0) : le programme place la fenêtre du menu, le contenu vient de `menu`.
@@ -161,12 +163,22 @@ pub enum Effect {
     SelectSubtitleTrack(u32),
     /// Ouvre ou ferme la fenêtre flottante des raccourcis clavier.
     SetShortcutsOpen(bool),
+    /// Ouvre ou ferme la fenêtre flottante de l'égaliseur (lot E3).
+    SetEqualizerOpen(bool),
     /// Ouvrir la fenêtre Propriétés (lot T2, Ctrl+P ou menu contextuel).
     OpenProperties,
     /// Mettre la fenêtre à ce pourcentage de la vidéo (lot Z) : le programme mesure la fenêtre et l'écran.
     ScaleWindow(u32),
     /// Retenir ce début, en secondes, pour le dossier du fichier affiché (saisie directe du début).
     SetIntro(u32),
+    /// Enregistrer l'image courante en PNG (issue #75).
+    CaptureImage,
+    /// Copier l'image courante dans le presse-papiers (issue #75).
+    CopyImage,
+    /// Annuler l'ecran de choix du dossier de capture (issue #75).
+    CancelCapturePrompt,
+    /// Passer au bouton suivant de l'ecran de choix du dossier de capture.
+    CycleCapturePromptFocus,
 }
 
 /// L'action choisie pour la fin de la lecture (2.5, C60). Rien n'est enregistré : au prochain lancement, « Rien ».
@@ -270,8 +282,10 @@ pub struct Model {
     bitrate_shown: bool,
     preferences_open: bool,
     shortcuts_open: bool,
+    equalizer_open: bool,
     bar_focused: bool,
     control_focused: bool,
+    capture_prompt_open: bool,
     seek_serial: u32,
     click: Option<ClickSnapshot>,
     /// Erreur affichée **par-dessus** la vidéo ouverte (2.4, C82) : le fichier reste ouvert, en pause.
@@ -302,6 +316,10 @@ pub struct Model {
     playlist: PlaylistState,
     /// Chapitres du fichier courant (MP4 ou MKV, #76), triés par `start_us`, jamais enregistrés.
     chapters: Vec<Chapter>,
+    chapters_gen: u64,
+    chapters_open: bool,
+    chapters_focused_index: usize,
+    chapters_focused: bool,
 }
 
 impl Model {
@@ -318,8 +336,10 @@ impl Model {
             bitrate_shown: false,
             preferences_open: false,
             shortcuts_open: false,
+            equalizer_open: false,
             bar_focused: false,
             control_focused: false,
+            capture_prompt_open: false,
             seek_serial: 0,
             click: None,
             notice: None,
@@ -341,6 +361,10 @@ impl Model {
             muted: false,
             playlist: PlaylistState::new(),
             chapters: Vec::new(),
+            chapters_gen: 0,
+            chapters_open: false,
+            chapters_focused_index: 0,
+            chapters_focused: false,
         }
     }
 
@@ -354,12 +378,49 @@ impl Model {
         &self.chapters
     }
 
+    pub fn chapters_gen(&self) -> u64 {
+        self.chapters_gen
+    }
+
+    pub fn chapters_open(&self) -> bool {
+        self.chapters_open && !self.chapters.is_empty() && !self.minimal
+    }
+
+    pub fn chapters_focused_index(&self) -> usize {
+        self.chapters_focused_index
+    }
+
+    pub fn set_chapters_focused(&mut self, focused: bool) {
+        self.chapters_focused = focused;
+    }
+
+    pub fn current_chapter_index(&self) -> Option<usize> {
+        if self.chapters.is_empty() {
+            return None;
+        }
+        let after = self.chapters.partition_point(|c| c.start_us <= self.position_us);
+        after.checked_sub(1)
+    }
+
+    pub fn pick_chapter_index(&mut self, index: usize) -> Vec<Effect> {
+        self.chapters_focused_index = index.min(self.chapters.len().saturating_sub(1));
+        self.jump_to_chapter(index)
+    }
+
     /// Définit les chapitres du fichier ouvert (triés par `start_us`, dédupliqués sur `start_us`, filtrés sur la durée si connue).
     pub fn set_chapters(&mut self, mut chapters: Vec<Chapter>) {
         chapters.retain(|c| c.start_us >= 0 && (self.duration_us <= 0 || c.start_us <= self.duration_us));
         chapters.sort_by_key(|c| c.start_us);
         chapters.dedup_by_key(|c| c.start_us);
         self.chapters = chapters;
+        self.chapters_gen = self.chapters_gen.wrapping_add(1);
+        if self.chapters.is_empty() {
+            self.chapters_open = false;
+            self.chapters_focused_index = 0;
+            self.chapters_focused = false;
+        } else {
+            self.chapters_focused_index = self.chapters_focused_index.min(self.chapters.len() - 1);
+        }
     }
 
     pub fn has_video(&self) -> bool {
@@ -575,6 +636,15 @@ impl Model {
         self.shortcuts_open = false;
     }
 
+    pub fn equalizer_open(&self) -> bool {
+        self.equalizer_open
+    }
+
+    /// Marque la fenêtre de l'égaliseur comme fermée (bouton Fermer ou fenêtre indisponible).
+    pub fn close_equalizer(&mut self) {
+        self.equalizer_open = false;
+    }
+
     /// Un contrôle de la barre du plein écran a (ou n'a plus) le focus clavier : Tab y parcourt alors ses contrôles
     /// au lieu d'y entrer (C21, C37).
     pub fn set_bar_focused(&mut self, focused: bool) {
@@ -584,6 +654,16 @@ impl Model {
     /// Un menu, une liste ou un champ de saisie a le focus clavier : ↑ et ↓ lui appartiennent.
     pub fn set_control_focused(&mut self, focused: bool) {
         self.control_focused = focused;
+    }
+
+    /// Indique si l'ecran de choix du dossier de capture est ouvert : Echap l'annule sans quitter le plein ecran.
+    pub fn set_capture_prompt_open(&mut self, open: bool) {
+        self.capture_prompt_open = open;
+    }
+
+    /// Vrai quand l'ecran de choix est affiche : il est modal (les preferences le masquent).
+    pub fn is_capture_prompt_shown(&self) -> bool {
+        self.context().capture_prompt_shown
     }
 
     /// Entrer ou sortir du plein écran : la barre n'a plus le focus (elle est masquée ou pas encore montrée).
@@ -599,8 +679,11 @@ impl Model {
 
     fn context(&self) -> ContextState {
         let playlist_visible = self.playlist.is_open() && !self.fullscreen && !self.minimal && !self.preferences_open;
+        let chapters_visible = self.chapters_open() && !self.minimal && !self.preferences_open;
         ContextState {
             shortcuts_shown: self.shortcuts_open,
+            equalizer_shown: self.equalizer_open,
+            equalizer_band_focused: false,
             properties_shown: false,
             preferences_shown: self.preferences_open,
             error_shown: self.error().is_some(),
@@ -608,6 +691,9 @@ impl Model {
             end_choice_shown: self.end_choice_open,
             playlist_shown: playlist_visible,
             playlist_focused: playlist_visible && self.playlist.is_list_focused(),
+            chapters_shown: chapters_visible,
+            chapters_focused: chapters_visible && self.chapters_focused,
+            capture_prompt_shown: self.capture_prompt_open && !self.preferences_open,
             fullscreen: self.fullscreen,
             bar_focused: self.bar_focused,
             minimal: self.minimal,
@@ -637,7 +723,16 @@ impl Model {
             self.note_click(gesture, now);
         }
         let Some(action) = self.table.resolve(input, self.context()) else { return Vec::new() };
-        if repeat && matches!(action, ActionId::ToggleMute | ActionId::TogglePlaylist | ActionId::TogglePlaylistShuffle)
+        if repeat
+            && matches!(
+                action,
+                ActionId::ToggleMute
+                    | ActionId::TogglePlaylist
+                    | ActionId::TogglePlaylistShuffle
+                    | ActionId::ToggleChapters
+                    | ActionId::CaptureImage
+                    | ActionId::CopyImage
+            )
         {
             return Vec::new();
         }
@@ -759,6 +854,56 @@ impl Model {
             ActionId::PreviousFile => self.on_video(Effect::PreviousFile),
             ActionId::NextChapter => self.next_chapter(),
             ActionId::PreviousChapter => self.previous_chapter(),
+            ActionId::ToggleChapters => {
+                if self.video_interactive() && !self.chapters.is_empty() && !self.minimal {
+                    if self.chapters_open {
+                        self.chapters_open = false;
+                        self.chapters_focused = false;
+                        vec![Effect::FocusWindow]
+                    } else {
+                        self.playlist.close_panel();
+                        self.chapters_open = true;
+                        self.chapters_focused_index = self.current_chapter_index().unwrap_or(0);
+                        vec![Effect::FocusChapters]
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::CloseChapters => {
+                if self.chapters_open {
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
+                    vec![Effect::FocusWindow]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::ChaptersUp => {
+                self.chapters_focused_index = self.chapters_focused_index.saturating_sub(1);
+                Vec::new()
+            }
+            ActionId::ChaptersDown => {
+                if !self.chapters.is_empty() {
+                    self.chapters_focused_index = (self.chapters_focused_index + 1).min(self.chapters.len() - 1);
+                }
+                Vec::new()
+            }
+            ActionId::ChaptersFirst => {
+                self.chapters_focused_index = 0;
+                Vec::new()
+            }
+            ActionId::ChaptersLast => {
+                self.chapters_focused_index = self.chapters.len().saturating_sub(1);
+                Vec::new()
+            }
+            ActionId::ChaptersPlay => {
+                if self.chapters_open && !self.chapters.is_empty() {
+                    self.jump_to_chapter(self.chapters_focused_index)
+                } else {
+                    Vec::new()
+                }
+            }
             ActionId::OpenLocation => self.on_video(Effect::OpenLocation),
             ActionId::CloseFile => self.on_video(Effect::CloseFile),
             ActionId::ToggleAlwaysOnTop => vec![Effect::ToggleAlwaysOnTop],
@@ -775,6 +920,8 @@ impl Model {
                     self.minimal = false;
                 } else if self.has_video() && !self.preferences_open {
                     self.minimal = true;
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
                 }
                 Vec::new()
             }
@@ -839,6 +986,8 @@ impl Model {
                 if self.playlist.is_empty() {
                     Vec::new()
                 } else if self.playlist.toggle_open() {
+                    self.chapters_open = false;
+                    self.chapters_focused = false;
                     vec![Effect::FocusPlaylist]
                 } else {
                     vec![Effect::FocusWindow]
@@ -863,6 +1012,23 @@ impl Model {
                 if self.shortcuts_open {
                     self.shortcuts_open = false;
                     vec![Effect::SetShortcutsOpen(false)]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::Equalizer => {
+                self.equalizer_open = !self.equalizer_open;
+                vec![Effect::SetEqualizerOpen(self.equalizer_open)]
+            }
+            // La fenêtre Égaliseur les applique elle-même à la bande qui a le focus.
+            ActionId::EqualizerBandUp
+            | ActionId::EqualizerBandDown
+            | ActionId::EqualizerBandUpMore
+            | ActionId::EqualizerBandDownMore
+            | ActionId::EqualizerBandZero => Vec::new(),
+            ActionId::CloseEqualizer => {
+                if std::mem::take(&mut self.equalizer_open) {
+                    vec![Effect::SetEqualizerOpen(false)]
                 } else {
                     Vec::new()
                 }
@@ -900,6 +1066,23 @@ impl Model {
             ActionId::WindowScale100 => self.on_video(Effect::ScaleWindow(100)),
             ActionId::WindowScale150 => self.on_video(Effect::ScaleWindow(150)),
             ActionId::WindowScale200 => self.on_video(Effect::ScaleWindow(200)),
+            ActionId::CaptureImage => self.on_video(Effect::CaptureImage),
+            ActionId::CopyImage => self.on_video(Effect::CopyImage),
+            ActionId::CancelCapturePrompt => {
+                if self.capture_prompt_open {
+                    self.capture_prompt_open = false;
+                    vec![Effect::CancelCapturePrompt]
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::CycleCapturePromptFocus => {
+                if self.capture_prompt_open {
+                    vec![Effect::CycleCapturePromptFocus]
+                } else {
+                    Vec::new()
+                }
+            }
             ActionId::CloseProperties => Vec::new(),
         }
     }
@@ -913,6 +1096,9 @@ impl Model {
 
     /// Un fichier est donné au moteur : analyse puis démarrage.
     pub fn opening(&mut self) -> Vec<Effect> {
+        self.chapters_open = false;
+        self.chapters_focused = false;
+        self.chapters_focused_index = 0;
         self.rate = 100;
         self.requested_rate = 100;
         self.preferences_open = false;
@@ -1034,6 +1220,10 @@ impl Model {
         self.marker_b_us = None;
         self.marker_error = None;
         self.chapters.clear();
+        self.chapters_gen = self.chapters_gen.wrapping_add(1);
+        self.chapters_open = false;
+        self.chapters_focused_index = 0;
+        self.chapters_focused = false;
         self.wants_playing = false;
         self.ended = false;
         self.position_us = 0;
@@ -1749,6 +1939,8 @@ mod tests {
                 ActionId::Shortcuts => assert_eq!(effects, [Effect::SetShortcutsOpen(true)]),
                 ActionId::CloseShortcuts => assert_eq!(effects, [Effect::SetShortcutsOpen(false)]),
                 ActionId::Properties => assert_eq!(effects, [Effect::OpenProperties]),
+                ActionId::Equalizer => assert_eq!(effects, [Effect::SetEqualizerOpen(true)]),
+                ActionId::CloseEqualizer => assert_eq!(effects, [Effect::SetEqualizerOpen(false)]),
                 other => assert!(effects.is_empty(), "{other:?} : {effects:?}"),
             }
         }

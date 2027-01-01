@@ -107,9 +107,14 @@ export component MenuWindow inherits Window {
         : kind == "intro-choose" ? Texts.menu-intro-choose
         : kind == "subtitles-off" ? Texts.menu-subtitles-off
         : kind == "scale-submenu" ? Texts.menu-scale
+        : kind == "about" ? Texts.about-title
         : kind == "window-scale-quarter" || kind == "window-scale-half" || kind == "window-scale-original" || kind == "window-scale-larger" || kind == "window-scale-double" ? Texts.menu-scale-size(kind)
         : kind == "toggle-playlist" ? Texts.menu-show-playlist
+        : kind == "toggle-chapters" ? Texts.menu-show-chapters
         : kind == "properties" ? Texts.menu-properties
+        : kind == "capture-image" ? Texts.menu-capture-image
+        : kind == "copy-image" ? Texts.menu-copy-image
+        : kind == "equalizer" ? Texts.menu-equalizer
         : Texts.menu-shortcuts
     }
 
@@ -142,16 +147,17 @@ export component MenuWindow inherits Window {
         row.kind == "audio-track" ? Texts.menu-track-note(row.reason, row.detail)
         : row.kind == "subtitles-embedded" ? Texts.menu-subtitle-note(row.reason, row.detail)
         : row.kind == "open-subtitles" ? Texts.menu-subtitles-need-video
-        : row.kind == "intro-submenu" || row.kind == "scale-submenu" ? Texts.menu-subtitles-need-video
+        : row.kind == "intro-submenu" || row.kind == "scale-submenu" || row.kind == "capture-image" || row.kind == "copy-image" ? Texts.menu-subtitles-need-video
         : row.kind == "window-scale-quarter" || row.kind == "window-scale-half" || row.kind == "window-scale-original" || row.kind == "window-scale-larger" || row.kind == "window-scale-double" ? Texts.menu-scale-too-small
         : row.kind == "intro-set" ? Texts.menu-intro-range
         : row.kind == "intro-forget" ? Texts.menu-intro-none
+        : row.kind == "toggle-chapters" ? Texts.menu-no-chapters
         : Texts.menu-no-playlist
     }
 
     // Les lignes a case (cochee quand la piste ou le reglage est actif).
     pure function checkable(kind: string) -> bool {
-        kind == "toggle-playlist" || kind == "audio-track" || kind == "audio-external-track" || kind == "audio-clear-voices" || kind == "audio-night-mode" || kind == "subtitles-track" || kind == "subtitles-off" || kind == "subtitles-embedded"
+        kind == "toggle-playlist" || kind == "toggle-chapters" || kind == "audio-track" || kind == "audio-external-track" || kind == "audio-clear-voices" || kind == "audio-night-mode" || kind == "subtitles-track" || kind == "subtitles-off" || kind == "subtitles-embedded"
     }
 
     public function take-focus() { scope.focus(); }

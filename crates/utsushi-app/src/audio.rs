@@ -18,9 +18,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use utsushi_audio::{
-    AudioOutputError, CENTER_BOOST_DEFAULT_DB, Downmixer, MAX_OUTPUT_LATENCY_US, NightCompressor, NightStrength,
-    PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate, TimeStretch, TruePeakLimiter,
-    ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
+    AudioOutputError, CENTER_BOOST_DEFAULT_DB, Downmixer, EQ_BANDS, Equalizer, EqualizerPreset, MAX_OUTPUT_LATENCY_US,
+    NightCompressor, NightStrength, PcmError, PcmFormat, PcmResampler, PcmRingReader, RingError, StopGate, TimeStretch,
+    TruePeakLimiter, ValidatedPcmBlock, WasapiOutput, downmix_to_stereo, is_supported_channel_count,
 };
 
 /// Réglages de traitement audio appliqués dans la chaîne PCM (lot Son 0.5).
@@ -30,6 +30,8 @@ pub struct AudioProcessing {
     pub clear_voices_db: u8,
     pub night_mode: bool,
     pub night_strength: NightStrength,
+    /// Gains des bandes de l'égaliseur en dB ; tous à zéro : « Plat ».
+    pub equalizer_db: [i8; EQ_BANDS],
 }
 
 impl Default for AudioProcessing {
@@ -39,6 +41,7 @@ impl Default for AudioProcessing {
             clear_voices_db: CENTER_BOOST_DEFAULT_DB,
             night_mode: false,
             night_strength: NightStrength::Medium,
+            equalizer_db: [0; EQ_BANDS],
         }
     }
 }
@@ -56,12 +59,26 @@ impl AudioProcessing {
             clear_voices_db: prefs.audio_clear_voices_db,
             night_mode: prefs.audio_night_mode,
             night_strength,
+            equalizer_db: equalizer_db_of(prefs.audio_equalizer),
         }
     }
 
     fn effective_center_boost_db(self) -> f32 {
         if self.clear_voices { f32::from(self.clear_voices_db) } else { 0.0 }
     }
+}
+/// Gains d'un réglage enregistré : ceux du préréglage, ou ceux choisis.
+pub(crate) fn equalizer_db_of(setting: utsushi_store::prefs::EqualizerSetting) -> [i8; EQ_BANDS] {
+    use utsushi_store::prefs::EqualizerSetting as Setting;
+    let preset = match setting {
+        Setting::Custom(gains) => return gains,
+        Setting::Flat => EqualizerPreset::Flat,
+        Setting::Voice => EqualizerPreset::Voice,
+        Setting::Bass => EqualizerPreset::Bass,
+        Setting::SoftTreble => EqualizerPreset::SoftTreble,
+        Setting::SmallSpeakers => EqualizerPreset::SmallSpeakers,
+    };
+    preset.gains().map(|g| g as i8)
 }
 #[cfg(windows)]
 use utsushi_ipc::Peer;
@@ -631,6 +648,7 @@ pub struct AudioPipeline<A: AudioPeer = Child, R: AudioRing = PcmRingReader, O: 
     processing: AudioProcessing,
     downmixer: Option<Downmixer>,
     night: Option<NightCompressor>,
+    equalizer: Option<Equalizer>,
     limiter: Option<TruePeakLimiter>,
     limiter_engaged: bool,
     blocks_received: u64,
@@ -792,6 +810,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             processing: AudioProcessing::default(),
             downmixer: None,
             night: None,
+            equalizer: None,
             limiter: None,
             limiter_engaged: false,
             blocks_received: 0,
@@ -902,6 +921,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         if let Some(night) = &mut self.night {
             night.reset();
         }
+        if let Some(equalizer) = &mut self.equalizer {
+            equalizer.reset();
+        }
         if let Some(limiter) = &mut self.limiter {
             limiter.reset();
         }
@@ -939,6 +961,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         if let Some(night) = &mut self.night {
             night.reset();
         }
+        if let Some(equalizer) = &mut self.equalizer {
+            equalizer.reset();
+        }
         if let Some(limiter) = &mut self.limiter {
             limiter.reset();
         }
@@ -950,7 +975,7 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
         self.volume = percent.clamp(0, 100);
     }
 
-    /// Met à jour les réglages Voix claires et Mode nuit à la volée sans claquement ni allocation.
+    /// Met à jour les réglages Voix claires, Mode nuit et égaliseur à la volée sans claquement ni allocation.
     pub fn set_processing(&mut self, processing: AudioProcessing) {
         self.processing = processing;
         if let (Some(downmixer), Some(fmt)) = (&mut self.downmixer, self.input_format) {
@@ -960,26 +985,39 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             night.set_enabled(processing.night_mode);
             night.set_strength(processing.night_strength);
         }
+        if let Some(equalizer) = &mut self.equalizer {
+            equalizer.set_gains(processing.equalizer_db.map(f32::from));
+        }
     }
 
-    /// Configure les étages DSP pré-alloués (`NightCompressor` et `TruePeakLimiter`) pour le format de sortie.
+    /// Configure les étages DSP pré-alloués (`Equalizer`, `NightCompressor` et `TruePeakLimiter`) pour le format de sortie.
     fn configure_output_dsp(&mut self, sample_rate: u32, channels: u8) -> Result<(), ErrorKind> {
         let mut night = NightCompressor::new(sample_rate, channels).map_err(|_| ErrorKind::AudioStopped)?;
         night.set_enabled(self.processing.night_mode);
         night.set_strength(self.processing.night_strength);
+        let mut equalizer = Equalizer::new(sample_rate, channels).map_err(|_| ErrorKind::AudioStopped)?;
+        if let Some(input) = self.input_format {
+            equalizer.set_source_rate(input.sample_rate());
+        }
+        equalizer.set_gains(self.processing.equalizer_db.map(f32::from));
         let limiter = TruePeakLimiter::new(sample_rate, channels).map_err(|_| ErrorKind::AudioStopped)?;
         let flush_samples = limiter.latency_frames().saturating_mul(usize::from(channels));
         if self.limiter_flush_scratch.capacity() < flush_samples {
             self.limiter_flush_scratch.reserve(flush_samples.saturating_sub(self.limiter_flush_scratch.len()));
         }
         self.night = Some(night);
+        self.equalizer = Some(equalizer);
         self.limiter = Some(limiter);
         self.limiter_engaged = false;
         Ok(())
     }
 
-    /// Configure le downmixer pré-alloué pour un format d'entrée multicanal (6 ou 8 canaux), ou le libère en mono/stéréo.
+    /// Adapte les étages au format d'entrée : downmixer pré-alloué pour un format multicanal (6 ou 8 canaux), ou le libère en mono/stéréo.
     fn configure_input_downmixer(&mut self, channels: u8) -> Result<(), ErrorKind> {
+        // Une bande trop haute pour la piste elle-même est ignorée, quelle que soit la sortie, déjà ouverte ou non.
+        if let (Some(equalizer), Some(input)) = (&mut self.equalizer, self.input_format) {
+            equalizer.set_source_rate(input.sample_rate());
+        }
         if channels > 2 {
             let dm = Downmixer::with_center_boost_db(channels, self.processing.effective_center_boost_db())
                 .map_err(|_| ErrorKind::AudioStopped)?;
@@ -1468,6 +1506,16 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
                 self.child.stop();
                 return Err(ErrorKind::AudioStopped);
             }
+            // Égaliseur, avant le Mode nuit : court-circuité bit-exact à plat.
+            let equalizer_bypassed = if let Some(equalizer) = self.equalizer.as_mut() {
+                if equalizer.process_in_place(&mut self.adapt_scratch).is_err() {
+                    self.child.stop();
+                    return Err(ErrorKind::AudioStopped);
+                }
+                equalizer.is_bypassed()
+            } else {
+                true
+            };
             // Mode nuit (D) : court-circuité bit-exact quand inactif et rampe revenue à 1,0.
             let night_bypassed = if let Some(night) = self.night.as_mut() {
                 if night.process_in_place(&mut self.adapt_scratch).is_err() {
@@ -1478,9 +1526,9 @@ impl<A: AudioPeer, R: AudioRing, O: AudioOutput> AudioPipeline<A, R, O> {
             } else {
                 true
             };
-            // Limiteur vraie crête -1,0 dBTP : actif en 5.1/7.1 (remplace soft_clip) ou quand Mode nuit agit ;
-            // court-circuité bit-exact pour mono/stéréo hors mode nuit.
-            let need_limiter = in_ch > 2 || !night_bypassed;
+            // Limiteur vraie crête -1,0 dBTP : actif en 5.1/7.1 (remplace soft_clip), quand Mode nuit agit ou quand
+            // l'égaliseur n'est pas plat ; court-circuité bit-exact sinon.
+            let need_limiter = in_ch > 2 || !night_bypassed || !equalizer_bypassed;
             if let Some(limiter) = self.limiter.as_mut() {
                 match (self.limiter_engaged, need_limiter) {
                     (false, false) => {
@@ -2630,6 +2678,223 @@ mod tests {
         }
         let heard = captured.lock().expect("capture");
         heard.iter().step_by(2).copied().collect()
+    }
+
+    // --- Égaliseur (lot E2) ----------------------------------------------------------------------------------
+
+    /// Coupe les bandes 250 Hz et 1 kHz : le 440 Hz de l'anneau tombe nettement.
+    const CUT_MIDS: [i8; 5] = [0, -12, -12, 0, 0];
+
+    fn equalized(gains: [i8; 5], night: bool) -> AudioProcessing {
+        AudioProcessing { equalizer_db: gains, night_mode: night, ..AudioProcessing::default() }
+    }
+
+    /// Joue des blocs de 20 ms depuis une source à `rate` Hz, `processing` donnant les réglages avant chaque bloc.
+    /// Rend le canal gauche entendu et si le limiteur est engagé à la fin.
+    fn play_processed(blocks: u32, rate: u32, processing: impl Fn(u32) -> AudioProcessing) -> (Vec<f32>, bool) {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        CAPTURED.with(|c| *c.borrow_mut() = Arc::clone(&captured));
+        let open: fn() -> Result<CaptureOutput, AudioOutputError> =
+            || Ok(CaptureOutput(CAPTURED.with(|c| Arc::clone(&c.borrow()))));
+        let init = ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+            epoch: 1,
+            handle: 42,
+            capacity_bytes: 256 * 1024,
+            sample_rate: rate,
+            channels: 2,
+            decoder: "test".to_string(),
+        }));
+        let events = std::iter::once(init).chain((0..blocks).map(|n| block_ready(1, 0, 960, i64::from(n) * 20_000)));
+        let peer = OneByOne(MockAudioPeer::new(events), false);
+        let mut pipeline = AudioPipeline::from_parts(peer, SineRing(MockRing::new()), 42, open, 0, false);
+        pipeline.set_processing(processing(0));
+        let file = dummy_file();
+        pipeline.poll(&file).expect("tampon");
+        for n in 0..blocks {
+            pipeline.set_processing(processing(n));
+            pipeline.poll(&file).expect("bloc");
+        }
+        let engaged = pipeline.limiter_engaged;
+        let heard = captured.lock().expect("capture");
+        (heard.iter().step_by(2).copied().collect(), engaged)
+    }
+
+    fn peak(signal: &[f32]) -> f32 {
+        signal.iter().fold(0.0, |max, s| max.max(s.abs()))
+    }
+
+    #[test]
+    fn given_a_flat_equalizer_when_playing_then_the_sound_is_bit_exact_and_the_limiter_stays_out() {
+        let (heard, engaged) = play_processed(5, 48_000, |_| AudioProcessing::default());
+        assert!(!engaged);
+        assert_eq!(heard.len(), 5 * 960);
+        for (n, s) in heard.iter().enumerate() {
+            let expected = (0.5 * (std::f64::consts::TAU * 440.0 * n as f64 / 48_000.0).sin()) as f32;
+            assert_eq!(s.to_bits(), expected.to_bits(), "échantillon {n}");
+        }
+    }
+
+    #[test]
+    fn given_an_equalizer_when_a_new_file_starts_then_its_first_block_is_already_equalized() {
+        let (heard, engaged) = play_processed(10, 48_000, |_| equalized(CUT_MIDS, false));
+        assert!(engaged, "le limiteur est engagé dès que l'égaliseur n'est pas plat");
+        assert!(peak(&heard[..960]) < 0.25, "premier bloc : {}", peak(&heard[..960]));
+    }
+
+    #[test]
+    fn given_night_mode_playing_when_a_band_changes_then_it_applies_on_the_fly_without_a_click() {
+        let (heard, engaged) = play_processed(40, 48_000, |n| equalized(if n < 20 { [0; 5] } else { CUT_MIDS }, true));
+        assert!(engaged);
+        let before = peak(&heard[15 * 960..19 * 960]);
+        let after = peak(&heard[30 * 960..]);
+        // Le Mode nuit rattrape une partie de la coupe : la référence est un fichier réglé ainsi dès le début.
+        let (reference, _) = play_processed(40, 48_000, |_| equalized(CUT_MIDS, true));
+        let reference = peak(&reference[30 * 960..]);
+        assert!(after < 0.8 * before, "avant {before}, après {after}");
+        assert!((after - reference).abs() < 0.02, "après {after}, attendu {reference}");
+        let delta = heard.windows(2).fold(0.0f32, |max, w| max.max((w[1] - w[0]).abs()));
+        assert!(delta < 0.06, "claquement : {delta}");
+    }
+
+    #[test]
+    fn given_an_8_khz_file_when_the_12_khz_band_is_raised_then_it_is_ignored() {
+        let (flat, _) = play_processed(10, 8_000, |_| AudioProcessing::default());
+        let (heard, engaged) = play_processed(10, 8_000, |_| equalized([0, 0, 0, 0, 6], false));
+        assert!(!engaged);
+        assert!(!heard.is_empty() && heard == flat, "le son ne doit pas changer (ni marge ni filtre)");
+    }
+
+    #[test]
+    fn given_an_audio_track_switched_to_8_khz_when_the_12_khz_band_is_raised_then_it_is_ignored() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut pipeline = recording_like_pipeline(&captured);
+        pipeline.set_processing(equalized([0, 0, 0, 0, 6], false));
+        pipeline.poll(&dummy_file()).expect("tampon");
+        assert!(!pipeline.equalizer.as_ref().expect("égaliseur").is_bypassed());
+        pipeline.adopt_track_format(8_000, 2).expect("autre piste");
+        assert!(pipeline.equalizer.as_ref().expect("égaliseur").is_bypassed());
+    }
+
+    #[test]
+    fn given_an_equalized_playback_when_seeking_then_the_filters_and_the_limiter_start_from_zero() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        CAPTURED.with(|c| *c.borrow_mut() = Arc::clone(&captured));
+        let open: fn() -> Result<CaptureOutput, AudioOutputError> =
+            || Ok(CaptureOutput(CAPTURED.with(|c| Arc::clone(&c.borrow()))));
+        let peer = MockAudioPeer::new([ChildEvent::Message(Message::Hello { role: Role::Audio }), ring_init(1)]);
+        let mut pipeline = AudioPipeline::from_parts(peer, SineRing(MockRing::new()), 42, open, 0, false);
+        pipeline.set_processing(equalized([12, 0, -12, 0, 6], false));
+        let file = dummy_file();
+        pipeline.poll(&file).expect("init");
+        for n in 0..5 {
+            pipeline.child.events.push_back(block_ready(1, 0, 960, i64::from(n) * 20_000));
+            pipeline.poll(&file).expect("bloc");
+        }
+        let first_block = captured.lock().expect("capture")[..].to_vec();
+        let first_len = first_block.len() / 5;
+        pipeline.seek(0).expect("saut");
+        assert!(!pipeline.limiter_engaged, "le limiteur repart de zéro");
+        captured.lock().expect("capture").clear();
+        pipeline.child.events.push_back(block_ready(2, 0, 960, 0));
+        pipeline.poll(&file).expect("bloc après saut");
+        let replayed = captured.lock().expect("capture");
+        // Aucun reste des filtres : le même bloc sonne au bit près comme au tout début.
+        assert!(!replayed.is_empty() && replayed.len() <= first_len + 1_000);
+        assert_eq!(replayed[..], first_block[..replayed.len()]);
+    }
+
+    #[test]
+    fn given_a_playing_equalizer_when_back_to_flat_then_the_sound_returns_bit_exact_without_losing_frames() {
+        let (heard, engaged) = play_processed(40, 48_000, |n| equalized(if n < 20 { CUT_MIDS } else { [0; 5] }, false));
+        assert!(!engaged, "le limiteur se retire avec l'égaliseur");
+        assert_eq!(heard.len(), 40 * 960, "aucune trame perdue ni ajoutée");
+        for (n, s) in heard.iter().enumerate().skip(30 * 960) {
+            let expected = (0.5 * (std::f64::consts::TAU * 440.0 * n as f64 / 48_000.0).sin()) as f32;
+            assert_eq!(s.to_bits(), expected.to_bits(), "échantillon {n}");
+        }
+        let delta = heard.windows(2).fold(0.0f32, |max, w| max.max((w[1] - w[0]).abs()));
+        assert!(delta < 0.06, "claquement : {delta}");
+    }
+
+    /// Anneau multicanal : le même 440 Hz sur toutes les voies, assez fort pour que le mixage approche le plafond.
+    struct SurroundRing(MockRing);
+
+    impl AudioRing for SurroundRing {
+        fn accept_init(&mut self, ring: &AudioRingInit, expected: u64) -> Result<PcmFormat, RingError> {
+            self.0.accept_init(ring, expected)
+        }
+
+        fn read_block<'a>(
+            &mut self,
+            _offset_bytes: u32,
+            frames: u32,
+            pts_us: i64,
+            out: &'a mut Vec<f32>,
+        ) -> Result<ValidatedPcmBlock<'a>, RingError> {
+            let format = self.0.format.expect("init");
+            let first = pts_us * 48 / 1_000;
+            out.clear();
+            out.extend((0..i64::from(frames)).flat_map(|n| {
+                let value = (0.3 * (std::f64::consts::TAU * 440.0 * (first + n) as f64 / 48_000.0).sin()) as f32;
+                std::iter::repeat_n(value, usize::from(format.channels()))
+            }));
+            ValidatedPcmBlock::validate(format, out.as_slice()).map_err(|_| RingError::OutOfBounds)
+        }
+
+        fn reset_pts(&mut self) {}
+    }
+
+    /// Joue 30 blocs de 20 ms à `channels` voies vers une sortie stéréo et rend les deux voies entendues.
+    fn play_surround(channels: u8, gains: [i8; 5]) -> Vec<f32> {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        CAPTURED.with(|c| *c.borrow_mut() = Arc::clone(&captured));
+        let open: fn() -> Result<CaptureOutput, AudioOutputError> =
+            || Ok(CaptureOutput(CAPTURED.with(|c| Arc::clone(&c.borrow()))));
+        let init = ChildEvent::Message(Message::AudioRingInit(AudioRingInit {
+            epoch: 1,
+            handle: 42,
+            capacity_bytes: 256 * 1024,
+            sample_rate: 48_000,
+            channels,
+            decoder: "test".to_string(),
+        }));
+        let events = std::iter::once(init).chain((0..30).map(|n| block_ready(1, 0, 960, i64::from(n) * 20_000)));
+        let peer = OneByOne(MockAudioPeer::new(events), false);
+        let mut pipeline = AudioPipeline::from_parts(peer, SurroundRing(MockRing::new()), 42, open, 0, false);
+        pipeline.set_processing(equalized(gains, false));
+        let file = dummy_file();
+        for _ in 0..31 {
+            pipeline.poll(&file).expect("bloc");
+        }
+        assert!(pipeline.limiter_engaged, "{channels} voies : le limiteur reste engagé");
+        let heard = captured.lock().expect("capture");
+        heard.clone()
+    }
+
+    #[test]
+    fn given_5_1_and_7_1_sound_when_equalized_then_the_cut_is_heard_and_the_peak_stays_bounded() {
+        for channels in [6, 8] {
+            let flat = play_surround(channels, [0; 5]);
+            let cut = play_surround(channels, CUT_MIDS);
+            let boosted = play_surround(channels, [12; 5]);
+            assert_eq!(cut.len(), flat.len(), "{channels} voies");
+            assert_eq!(boosted.len(), flat.len(), "{channels} voies");
+            let tail = flat.len() / 2;
+            assert!(peak(&cut[tail..]) < 0.5 * peak(&flat[tail..]), "{channels} voies : {}", peak(&cut[tail..]));
+            for heard in [&flat, &cut, &boosted] {
+                // -1 dBTP ; l'échantillon ne dépasse pas ce plafond.
+                assert!(heard.iter().all(|s| s.is_finite() && s.abs() <= 0.892), "{channels} voies : {}", peak(heard));
+            }
+        }
+    }
+
+    fn recording_like_pipeline(
+        captured: &Arc<Mutex<Vec<f32>>>,
+    ) -> AudioPipeline<MockAudioPeer, MockRing, CaptureOutput> {
+        CAPTURED.with(|c| *c.borrow_mut() = Arc::clone(captured));
+        let open: fn() -> Result<CaptureOutput, AudioOutputError> =
+            || Ok(CaptureOutput(CAPTURED.with(|c| Arc::clone(&c.borrow()))));
+        AudioPipeline::from_parts(MockAudioPeer::new([ring_init(1)]), MockRing::new(), 42, open, 0, false)
     }
 
     fn frequency_hz(signal: &[f32]) -> f64 {

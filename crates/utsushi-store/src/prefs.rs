@@ -77,6 +77,51 @@ impl NightStrength {
     }
 }
 
+/// Réglage de l'égaliseur, commun à tous les fichiers : un préréglage nommé, ou les cinq gains choisis en dB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EqualizerSetting {
+    #[default]
+    Flat,
+    Voice,
+    Bass,
+    SoftTreble,
+    SmallSpeakers,
+    /// Gains des bandes 60 Hz, 250 Hz, 1 kHz, 4 kHz et 12 kHz.
+    Custom([i8; 5]),
+}
+
+/// Gain maximal d'une bande de l'égaliseur, en valeur absolue (dB).
+pub const MAX_EQ_GAIN_DB: i8 = 12;
+/// Clés des bandes, dans l'ordre de [`EqualizerSetting::Custom`].
+const EQ_BAND_KEYS: [&str; 5] = ["audio_eq_60", "audio_eq_250", "audio_eq_1000", "audio_eq_4000", "audio_eq_12000"];
+
+impl EqualizerSetting {
+    const PRESETS: [Self; 5] = [Self::Flat, Self::Voice, Self::Bass, Self::SoftTreble, Self::SmallSpeakers];
+
+    /// Gains ramenés dans les bornes ; un réglage personnalisé à zéro partout vaut « Plat ».
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Custom(gains) => {
+                let gains = gains.map(|g| g.clamp(-MAX_EQ_GAIN_DB, MAX_EQ_GAIN_DB));
+                if gains == [0; 5] { Self::Flat } else { Self::Custom(gains) }
+            }
+            preset => preset,
+        }
+    }
+
+    /// Identifiant enregistré (« flat », « voice »… ou « custom »), aussi celui des boutons de la fenêtre.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Voice => "voice",
+            Self::Bass => "bass",
+            Self::SoftTreble => "soft-treble",
+            Self::SmallSpeakers => "small-speakers",
+            Self::Custom(_) => "custom",
+        }
+    }
+}
+
 /// Position et taille de la fenêtre à sa fermeture, en pixels physiques (sous-lot 2.6, C86, C106) : le coin haut
 /// gauche de la fenêtre (négatif à gauche ou au-dessus de l'écran principal) et la taille de sa zone intérieure.
 /// Aucun identifiant d'écran : on contrôle la géométrie des écrans présents à l'ouverture.
@@ -381,8 +426,10 @@ pub struct SubtitleChoice {
     pub shown: bool,
 }
 
-/// Réglages de l'utilisateur. Aucun chemin ni nom de fichier (C31).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Réglages de l'utilisateur. Aucun chemin de média ni nom de fichier vidéo (C31) ; seul le dossier choisi
+/// volontairement par l'utilisateur pour ses captures d'image peut être retenu (`capture_dir`), et son `Debug`
+/// ne l'expose jamais (C29).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Preferences {
     pub language: Language,
     pub theme: Theme,
@@ -402,6 +449,8 @@ pub struct Preferences {
     pub start_fullscreen: bool,
     /// Aimantation aux bords des écrans et des autres fenêtres lors du déplacement.
     pub magnetic_edges: bool,
+    /// Repères de chapitres sur la barre de position et titre dans la bulle de survol (#76, activés par défaut).
+    pub show_chapter_markers: bool,
     /// Position et taille retenues à la fermeture, sans case à cocher (D18) ; `None` : le système place la fenêtre.
     /// Le zoom n'est jamais retenu (C105).
     pub window: Option<WindowPlacement>,
@@ -425,8 +474,43 @@ pub struct Preferences {
     pub audio_night_mode: bool,
     /// Force du mode nuit, `medium` par défaut.
     pub audio_night_strength: NightStrength,
+    /// Égaliseur, « Plat » par défaut.
+    pub audio_equalizer: EqualizerSetting,
     /// Pas du décalage audio en ms : 10, 25, 50 ou 100 (défaut 50). Le décalage lui-même n'est jamais retenu.
     pub audio_delay_step_ms: u16,
+    /// Dossier choisi par l'utilisateur pour enregistrer les captures d'image (issue #75). `None` : demandé au premier usage.
+    pub capture_dir: Option<std::path::PathBuf>,
+}
+
+impl fmt::Debug for Preferences {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Preferences")
+            .field("language", &self.language)
+            .field("theme", &self.theme)
+            .field("color_matrix", &self.color_matrix)
+            .field("resume", &self.resume)
+            .field("recents", &self.recents)
+            .field("volume", &self.volume)
+            .field("private_mode", &self.private_mode)
+            .field("always_on_top", &self.always_on_top)
+            .field("start_fullscreen", &self.start_fullscreen)
+            .field("magnetic_edges", &self.magnetic_edges)
+            .field("window", &self.window)
+            .field("subtitle", &self.subtitle)
+            .field("subtitle_language", &self.subtitle_language)
+            .field("remember_subtitles", &self.remember_subtitles)
+            .field("subtitle_choice", &self.subtitle_choice)
+            .field("audio_language", &self.audio_language)
+            .field("remember_audio", &self.remember_audio)
+            .field("audio_clear_voices", &self.audio_clear_voices)
+            .field("audio_clear_voices_db", &self.audio_clear_voices_db)
+            .field("audio_night_mode", &self.audio_night_mode)
+            .field("audio_night_strength", &self.audio_night_strength)
+            .field("audio_equalizer", &self.audio_equalizer)
+            .field("audio_delay_step_ms", &self.audio_delay_step_ms)
+            .field("has_capture_dir", &self.capture_dir.is_some())
+            .finish()
+    }
 }
 
 impl Default for Preferences {
@@ -442,6 +526,7 @@ impl Default for Preferences {
             always_on_top: false,
             start_fullscreen: false,
             magnetic_edges: true,
+            show_chapter_markers: true,
             window: None,
             subtitle: SubtitleStyle::default(),
             subtitle_language: None,
@@ -453,7 +538,9 @@ impl Default for Preferences {
             audio_clear_voices_db: DEFAULT_AUDIO_CLEAR_VOICES_DB,
             audio_night_mode: false,
             audio_night_strength: NightStrength::Medium,
+            audio_equalizer: EqualizerSetting::Flat,
             audio_delay_step_ms: DEFAULT_AUDIO_DELAY_STEP_MS,
+            capture_dir: None,
         }
     }
 }
@@ -656,17 +743,80 @@ fn read_pairs(text: &str) -> Result<RawPrefs, PrefsFault> {
         if raw.get(key).is_some() {
             return Err(PrefsFault::DuplicateKey);
         }
-        let parsed = match read_value(value.trim()) {
-            Ok(value) => value,
-            // Un volume ou un réglage de sous-titres ou d'audio corrompu ne refuse pas tout le fichier : il prend sa valeur par défaut.
-            Err(_) if key == "volume" || key.starts_with("subtitle_") || key.starts_with("audio_") => {
-                Value::Text(String::new())
+        let parsed = if key == "capture_dir" {
+            read_path_value(value.trim())?
+        } else {
+            match read_value(value.trim()) {
+                Ok(value) => value,
+                // Un volume ou un réglage de sous-titres ou d'audio corrompu ne refuse pas tout le fichier : il prend sa valeur par défaut.
+                Err(_) if key == "volume" || key.starts_with("subtitle_") || key.starts_with("audio_") => {
+                    Value::Text(String::new())
+                }
+                Err(fault) => return Err(fault),
             }
-            Err(fault) => return Err(fault),
         };
         raw.pairs.push((key.to_owned(), parsed));
     }
     Ok(raw)
+}
+
+/// Longueur maximale (en octets) d'un chemin `capture_dir` dans `preferences.toml`.
+const MAX_CAPTURE_DIR_BYTES: usize = 4096;
+
+/// Lit une chaine TOML basique (`"..."`, avec `\\`, `\"`, `\uXXXX`, `\UXXXXXXXX`) ou litterale (`'...'`)
+/// pour `capture_dir` ; refuse clairement toute syntaxe invalide ou caractere de controle (jamais d'effacement silencieux).
+fn read_path_value(text: &str) -> Result<Value, PrefsFault> {
+    if let Some(inner) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+        if inner.is_empty()
+            || inner.len() > MAX_CAPTURE_DIR_BYTES
+            || inner.contains('\'')
+            || inner.chars().any(char::is_control)
+        {
+            return Err(PrefsFault::Malformed);
+        }
+        return Ok(Value::Text(inner.to_owned()));
+    }
+    let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
+        return Err(PrefsFault::Malformed);
+    };
+    let mut out = String::with_capacity(inner.len().min(MAX_CAPTURE_DIR_BYTES));
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        let ch = if c == '\\' {
+            match chars.next() {
+                Some('\\') => '\\',
+                Some('"') => '"',
+                Some('u') => parse_unicode_escape(&mut chars, 4)?,
+                Some('U') => parse_unicode_escape(&mut chars, 8)?,
+                _ => return Err(PrefsFault::Malformed),
+            }
+        } else if c.is_control() {
+            return Err(PrefsFault::Malformed);
+        } else {
+            c
+        };
+        if ch.is_control() {
+            return Err(PrefsFault::Malformed);
+        }
+        out.push(ch);
+        if out.len() > MAX_CAPTURE_DIR_BYTES {
+            return Err(PrefsFault::Malformed);
+        }
+    }
+    if out.is_empty() {
+        return Err(PrefsFault::Malformed);
+    }
+    Ok(Value::Text(out))
+}
+
+fn parse_unicode_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Result<char, PrefsFault> {
+    let mut code: u32 = 0;
+    for _ in 0..digits {
+        let hex = chars.next().ok_or(PrefsFault::Malformed)?;
+        let val = hex.to_digit(16).ok_or(PrefsFault::Malformed)?;
+        code = (code << 4) | val;
+    }
+    char::from_u32(code).ok_or(PrefsFault::Malformed)
 }
 
 fn read_value(text: &str) -> Result<Value, PrefsFault> {
@@ -774,6 +924,7 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
             ("always_on_top", Value::Flag(b)) => prefs.always_on_top = *b,
             ("start_fullscreen", Value::Flag(b)) => prefs.start_fullscreen = *b,
             ("magnetic_edges", Value::Flag(b)) => prefs.magnetic_edges = *b,
+            ("show_chapter_markers", Value::Flag(b)) => prefs.show_chapter_markers = *b,
             // Style et langue des sous-titres : toute valeur invalide prend la valeur par défaut de sa clé (jamais de refus).
             (
                 "subtitle_size"
@@ -800,11 +951,30 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
                 | "audio_delay_step_ms",
                 value,
             ) => apply_audio_key(&mut prefs, key, value),
+            // Égaliseur : lu après la boucle, le préréglage et les bandes allant ensemble.
+            (
+                "audio_eq_preset" | "audio_eq_60" | "audio_eq_250" | "audio_eq_1000" | "audio_eq_4000"
+                | "audio_eq_12000",
+                _,
+            ) => {}
+            ("capture_dir", Value::Text(t)) if !t.is_empty() => {
+                prefs.capture_dir = Some(std::path::PathBuf::from(t));
+            }
+            ("capture_dir", _) => return Err(PrefsFault::OutOfRange),
             // Position et taille : lues ensemble après la boucle (les quatre ou aucune).
             ("window_x" | "window_y" | "window_w" | "window_h", _) => {}
             (
-                "version" | "language" | "theme" | "color_matrix" | "resume" | "recents" | "private_mode"
-                | "always_on_top" | "start_fullscreen" | "magnetic_edges",
+                "version"
+                | "language"
+                | "theme"
+                | "color_matrix"
+                | "resume"
+                | "recents"
+                | "private_mode"
+                | "always_on_top"
+                | "start_fullscreen"
+                | "magnetic_edges"
+                | "show_chapter_markers",
                 _,
             ) => {
                 return Err(PrefsFault::OutOfRange);
@@ -813,8 +983,32 @@ fn build(raw: &RawPrefs) -> Result<Preferences, PrefsFault> {
         }
     }
     prefs.window = window_of(raw)?;
+    prefs.audio_equalizer = equalizer_of(raw);
     prefs.subtitle_choice = choice_of(raw);
     Ok(prefs)
+}
+
+/// L'égaliseur : au moindre doute (préréglage inconnu ou absent, gain illisible ou hors bornes) il est « Plat ».
+fn equalizer_of(raw: &RawPrefs) -> EqualizerSetting {
+    let Some(Value::Text(name)) = raw.get("audio_eq_preset") else { return EqualizerSetting::Flat };
+    let mut gains = [0i8; 5];
+    for (gain, key) in gains.iter_mut().zip(EQ_BAND_KEYS) {
+        let value = match raw.get(key) {
+            None => continue,
+            Some(Value::Integer(n)) => i8::try_from(*n).ok(),
+            Some(Value::Negative(n)) => i8::try_from(*n).ok().map(|n| -n),
+            Some(_) => None,
+        };
+        match value {
+            Some(value) if (-MAX_EQ_GAIN_DB..=MAX_EQ_GAIN_DB).contains(&value) => *gain = value,
+            _ => return EqualizerSetting::Flat,
+        }
+    }
+    if name == "custom" {
+        EqualizerSetting::Custom(gains).normalized()
+    } else {
+        EqualizerSetting::PRESETS.into_iter().find(|p| p.name() == name).unwrap_or_default()
+    }
 }
 
 /// Le dernier choix n'existe qu'avec « affichés » ; un type absent ou invalide vaut « complète ».
@@ -935,6 +1129,16 @@ fn audio_lines(prefs: &Preferences) -> String {
     if prefs.audio_night_strength != defaults.audio_night_strength {
         out.push_str(&format!("audio_night_strength = \"{}\"\n", prefs.audio_night_strength.name()));
     }
+    // Rien n'est écrit tant que l'égaliseur est plat : une version plus ancienne refuserait ces clés.
+    let equalizer = prefs.audio_equalizer.normalized();
+    if equalizer != EqualizerSetting::Flat {
+        out.push_str(&format!("audio_eq_preset = \"{}\"\n", equalizer.name()));
+        if let EqualizerSetting::Custom(gains) = equalizer {
+            for (key, gain) in EQ_BAND_KEYS.iter().zip(gains) {
+                out.push_str(&format!("{key} = {gain}\n"));
+            }
+        }
+    }
     if prefs.audio_delay_step_ms != defaults.audio_delay_step_ms {
         out.push_str(&format!("audio_delay_step_ms = {}\n", prefs.audio_delay_step_ms));
     }
@@ -979,6 +1183,28 @@ fn subtitle_lines(prefs: &Preferences) -> String {
     out
 }
 
+/// Ligne `capture_dir = "..."` echappee si un dossier est retenu et encodable en UTF-8 sans caractere de controle.
+fn capture_dir_line(prefs: &Preferences) -> String {
+    let Some(dir) = prefs.capture_dir.as_ref() else {
+        return String::new();
+    };
+    let Some(raw) = dir.to_str() else {
+        return String::new();
+    };
+    if raw.is_empty() || raw.len() > MAX_CAPTURE_DIR_BYTES || raw.chars().any(char::is_control) {
+        return String::new();
+    }
+    let mut escaped = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            other => escaped.push(other),
+        }
+    }
+    format!("capture_dir = \"{escaped}\"\n")
+}
+
 /// Texte du fichier pour ces réglages (relisible par [`parse`]).
 pub fn render(prefs: &Preferences) -> String {
     render_with(prefs, CURRENT_VERSION)
@@ -1003,9 +1229,11 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
     };
     let subtitles = subtitle_lines(prefs);
     let audio = audio_lines(prefs);
+    let capture = capture_dir_line(prefs);
     let window = prefs.window.filter(|w| w.in_bounds()).map_or_else(String::new, |w| {
         format!("window_x = {}\nwindow_y = {}\nwindow_w = {}\nwindow_h = {}\n", w.x, w.y, w.width, w.height)
     });
+    let chapter_markers = if prefs.show_chapter_markers { "" } else { "show_chapter_markers = false\n" };
     format!(
         "# Preferences d'Utsushi. Ce fichier ne contient aucun chemin ni nom de fichier.\n\
          version = {version}\n\
@@ -1019,7 +1247,7 @@ pub fn render_with(prefs: &Preferences, version: u32) -> String {
          always_on_top = {}\n\
          start_fullscreen = {}\n\
          magnetic_edges = {}\n\
-         {window}{subtitles}{audio}",
+         {chapter_markers}{window}{subtitles}{audio}{capture}",
         prefs.resume,
         prefs.recents,
         prefs.volume,

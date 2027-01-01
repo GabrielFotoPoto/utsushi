@@ -8,14 +8,17 @@ import { SubtitleStyleView } from "subtitle_style.slint";
 import { GotoRow } from "temps.slint";
 import { EndChoiceRow } from "fin.slint";
 import { PlaylistPanel, PlaylistRow } from "liste.slint";
+import { ChapterPanel, ChapterRow } from "chapitres.slint";
 import { Texts } from "texts.slint";
 import { Platform } from "platform.slint";
 import { OsdWindow } from "osd.slint";
 import { MenuRow, MenuWindow } from "menu.slint";
 import { PropertiesWindow, PropertyChapterRow, PropertyTrackRow } from "properties.slint";
 import { ShortcutRow, ShortcutsWindow } from "raccourcis.slint";
+import { EqualizerWindow } from "egaliseur.slint";
+import { AboutComponent, AboutWindow } from "apropos.slint";
 
-export { Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, Platform, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, SubtitleStyleView, ShortcutsWindow, Theme, Texts }
+export { AboutComponent, AboutWindow, ChapterRow, Focus, SeekTime, MenuRow, MenuWindow, OsdWindow, Platform, PlaylistRow, PropertiesWindow, PropertyChapterRow, PropertyTrackRow, RecentRow, ShortcutRow, SubtitleStyleView, ShortcutsWindow, EqualizerWindow, Theme, Texts }
 
 component Heading inherits Text {
     color: Theme.text;
@@ -100,6 +103,7 @@ export component MainWindow inherits Window {
         || root.prefs-open
         || root.goto-open
         || root.end-choice-open
+        || root.capture-prompt != 0
         || (root.rates-open && !root.fullscreen && !root.minimal);
     callback choose-rate(int);
     callback goto-submit(string);
@@ -138,6 +142,23 @@ export component MainWindow inherits Window {
     callback playlist-pick(int);
     callback playlist-focus-changed(bool);
     public function focus-playlist() { root.playlist-focus-tick += 1; }
+    out property <bool> playlist-list-focused: false;
+    // Liste qui avait le clavier avant l'ecran de capture (1 : lecture, 2 : chapitres), pour le lui rendre.
+    property <int> keyboard-list: 0;
+    function remember-list(list: int, has-focus: bool) {
+        if (has-focus) { root.keyboard-list = list; }
+        // L'autre liste peut avoir deja pris le clavier : seule la liste memorisee efface le souvenir.
+        else if (root.capture-prompt == 0 && root.keyboard-list == list) { root.keyboard-list = 0; }
+    }
+    function restore-keyboard() {
+        if (root.keyboard-list == 1 && root.playlist-open && !root.fullscreen && !root.minimal) {
+            root.focus-playlist();
+        } else if (root.keyboard-list == 2 && root.chapters-open && !root.minimal) {
+            root.focus-chapters();
+        } else {
+            root-focus.focus();
+        }
+    }
 
     // --- Preferences, recents et messages (sous-lot 1.9) ---
     in property <bool> prefs-open: false;
@@ -150,6 +171,26 @@ export component MainWindow inherits Window {
     in property <bool> pref-always-on-top: false;
     in property <bool> pref-start-fullscreen: false;
     in property <bool> pref-magnetic-edges: true;
+    in property <bool> pref-show-chapter-markers: true;
+    in property <[float]> chapter-markers: [];
+    // Liste interactive des chapitres (#76, lot Navigation L2).
+    in property <bool> has-chapters: false;
+    in property <bool> chapters-open: false;
+    in property <length> fullscreen-bar-height: 0px;
+    in property <int> chapters-total: 0;
+    in property <int> chapters-focused-number: 0;
+    in property <string> chapters-prev-key: "";
+    in property <string> chapters-next-key: "";
+    in property <string> chapters-toggle-key: "";
+    property <int> chapters-focus-tick: 0;
+    in property <[ChapterRow]> chapter-rows: [];
+    out property <bool> chapters-list-focused: false;
+    out property <length> chapters-scroll-y: 0px;
+    out property <length> chapters-list-top: 0px;
+    out property <length> chapters-panel-bottom: 0px;
+    callback chapter-pick(int);
+    callback chapters-focus-changed(bool);
+    public function focus-chapters() { root.chapters-focus-tick += 1; }
     // Style des sous-titres et langue preferee (lot ST.12) ; la piste active est-elle une image ?
     in property <SubtitleStyleView> pref-subtitle: { size: 50, color: 0, fill: 1, back: 0, position: 1, margin: 6, readable: true, contrast-white: 57, contrast-black: 57 };
     in property <bool> pref-subtitle-image-track: false;
@@ -160,6 +201,14 @@ export component MainWindow inherits Window {
     in property <bool> pref-audio-night-mode: false;
     in property <int> pref-audio-night-strength: 1;
     in property <int> pref-audio-delay-step: 50;
+    in property <string> pref-capture-dir: "";
+    callback choose-capture-dir();
+    callback clear-capture-dir();
+    // Ecrans de capture (maquette etats 4 et 6) : 0 aucun, 1 premier usage, 2 dossier disparu.
+    in property <int> capture-prompt: 0;
+    in property <string> capture-prompt-sample: "";
+    callback capture-prompt-choose();
+    callback capture-prompt-cancel();
     in property <int> prefs-note: 0;
     in property <[RecentRow]> recents;
     in property <bool> recents-enabled: true;
@@ -202,6 +251,8 @@ export component MainWindow inherits Window {
     callback clear-resume();
     callback erase-history();
     callback reset-confirmed();
+    in property <bool> about-available: false;
+    callback open-about();
     callback open-recent(int);
     callback acknowledge-first-use();
     callback replace-faulty();
@@ -238,6 +289,12 @@ export component MainWindow inherits Window {
     changed screen => { root.rates-open = false; root-focus.focus(); }
     changed fullscreen => { root-focus.focus(); }
     changed minimal => { root.rates-open = false; root-focus.focus(); }
+    // Tab sur l'ecran de capture : la table d'actions le demande, l'ecran deplace son focus.
+    property <int> prompt-focus-tick: 0;
+    public function cycle-capture-prompt-focus() { root.prompt-focus-tick += 1; }
+    changed capture-prompt => {
+        if (root.capture-prompt == 0 && !root.prefs-open) { root.restore-keyboard(); }
+    }
 
     root-focus := FocusScope {
         changed has-focus => { if (self.has-focus) { Focus.current = "window"; } }
@@ -420,7 +477,47 @@ export component MainWindow inherits Window {
                     focus-tick: root.playlist-focus-tick;
                     pick(index) => { root.playlist-pick(index); }
                     close => { root.action("close-playlist"); }
-                    focus-changed(has-focus) => { root.playlist-focus-changed(has-focus); }
+                    changed list-has-focus => { root.playlist-list-focused = self.list-has-focus; }
+                    focus-changed(has-focus) => {
+                        root.remember-list(1, has-focus);
+                        root.playlist-focus-changed(has-focus);
+                    }
+                }
+
+                if root.chapters-open && !root.prefs-open && !root.minimal : VerticalLayout {
+                    width: 320px;
+                    ChapterPanel {
+                        vertical-stretch: 1;
+                        total: root.chapters-total;
+                        focused-number: root.chapters-focused-number;
+                        prev-key: root.chapters-prev-key;
+                        next-key: root.chapters-next-key;
+                        toggle-key: root.chapters-toggle-key;
+                        rows: root.chapter-rows;
+                        focus-tick: root.chapters-focus-tick;
+                        init => {
+                            root.chapters-list-focused = self.list-has-focus;
+                            // Focus pris dans `init` : `focus-changed` ne le signale pas.
+                            if (self.list-has-focus) { root.remember-list(2, true); }
+                            root.chapters-scroll-y = self.scroll-y;
+                            root.chapters-list-top = self.list-top;
+                            root.chapters-panel-bottom = self.panel-bottom;
+                        }
+                        changed list-has-focus => { root.chapters-list-focused = self.list-has-focus; }
+                        changed scroll-y => { root.chapters-scroll-y = self.scroll-y; }
+                        changed list-top => { root.chapters-list-top = self.list-top; }
+                        changed panel-bottom => { root.chapters-panel-bottom = self.panel-bottom; }
+                        pick(index) => { root.chapter-pick(index); }
+                        close => { root.action("close-chapters"); }
+                        focus-changed(has-focus) => {
+                            root.remember-list(2, has-focus);
+                            root.chapters-focus-changed(has-focus);
+                        }
+                    }
+                    if root.fullscreen && root.fullscreen-bar-height > 0px : Rectangle {
+                        height: root.fullscreen-bar-height;
+                        background: Theme.surface;
+                    }
                 }
             }
 
@@ -485,6 +582,32 @@ export component MainWindow inherits Window {
                 primary => { root.replace-faulty(); }
                 secondary => { root.dismiss-fault(); }
             }
+            if root.capture-prompt == 1 && !root.prefs-open : Notice {
+                auto-focus: true;
+                modal: true;
+                focus-tick: root.prompt-focus-tick;
+                text: Texts.capture-first-title;
+                detail: Texts.capture-first-detail(root.capture-prompt-sample);
+                primary-text: Texts.capture-first-choose;
+                primary-name: "capture-prompt-choose";
+                secondary-text: Texts.cancel;
+                secondary-name: "capture-prompt-cancel";
+                primary => { root.capture-prompt-choose(); }
+                secondary => { root.capture-prompt-cancel(); }
+            }
+            if root.capture-prompt == 2 && !root.prefs-open : Notice {
+                auto-focus: true;
+                modal: true;
+                focus-tick: root.prompt-focus-tick;
+                text: Texts.capture-missing-title;
+                detail: Texts.capture-missing-detail;
+                primary-text: Texts.capture-missing-choose;
+                primary-name: "capture-prompt-choose";
+                secondary-text: Texts.close;
+                secondary-name: "capture-prompt-cancel";
+                primary => { root.capture-prompt-choose(); }
+                secondary => { root.capture-prompt-cancel(); }
+            }
 
             // --- Barre de commandes : fixe sous la video en fenetre (choix 1), absente en plein ecran ---
             if !root.fullscreen && !root.prefs-open && !root.minimal : VerticalLayout {
@@ -519,6 +642,8 @@ export component MainWindow inherits Window {
                         value: root.position-seconds;
                         marker-a: root.marker-a-seconds;
                         marker-b: root.marker-b-seconds;
+                        chapter-markers: root.chapter-markers;
+                        show-chapter-markers: root.pref-show-chapter-markers;
                         top-limit: video-area.absolute-position.y + video-area.height;
                         seek-to(seconds) => { root.seek-to(seconds); }
                     }
@@ -600,6 +725,12 @@ export component MainWindow inherits Window {
                         text: Texts.fullscreen;
                         enabled: root.screen == 2;
                         clicked => { root.action("toggle-fullscreen"); }
+                    }
+                    if root.has-chapters : Button {
+                        name: "chapters";
+                        text: Texts.chapters-button;
+                        primary: root.chapters-open;
+                        clicked => { root.action("toggle-chapters"); }
                     }
                     Button {
                         name: "playlist";
@@ -752,6 +883,7 @@ export component MainWindow inherits Window {
             always-on-top: root.pref-always-on-top;
             start-fullscreen: root.pref-start-fullscreen;
             magnetic-edges: root.pref-magnetic-edges;
+            show-chapter-markers: root.pref-show-chapter-markers;
             subtitle: root.pref-subtitle;
             subtitle-image-track: root.pref-subtitle-image-track;
             subtitle-active-language: root.subtitle-language-rank;
@@ -762,6 +894,9 @@ export component MainWindow inherits Window {
             audio-night-mode: root.pref-audio-night-mode;
             audio-night-strength: root.pref-audio-night-strength;
             audio-delay-step: root.pref-audio-delay-step;
+            capture-dir: root.pref-capture-dir;
+            choose-capture-dir => { root.choose-capture-dir(); }
+            clear-capture-dir => { root.clear-capture-dir(); }
             note-code: root.prefs-note;
             excluded: root.excluded;
             excluded-note: root.excluded-note;
@@ -775,6 +910,8 @@ export component MainWindow inherits Window {
             clear-recents => { root.clear-recents(); }
             erase-history => { root.erase-history(); }
             reset-confirmed => { root.reset-confirmed(); }
+            about-available: root.about-available;
+            open-about => { root.open-about(); }
             close => { root.action("close-preferences"); }
         }
     }
@@ -822,6 +959,10 @@ export component BarWindow inherits Window {
     // Reperes A et B de la boucle (2.5), en secondes, -1 quand ils ne sont pas poses.
     in property <float> marker-a: -1;
     in property <float> marker-b: -1;
+    in property <[float]> chapter-markers: [];
+    in property <bool> show-chapter-markers: true;
+    in property <bool> has-chapters: false;
+    in property <bool> chapters-open: false;
 
     callback key-event(string, bool, bool, bool, bool) -> bool;
     callback action(string);
@@ -830,7 +971,7 @@ export component BarWindow inherits Window {
     callback pointer-moved();
 
     // Vrai si un controle de la barre a le focus clavier : la barre ne se masque pas (C37).
-    out property <bool> controls-focused: root-focus.has-focus || play.has-focus || seek.has-focus || shortcuts.has-focus || leave.has-focus;
+    out property <bool> controls-focused: root-focus.has-focus || play.has-focus || seek.has-focus || bar-chapters.has-focus || shortcuts.has-focus || leave.has-focus;
     public function focus-first() { play.take-focus(); }
 
     root-focus := FocusScope {
@@ -876,6 +1017,9 @@ export component BarWindow inherits Window {
                     value: root.position-seconds;
                     marker-a: root.marker-a;
                     marker-b: root.marker-b;
+                    chapter-markers: root.chapter-markers;
+                    show-chapter-markers: root.show-chapter-markers;
+                    top-limit: 0px;
                     seek-to(seconds) => { root.seek-to(seconds); }
                 }
                 Text {
@@ -892,6 +1036,15 @@ export component BarWindow inherits Window {
                     font-size: Theme.font-size;
                     vertical-alignment: center;
                     accessible-role: text;
+                }
+                bar-chapters := Button {
+                    enabled: root.has-chapters;
+                    visible: root.has-chapters;
+                    width: root.has-chapters ? self.preferred-width : 0px;
+                    name: "bar-chapters";
+                    text: Texts.chapters-button;
+                    primary: root.chapters-open;
+                    clicked => { root.action("toggle-chapters"); }
                 }
                 shortcuts := Button {
                     name: "bar-shortcuts";

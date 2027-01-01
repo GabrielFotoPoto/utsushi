@@ -39,8 +39,14 @@ pub fn display_label(raw: &str) -> String {
 }
 
 /// Les entrées d'action du premier niveau, dans l'ordre d'affichage (la ligne « Audio » vient après).
-const ENTRIES: [ActionId; 5] =
-    [ActionId::Open, ActionId::OpenFolder, ActionId::TogglePlaylist, ActionId::Properties, ActionId::Shortcuts];
+const ENTRIES: [ActionId; 6] = [
+    ActionId::Open,
+    ActionId::OpenFolder,
+    ActionId::TogglePlaylist,
+    ActionId::Equalizer,
+    ActionId::Properties,
+    ActionId::Shortcuts,
+];
 
 /// Pourquoi une piste audio n'est pas activable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +273,8 @@ pub enum MenuTarget {
     SubtitleEmbedded(u32),
     /// La piste de sous-titres externe chargée (lot T.2b) : la choisir la montre ou la cache.
     SubtitleTrack,
+    /// « À propos d'Utsushi » (lot A1), sous Windows.
+    About,
 }
 
 /// La piste audio externe telle que le menu la reçoit : son nom assaini (sans chemin) et si elle joue.
@@ -387,6 +395,7 @@ impl MenuItem {
             MenuTarget::SubtitleOff => "subtitles-off",
             MenuTarget::SubtitleEmbedded(_) => "subtitles-embedded",
             MenuTarget::SubtitleTrack => "subtitles-track",
+            MenuTarget::About => "about",
         }
     }
 }
@@ -410,6 +419,8 @@ pub enum MenuPress {
 pub enum MenuStep {
     /// Rien ne change.
     Stay,
+    /// Fermer le menu et ouvrir « À propos » (lot A1).
+    About,
     /// La ligne sélectionnée change.
     Select(usize),
     /// Le niveau a changé : les lignes sont autres, le menu doit être redessiné et reposé.
@@ -482,6 +493,20 @@ impl ContextMenu {
         Self::open_with_audio(playlist, table, Vec::new())
     }
 
+    /// Ajoute l'entrée « Chapitres... » au menu principal (cochée si ouverte, grisée si indisponible),
+    /// avec le raccourci lu dans la table d'actions.
+    pub fn with_chapters(mut self, open: bool, unavailable: bool, table: &ActionTable) -> ContextMenu {
+        let pos = self
+            .main
+            .iter()
+            .position(|it| it.target == MenuTarget::Action(ActionId::TogglePlaylist))
+            .map_or(self.main.len(), |i| i + 1);
+        let shortcut = table.inputs_of(ActionId::ToggleChapters).first().map(ToString::to_string).unwrap_or_default();
+        let item = MenuItem::action(ActionId::ToggleChapters, shortcut, open, unavailable);
+        self.main.insert(pos, item);
+        self
+    }
+
     /// Comme [`Self::open`], avec les pistes audio du fichier (aucune : pas d'entrée « Audio »).
     pub fn open_with_audio(playlist: &PlaylistState, table: &ActionTable, audio: Vec<AudioMenuEntry>) -> ContextMenu {
         let shortcut_of = |action| table.inputs_of(action).first().map(ToString::to_string).unwrap_or_default();
@@ -526,6 +551,22 @@ impl ContextMenu {
             audio_shortcut: shortcut_of(ActionId::NextAudioTrack),
             table_shortcut: shortcut_of(ActionId::NextSubtitleTrack),
         }
+    }
+
+    /// Ajoute les entrees de capture d'image (« Capturer l'image... » et « Copier l'image »), desactivees sans video
+    /// (issue #75, critere 7).
+    pub fn with_capture(mut self, has_video: bool, table: &ActionTable) -> ContextMenu {
+        let shortcut_of = |action| table.inputs_of(action).first().map(ToString::to_string).unwrap_or_default();
+        let insert_at = self
+            .main
+            .iter()
+            .position(|item| item.target == MenuTarget::Action(ActionId::Properties))
+            .map_or(self.main.len(), |pos| pos + 1);
+        let save = MenuItem::action(ActionId::CaptureImage, shortcut_of(ActionId::CaptureImage), false, !has_video);
+        let copy = MenuItem::action(ActionId::CopyImage, shortcut_of(ActionId::CopyImage), false, !has_video);
+        self.main.insert(insert_at, copy);
+        self.main.insert(insert_at, save);
+        self
     }
 
     /// Ajoute la piste audio externe éventuelle et l'entrée « Ouvrir un fichier audio... » dans le sous-menu Audio
@@ -649,6 +690,12 @@ impl ContextMenu {
                 item
             })
             .collect();
+        self
+    }
+
+    /// Ajoute la ligne « À propos d'Utsushi » (lot A1), la dernière du menu.
+    pub fn with_about(mut self) -> ContextMenu {
+        self.main.push(MenuItem::row(MenuTarget::About, String::new(), false, false));
         self
     }
 
@@ -810,6 +857,7 @@ impl ContextMenu {
                     MenuTarget::IntroChoose => MenuStep::ChooseIntro,
                     MenuTarget::IntroForget => MenuStep::ForgetIntro,
                     MenuTarget::ScaleSubmenu => self.open_level(MenuLevel::Scale),
+                    MenuTarget::About => MenuStep::About,
                 };
             }
             MenuPress::Close => {

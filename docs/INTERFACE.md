@@ -30,7 +30,7 @@ clavier / souris ──> Input ──> ActionTable::resolve(contexte) ──> Ac
 bouton Slint ───────────────────────────────────────────────────────────────┴─> Model::perform ──> Effect ──> exécution
 ```
 
-Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `next-file`, `previous-file`, `next-chapter`, `previous-chapter` (chapitres, #76), `open-location`, `close-file` (2.4), `faster`, `slower`, `normal-rate` (2.11), `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `step-frame` (2.9), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `toggle-bitrate` (2.16), `volume-up`, `volume-down`, `toggle-mute` (2.13), `open-folder`, `toggle-playlist`, `toggle-playlist-shuffle`, `close-playlist`, `playlist-up`, `playlist-down`, `playlist-first`, `playlist-last`, `playlist-play` (liste de lecture, S.7 vidéo), `context-menu` (lot M.0), `next-audio-track` (lot M.1), `open-subtitles` (lot T.2b), `shortcuts`, `close-shortcuts` (raccourcis clavier, lot T1), `properties`, `close-properties` (Propriétés, lot T2), `window-scale-quarter`, `window-scale-half`, `window-scale-original`, `window-scale-larger`, `window-scale-double` (lot Z). Liaisons par défaut (seule lettre seule : `M` pour muet, issue #70) :
+Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fullscreen`, `exit-fullscreen`, `preferences`, `close-preferences` (1.9), `dismiss-error`, `focus-bar` (écart : C37 exige que la barre soit atteignable au clavier, la liste de C39 n'avait pas cette action), `toggle-always-on-top`, `toggle-minimal`, `exit-minimal` (2.6), `next-file`, `previous-file`, `next-chapter`, `previous-chapter` (chapitres, #76), `open-location`, `close-file` (2.4), `faster`, `slower`, `normal-rate` (2.11), `forward-medium`, `back-medium`, `forward-long`, `back-long`, `goto-time`, `close-goto`, `toggle-remaining` (2.3), `step-frame` (2.9), `set-marker-a`, `set-marker-b`, `clear-markers`, `toggle-file-loop`, `cycle-end-action`, `open-end-choice`, `end-choice-left`, `end-choice-right`, `end-choice-confirm`, `close-end-choice` (2.5), `toggle-bitrate` (2.16), `volume-up`, `volume-down`, `toggle-mute` (2.13), `open-folder`, `toggle-playlist`, `toggle-playlist-shuffle`, `close-playlist`, `playlist-up`, `playlist-down`, `playlist-first`, `playlist-last`, `playlist-play` (liste de lecture, S.7 vidéo), `context-menu` (lot M.0), `next-audio-track` (lot M.1), `open-subtitles` (lot T.2b), `shortcuts`, `close-shortcuts` (raccourcis clavier, lot T1), `properties`, `close-properties` (Propriétés, lot T2), `window-scale-quarter`, `window-scale-half`, `window-scale-original`, `window-scale-larger`, `window-scale-double` (lot Z), `equalizer`, `close-equalizer`, `eq-band-up`, `eq-band-down`, `eq-band-up-more`, `eq-band-down-more`, `eq-band-zero` (égaliseur, lot E3, Windows). Liaisons par défaut (seule lettre seule : `M` pour muet, issue #70) :
 
 | Entrée | Action | Contexte |
 |---|---|---|
@@ -84,6 +84,9 @@ Actions : `open`, `play-pause`, `back`, `forward`, `start`, `end`, `toggle-fulls
 | Ctrl+Maj+U | piste audio lisible suivante, en cycle (lot M.1) : retour à l'écran « Audio : langue - titre (2/3) », mention dans la ligne d'état ; « Une seule piste audio lisible » s'il n'y en a pas d'autre ; sans effet sans vidéo ni piste audio | toujours |
 | F1, Maj+? | affiche ou referme l'écran « Raccourcis clavier » (`shortcuts`, la lecture continue) | toujours |
 | Échap, F1 | ferme l'écran « Raccourcis clavier » | écran des raccourcis ouvert |
+| Ctrl+Maj+E | ouvre ou referme la fenêtre « Égaliseur » (`equalizer`, la lecture continue) | toujours |
+| Échap | ferme la fenêtre Égaliseur | fenêtre Égaliseur ouverte |
+| Haut, Bas, Page préc., Page suiv., Suppr | règlent la bande qui a le focus : +1, -1, +3, -3 dB, 0 | bande de l'égaliseur focalisée |
 | Échap | ferme la fenêtre Propriétés | fenêtre Propriétés ouverte |
 | Échap | quitte la vue minimale | vue minimale (quand aucun autre écran prioritaire n'est ouvert) |
 | Tab | entre dans la barre | plein écran, focus hors de la barre |
@@ -125,6 +128,8 @@ Langue source : le français. Tous les textes sont dans `ui/texts.slint` (`@tr("
 
 ## Menu contextuel (lot M.0)
 
+Le menu compte aussi « Égaliseur... » (`equalizer`, lot E3), « Propriétés... » et « Raccourcis clavier ».
+
 Clic droit n'importe où dans la fenêtre du lecteur, touche Menu ou Maj+F10 : trois entrées, « Ouvrir un fichier... » (`open`), « Ouvrir un dossier... » (`open-folder`) et la case « Afficher la liste de lecture » (`toggle-playlist`, cochée quand le panneau est ouvert ; barrée avec « aucune liste : ouvrez un dossier » sans liste, atteignable au clavier, Entrée ne fait rien). Les touches affichées viennent de `ActionTable::inputs_of`, jamais d'un texte écrit à la main ; chaque entrée passe par `Model::perform`, donc aucun comportement d'ouverture n'est dupliqué.
 
 Section Audio (lot M.2) : quand le fichier a des pistes audio, une quatrième ligne « Audio » (avec la touche de `next-audio-track`) ouvre un sous-menu de ses pistes. Droite ou Entrée sur « Audio » l'ouvre, Gauche ou Échap revient d'un niveau (Échap au premier niveau ferme et rend le clavier au lecteur) ; Haut et Bas parcourent toutes les lignes en cycle. Chaque ligne montre « langue - titre » en texte brut (déjà assaini, tronqué) ; la piste jouée est cochée. Une piste illisible est barrée, atteignable au clavier, Entrée ne fait rien et sa raison est écrite et annoncée sous la ligne (« format non pris en charge (Opus) », « disposition des canaux non prise en charge », « fréquence non prise en charge », « refusée par le décodeur », « piste non désignable »). Entrée sur une piste lisible ferme le menu et la sélectionne (même chemin que `Ctrl+Maj+U`) ; sur la piste jouée, ferme sans rien demander.
@@ -133,6 +138,12 @@ Section Audio (lot M.2) : quand le fichier a des pistes audio, une quatrième li
 - **Fenêtre** : `crates/utsushi-ui/ui/menu.slint` et `crates/utsushi-app/src/menu_window.rs`. Le menu est une fenêtre possédée par le lecteur (voie A, `docs/SUPERPOSITION.md`) : la vidéo est une fenêtre fille au-dessus de la scène Slint, un menu dessiné dans la fenêtre du lecteur passerait derrière. Elle est créée sans activation par la fabrique commune, posée et montrée par Win32, puis prend le premier plan pour recevoir le clavier. Elle se pose au pointeur (bascule de l'autre côté si elle déborde) ou au centre de la zone vidéo ou de l'accueil (touche), toujours dans la zone de travail de l'écran. Cibles de `control-height` (44 px, 56 px en contraste élevé), couleurs du thème ; si l'écran est trop bas, les lignes se serrent pour y tenir, jamais sous 44 px. Le menu se ferme quand le fichier affiché change (suivant, fermeture, échec) : ses pistes et son état ne sont plus les bons.
 - **Fermeture** : Échap, un choix, un clic ailleurs ou la perte du premier plan, un déplacement ou un redimensionnement du lecteur. Le clic gauche qui ferme le menu (au plus 400 ms après la perte du premier plan) ne déclenche ni pause ni plein écran.
 - Le clic droit est lu sur la fenêtre système (`WindowEvent::MouseInput`) et résolu par la table (`RightClick`) : il agit sur tout écran, sans la règle C40 des autres gestes.
+
+## Égaliseur (lot E3, Windows)
+
+`Ctrl+Maj+E` ou la ligne « Égaliseur... » du menu contextuel ouvre une fenêtre flottante possédée par le lecteur (comme « Raccourcis clavier ») : la lecture continue, pour entendre le réglage. Cinq préréglages (Plat, Voix, Graves, Aigus doux, Petits haut-parleurs), cinq bandes de -12 à +12 dB (60 Hz à 12 kHz), « Remettre à plat ». Une bande se règle au clavier, au clic ou en glissant à la souris (le défilement à la souris de la fenêtre est suspendu sur un curseur). Toucher une bande passe en « Personnalisé », bouton qui rappelle ensuite ce réglage. Le clavier s'ouvre sur le préréglage actif ; Gauche et Droite restent le saut dans la vidéo. La marge automatique (baisse du plus fort gain positif) est écrite sous les bandes. Sans son, un message dit que le réglage servira au prochain fichier qui en a. Le réglage s'entend tout de suite et il est mémorisé pour tous les fichiers, écrit après 500 ms sans changement ou à la fermeture du lecteur (rien en mode privé, voir [`DONNEES-LOCALES.md`](DONNEES-LOCALES.md)). Sur un petit lecteur, la fenêtre tient dedans et défile en gardant le focus visible. Code : `ui/egaliseur.slint`, `crates/utsushi-app/src/app/equalizer.rs`.
+
+![Fenêtre Égaliseur : préréglages, cinq bandes, remise à plat](captures/lecteur-egaliseur.png)
 
 ## Taille de la fenêtre (lot Z)
 
@@ -143,6 +154,16 @@ Le menu et le redimensionnement lisent le même calcul (`window_scale::step`) :
 - la taille est refusée : ligne barrée, « plus petit que la fenêtre minimale » ; sa touche affiche cette raison sur la vidéo pendant 3 s.
 
 Après une adaptation (menu ou clavier), la vidéo affiche 3 s « 200 % dépasse l'écran » puis « Taille adaptée automatiquement : N % » (pourcentage réel, arrondi à l'entier inférieur), sur 90 % de la largeur au plus et à la ligne si besoin. Ces messages sont aussi annoncés au lecteur d'écran, sans déplacer le focus.
+
+## À propos (lot A1)
+
+Toute dernière ligne du menu contextuel, « À propos d'Utsushi » (avec ou sans vidéo), et bouton du même nom au bas des Préférences ; Windows seulement (macOS a son panneau système standard). Aucun raccourci. Fenêtre flottante de 600 × 520 possédée par le lecteur, qui continue de lire derrière ; Échap ou « Fermer » la ferme et rend le clavier au lecteur.
+
+Elle montre la version (`CARGO_PKG_VERSION`, lue à la compilation), la licence, l'engagement « Utsushi ne se connecte pas au réseau et n'envoie aucune télémétrie. Il n'ouvre une page web que si vous cliquez sur « Ouvrir dans le navigateur ». », l'adresse fixe du dépôt avec « Ouvrir dans le navigateur » et « Copier le lien », les composants principaux (repliés ; versions lues dans le `Cargo.lock` embarqué) et « Ouvrir toutes les licences » (fichier `THIRD-PARTY-LICENSES` à côté d'`utsushi.exe`, aucun autre emplacement essayé ; message s'il manque, ou si ce n'est pas un fichier ordinaire : lien ou point de réanalyse refusé). Ouvrir la fenêtre ne lance aucun programme, n'écrit rien sur le disque et n'ouvre aucune connexion (`utsushi_ui::about`).
+
+Les deux ouvertures n'ont lieu que sur clic, par `ShellExecuteExW` sans ligne de commande (`utsushi-app`, `about_window.rs`) : l'adresse du dépôt est une constante du code, seule acceptée ; le fichier des licences, sans extension, est ouvert comme un texte (classe `.txt`), donc par l'éditeur de texte de l'utilisateur et jamais exécuté. Si le système ne peut pas ouvrir, la fenêtre le dit.
+
+![Fenêtre À propos, composants dépliés](captures/lecteur-a-propos.png)
 
 ## Début des vidéos du dossier (lot D-b)
 
@@ -212,7 +233,7 @@ stateDiagram-v2
 - **Fences** : le superviseur arme 2 s à l'arrivée de chaque `FrameReady` (C13). Le moteur lui donne la dernière valeur atteinte par le GPU à chaque tour (`Renderer::fence_completed`, ajout de ce sous-lot à `utsushi-render`) : sans cela une image qui attend en pause tuait le fils au bout de 2 s.
 - **Seek** : `quiesce_for_seek`, `Seek` précis d'époque supérieure (IPC version 2), file d'images vidée, première image de la nouvelle époque affichée même en pause.
 - **Fin du flux** : `Ended` quand la dernière image a été montrée ; Espace relit depuis le début, une flèche ou un seek relancent la lecture.
-- **Erreurs** : une seule `Failed` lisible, le moteur reste prêt pour un autre fichier (C8). Perte du GPU : le rendu est recréé au fichier suivant.
+- **Erreurs** : une seule `Failed` lisible, le moteur reste prêt pour un autre fichier (C8). Perte du GPU : le rendu est recréé et la lecture reprend au même endroit, au plus 2 fois par minute ; ensuite `Failed`, et le rendu est recréé au fichier suivant (#26).
 
 ## Plein écran et barre (C37)
 

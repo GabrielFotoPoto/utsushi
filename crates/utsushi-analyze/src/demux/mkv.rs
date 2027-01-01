@@ -170,6 +170,7 @@ struct SegmentIndex {
 struct ParsedEntry {
     number: u64,
     uid: Option<u64>,
+    all_uids: Vec<u64>,
     info: TrackInfo,
     video: Option<ParsedVideoTrack>,
     subtitle: Option<MkvSubtitleTrack>,
@@ -1661,9 +1662,7 @@ fn parse_tracks<R: Read + Seek>(
             }
             let entry = parse_track_entry(cursor, elem_end, budget)?;
             numbers.push(entry.number);
-            if let Some(uid) = entry.uid {
-                all_uids.push(uid);
-            }
+            all_uids.extend(entry.all_uids);
             tracks.push(entry.info);
             if let Some(sub) = entry.subtitle {
                 if let Some(uid) = entry.uid {
@@ -1698,6 +1697,8 @@ fn parse_track_entry<R: Read + Seek>(
 ) -> Result<ParsedEntry, DemuxError> {
     let mut track_number: Option<u64> = None;
     let mut track_uid: Option<u64> = None;
+    let mut seen_track_uid = false;
+    let mut entry_uids: Vec<u64> = Vec::new();
     let mut duplicate_track_uid = false;
     let mut duplicate_track_number = false;
     let mut track_type: Option<u64> = None;
@@ -1736,11 +1737,18 @@ fn parse_track_entry<R: Read + Seek>(
                 }
                 track_number = Some(n);
             }
-            ID_TRACK_UID if elem_end - cursor.pos <= 8 => {
-                if track_uid.is_some() {
+            ID_TRACK_UID => {
+                if seen_track_uid {
                     duplicate_track_uid = true;
                 }
-                track_uid = Some(cursor.read_uint(elem_end - cursor.pos, elem_end)?);
+                seen_track_uid = true;
+                if elem_end - cursor.pos <= 8 {
+                    let uid = cursor.read_uint(elem_end - cursor.pos, elem_end)?;
+                    entry_uids.push(uid);
+                    track_uid = Some(uid);
+                } else {
+                    track_uid = None;
+                }
             }
             ID_TRACK_TYPE => {
                 track_type = Some(cursor.read_uint(elem_end - cursor.pos, elem_end)?);
@@ -1842,6 +1850,7 @@ fn parse_track_entry<R: Read + Seek>(
         return Ok(ParsedEntry {
             number: num,
             uid: if duplicate_track_uid { None } else { track_uid },
+            all_uids: entry_uids,
             info: track_info,
             video: None,
             subtitle: Some(subtitle),
@@ -1851,6 +1860,7 @@ fn parse_track_entry<R: Read + Seek>(
         return Ok(ParsedEntry {
             number: num,
             uid: if duplicate_track_uid { None } else { track_uid },
+            all_uids: entry_uids,
             info: track_info,
             video: None,
             subtitle: None,
@@ -1870,7 +1880,8 @@ fn parse_track_entry<R: Read + Seek>(
     }
     Ok(ParsedEntry {
         number: num,
-        uid: track_uid,
+        uid: if duplicate_track_uid { None } else { track_uid },
+        all_uids: entry_uids,
         info: track_info,
         video: Some(ParsedVideoTrack {
             track_number: num,

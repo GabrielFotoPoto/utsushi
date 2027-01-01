@@ -15,7 +15,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use utsushi_ipc::{Codec, ErrorCode, PixelFormat};
+use utsushi_ipc::{Codec, ErrorCode, PixelFormat, fits_declared_size};
 pub use utsushi_process::{
     ALLOWED_HEVC_APPX_FAMILIES, ALLOWED_MICROSOFT_PUBLISHER, ALLOWED_MICROSOFT_PUBLISHER_ID, AppxSignatureKind,
     ComMtaGuard, VerifiedAppxPackage, is_package_dir_protected_dacl, is_sddl_protected_dacl, is_trusted_microsoft_appx,
@@ -828,6 +828,8 @@ pub struct MftDecoder {
     pool: Pool,
     fence_val: u64,
     slot: usize,
+    /// Une première image est sortie : la taille réelle du flux a été comparée à celle du conteneur.
+    has_output: bool,
     hevc_store_dir: Option<PathBuf>,
 }
 
@@ -875,6 +877,7 @@ impl MftDecoder {
                 pool,
                 fence_val: 0,
                 slot: 0,
+                has_output: false,
                 hevc_store_dir: None,
             });
         }
@@ -901,6 +904,7 @@ impl MftDecoder {
             pool,
             fence_val: 0,
             slot: 0,
+            has_output: false,
             hevc_store_dir: hevc_store_dir.map(Path::to_path_buf),
         })
     }
@@ -1250,6 +1254,7 @@ impl MftDecoder {
                 Ok(()) => {
                     if let Some(sample) = sample {
                         let frame = unsafe { self.verify_gpu_sample(sample)? };
+                        self.has_output = true;
                         return Ok(Some(frame));
                     }
                 }
@@ -1275,6 +1280,17 @@ impl MftDecoder {
                         if !allow_resize {
                             if new_w < self.width || new_h < self.height {
                                 return Err(Fail::new(ErrorCode::UnsupportedFormat, "frame size changed"));
+                            }
+                            // Le pool annoncé suit le conteneur : une image bien plus grande y serait rognée sans
+                            // erreur (#215). La zone affichée prime, car un SPS recadre légitimement l'image codée.
+                            if !self.has_output
+                                && !shown_fits(
+                                    (new_w, new_h),
+                                    self.output_display_aperture(),
+                                    (self.width, self.height),
+                                )?
+                            {
+                                return Err(Fail::new(ErrorCode::UnsupportedFormat, "stream larger than container"));
                             }
                         } else {
                             self.pool = gpu.create_pool_with_format(new_w, new_h, POOL_SLOTS, self.pixel_format)?;
@@ -1866,9 +1882,30 @@ unsafe fn read_friendly_name(act: &IMFActivate) -> String {
     unsafe { read_string_attr(act, &MFT_FRIENDLY_NAME_Attribute) }.unwrap_or_default()
 }
 
+/// Vrai si la zone réellement affichée d'une image de taille `frame` tient dans la taille déclarée.
+fn shown_fits(frame: (u32, u32), aperture: Option<Region>, declared: (u32, u32)) -> Result<bool, Fail> {
+    let shown = crate::source::display_region(frame, aperture)?;
+    Ok(fits_declared_size((shown.width, shown.height), declared))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #215. GIVEN une ouverture d'affichage qui sort de l'image WHEN le flux est comparé au conteneur THEN elle est
+    /// ignorée, comme à la copie, et l'image entière compte ; un recadrage valide passe.
+    #[test]
+    fn given_an_aperture_outside_the_frame_when_compared_to_the_container_then_the_whole_frame_counts() {
+        let fits = |x, width| {
+            let aperture = Region { x, y: 0, width, height: 180 };
+            shown_fits((640, 360), Some(aperture), (320, 180)).expect("zone affichée")
+        };
+        assert!(fits(0, 320));
+        assert!(fits(320, 320));
+        assert!(!fits(400, 320), "l'ouverture dépasse le bord droit");
+        assert!(!fits(u32::MAX, 320));
+        assert!(!shown_fits((640, 360), None, (320, 180)).expect("image entière"));
+    }
 
     #[test]
     fn verify_prechecked_store_dir_rejects_writable_relative_or_unknown_family() {

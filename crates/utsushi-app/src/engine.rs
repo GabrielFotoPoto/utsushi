@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode};
+use utsushi_ipc::{Codec, Container, Message, Peer, PoolInit, ProbeInfo, SeekMode, VideoInfo};
 use utsushi_process::{
     AppContainerProfile, Child, ChildSpec, Confinement, DemuxChild, DuplexPipeEnd, Event as ChildEvent, Failure,
     Policies, Supervisor, Timeouts, create_duplex_pipe, query_verified_hevc_appx_package,
@@ -69,6 +69,42 @@ const POSITION_STEP_US: i64 = 250_000;
 /// Seuil de poignées NT du fils `utsushi-decode` au-delà duquel une pause déclenche son recyclage (issue #124).
 /// Source unique dans `utsushi-process` pour être partagée sans copie avec les tests `utsushi-media`.
 pub use utsushi_process::DECODE_HANDLE_RECYCLE_THRESHOLD;
+
+/// Reprises permises après une perte du GPU, par fenêtre de [`GPU_RECOVERY_WINDOW`] (#26). Windows arrête la machine
+/// au-delà de 5 réinitialisations du pilote en 60 s (`TdrLimitCount`, `TdrLimitTime`) : une vidéo qui fait tomber le
+/// pilote à chaque lecture ne doit pas y mener.
+const GPU_RECOVERIES: usize = 2;
+const GPU_RECOVERY_WINDOW: Duration = Duration::from_secs(60);
+/// Attente après un essai manqué : la carte peut ne pas être revenue tout de suite.
+const GPU_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Borne les reprises après une perte du GPU, essais manqués compris.
+#[derive(Default)]
+struct GpuRecovery(Vec<Instant>);
+
+impl GpuRecovery {
+    fn allow(&mut self, now: Instant) -> bool {
+        self.0.retain(|tried| now.saturating_duration_since(*tried) < GPU_RECOVERY_WINDOW);
+        let allowed = self.0.len() < GPU_RECOVERIES;
+        if allowed {
+            self.0.push(now);
+        }
+        allowed
+    }
+
+    /// Répète `attempt` jusqu'à ce qu'il réussisse, dans la limite permise. `false` : limite atteinte.
+    fn run(&mut self, mut attempt: impl FnMut() -> bool) -> bool {
+        while self.allow(Instant::now()) {
+            if attempt() {
+                return true;
+            }
+            if self.0.len() < GPU_RECOVERIES {
+                std::thread::sleep(GPU_RETRY_DELAY);
+            }
+        }
+        false
+    }
+}
 
 #[cfg(windows)]
 enum ProbeHandle<'a> {
@@ -185,6 +221,11 @@ pub enum Command {
     },
     /// Réactive la piste audio externe déjà chargée pour la vidéo en cours (lot Son 0.5).
     SelectExternalAudio,
+    /// Simule la perte du GPU dans ce processus (#26).
+    #[cfg(feature = "test-hooks")]
+    LoseGpu,
+    /// Relit l'image affichee a la taille d'origine corrigee du SAR (issue #75) : hors fil d'interface.
+    Capture(Sender<Result<utsushi_render::Capture, RenderError>>),
     Shutdown,
 }
 
@@ -224,6 +265,9 @@ impl std::fmt::Debug for Command {
                 .field("session_serial", session_serial)
                 .finish_non_exhaustive(),
             Self::SelectExternalAudio => f.write_str("SelectExternalAudio"),
+            #[cfg(feature = "test-hooks")]
+            Self::LoseGpu => f.write_str("LoseGpu"),
+            Self::Capture(_) => f.write_str("Capture"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -414,11 +458,13 @@ struct SeekState {
     pool_ready: bool,
     gate: SeekGate,
     pending_seek: Option<i64>,
+    /// `pending_seek` ne fait que rendre la dernière image d'une vidéo finie, après une perte du GPU (#26).
+    stays_ended: bool,
 }
 
 impl SeekState {
     fn new() -> Self {
-        Self { pool_ready: false, gate: SeekGate::new(), pending_seek: None }
+        Self { pool_ready: false, gate: SeekGate::new(), pending_seek: None, stays_ended: false }
     }
 
     fn is_pool_ready(&self) -> bool {
@@ -435,11 +481,17 @@ impl SeekState {
     }
 
     fn request_seek(&mut self, target_us: i64) -> Option<i64> {
+        self.stays_ended = false;
         if !self.pool_ready {
             self.pending_seek = Some(target_us);
             return None;
         }
         self.gate.request(target_us)
+    }
+
+    /// Saut demandé et pas encore envoyé au fils : le dernier l'emporte.
+    fn waiting(&self) -> Option<i64> {
+        self.pending_seek.or(self.gate.pending())
     }
 
     fn on_pool_ready(&mut self) -> Option<i64> {
@@ -676,7 +728,9 @@ fn external_audio_error_kind(kind: ErrorKind) -> ErrorKind {
 
 struct Play<C = Child, D = DemuxChild, S: AudioControl = AudioThread> {
     child: C,
-    video_codec: Option<Codec>,
+    /// Ce que la sonde a dit du fichier et de l'image : référence des contrôles du pool annoncé par le décodeur.
+    container: Container,
+    video: VideoInfo,
     packet_channel: Option<PacketPair<D>>,
     audio: Option<S>,
     /// Bascule automatique vers la piste audio suivante tant que rien n'a joué (R4).
@@ -808,6 +862,7 @@ struct Worker {
     sink: Sink,
     supervisor: std::sync::Arc<Supervisor>,
     renderer: Option<Renderer>,
+    gpu_recovery: GpuRecovery,
     size: (u32, u32),
     phase: Phase,
     serial: u32,
@@ -834,6 +889,7 @@ impl Worker {
             sink,
             supervisor,
             renderer: None,
+            gpu_recovery: GpuRecovery::default(),
             size,
             phase: Phase::Idle,
             serial: 0,
@@ -994,6 +1050,17 @@ impl Worker {
                     self.fail(kind);
                 }
             }
+            #[cfg(feature = "test-hooks")]
+            Command::LoseGpu => {
+                if let Some(renderer) = &self.renderer {
+                    renderer.remove_device_for_test();
+                }
+            }
+            Command::Capture(reply) => {
+                let result =
+                    self.renderer.as_mut().ok_or(RenderError::NothingToShow).and_then(Renderer::capture_display);
+                let _ = reply.send(result);
+            }
             Command::Shutdown => return false,
         }
         true
@@ -1071,6 +1138,7 @@ impl Worker {
 
     fn begin_decode(&mut self, analysis: Analysis, info: &ProbeInfo) -> Result<(), ErrorKind> {
         drop(analysis.child);
+        let video = info.video.clone().ok_or(ErrorKind::Unsupported)?;
         let luid = self.ensure_renderer()?.luid();
         let (child, packet_channel) = if uses_packet_channel(info) {
             let hevc_store_dir = if info.video.as_ref().is_some_and(|v| v.codec == Codec::Hevc) {
@@ -1163,7 +1231,8 @@ impl Worker {
         let initial_multichannel = audio_tracks.active_is_multichannel();
         self.phase = Phase::Playing(Box::new(Play {
             child,
-            video_codec: info.video.as_ref().map(|v| v.codec),
+            container: info.container,
+            video,
             packet_channel,
             audio,
             audio_retry,
@@ -1248,6 +1317,10 @@ impl Worker {
 
     #[allow(unsafe_code)]
     fn ensure_renderer(&mut self) -> Result<&mut Renderer, ErrorKind> {
+        if self.gpu_lost() {
+            // À détruire avant d'en créer un autre : tant qu'une référence reste, D3D12 rend le même périphérique perdu.
+            self.renderer = None;
+        }
         if self.renderer.is_none() {
             // SAFETY : la fenêtre fille de la vidéo vit sur le fil de l'interface et survit au moteur : l'interface
             // arrête le moteur (jointure) avant de la détruire.
@@ -1303,9 +1376,10 @@ impl Worker {
         let luid = self.ensure_renderer()?.luid();
         let packet_hevc_dir = if let Phase::Playing(play) = &mut self.phase {
             play.child.stop();
-            play.packet_channel.take().map(|mut pair| {
+            // La paire reste en place jusqu'à son remplacement : un nouvel essai après un échec en a besoin.
+            play.packet_channel.as_mut().map(|pair| {
                 pair.demux.stop();
-                pair.hevc_store_dir
+                pair.hevc_store_dir.clone()
             })
         } else {
             None
@@ -1379,21 +1453,60 @@ impl Worker {
         }
     }
 
-    fn fail(&mut self, kind: ErrorKind) {
+    fn gpu_lost(&self) -> bool {
+        self.renderer.as_ref().is_some_and(Renderer::is_device_lost)
+    }
+
+    /// Recrée le rendu et relance le décodage au même endroit (#26). Le fils de décodage repart aussi : ses textures
+    /// partagées et son décodeur matériel dépendaient du GPU perdu. `false` : limite d'essais atteinte.
+    fn recover_gpu(&mut self) -> bool {
+        let mut recovery = std::mem::take(&mut self.gpu_recovery);
+        let recovered = recovery.run(|| {
+            let Phase::Playing(play) = &self.phase else { return false };
+            let (target_us, paused) = (play.restart_target_us(), play.paused);
+            if self.recycle_decode_child().is_err() {
+                return false;
+            }
+            if let Phase::Playing(play) = &mut self.phase {
+                play.restart_at(target_us, paused);
+            }
+            true
+        });
+        self.gpu_recovery = recovery;
+        recovered
+    }
+
+    /// La perte du GPU se manifeste par n'importe quelle erreur (rendu, décodeur, délai) : c'est l'état du
+    /// périphérique qui la fait reconnaître, pas `kind`.
+    fn fail(&mut self, mut kind: ErrorKind) {
+        let gave_up = matches!(self.phase, Phase::Playing(_)) && self.gpu_lost();
+        if gave_up {
+            if self.recover_gpu() {
+                return;
+            }
+            kind = ErrorKind::DisplayFault;
+        }
         self.close_session();
+        if gave_up {
+            // Un rendu perdu ne sert plus : le prochain fichier le recrée.
+            self.renderer = None;
+        }
         (self.sink)(Event::Failed { error: UserError::new(kind), serial: self.serial });
     }
 
     fn fail_render(&mut self, error: &RenderError) {
-        let kind = map::kind_of_render(error);
-        if matches!(error, RenderError::DeviceLost(_) | RenderError::Gpu(_)) {
-            // Le périphérique est perdu : le prochain fichier recrée le rendu.
+        if self.gpu_lost() {
+            if !matches!(self.phase, Phase::Playing(_)) {
+                // Rien ne joue : le prochain fichier recrée le rendu.
+                self.renderer = None;
+                return;
+            }
+        } else if matches!(error, RenderError::Gpu(_)) {
+            // Rendu inutilisable : le prochain fichier le recrée.
             self.retire_session_audio();
             self.renderer = None;
-            (self.sink)(Event::Failed { error: UserError::new(kind), serial: self.serial });
-        } else {
-            self.fail(kind);
         }
+        self.fail(map::kind_of_render(error));
     }
 
     fn fail_play(&mut self, stop: Stop) {
@@ -1496,6 +1609,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     ) -> Result<(), Stop> {
         self.poll_demux()?;
         self.poll_audio(sink, serial);
+        self.check_something_plays()?;
         match self.child.next_event(wait) {
             None => {}
             Some(ChildEvent::Failed(failure)) => return Err(self.attribute_decode_failure(&failure)),
@@ -2055,13 +2169,13 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// `DecoderStopped`), même si l'EOF arrive avant que Windows ne signale la fin du processus (CF2d.3-3).
     fn attribute_decode_failure(&mut self, decode_failure: &utsushi_process::Failure) -> Stop {
         let Some(pair) = self.packet_channel.as_mut() else {
-            return Stop::Kind(map::kind_of_failure_for_codec(decode_failure, self.video_codec));
+            return Stop::Kind(map::kind_of_failure_for_codec(decode_failure, Some(self.video.codec)));
         };
         while let Some(ev) = pair.demux.next_event(Duration::ZERO) {
             match ev {
                 ChildEvent::Failed(utsushi_process::Failure::Exited(0)) => self.demux_finished = true,
                 ChildEvent::Failed(demux_failure) => {
-                    return Stop::Kind(map::kind_of_failure_for_codec(&demux_failure, self.video_codec));
+                    return Stop::Kind(map::kind_of_failure_for_codec(&demux_failure, Some(self.video.codec)));
                 }
                 ChildEvent::Message(Message::Probe(_)) => {}
                 ChildEvent::Message(_) => return Stop::Kind(ErrorKind::DecoderFault),
@@ -2070,7 +2184,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if pair.demux.has_exited() && !self.demux_finished && pair.demux.exit_code() != Some(0) {
             return Stop::Kind(ErrorKind::DecoderStopped);
         }
-        Stop::Kind(map::kind_of_failure_for_codec(decode_failure, self.video_codec))
+        Stop::Kind(map::kind_of_failure_for_codec(decode_failure, Some(self.video.codec)))
     }
 
     /// Supervise le fils `utsushi-analyze-child --demux-stream` en mode canal de paquets v1 :
@@ -2090,7 +2204,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
                 ChildEvent::Message(Message::Probe(_)) => {}
                 ChildEvent::Failed(utsushi_process::Failure::Exited(0)) => self.demux_finished = true,
                 ChildEvent::Failed(failure) => {
-                    return Err(Stop::Kind(map::kind_of_failure_for_codec(&failure, self.video_codec)));
+                    return Err(Stop::Kind(map::kind_of_failure_for_codec(&failure, Some(self.video.codec))));
                 }
                 ChildEvent::Message(_) => return Err(Stop::Kind(ErrorKind::DecoderFault)),
             }
@@ -2120,6 +2234,29 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.pending_steps = 0;
         self.child_stepping = false;
         self.confirmed_fence = 0;
+    }
+
+    /// Où reprendre après une perte du GPU : le dernier saut demandé, sinon la dernière image montrée.
+    fn restart_target_us(&self) -> i64 {
+        self.seek.waiting().unwrap_or(self.resume_target_us)
+    }
+
+    /// Après [`Self::recycle_with`] : reprend à `target_us`, en pause ou non. Le saut part dès que le nouveau fils est
+    /// prêt et ramène le son, qui a continué pendant la relance, au même endroit que l'image. Une vidéo finie le reste,
+    /// sans son, sauf si un saut était demandé.
+    fn restart_at(&mut self, target_us: i64, paused: bool) {
+        self.paused = paused;
+        self.open_start_us = target_us;
+        self.resume_target_us = target_us;
+        self.seek = SeekState::new();
+        self.seek.pending_seek = Some(target_us);
+        self.seek.stays_ended = self.ended_sent;
+        if self.ended_sent {
+            self.held_after_end = true;
+            if let Some(audio) = self.audio.as_mut() {
+                audio.set_paused(true);
+            }
+        }
     }
 
     fn on_message(
@@ -2171,7 +2308,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     }
 
     fn on_pool(&mut self, pool: &PoolInit, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
-        map::check_pool(pool).map_err(Stop::Kind)?;
+        map::check_pool(pool, self.container, &self.video).map_err(Stop::Kind)?;
         let report = renderer.import_pool(pool, self.child.source_process())?;
         self.matrix = Some((report.width, report.height, report.matrix.matrix, report.matrix.must_be_reported()));
         self.aspect = display_aspect(report.width, report.height, self.sar);
@@ -2222,10 +2359,20 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
             }
             self.seek_pending_present = false;
         }
-        Ok(())
+        self.check_something_plays()
+    }
+
+    /// Lu depuis le début sans une seule image, et sans son : fichier illisible, pas une fin de lecture. Relu à
+    /// chaque pas : le son peut être refusé ou perdu après la fin de l'image.
+    fn check_something_plays(&self) -> Result<(), Stop> {
+        let no_image = self.eos && !self.started && self.resume_target_us == 0;
+        let no_sound = self.audio.is_none() && self.pending_audio_swap.is_none() && self.queued_audio_swap.is_none();
+        if no_image && no_sound { Err(Stop::Kind(ErrorKind::Corrupt)) } else { Ok(()) }
     }
 
     fn request_seek(&mut self, target_us: i64, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
+        // Même mémorisé jusqu'au pool : une perte du GPU d'ici là ne doit pas ramener à la fin.
+        self.ended_sent = false;
         if let Some(target) = self.seek.request_seek(target_us) {
             return self.begin_seek(target, renderer);
         }
@@ -2564,6 +2711,8 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
     /// Abandonne les textures tenues puis demande la nouvelle position au décodeur (C3 : il jette ses images
     /// antérieures à la cible, et le principal jette celles de l'époque précédente).
     fn begin_seek(&mut self, target_us: i64, renderer: &mut impl VideoRenderer) -> Result<(), Stop> {
+        // Avant tout échec possible : une perte du GPU ici reprend à la cible demandée.
+        self.resume_target_us = target_us.max(0);
         renderer.quiesce_for_seek()?;
         self.epoch = self.epoch.wrapping_add(1);
         // Un seek de l'utilisateur est précis (C3) ; le mode image clé servira aux grands sauts (lots suivants).
@@ -2571,16 +2720,17 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         if let Some(pair) = self.packet_channel.as_mut() {
             pair.demux.seek(self.epoch, SeekMode::Precise, target_us)?;
         }
-        let was_held = std::mem::take(&mut self.held_after_end);
+        let stays_ended = std::mem::take(&mut self.seek.stays_ended);
+        let was_held = std::mem::replace(&mut self.held_after_end, stays_ended);
+        let paused = self.paused || stays_ended;
         let percent = self.pacer.rate_percent();
-        match self.speed_mute.seek_with_delay(percent, target_us, self.paused, self.audio.as_mut(), self.audio_delay_us)
-        {
+        match self.speed_mute.seek_with_delay(percent, target_us, paused, self.audio.as_mut(), self.audio_delay_us) {
             Ok(was_rejoining) => {
                 if !was_rejoining
                     && was_held
                     && let Some(audio) = self.audio.as_mut()
                 {
-                    audio.set_paused(self.speed_mute.paused(self.paused));
+                    audio.set_paused(self.speed_mute.paused(paused));
                 }
             }
             Err(kind) => self.drop_audio(kind),
@@ -2590,7 +2740,7 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         }
         self.queue.clear();
         self.eos = false;
-        self.ended_sent = false;
+        self.ended_sent = stays_ended;
         self.pacer.reset();
         self.audio_sync.reset();
         self.audio_tail.reset();
@@ -2600,7 +2750,6 @@ impl<C: DecodeChild, D: DemuxPeer, S: AudioControl> Play<C, D, S> {
         self.pending_steps = 0;
         self.child_stepping = false;
         self.last_shown_pts = None;
-        self.resume_target_us = target_us.max(0);
         self.announce_position = true;
         Ok(())
     }
@@ -2881,6 +3030,18 @@ mod probe_open_tests {
         assert!(res.is_ok());
         assert!(!used_nowait, "open_nowait ne doit pas etre appele quand acces aleatoire echoue");
         assert!(used_normal, "open normal doit etre appele en repli quand acces aleatoire echoue");
+    }
+}
+
+#[cfg(test)]
+fn test_video() -> VideoInfo {
+    VideoInfo {
+        width: 640,
+        height: 360,
+        codec: Codec::H264,
+        pixel_format: utsushi_ipc::PixelFormat::Unknown,
+        sar: None,
+        rotation: utsushi_ipc::Rotation::Deg0,
     }
 }
 
@@ -3270,7 +3431,8 @@ mod recyclage_fils_tests {
         });
         Play {
             child,
-            video_codec: None,
+            container: Container::Mkv,
+            video: test_video(),
             packet_channel: None,
             audio: None,
             audio_retry: None,
@@ -3323,7 +3485,24 @@ mod recyclage_fils_tests {
         }
     }
 
-    fn test_pool_init() -> PoolInit {
+    /// #215 : le pool contredit la sonde ; il est refusé avant que le rendu n'ouvre la moindre poignée.
+    #[test]
+    fn given_a_pool_that_contradicts_the_probe_when_announced_then_it_is_refused_before_any_import() {
+        let sink: Sink = Box::new(|_| {});
+        for pool in [
+            PoolInit { pixel_format: PixelFormat::P010, ..test_pool_init() },
+            PoolInit { width: 1280, height: 720, ..test_pool_init() },
+        ] {
+            let mut play = test_play(FakeChild::default(), false);
+            // Un import tenté donnerait une autre erreur (`HandleRejected`).
+            let mut renderer = FakeRenderer::new([], false);
+            renderer.reject_handles = true;
+            let refused = play.on_message(Message::PoolInit(pool), &mut renderer, &sink, 1);
+            assert!(matches!(refused, Err(Stop::Kind(ErrorKind::Unsupported))), "pool importé malgré la sonde");
+        }
+    }
+
+    pub(super) fn test_pool_init() -> PoolInit {
         PoolInit {
             epoch: 1,
             luid: 1,
@@ -3445,6 +3624,83 @@ mod recyclage_fils_tests {
         play.present(&mut renderer, &sink, 9, Instant::now()).expect("present");
         assert!(!renderer.preserved);
         assert_eq!(*events.lock().expect("events"), vec![Event::Position { us: 25_000_000, serial: 9 }]);
+    }
+
+    // --- #26 : perte du GPU --------------------------------------------------------------------------------------------
+
+    #[test]
+    fn given_a_gpu_that_never_comes_back_when_recovering_then_the_attempts_stop_at_the_limit() {
+        let mut recovery = GpuRecovery::default();
+        let mut attempts = 0;
+        let mut last_attempt = Instant::now();
+        assert!(!recovery.run(|| {
+            attempts += 1;
+            last_attempt = Instant::now();
+            false
+        }));
+        assert_eq!(attempts, GPU_RECOVERIES);
+        assert!(last_attempt.elapsed() < GPU_RETRY_DELAY, "aucune attente après le dernier essai manqué");
+        assert!(!recovery.run(|| panic!("aucun essai de plus dans la même minute")));
+    }
+
+    #[test]
+    fn given_the_limit_reached_when_the_window_has_passed_then_a_new_loss_can_be_recovered() {
+        let mut recovery = GpuRecovery::default();
+        let start = Instant::now();
+        for _ in 0..GPU_RECOVERIES {
+            assert!(recovery.allow(start));
+        }
+        assert!(!recovery.allow(start + GPU_RECOVERY_WINDOW - Duration::from_millis(1)));
+        assert!(recovery.allow(start + GPU_RECOVERY_WINDOW));
+    }
+
+    #[test]
+    fn given_a_gpu_that_comes_back_at_the_second_attempt_when_recovering_then_it_succeeds() {
+        let mut results = [false, true].into_iter();
+        assert!(GpuRecovery::default().run(|| results.next().expect("deux essais au plus")));
+    }
+
+    /// Perte pendant la lecture : le nouveau fils reçoit la position de la dernière image montrée et la lecture n'est pas
+    /// mise en pause (contrairement au recyclage, qui n'arrive qu'en pause).
+    #[test]
+    fn given_a_playing_video_when_restarted_after_a_loss_then_the_new_child_starts_at_the_last_shown_image() {
+        let mut play = test_play(FakeChild::default(), false);
+        play.seek.on_pool_ready();
+        play.epoch = 4;
+        play.resume_target_us = 9_000_000;
+        play.queue.push_back(Frame { slot: 0, fence_val: 9, pts_us: 9_040_000 });
+
+        let target = play.restart_target_us();
+        play.recycle_with(FakeChild::default());
+        play.restart_at(target, false);
+        assert!(!play.paused && play.queue.is_empty());
+        assert_eq!(play.open_start_us, 9_000_000);
+
+        // Perte suivante avant la première image : même position.
+        assert_eq!(play.restart_target_us(), 9_000_000);
+
+        let mut renderer = FakeRenderer::new([Presented::Yes], false);
+        let sink: Sink = Box::new(|_| {});
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+        assert_eq!(play.child.sent, vec![Message::Seek { epoch: 2, mode: SeekMode::Precise, target_us: 9_000_000 }]);
+        assert_eq!(play.restart_target_us(), 9_000_000);
+    }
+
+    #[test]
+    fn given_seeks_in_flight_when_the_gpu_is_lost_then_the_last_requested_target_is_kept() {
+        let mut play = test_play(FakeChild::default(), true);
+        let mut renderer = FakeRenderer::new([], false);
+        play.seek.on_pool_ready();
+        play.request_seek(5_000_000, &mut renderer).expect("saut envoyé");
+        play.request_seek(20_000_000, &mut renderer).expect("saut en attente");
+        let target = play.restart_target_us();
+        assert_eq!(target, 20_000_000);
+        play.recycle_with(FakeChild::default());
+        play.restart_at(target, true);
+        assert!(play.paused);
+        // Un saut demandé pendant la relance remplace le précédent.
+        play.request_seek(30_000_000, &mut renderer).expect("saut mémorisé");
+        assert_eq!(play.restart_target_us(), 30_000_000);
     }
 
     #[test]
@@ -3639,6 +3895,35 @@ mod recyclage_fils_tests {
     }
 
     #[test]
+    fn given_a_stream_without_any_image_when_it_ends_then_corrupt_and_never_a_silent_end() {
+        for start_us in [0, 8_000_000] {
+            let mut play = opened_at(start_us);
+            let (sink, events) = collecting_sink();
+            let mut renderer = FakeRenderer::new([], false);
+            play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+            if start_us > 0 {
+                // Rien après la position d'ouverture : on repart d'abord du début (D2).
+                play.on_message(Message::Eos { epoch: 1 }, &mut renderer, &sink, 1).expect("retour au début");
+            }
+            let end = play.on_message(Message::Eos { epoch: play.epoch }, &mut renderer, &sink, 1);
+            assert!(matches!(end, Err(Stop::Kind(ErrorKind::Corrupt))), "ouverture à {start_us}");
+            assert!(events.lock().expect("events").is_empty());
+        }
+    }
+
+    #[test]
+    fn given_a_seek_past_the_end_before_the_first_image_when_it_ends_then_ended_and_no_error() {
+        let mut play = opened_at(0);
+        let (sink, events) = collecting_sink();
+        let mut renderer = FakeRenderer::new([], false);
+        play.on_message(Message::PoolInit(test_pool_init()), &mut renderer, &sink, 1).expect("PoolInit");
+        play.request_seek(25_000_000, &mut renderer).expect("seek");
+        play.on_message(Message::Eos { epoch: 2 }, &mut renderer, &sink, 1).expect("Eos");
+        play.present(&mut renderer, &sink, 1, Instant::now()).expect("present");
+        assert_eq!(*events.lock().expect("events"), vec![Event::Ended]);
+    }
+
+    #[test]
     fn given_a_start_position_when_the_first_image_is_shown_then_started_and_position_report_it() {
         let mut play = opened_at(8_000_000);
         let (sink, events) = collecting_sink();
@@ -3774,7 +4059,8 @@ mod recyclage_fils_tests {
         let file = File::open(std::env::current_exe().expect("exe")).expect("open exe");
         Play {
             child: FakeChild { signaled: Vec::new(), sent: Vec::new(), events: decode_events.into_iter().collect() },
-            video_codec: None,
+            container: Container::Mkv,
+            video: test_video(),
             packet_channel: Some(PacketPair { demux, decode_pipe: None, hevc_store_dir: None }),
             audio: None,
             audio_retry: None,
@@ -4542,7 +4828,8 @@ mod son_s3_tests {
         let _ = seek.on_pool_ready();
         Play {
             child: ScriptedChild::default(),
-            video_codec: None,
+            container: Container::Mkv,
+            video: test_video(),
             packet_channel: None,
             audio: Some(audio),
             audio_retry: None,
@@ -4602,6 +4889,25 @@ mod son_s3_tests {
             Box::new(move |event| events.lock().expect("events").push(event))
         };
         (sink, events)
+    }
+
+    #[test]
+    fn given_a_stream_without_any_image_but_a_sound_when_it_ends_then_the_sound_goes_on_until_it_is_lost() {
+        let mut play = make_play_with_scripted_audio(ScriptedAudio { blocks: 5, ..Default::default() });
+        play.started = false;
+        let (sink, events) = test_sink();
+        let mut renderer = SimpleRenderer { shown: Vec::new() };
+        let origin = Instant::now();
+        play.on_message(Message::Eos { epoch: 1 }, &mut renderer, &sink, 1).expect("le son reste");
+        for _ in 0..50 {
+            play.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO).expect("le son continue");
+        }
+        assert_eq!(play.audio.as_ref().expect("son").calls, Vec::<String>::new(), "ni pause, ni saut");
+        assert_eq!(*events.lock().expect("events"), vec![Event::Ended]);
+
+        play.audio.as_mut().expect("son").fail_poll = true;
+        let end = play.step_once(&mut renderer, &sink, 1, origin, Duration::ZERO);
+        assert!(matches!(end, Err(Stop::Kind(ErrorKind::Corrupt))), "ni image ni son");
     }
 
     #[test]
@@ -4778,6 +5084,54 @@ mod son_s3_tests {
     fn seek_back(play: &mut Play<ScriptedChild, DemuxChild, ScriptedAudio>) {
         let mut renderer = super::recyclage_fils_tests::FakeRenderer::new([], true);
         play.begin_seek(10_000_000, &mut renderer).expect("saut");
+    }
+
+    /// #26. GIVEN une vidéo terminée WHEN le GPU est perdu, même deux fois THEN la dernière image revient sans second
+    /// `Ended` ni son ; un saut demandé avant ou après la reprise relance la lecture, qui se termine normalement.
+    #[test]
+    fn given_the_picture_ended_when_the_gpu_is_lost_then_it_stays_ended_and_silent_until_the_next_seek() {
+        const LAST_US: i64 = 59_960_000;
+        for (losses, seeks_while_restarting) in [(1, false), (2, false), (1, true), (2, true)] {
+            let context = format!("{losses} perte(s), saut pendant la reprise : {seeks_while_restarting}");
+            let mut play = play_ended_with_three_tracks();
+            play.resume_target_us = LAST_US;
+            let (sink, events) = test_sink();
+            let ended = |events: &Mutex<Vec<Event>>| {
+                events.lock().expect("events").iter().filter(|e| matches!(e, Event::Ended)).count()
+            };
+            let mut renderer =
+                super::recyclage_fils_tests::FakeRenderer::new([Presented::Yes, Presented::Yes, Presented::Yes], true);
+            // Une image puis la fin du flux, pour l'époque du dernier saut envoyé.
+            let last_image = |play: &mut Play<_, _, _>, renderer: &mut _, pts_us| {
+                let epoch = play.epoch;
+                let frame = Message::FrameReady { epoch, slot: 0, fence_val: 1, pts_us };
+                play.on_message(frame, renderer, &sink, 1).expect("image");
+                play.present(renderer, &sink, 1, Instant::now()).expect("affichage");
+                play.on_message(Message::Eos { epoch }, renderer, &sink, 1).expect("fin");
+                play.present(renderer, &sink, 1, Instant::now()).expect("fin affichée");
+            };
+            for loss in 1..=losses {
+                let (target_us, paused) = (play.restart_target_us(), play.paused);
+                play.recycle_with(ScriptedChild::default());
+                play.restart_at(target_us, paused);
+                if loss == 1 && seeks_while_restarting {
+                    play.request_seek(10_000_000, &mut renderer).expect("saut mémorisé");
+                }
+            }
+            let pool = super::recyclage_fils_tests::test_pool_init();
+            play.on_message(Message::PoolInit(pool), &mut renderer, &sink, 1).expect("PoolInit");
+            if !seeks_while_restarting {
+                last_image(&mut play, &mut renderer, LAST_US);
+                assert_eq!(ended(&events), 0, "{context} : second Ended");
+                let silent = calls(&mut play);
+                assert!(!silent.contains(&"pause false".to_owned()), "{context} : {silent:?}");
+                assert!(silent.contains(&"pause true".to_owned()), "{context} : {silent:?}");
+                play.request_seek(10_000_000, &mut renderer).expect("saut");
+            }
+            assert_eq!(calls(&mut play).last().map(String::as_str), Some("pause false"), "{context}");
+            last_image(&mut play, &mut renderer, 10_000_000);
+            assert_eq!(ended(&events), 1, "{context} : la lecture relancée se termine");
+        }
     }
 
     #[test]
@@ -5907,7 +6261,8 @@ mod son_s3_tests {
         let _ = seek.on_pool_ready();
         Play {
             child: SimpleVideoChild { events: video_events.into_iter().collect() },
-            video_codec: None,
+            container: Container::Mkv,
+            video: test_video(),
             packet_channel: None,
             audio: Some(audio),
             audio_retry: None,
@@ -6123,7 +6478,8 @@ mod son_s3_tests {
                     ChildEvent::Message(Message::FrameReady { epoch: 2, slot: 1, fence_val: 2, pts_us: 1_500_000 }),
                 ]),
             },
-            video_codec: None,
+            container: Container::Mkv,
+            video: test_video(),
             packet_channel: None,
             audio: None,
             audio_retry: None,
@@ -6214,7 +6570,8 @@ mod son_s3_tests {
                     ChildEvent::Message(Message::FrameReady { epoch: 1, slot: 1, fence_val: 2, pts_us: 33_333 }),
                 ]),
             },
-            video_codec: None,
+            container: Container::Mkv,
+            video: test_video(),
             packet_channel: None,
             audio: None,
             audio_retry: None,
@@ -7401,7 +7758,8 @@ mod son_s3_tests {
     ) -> Play<ScriptedChild, DemuxChild, TrackedAudio> {
         Play {
             child: ScriptedChild::default(),
-            video_codec: None,
+            container: Container::Mkv,
+            video: test_video(),
             packet_channel: None,
             audio: initial_audio,
             audio_retry: None,
@@ -8485,6 +8843,7 @@ mod son_s3_tests {
             clear_voices_db: 5,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Strong,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(active_processing);
 
@@ -8525,6 +8884,7 @@ mod son_s3_tests {
             clear_voices_db: 4,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Light,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(initial_proc);
         play.request_open_external_audio(dummy_ro_file("ext-change"), "ZZ-TEST-change.flac".into(), &sink, 1);
@@ -8536,6 +8896,7 @@ mod son_s3_tests {
             clear_voices_db: 6,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Strong,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(updated_proc);
         assert_eq!(
@@ -8591,6 +8952,7 @@ mod son_s3_tests {
             clear_voices_db: 3,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Medium,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(desired);
 
@@ -8625,6 +8987,7 @@ mod son_s3_tests {
             clear_voices_db: 6,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Strong,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(updated);
         first_flag.store(true, Ordering::Release);
@@ -8698,6 +9061,7 @@ mod son_s3_tests {
             clear_voices_db: 4,
             night_mode: true,
             night_strength: utsushi_audio::NightStrength::Medium,
+            equalizer_db: [0; 5],
         };
         play.set_audio_processing(proc);
 

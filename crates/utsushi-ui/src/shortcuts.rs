@@ -92,6 +92,13 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
         ActionId::VolumeUp
         | ActionId::VolumeDown
         | ActionId::ToggleMute
+        | ActionId::Equalizer
+        | ActionId::CloseEqualizer
+        | ActionId::EqualizerBandUp
+        | ActionId::EqualizerBandDown
+        | ActionId::EqualizerBandUpMore
+        | ActionId::EqualizerBandDownMore
+        | ActionId::EqualizerBandZero
         | ActionId::NextAudioTrack
         | ActionId::AudioDelayMinus
         | ActionId::AudioDelayPlus
@@ -127,6 +134,10 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
         | ActionId::CloseFile
         | ActionId::Properties
         | ActionId::CloseProperties
+        | ActionId::CaptureImage
+        | ActionId::CopyImage
+        | ActionId::CancelCapturePrompt
+        | ActionId::CycleCapturePromptFocus
         | ActionId::TogglePlaylist
         | ActionId::TogglePlaylistShuffle
         | ActionId::ClosePlaylist
@@ -134,7 +145,14 @@ pub fn group_of(action: ActionId) -> ShortcutGroup {
         | ActionId::PlaylistDown
         | ActionId::PlaylistFirst
         | ActionId::PlaylistLast
-        | ActionId::PlaylistPlay => ShortcutGroup::Files,
+        | ActionId::PlaylistPlay
+        | ActionId::ToggleChapters
+        | ActionId::CloseChapters
+        | ActionId::ChaptersUp
+        | ActionId::ChaptersDown
+        | ActionId::ChaptersFirst
+        | ActionId::ChaptersLast
+        | ActionId::ChaptersPlay => ShortcutGroup::Files,
     }
 }
 

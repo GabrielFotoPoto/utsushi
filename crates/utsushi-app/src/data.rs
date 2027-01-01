@@ -11,9 +11,9 @@ use utsushi_ui::menu::IntroMenu;
 
 use utsushi_store::intro;
 use utsushi_store::prefs::{
-    AUDIO_DELAY_STEPS_MS, MAX_AUDIO_CLEAR_VOICES_DB, MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE, MIN_AUDIO_CLEAR_VOICES_DB,
-    MIN_SUBTITLE_SIZE, NightStrength, SubtitleBackColor, SubtitleChoice, SubtitleFill, SubtitleKind, SubtitleLanguage,
-    SubtitlePosition, SubtitleStyle, SubtitleTextColor,
+    AUDIO_DELAY_STEPS_MS, EqualizerSetting, MAX_AUDIO_CLEAR_VOICES_DB, MAX_SUBTITLE_MARGIN, MAX_SUBTITLE_SIZE,
+    MIN_AUDIO_CLEAR_VOICES_DB, MIN_SUBTITLE_SIZE, NightStrength, SubtitleBackColor, SubtitleChoice, SubtitleFill,
+    SubtitleKind, SubtitleLanguage, SubtitlePosition, SubtitleStyle, SubtitleTextColor,
 };
 use utsushi_store::{
     ColorChoice, Event, ExclusionError, Language, NotWritten, Preferences, PrefsFault, SaveOutcome, Store, StoreError,
@@ -106,6 +106,8 @@ pub enum Change {
     StartFullscreen(bool),
     /// Aimantation aux bords des écrans et des fenêtres.
     MagneticEdges(bool),
+    /// Repères de chapitres sur la barre de position (#76).
+    ChapterMarkers(bool),
     /// Style des sous-titres texte (lot ST.12) : taille en dixièmes de pour cent, couleurs, fond, position, marge.
     SubtitleSize(u8),
     SubtitleColor(SubtitleTextColor),
@@ -128,6 +130,7 @@ pub enum Change {
     AudioNightMode(bool),
     /// Force du mode nuit.
     AudioNightStrength(NightStrength),
+    AudioEqualizer(EqualizerSetting),
     /// Pas du décalage audio en ms (10, 25, 50 ou 100) ; le décalage lui-même n'est jamais retenu.
     AudioDelayStep(u16),
     /// « Réinitialiser le style » : le style revient au défaut (la langue préférée n'est pas touchée).
@@ -167,6 +170,7 @@ impl Change {
             "always-on-top" => flag().map(Change::AlwaysOnTop),
             "start-fullscreen" => flag().map(Change::StartFullscreen),
             "magnetic-edges" => flag().map(Change::MagneticEdges),
+            "chapter-markers" => flag().map(Change::ChapterMarkers),
             "sub-size" => u8::try_from(value)
                 .ok()
                 .filter(|v| (MIN_SUBTITLE_SIZE..=MAX_SUBTITLE_SIZE).contains(v))
@@ -233,6 +237,7 @@ impl Change {
             Change::AlwaysOnTop(on) => prefs.always_on_top = on,
             Change::StartFullscreen(on) => prefs.start_fullscreen = on,
             Change::MagneticEdges(on) => prefs.magnetic_edges = on,
+            Change::ChapterMarkers(on) => prefs.show_chapter_markers = on,
             Change::SubtitleSize(size) => prefs.subtitle.size = size,
             Change::SubtitleColor(color) => prefs.subtitle.color = color,
             Change::SubtitleFill(fill) => prefs.subtitle.fill = fill,
@@ -263,6 +268,7 @@ impl Change {
             Change::AudioClearVoicesDb(db) => prefs.audio_clear_voices_db = db,
             Change::AudioNightMode(on) => prefs.audio_night_mode = on,
             Change::AudioNightStrength(strength) => prefs.audio_night_strength = strength,
+            Change::AudioEqualizer(setting) => prefs.audio_equalizer = setting.normalized(),
             Change::AudioDelayStep(step) => prefs.audio_delay_step_ms = step,
             Change::SubtitleReset => prefs.subtitle = SubtitleStyle::default(),
         }
@@ -435,6 +441,8 @@ pub struct Data {
     session_subtitles: Option<(Option<SubtitleLanguage>, Option<SubtitleChoice>)>,
     /// Langue audio retenue en mémoire seulement (mode privé, dossier exclu, préférences refusées).
     session_audio_language: Option<SubtitleLanguage>,
+    /// Réglage d'égaliseur entendu mais pas encore écrit (les bandes changent par rafales).
+    pending_equalizer: Option<EqualizerSetting>,
 }
 
 impl Data {
@@ -445,6 +453,7 @@ impl Data {
             is_held_elsewhere: false,
             session_subtitles: None,
             session_audio_language: None,
+            pending_equalizer: None,
         }
     }
 
@@ -456,6 +465,7 @@ impl Data {
             is_held_elsewhere: false,
             session_subtitles: None,
             session_audio_language: None,
+            pending_equalizer: None,
         }
     }
 
@@ -479,6 +489,7 @@ impl Data {
             is_held_elsewhere: true,
             session_subtitles: None,
             session_audio_language: None,
+            pending_equalizer: None,
         }
     }
 
@@ -496,12 +507,26 @@ impl Data {
         if let Some(language) = self.session_audio_language {
             prefs.audio_language = Some(language);
         }
+        if let Some(setting) = self.pending_equalizer {
+            prefs.audio_equalizer = setting;
+        }
         prefs
+    }
+
+    /// Le réglage vaut tout de suite pour la session ; [`Self::save_equalizer`] l'écrit.
+    pub fn preview_equalizer(&mut self, setting: EqualizerSetting) {
+        self.pending_equalizer = Some(setting.normalized());
+    }
+
+    /// Écrit le réglage en attente selon les règles des autres réglages ; `None` : rien n'attendait.
+    pub fn save_equalizer(&mut self) -> Option<Saved> {
+        let setting = self.pending_equalizer.take()?;
+        Some(self.apply(Change::AudioEqualizer(setting)))
     }
 
     /// La seule base de ce qui s'écrit.
     fn stored_preferences(&self) -> Preferences {
-        self.store.as_ref().map_or(self.memory, |store| *store.preferences())
+        self.store.as_ref().map_or_else(|| self.memory.clone(), |store| store.preferences().clone())
     }
 
     /// Un choix de sous-titres fait maintenant ne doit jamais rejoindre le disque : mode privé (ou sans dossier de
@@ -583,6 +608,18 @@ impl Data {
             .collect()
     }
 
+    /// Retient ou efface le dossier des captures d'image (issue #75), dans le respect du mode prive.
+    pub fn set_capture_dir(&mut self, dir: Option<PathBuf>) -> Saved {
+        let Some(store) = &mut self.store else {
+            self.memory.capture_dir = dir;
+            return Saved::NotSaved(NotSaved::PrivateMode);
+        };
+        match store.set_capture_dir(dir) {
+            Ok(outcome) => saved(outcome),
+            Err(_) => Saved::Failed,
+        }
+    }
+
     /// Applique un réglage à la session et l'écrit si les règles le permettent (C31).
     pub fn apply(&mut self, change: Change) -> Saved {
         if matches!(change, Change::SubtitleLanguage(_) | Change::SubtitleRemember(_)) {
@@ -641,6 +678,7 @@ impl Data {
     pub fn reset(&mut self, now: u64) -> bool {
         self.session_subtitles = None;
         self.session_audio_language = None;
+        self.pending_equalizer = None;
         match &mut self.store {
             Some(store) => store.reset_preferences(now).is_ok(),
             None => {
@@ -2320,6 +2358,91 @@ pub(crate) mod tests {
         assert_eq!(data.apply(Change::AudioDelayStep(100)), Saved::NotSaved(NotSaved::PrivateMode));
         assert_eq!(data.preferences().audio_delay_step_ms, 100);
         assert_eq!(dir.read("preferences.toml"), original);
+    }
+
+    #[test]
+    fn given_private_mode_when_the_equalizer_changes_then_the_sound_changes_and_nothing_is_written() {
+        let dir = TempDir::new();
+        let original = b"version = 4\nprivate_mode = true\ntheme = \"light\"\n";
+        dir.put("preferences.toml", original);
+        let mut data = dir.data(NOW);
+
+        assert_eq!(data.apply(Change::AudioEqualizer(EqualizerSetting::Bass)), Saved::NotSaved(NotSaved::PrivateMode));
+        let processing = crate::audio::AudioProcessing::from_prefs(&data.preferences());
+        assert_eq!(processing.equalizer_db, [5, 3, 0, 0, 0]);
+        assert_eq!(dir.read("preferences.toml"), original);
+    }
+
+    #[test]
+    fn given_an_equalizer_changed_in_private_mode_when_leaving_it_then_the_setting_is_saved_like_the_others() {
+        let dir = TempDir::new();
+        dir.put("preferences.toml", b"version = 4\nprivate_mode = true\n");
+        let mut data = dir.data(NOW);
+        data.apply(Change::AudioEqualizer(EqualizerSetting::Bass));
+
+        assert_eq!(data.apply(Change::Private(false)), Saved::Written);
+        drop(data);
+        assert_eq!(dir.data(NOW + DAY).preferences().audio_equalizer, EqualizerSetting::Bass);
+    }
+
+    #[test]
+    fn given_bands_moved_in_a_row_when_previewed_then_the_sound_follows_and_the_file_is_written_only_on_save() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        let before = dir.read("preferences.toml");
+
+        data.preview_equalizer(EqualizerSetting::Custom([1, 0, 0, 0, 0]));
+        data.preview_equalizer(EqualizerSetting::Custom([2, 0, 0, 0, 40]));
+        assert_eq!(data.preferences().audio_equalizer, EqualizerSetting::Custom([2, 0, 0, 0, 12]));
+        assert_eq!(dir.read("preferences.toml"), before);
+
+        assert_eq!(data.save_equalizer(), Some(Saved::Written));
+        assert_eq!(data.save_equalizer(), None);
+        drop(data);
+        assert_eq!(dir.data(NOW + DAY).preferences().audio_equalizer, EqualizerSetting::Custom([2, 0, 0, 0, 12]));
+    }
+
+    #[test]
+    fn given_an_equalizer_waiting_to_be_saved_when_the_settings_are_reset_then_it_is_dropped() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        data.preview_equalizer(EqualizerSetting::Bass);
+
+        assert!(data.reset(NOW));
+        assert_eq!(data.preferences().audio_equalizer, EqualizerSetting::Flat);
+        assert_eq!(data.save_equalizer(), None);
+    }
+
+    #[test]
+    fn given_private_mode_when_a_previewed_equalizer_is_saved_then_nothing_is_written() {
+        let dir = TempDir::new();
+        let original = b"version = 4\nprivate_mode = true\n";
+        dir.put("preferences.toml", original);
+        let mut data = dir.data(NOW);
+        data.preview_equalizer(EqualizerSetting::Bass);
+
+        assert_eq!(data.save_equalizer(), Some(Saved::NotSaved(NotSaved::PrivateMode)));
+        assert_eq!(data.preferences().audio_equalizer, EqualizerSetting::Bass);
+        assert_eq!(dir.read("preferences.toml"), original);
+    }
+
+    #[test]
+    fn given_an_equalizer_setting_when_reopened_then_identical_and_flat_leaves_no_key() {
+        let dir = TempDir::new();
+        let mut data = dir.data(NOW);
+        data.acknowledge_first_use();
+        let custom = EqualizerSetting::Custom([1, -2, 0, 12, -12]);
+        assert_eq!(data.apply(Change::AudioEqualizer(EqualizerSetting::Custom([1, -2, 0, 40, -40]))), Saved::Written);
+        assert_eq!(data.preferences().audio_equalizer, custom);
+        drop(data);
+
+        let mut data = dir.data(NOW + DAY);
+        assert_eq!(data.preferences().audio_equalizer, custom);
+        data.apply(Change::AudioEqualizer(EqualizerSetting::Custom([0; 5])));
+        let text = String::from_utf8(dir.read("preferences.toml")).expect("texte");
+        assert!(!text.contains("audio_eq"), "{text}");
     }
 
     #[test]

@@ -20,6 +20,10 @@ name = "son_s3"
 required-features = ["test-hooks"]
 
 [[test]]
+name = "perte_gpu"
+required-features = ["test-hooks"]
+
+[[test]]
 name = "moteur_son"
 required-features = ["test-hooks"]
 
@@ -53,18 +57,23 @@ windows = { version = "0.62", features = [
   "Win32_System_Pipes",
   "Win32_System_Threading",
   "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
   "Win32_System_DataExchange",
   "Win32_System_Memory",
   "Win32_Globalization",
   "Win32_System_Console",
+  "Win32_System_SystemInformation",
   "Win32_System_Time",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
+  # « À propos » (lot A2) : SHELLEXECUTEINFOW porte un HKEY.
+  "Win32_System_Registry",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_HiDpi",
   # Ratio au redimensionnement (#128) : état de Maj lu sans rien envoyer.
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_Graphics_Gdi",
+  "Win32_Graphics_Imaging",
   # Bords magnetiques (T2) : marges d'ombre DWM et filtrage des fenetres cloaked.
   "Win32_Graphics_Dwm",
   # Contrôles système (2.10) : SMTC sur le HWND existant, sans nouvelle crate.
@@ -88,12 +97,12 @@ block2 = "0.6.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "std", "block2", "NSApplication", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor",
-  "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSPasteboard",
+  "NSGraphics", "NSGraphicsContext", "NSBitmapImageRep", "NSImageRep", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSPasteboard",
   "NSResponder", "NSSavePanel", "NSScreen", "NSText", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation",
   "objc2-quartz-core",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-  "std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSDate", "NSDateFormatter", "NSDictionary", "NSFormatter", "NSGeometry", "NSLocale", "NSNotification", "NSObject", "NSOperation", "NSProcessInfo", "NSRunLoop", "NSString",
+  "std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSData", "NSDate", "NSDateFormatter", "NSDictionary", "NSFormatter", "NSGeometry", "NSLocale", "NSNotification", "NSObject", "NSOperation", "NSProcessInfo", "NSRunLoop", "NSString",
   "NSURL", "NSUserDefaults", "objc2-core-foundation",
 ] }
 # Bloc « À l'écoute » et touches multimédia (M.11).
