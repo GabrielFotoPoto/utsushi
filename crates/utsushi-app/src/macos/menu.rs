@@ -62,6 +62,8 @@ const FILE: &[Item] = &[
     Action(ActionId::PreviousFile),
     Separator,
     Action(ActionId::Properties),
+    Action(ActionId::CaptureImage),
+    Action(ActionId::CopyImage),
     Action(ActionId::OpenLocation),
     Action(ActionId::CloseFile),
 ];
@@ -104,6 +106,7 @@ const VIEW: &[Item] = &[
     Separator,
     Action(ActionId::TogglePlaylist),
     Action(ActionId::TogglePlaylistShuffle),
+    Action(ActionId::ToggleChapters),
     Separator,
     Action(ActionId::ToggleRemaining),
     Action(ActionId::ToggleBitrate),
@@ -128,7 +131,10 @@ const CONTEXT: &[Item] = &[
     Action(ActionId::Open),
     Action(ActionId::OpenFolder),
     Action(ActionId::TogglePlaylist),
+    Action(ActionId::ToggleChapters),
     Action(ActionId::Properties),
+    Action(ActionId::CaptureImage),
+    Action(ActionId::CopyImage),
     Action(ActionId::Shortcuts),
 ];
 

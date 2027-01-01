@@ -27,6 +27,15 @@ pub enum Pick {
 /// Demande un fichier ou un dossier dans une feuille de `window`, sans arrêter la lecture. `then` n'est appelé qu'avec un
 /// choix. Tous les fichiers sont proposés : la sonde décide, comme pour « Tous les fichiers » sous Windows.
 pub fn pick(window: &NSWindow, pick: Pick, prompt: &str, then: impl Fn(PathBuf) + 'static) {
+    pick_optional(window, pick, prompt, move |choice| {
+        if let Some(path) = choice {
+            then(path);
+        }
+    });
+}
+
+/// Comme [`pick`], mais appelle `then(None)` si l'utilisateur annule le dialogue.
+pub fn pick_optional(window: &NSWindow, pick: Pick, prompt: &str, then: impl Fn(Option<PathBuf>) + 'static) {
     let panel = NSOpenPanel::openPanel(MainThreadMarker::from(window));
     panel.setCanChooseFiles(pick == Pick::File);
     panel.setCanChooseDirectories(pick == Pick::Folder);
@@ -35,11 +44,12 @@ pub fn pick(window: &NSWindow, pick: Pick, prompt: &str, then: impl Fn(PathBuf) 
     let answered = panel.clone();
     let handler = RcBlock::new(move |response| {
         forget_dialog_folder();
-        if response == NSModalResponseOK
-            && let Some(path) = answered.URLs().firstObject().and_then(|url| url.to_file_path())
-        {
-            then(path);
-        }
+        let choice = if response == NSModalResponseOK {
+            answered.URLs().firstObject().and_then(|url| url.to_file_path())
+        } else {
+            None
+        };
+        then(choice);
     });
     panel.beginSheetModalForWindow_completionHandler(window, &handler);
 }

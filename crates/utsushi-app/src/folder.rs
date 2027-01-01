@@ -629,6 +629,44 @@ mod tests {
     }
 
     #[test]
+    fn given_webdav_wsl_admin_share_and_mixed_separator_paths_when_checked_or_listed_then_they_are_refused_as_network()
+    {
+        // #216 point 3 : formes UNC moins courantes. Le refus precede tout acces disque : aucun reseau n'est touche.
+        for unc in [
+            r"\\serveur@SSL\DavWWWRoot\ZZ-TEST",
+            r"\\serveur@8080\DavWWWRoot\ZZ-TEST",
+            r"\\wsl.localhost\ZZ-TEST",
+            r"\\wsl$\ZZ-TEST",
+            r"\\localhost\c$\ZZ-TEST",
+            r"\\127.0.0.1\c$\ZZ-TEST",
+            r"\/serveur/partage",
+            r"/\serveur\partage",
+        ] {
+            let path = Path::new(unc);
+            assert!(is_unc_path(path), "{unc}");
+            assert_eq!(check_local_path_allowed(path), Err(LocalPathError::Network), "{unc}");
+            assert_eq!(list_folder(path), Err(ListError::NetworkPath), "{unc}");
+            assert_eq!(list_folder_within(path, 0), Err(ListError::NetworkPath), "{unc}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn given_a_folder_without_read_permission_when_listed_then_unreadable_is_returned() {
+        // #216 point 1 : dossier present mais illisible. Les droits sont rendus avant la suppression du dossier de test.
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = Folder::new("demo-sans-droit");
+        let inside = folder.file("ZZ-TEST-1.mp4");
+        fs::set_permissions(&folder.0, fs::Permissions::from_mode(0o000)).expect("retrait des droits");
+        let listed = list_folder(&folder.0);
+        let neighbor_of_inside = neighbor(&inside, Direction::Next);
+        fs::set_permissions(&folder.0, fs::Permissions::from_mode(0o700)).expect("droits rendus");
+        assert_eq!(listed, Err(ListError::Unreadable));
+        assert_eq!(neighbor_of_inside, Err(FolderError::Unreadable));
+    }
+
+    #[test]
     fn given_globalroot_or_device_prefix_folder_when_listed_then_refused_before_open() {
         for disallowed in [
             r"\\?\GLOBALROOT\Device\Mup\serveur\partage\ZZ-TEST",

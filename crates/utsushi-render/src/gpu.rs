@@ -7,7 +7,8 @@ use crate::d3d;
 use crate::error::RenderError;
 use std::sync::{Arc, Mutex};
 use wgpu::hal::api::Dx12;
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device5, ID3D12Resource};
+use windows::core::Interface;
 
 /// Quel adaptateur utiliser.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -192,6 +193,24 @@ impl Gpu {
         // SAFETY : `as_hal` rend le périphérique D3D12 réel de wgpu, valide tant que `self.device` l'est et
         // pendant tout l'appel de `f`, qui n'en garde pas la référence.
         unsafe { self.device.as_hal::<Dx12>().map(|hal| f(hal.raw_device())) }
+    }
+
+    /// Cause de la perte du périphérique, s'il est perdu. D3D12 est interrogé aussi : wgpu ne l'annonce qu'à la
+    /// soumission suivante, donc trop tard en pause ou quand le décodeur, privé du même GPU, échoue le premier.
+    pub fn lost(&self) -> Option<String> {
+        self.faults.lost().or_else(|| {
+            // SAFETY : `raw` est vivant pendant l'appel ; lecture seule.
+            let state = self.with_raw_device(|raw| unsafe { raw.GetDeviceRemovedReason() })?;
+            state.err().map(|e| format!("périphérique retiré, code {:#010x}", e.code().0))
+        })
+    }
+
+    pub(crate) fn remove_for_test(&self) {
+        self.with_raw_device(|raw| {
+            let device = raw.cast::<ID3D12Device5>().expect("ID3D12Device5");
+            // SAFETY : `device` est vivant ; D3D12 prévoit cet appel pour simuler une perte dans ce processus.
+            unsafe { device.RemoveDevice() }
+        });
     }
 
     /// Confie à wgpu une ressource D3D12 NV12 ouverte par poignée. `desc` doit décrire cette ressource
