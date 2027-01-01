@@ -341,7 +341,11 @@ impl AudioDecoderSession {
     }
 
     /// Positionne le flux pour la mesure de volume : `SeekMode::Coarse` pour AVI, `Accurate` pour les autres formats.
+    /// Sans repere de temps (`time_base == None`), l'atterrissage reel est inconnu : echec immediat.
     pub(crate) fn seek_for_measure(&mut self, target_us: i64) -> Result<(), ErrorCode> {
+        if self.time_base.is_none() {
+            return Err(ErrorCode::CorruptMedia);
+        }
         let mode = if self.avi_index.is_some() { SeekMode::Coarse } else { SeekMode::Accurate };
         self.seek_with_mode(target_us, mode)
     }
@@ -1479,5 +1483,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn seek_for_measure_sans_time_base_echoue_sans_affecter_seek() {
+        let (mut session, _) = open_flac_with_seek_injector([]);
+        session.time_base = None;
+        assert_eq!(
+            session.seek_for_measure(100_000),
+            Err(ErrorCode::CorruptMedia),
+            "sans time_base, seek_for_measure doit refuser le saut"
+        );
+        assert!(session.seek(100_000).is_ok(), "seek de lecture normale ne doit pas etre bloque");
     }
 }

@@ -117,15 +117,18 @@ pub fn run() -> ExitCode {
     use utsushi_process::ChildRole;
     use utsushi_process::child_side::{EXIT_NOT_CONFINED, confine};
 
-    let Ok(channel) = confine(ChildRole::Audio) else {
-        return ExitCode::from(EXIT_NOT_CONFINED);
-    };
-    if has_measure_arg() {
-        // Priorité basse pour ne pas gêner la lecture en cours (sans élargir le confinement).
-        // SAFETY : abaisse la priorité du processus courant uniquement (`who = 0`, `prio = 10`).
+    let is_measure = has_measure_arg();
+    if is_measure {
+        // Priorite basse avant le confinement Seatbelt (qui peut refuser setpriority) ; un echec reste sans consequence.
+        // SAFETY : abaisse la priorite du processus courant uniquement (`who = 0`, `prio = 10`).
         unsafe {
             let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
         }
+    }
+    let Ok(channel) = confine(ChildRole::Audio) else {
+        return ExitCode::from(EXIT_NOT_CONFINED);
+    };
+    if is_measure {
         return serve_measure(|handle| channel.take_announced_file(handle).ok());
     }
     let Ok(ring) = channel.take_ring() else {

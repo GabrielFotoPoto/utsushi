@@ -210,10 +210,12 @@ fn finalize_meter(meter: &EbuR128) -> Option<LoudnessMeasure> {
     if !lufs.is_finite() {
         return None;
     }
-    let tp_lin = (0..2).map(|c| meter.true_peak(c).unwrap_or(0.0)).fold(0.0f64, f64::max);
-    if !tp_lin.is_finite() {
+    let tp_l = meter.true_peak(0).ok()?;
+    let tp_r = meter.true_peak(1).ok()?;
+    if !tp_l.is_finite() || !tp_r.is_finite() {
         return None;
     }
+    let tp_lin = tp_l.max(tp_r);
     let tp_dbtp = if tp_lin > 0.0 { 20.0 * tp_lin.log10() } else { f64::from(MIN_TRUE_PEAK_DBTP) };
     revalidate_measure(lufs as f32, tp_dbtp as f32)
 }
@@ -291,4 +293,21 @@ pub fn measure_file_confined(
     };
     child.stop();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_meter_renvoie_none_si_true_peak_echoue() {
+        // Sans Mode::TRUE_PEAK, true_peak() renvoie une erreur : finalize_meter doit retourner None
+        // au lieu de masquer l'erreur par 0.0 (-90 dBTP).
+        let mut meter = EbuR128::new(2, 48_000, Mode::I | Mode::HISTOGRAM).expect("meter sans TRUE_PEAK");
+        let block = vec![0.1f32; 48_000 * 2];
+        meter.add_frames_f32(&block).expect("add_frames");
+        assert!(meter.loudness_global().is_ok());
+        assert!(meter.true_peak(0).is_err());
+        assert!(finalize_meter(&meter).is_none());
+    }
 }
