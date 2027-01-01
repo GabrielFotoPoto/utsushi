@@ -17,6 +17,7 @@ use std::io::{self, SeekFrom};
 use std::sync::{Arc, Mutex};
 
 use crate::avi_aac::{self, AacConfig, AacStream, MAX_AAC_CHUNK_BYTES, SAMPLES_PER_FRAME};
+use crate::decode::check_aac_config;
 use utsushi_riff::{
     MAX_RIFF_SEGMENTS, MAX_TAIL_SCAN_CHUNKS, RiffError, RiffSegment, index_covers_strh_length,
     parse_opendml_index_with_budget, parse_riff_segments, verify_movi_tails,
@@ -456,8 +457,7 @@ impl AviAudioReader {
             None => false,
         };
         // Un chunk vaut 1 024 trames : la cadence du conteneur (`dwRate / dwScale`) doit le dire aussi.
-        let declared = u64::from(chosen.strh_rate).saturating_mul(SAMPLES_PER_FRAME);
-        if declared != u64::from(aac.config.sample_rate).saturating_mul(u64::from(chosen.strh_scale)) {
+        if !is_paced_per_frame(chosen.strh_rate, chosen.strh_scale, aac.config.sample_rate) {
             return Err(ErrorCode::UnsupportedAudio);
         }
         chosen.aac = Some(aac);
@@ -1008,6 +1008,12 @@ fn select_audio_stream(streams: &[AviAudioStream], wanted_track: Option<u32>) ->
     }
 }
 
+/// La cadence du conteneur (`dwRate / dwScale`) vaut un chunk pour 1 024 trames à `sample_rate`.
+fn is_paced_per_frame(strh_rate: u32, strh_scale: u32, sample_rate: u32) -> bool {
+    u64::from(strh_rate).saturating_mul(SAMPLES_PER_FRAME)
+        == u64::from(sample_rate).saturating_mul(u64::from(strh_scale))
+}
+
 fn set_rejection(slot: &mut Option<ErrorCode>, err: ErrorCode) {
     if slot.is_none() {
         *slot = Some(err);
@@ -1137,6 +1143,8 @@ fn parse_audio_strl(
                 } else if format_tag != 0x0055 {
                     set_rejection(&mut track_rejection, ErrorCode::UnsupportedAudio);
                 } else {
+                    // Un `strf` AAC précédent de la même piste ne compte plus.
+                    aac = None;
                     if chunk.payload_len < 18
                         || !(1..=2).contains(&n_channels)
                         || !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate)
@@ -1176,6 +1184,16 @@ fn parse_audio_strl(
     };
     if format_tag == 0x0055 && strh_sample_size != 0 && strh_sample_size != u32::from(n_block_align) {
         set_rejection(&mut track_rejection, ErrorCode::CorruptMedia);
+    }
+    // Configuration déjà connue (hors ADTS) : écartée ici, une piste illisible ne cache pas la suivante.
+    if let Some(stream) = aac.filter(|stream| !stream.needs_adts) {
+        let config = stream.config;
+        if let Err(code) = check_aac_config(config.asc(), config.channels, config.sample_rate) {
+            set_rejection(&mut track_rejection, code);
+        }
+        if !is_paced_per_frame(strh_rate, strh_scale, config.sample_rate) {
+            set_rejection(&mut track_rejection, ErrorCode::UnsupportedAudio);
+        }
     }
     let chunk_id = stream_chunk_id(stream_index, b"wb")?;
     let track_id = u32::try_from(stream_index.saturating_add(1)).map_err(|_| ErrorCode::LimitExceeded)?;

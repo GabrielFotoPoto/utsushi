@@ -149,7 +149,9 @@ fn parse_asc(asc: &[u8], wfx_channels: u16, wfx_rate: u32) -> Result<AacConfig, 
     if bits.take(1)? != 0 {
         return Err(ErrorCode::UnsupportedAudio);
     }
+    // La fréquence de sortie (SBR) part au décodeur : bornée comme celle du cœur.
     check_rate(core_rate)?;
+    check_rate(output_rate)?;
     let rate_ok = wfx_rate == core_rate || wfx_rate == output_rate || Some(wfx_rate) == core_rate.checked_mul(2);
     let channels_ok = wfx_channels == u16::from(channels) || (object_type == 29 && channels == 1 && wfx_channels == 2);
     if !rate_ok || !channels_ok {
@@ -257,5 +259,34 @@ mod tests {
         }
         assert!(parse_strf(0x00FF, 2, 48_000, &[0x11; 65]).is_err());
         assert!(!is_aac_tag(0x0055));
+    }
+
+    /// `AudioSpecificConfig` HE-AAC stéréo à cœur 24 kHz ; `output` est l'index de fréquence de sortie, suivi de la
+    /// fréquence explicite quand il vaut 15.
+    fn he_aac_asc(output_index: u32, explicit: Option<u32>) -> Vec<u8> {
+        let mut fields = vec![(5, 5), (6, 4), (2, 4), (output_index, 4)];
+        fields.extend(explicit.map(|rate| (rate, 24)));
+        fields.extend([(2, 5), (0, 1)]);
+        let (mut bytes, mut used) = (Vec::new(), 0);
+        for (value, width) in fields {
+            for bit in (0..width).rev() {
+                if used % 8 == 0 {
+                    bytes.push(0u8);
+                }
+                *bytes.last_mut().expect("octet") |= u8::from((value >> bit) & 1 == 1) << (7 - used % 8);
+                used += 1;
+            }
+        }
+        bytes
+    }
+
+    /// GIVEN un HE-AAC dont la fréquence de sortie est hors bornes WHEN on lit `strf` THEN il est refusé ; 24 000 vers
+    /// 48 000 est accepté.
+    #[test]
+    fn he_aac_output_rate_is_bounded() {
+        for rate in [0, 16_777_215] {
+            assert!(parse_strf(0x00FF, 2, 24_000, &he_aac_asc(15, Some(rate))).is_err(), "sortie {rate}");
+        }
+        assert!(parse_strf(0x00FF, 2, 48_000, &he_aac_asc(3, None)).is_ok());
     }
 }

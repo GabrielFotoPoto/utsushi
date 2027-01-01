@@ -328,3 +328,64 @@ fn given_two_tracks_when_one_is_unreadable_or_selected_then_the_other_plays() {
     drop(session);
     let _ = std::fs::remove_file(&path);
 }
+
+/// `WAVEFORMATEX` MP3 (`nBlockAlign` non nul, sans extension).
+fn wfx_mp3() -> Vec<u8> {
+    let mut out = wfx(0x0055, 2, 44_100, &[]);
+    out[12..14].copy_from_slice(&1152u16.to_le_bytes());
+    out
+}
+
+fn mp3_chunks() -> Vec<Vec<u8>> {
+    vec![fixture_bytes("ZZ-TEST-s2-sine.mp3")]
+}
+
+/// Une piste AAC que le décodeur refuserait est écartée dès les en-têtes : le MP3 qui la suit est joué.
+#[test]
+fn given_unplayable_aac_track_then_mp3_when_opened_then_mp3_plays() {
+    let raw = audio_chunks("ZZ-TEST-aac-avi-lc.avi");
+    let mp3 = mp3_chunks();
+    // AAC-LC 48 kHz en 7.1, puis stéréo à une cadence double de 1 024 échantillons par chunk.
+    let surround = wfx(0x00FF, 8, 48_000, &[0x11, 0xB8]);
+    let good = wfx(0x00FF, 2, 48_000, &ASC_LC_48K_STEREO);
+    let mp3_strf = wfx_mp3();
+    let seven_one = avi_tracks(&[(&surround, &raw), (&mp3_strf, &mp3)]);
+    let double_rate = paced(&good, &raw, 2048, 48_000);
+    // `paced` ne produit qu'une piste : on change la cadence de la première piste d'un AVI à deux pistes.
+    let mut double_rate_then_mp3 = avi_tracks(&[(&good, &raw), (&mp3_strf, &mp3)]);
+    let strh = double_rate_then_mp3.windows(4).position(|w| w == b"auds").unwrap();
+    double_rate_then_mp3[strh + 20..strh + 24].copy_from_slice(&double_rate[strh + 20..strh + 24]);
+
+    for (name, bytes) in [("AAC 7.1", seven_one), ("cadence double", double_rate_then_mp3)] {
+        let mut session = AudioDecoderSession::open_bytes(bytes, Some("avi")).expect(name);
+        assert_eq!(session.track_id(), 2, "{name}");
+        assert!(!drain(&mut session).is_empty(), "{name}");
+    }
+}
+
+/// Deux `strf` dans la même piste : le dernier (MP3) fait foi, la configuration AAC est oubliée.
+#[test]
+fn given_aac_then_mp3_strf_in_one_track_when_opened_then_read_as_mp3() {
+    let mut strh = [0u8; 56];
+    strh[0..4].copy_from_slice(b"auds");
+    strh[20..24].copy_from_slice(&1024u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    let mut strl = Vec::new();
+    push_chunk(&mut strl, b"strh", &strh);
+    push_chunk(&mut strl, b"strf", &wfx(0x00FF, 2, 48_000, &ASC_LC_48K_STEREO));
+    push_chunk(&mut strl, b"strf", &wfx_mp3());
+    let mut hdrl = Vec::new();
+    push_chunk(&mut hdrl, b"avih", &[0u8; 56]);
+    hdrl.extend(list(b"strl", &strl));
+    let mut movi = Vec::new();
+    push_chunk(&mut movi, b"00wb", &mp3_chunks()[0]);
+    let mut riff = b"AVI ".to_vec();
+    riff.extend(list(b"hdrl", &hdrl));
+    riff.extend(list(b"movi", &movi));
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend_from_slice(&u32::try_from(riff.len()).unwrap().to_le_bytes());
+    bytes.extend(riff);
+
+    let mut session = AudioDecoderSession::open_bytes(bytes, Some("avi")).expect("lu en MP3");
+    assert!(!drain(&mut session).is_empty());
+}

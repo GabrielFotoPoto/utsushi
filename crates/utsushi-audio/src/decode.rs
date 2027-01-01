@@ -818,6 +818,12 @@ fn ipc_codec_of(codec: AudioCodecId) -> Codec {
     }
 }
 
+/// Refus connus dès les en-têtes d'une piste AAC : les mêmes règles de canaux et de fréquence que [`build_backend`].
+pub(crate) fn check_aac_config(asc: &[u8], channels: u8, sample_rate: u32) -> Result<(), ErrorCode> {
+    let channels = aac_channels_for_decode(asc, Some(usize::from(channels)))?;
+    refuse_if_unreadable(Codec::Aac, channels, sample_rate)
+}
+
 /// Applique la règle « lisible » : `Unreadable` donne le même code d'erreur que les refus d'origine.
 fn refuse_if_unreadable(codec: Codec, channels: u8, sample_rate: u32) -> Result<(), ErrorCode> {
     match audio_readability(codec, channels, sample_rate) {
