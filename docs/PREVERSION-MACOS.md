@@ -1,11 +1,11 @@
 # Notice macOS (Apple Silicon)
 
-Utsushi `0.7.0-rc.1` pour les Mac Apple Silicon, pré-version non signée par Apple (la dernière version finale reste `0.6.0`). Les nouveautés du son (dont le nouveau réglage « Même volume pour tous les fichiers », comme l'égaliseur 5 bandes, Voix claires, Mode nuit, le décalage audio/vidéo et la piste audio externe) et la fenêtre « À propos » visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le même numéro de version. Version minimale annoncée : macOS 15, **jamais essayée** ; essayé seulement sur macOS 27 (pas de vrai Mac sur cette pré-version).
+Utsushi `0.7.0-rc.2` pour les Mac Apple Silicon, pré-version non signée par Apple (la dernière version finale reste `0.6.0`). Les nouveautés du son (dont « Même volume pour tous les fichiers » et les balises ReplayGain / R128, comme l'égaliseur 5 bandes, Voix claires, Mode nuit, le décalage audio/vidéo et la piste audio externe) et la fenêtre « À propos » visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le même numéro de version et bénéficie du correctif d'ouverture des fichiers MP3 à grande pochette (#407, limite connue : avec une pochette d'environ 40 Mio, le volume peut ne pas être ajusté). Version minimale annoncée : macOS 15, **jamais essayée** ; essayé seulement sur macOS 27 (pas de vrai Mac sur cette pré-version).
 
 **À savoir**
 
 - **Préférences et retour en arrière vers `0.6.0`** : `preferences.toml` reste en version 4. Les clés `audio_normalize` et `audio_normalize_target` ne sont écrites que si elles diffèrent du défaut (`true` et `-18`). Tant que ces réglages ne sont pas modifiés hors défaut, la `0.6.0` relit le fichier normalement ; après modification de ces réglages, une version plus ancienne refuse le fichier de préférences (clé inconnue), repart des réglages par défaut (mode privé désactivé) et conserve le fichier intact sans l'écraser. Gardez une copie de `preferences.toml` avant mise à jour si vous comptez revenir en `0.6.0`.
-- **Non vérifié** : non essayé à l'oreille (écoute réelle), vrai Mac (compilation et exécution sur macOS pour cette pré-version vérifiées par la CI macOS uniquement), changement de piste très rapide, bref gel d'image, bip éventuel après la dernière image, sortie Bluetooth, macOS 15.
+- **Non vérifié** : non essayé à l'oreille (écoute réelle), vrai Mac (compilation et exécution sur macOS pour cette pré-version vérifiées par la CI macOS uniquement), MP3 à grande pochette en essai réel sur Mac, changement de piste très rapide, bref gel d'image, bip éventuel après la dernière image, sortie Bluetooth, macOS 15.
 
 ## 1. Contenu
 

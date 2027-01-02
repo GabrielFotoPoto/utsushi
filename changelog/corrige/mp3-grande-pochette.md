@@ -1,1 +1,0 @@
-- Les fichiers MP3 avec une grande pochette (plus de 1 Mo environ) s'ouvrent maintenant normalement ; ils étaient refusés.
