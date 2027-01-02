@@ -35,7 +35,9 @@ component Body inherits Text {
 }
 
 export component MainWindow inherits Window {
-    title: Texts.app-title;
+    // Titre de la barre native : « Utsushi - <nom du fichier> », pose par l'application (mode prive compris).
+    in property <string> window-title: Texts.app-title;
+    title: root.window-title;
     min-width: 640px;
     min-height: 420px;
     preferred-width: 1000px;

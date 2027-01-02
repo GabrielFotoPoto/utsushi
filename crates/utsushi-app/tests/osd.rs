@@ -66,8 +66,14 @@ fn top_level_windows(pid: u32) -> Vec<(HWND, Option<HWND>)> {
 fn player_window(pid: u32) -> Option<HWND> {
     top_level_windows(pid)
         .into_iter()
-        // SAFETY : fenêtre énumérée par le système.
-        .find(|(hwnd, _)| text_of(*hwnd) == "Utsushi" && unsafe { IsWindowVisible(*hwnd) }.as_bool())
+        .find(|(hwnd, _)| {
+            let title = text_of(*hwnd);
+            // SAFETY : fenêtre énumérée par le système ; la barre du plein écran est possédée par la fenêtre principale.
+            let unowned = unsafe { GetWindow(*hwnd, GW_OWNER) }.is_err();
+            (title == "Utsushi" || title.starts_with("Utsushi - "))
+                && unowned
+                && unsafe { IsWindowVisible(*hwnd) }.as_bool()
+        })
         .map(|(hwnd, _)| hwnd)
 }
 

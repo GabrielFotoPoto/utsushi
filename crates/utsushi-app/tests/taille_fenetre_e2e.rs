@@ -55,7 +55,36 @@ fn area(hwnd: HWND) -> Area {
 }
 
 fn player_window(pid: u32) -> Option<HWND> {
-    window_titled(pid, "Utsushi")
+    struct Search {
+        pid: u32,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, search: LPARAM) -> BOOL {
+        // SAFETY : `search` pointe sur le `Search` de l'appelant, vivant pendant l'énumération.
+        let search = unsafe { &mut *(search.0 as *mut Search) };
+        let mut owner = 0u32;
+        let mut title = [0u16; 128];
+        // SAFETY : fenêtre énumérée par le système, tampon local.
+        let len = unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            GetWindowTextW(hwnd, &mut title)
+        };
+        let title = String::from_utf16_lossy(&title[..usize::try_from(len).unwrap_or(0)]);
+        // SAFETY : fenêtre énumérée par le système ; la barre du plein écran est possédée par la fenêtre principale.
+        let unowned = unsafe { GetWindow(hwnd, GW_OWNER) }.is_err();
+        if owner == search.pid
+            && (title == "Utsushi" || title.starts_with("Utsushi - "))
+            && unowned
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        {
+            search.found = Some(hwnd);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { pid, found: None };
+    // SAFETY : le rappel ne touche que `search`, qui survit à l'appel.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(std::ptr::from_mut(&mut search) as isize)) };
+    search.found
 }
 
 fn window_titled(pid: u32, wanted: &'static str) -> Option<HWND> {

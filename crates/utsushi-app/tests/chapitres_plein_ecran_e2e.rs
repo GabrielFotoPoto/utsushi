@@ -80,7 +80,10 @@ fn windows_of(pid: u32) -> Vec<HWND> {
         };
         let title = String::from_utf16_lossy(&title[..usize::try_from(len).unwrap_or(0)]);
         // SAFETY : fenêtre énumérée par le système.
-        if owner == search.pid && title == "Utsushi" && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if owner == search.pid
+            && (title == "Utsushi" || title.starts_with("Utsushi - "))
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        {
             search.found.push(hwnd);
         }
         BOOL(1)

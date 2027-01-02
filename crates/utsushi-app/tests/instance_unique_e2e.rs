@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+    EnumWindows, GW_OWNER, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
 use windows::core::BOOL;
 
@@ -43,7 +43,13 @@ fn window_of(pid: u32) -> Option<HWND> {
         };
         let title = String::from_utf16_lossy(&title[..usize::try_from(len).unwrap_or(0)]);
         // SAFETY : fenêtre énumérée par le système.
-        if owner == search.pid && title == "Utsushi" && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        // SAFETY : fenêtre énumérée par le système ; la barre du plein écran est possédée par la fenêtre principale.
+        let unowned = unsafe { GetWindow(hwnd, GW_OWNER) }.is_err();
+        if owner == search.pid
+            && (title == "Utsushi" || title.starts_with("Utsushi - "))
+            && unowned
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        {
             search.found = Some(hwnd);
         }
         BOOL(i32::from(search.found.is_none()))

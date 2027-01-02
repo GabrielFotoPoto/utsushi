@@ -1,0 +1,1 @@
+- Windows : la barre de titre affiche « Utsushi - nom du fichier » pendant la lecture (nom seul, assaini, sans chemin), et reste « Utsushi » sans fichier, en mode privé ou dans un dossier exclu ; la barre du plein écran reste « Utsushi ». Hors mode privé et dossiers exclus, le nom du fichier devient visible dans la barre des tâches et dans Alt+Tab.
