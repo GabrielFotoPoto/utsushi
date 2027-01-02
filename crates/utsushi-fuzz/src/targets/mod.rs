@@ -1011,6 +1011,21 @@ fn decode_mp3_seeds() -> Vec<Vec<u8>> {
     tag[127] = 255;
     id3v1.extend_from_slice(&tag);
 
+    // 12. MP3 precede de deux balises ID3v2 consecutives dont une v2.4 avec footer (exerce le saut ID3v2).
+    let mut id3v2_footer_multi = Vec::new();
+    let cover_body = [0xFF, 0xFB, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00];
+    id3v2_footer_multi.extend_from_slice(b"ID3\x03\x00\x00");
+    id3v2_footer_multi.extend_from_slice(&encode_synchsafe(cover_body.len()));
+    id3v2_footer_multi.extend_from_slice(&cover_body);
+    let second_body = b"ZZ-TEST-footer";
+    id3v2_footer_multi.extend_from_slice(b"ID3\x04\x00\x10");
+    id3v2_footer_multi.extend_from_slice(&encode_synchsafe(second_body.len()));
+    id3v2_footer_multi.extend_from_slice(second_body);
+    id3v2_footer_multi.extend_from_slice(b"3DI\x04\x00\x10");
+    id3v2_footer_multi.extend_from_slice(&encode_synchsafe(second_body.len()));
+    id3v2_footer_multi.extend_from_slice(&frame);
+    id3v2_footer_multi.extend_from_slice(&frame);
+
     vec![
         valid,
         nested_id3,
@@ -1023,6 +1038,7 @@ fn decode_mp3_seeds() -> Vec<Vec<u8>> {
         id3v2_txxx_rg,
         apev2_rg,
         id3v1,
+        id3v2_footer_multi,
     ]
 }
 
@@ -1799,6 +1815,7 @@ mod tests {
             "09-id3v2-txxx-rg.bin",
             "10-apev2-rg.bin",
             "11-id3v1.bin",
+            "12-id3v2-footer-multi.bin",
         ];
         assert_eq!(seeds.len(), names.len(), "nombre de graines MP3 différent des fichiers attendus");
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/decode_mp3");
