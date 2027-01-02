@@ -1509,7 +1509,7 @@ impl App {
     /// rend aussitot la fenetre cle au lecteur pour que les fleches agissent sans attendre `IDLE_DELAY` (3 s).
     fn restore_focus_after_bar_click(&self) {
         let controls_focused = self.bar.borrow().as_ref().is_some_and(|bar| bar.component().get_controls_focused());
-        if !controls_focused && self.bar_has_foreground() {
+        if panels::should_return_focus_after_bar_click(controls_focused, self.bar_has_foreground()) {
             self.return_foreground_from_bar(true);
             self.main.invoke_focus_window();
         }

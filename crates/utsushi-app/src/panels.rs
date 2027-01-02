@@ -175,6 +175,12 @@ pub fn show_model_in_bar(bar: &BarWindow, model: &Model) {
     bar.set_chapters_open(model.chapters_open());
 }
 
+/// Indique si un clic souris sur la barre du plein ecran doit rendre aussitot le premier plan au lecteur :
+/// oui si la barre a ete activee par la souris sans focus clavier interne (C37), non sinon.
+pub fn should_return_focus_after_bar_click(controls_focused: bool, bar_has_foreground: bool) -> bool {
+    !controls_focused && bar_has_foreground
+}
+
 fn show_playlist(main: &MainWindow, model: &Model) {
     let pl = model.playlist();
     main.set_playlist_open(pl.is_open());
@@ -531,5 +537,21 @@ mod tests {
         let (prev_m, next_m, toggle_m) = chapters_footer_shortcuts(&mac, true);
         assert!(!prev_m.is_empty() && !next_m.is_empty());
         assert_eq!(toggle_m, "⇧⌘C");
+    }
+
+    #[test]
+    fn given_bar_click_states_when_checking_focus_return_then_only_unfocused_foreground_bar_returns_to_main() {
+        assert!(
+            should_return_focus_after_bar_click(false, true),
+            "clic souris sur la barre au premier plan : doit rendre le premier plan au lecteur"
+        );
+        assert!(
+            !should_return_focus_after_bar_click(true, true),
+            "barre ouverte au clavier par Tab (C37) : ne doit pas voler le focus clavier de la barre"
+        );
+        assert!(
+            !should_return_focus_after_bar_click(false, false),
+            "autre fenetre deja au premier plan (ex. Raccourcis) : aucun vol de focus"
+        );
     }
 }
