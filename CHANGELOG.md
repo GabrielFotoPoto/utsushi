@@ -4,6 +4,27 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## Non publié
 
+## [0.7.0-rc.2] - 2027-01-02
+
+Deuxième pré-version 0.7.0 pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé (un essai de la `0.7.0-rc.1` confirme que le volume est conservé entre fichiers après fermeture et réouverture), Windows 10 non testé ; macOS 27 testé (pas de vrai Mac sur cette pré-version), macOS 15 (minimum annoncé) jamais essayé. La version finale en cours reste `v0.6.0`.
+
+**À savoir**
+
+- **Même volume pour tous les fichiers (Windows)** : en plus de la mesure du niveau sonore introduite en `0.7.0-rc.1`, Utsushi lit désormais d'abord les balises de volume ReplayGain / R128 déjà présentes dans le fichier pour ajuster le son plus vite (avec bascule sur l'analyse du signal si ces balises manquent ou paraissent douteuses, #405), conserve le gain actif lors d'une relance de la même piste après blocage au démarrage (#405), et corrige l'annulation de la mesure ainsi que la réinitialisation du menu Audio sur échec de piste audio externe ou double échec de relance (#406). Comme les autres réglages du son, l'interface de ces réglages vise Windows seulement dans cette pré-version (le paquet macOS suit le même numéro de version).
+- **MP3 à grande pochette et limite connue (#407, Windows)** : un fichier MP3 à grande pochette (plus de 1 Mo environ) ajouté à une vidéo comme fichier audio (menu Audio > Ouvrir un fichier audio...) s'ouvre désormais normalement (les balises ID3v2 en tête sont sautées sans charger la pochette en mémoire). **Limite connue** : avec une pochette d'environ 40 Mio, le volume peut ne pas être ajusté (le processus confiné de mesure reste borné à 32 Mio et tente d'abord de lire les métadonnées).
+- **Retour à la `0.6.0` après avoir changé ces réglages** : `preferences.toml` reste en version 4, et les clés `audio_normalize` et `audio_normalize_target` ne sont écrites que si elles diffèrent de leur valeur par défaut (`true` et `-18`). Tant que vous laissez ces réglages par défaut, la `0.6.0` relit le fichier normalement. Après modification de ces réglages, une version plus ancienne refuse le fichier de préférences (clé inconnue), repart des réglages par défaut (mode privé désactivé) et conserve le fichier intact sans l'écraser (rien n'est écrit tant que vous ne choisissez pas de le remplacer). Gardez une copie de `preferences.toml` avant mise à jour si vous comptez revenir en `0.6.0`.
+- **Non vérifié** : les apports de cette `0.7.0-rc.2` (balises ReplayGain / R128, MP3 à grande pochette, correctifs d'affichage et d'annulation de mesure) n'ont pas été essayés à l'oreille ni en essai réel sur un poste (seul essai réel disponible : sur `0.7.0-rc.1` sous Windows, le volume est conservé entre fichiers après fermeture et réouverture ; sortie Bluetooth non essayée), vrai Mac (compilation et exécution macOS vérifiées par la CI macOS), essais ouvrant la sortie audio WASAPI ou de vraies fenêtres en local sur cette pré-version, retour en `0.6.0` sur un binaire réel (vérifié par lecture du code), scripts d'installateur / nettoyage / release Windows en local (vérifiés par la CI Windows), Windows 10, macOS 15.
+
+### Corrigé
+
+- Sous Windows, un fichier MP3 à grande pochette (plus de 1 Mo environ) ajouté à une vidéo comme fichier audio (menu Audio > Ouvrir un fichier audio...) s'ouvre maintenant normalement ; il était refusé (#407). Limite connue : avec une pochette d'environ 40 Mio, le volume peut ne pas être ajusté.
+- Petits défauts d'affichage et d'annulation de mesure corrigés : en cas d'échec de copie du descripteur d'une piste audio externe ou de double échec lors d'une relance, la mesure en cours est annulée et le menu Audio n'affiche plus l'ancien gain (#406).
+
+### Ajouté
+
+- Quand le réglage « Même volume pour tous les fichiers » est activé, Utsushi lit d'abord les balises de volume ReplayGain / R128 déjà inscrites dans le fichier pour ajuster le son plus vite, et bascule sur l'analyse du signal si cette information manque ou paraît douteuse (#7, #405).
+- Relancer la même piste audio après un blocage au démarrage conserve désormais son réglage de volume au lieu de le remettre à zéro (#7, #405).
+
 ## [0.7.0-rc.1] - 2027-01-01
 
 Première pré-version 0.7.0 pour Windows (64 bits) et macOS (Apple Silicon). Binaires non signés : Windows 11 testé, Windows 10 non testé ; macOS 27 testé (pas de vrai Mac sur cette pré-version), macOS 15 (minimum annoncé) jamais essayé. La version finale en cours reste `v0.6.0`.

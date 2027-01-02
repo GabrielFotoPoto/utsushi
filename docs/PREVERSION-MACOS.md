@@ -1,6 +1,6 @@
 # Notice macOS (Apple Silicon)
 
-Utsushi `0.7.0-rc.1` pour les Mac Apple Silicon, pré-version non signée par Apple (la dernière version finale reste `0.6.0`). Les nouveautés du son (dont le nouveau réglage « Même volume pour tous les fichiers », comme l'égaliseur 5 bandes, Voix claires, Mode nuit, le décalage audio/vidéo et la piste audio externe) et la fenêtre « À propos » visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le même numéro de version. Version minimale annoncée : macOS 15, **jamais essayée** ; essayé seulement sur macOS 27 (pas de vrai Mac sur cette pré-version).
+Utsushi `0.7.0-rc.2` pour les Mac Apple Silicon, pré-version non signée par Apple (la dernière version finale reste `0.6.0`). Les nouveautés du son (dont « Même volume pour tous les fichiers » et les balises ReplayGain / R128, comme l'égaliseur 5 bandes, Voix claires, Mode nuit, le décalage audio/vidéo et la piste audio externe) et la fenêtre « À propos » visent Windows seulement (la partie macOS suivra) ; le paquet macOS suit le même numéro de version. Version minimale annoncée : macOS 15, **jamais essayée** ; essayé seulement sur macOS 27 (pas de vrai Mac sur cette pré-version).
 
 **À savoir**
 
