@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN, VK_RIGHT};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     PostMessageW, SetForegroundWindow, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -177,6 +177,7 @@ fn given_fullscreen_with_chapters_when_bar_button_clicked_then_main_gets_foregro
         .arg(&video)
         .current_dir(&root)
         .env("LOCALAPPDATA", &local)
+        .env("UTSUSHI_TEST_PIPE_TAG", format!("zz-test-ch-pe-{}", std::process::id()))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -252,4 +253,128 @@ fn given_fullscreen_with_chapters_when_bar_button_clicked_then_main_gets_foregro
 
     let prefs = std::fs::read_to_string(data.join("preferences.toml")).expect("prefs finales");
     assert!(prefs.contains("volume = 60\n"), "le volume ne doit pas bouger : {prefs}");
+}
+
+fn all_visible_windows_of(pid: u32) -> Vec<HWND> {
+    struct Search {
+        pid: u32,
+        found: Vec<HWND>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, search: LPARAM) -> BOOL {
+        // SAFETY : `search` pointe sur le `Search` de l'appelant.
+        let search = unsafe { &mut *(search.0 as *mut Search) };
+        let mut owner = 0u32;
+        // SAFETY : fenetre enumeree par le systeme.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+        }
+        // SAFETY : fenetre enumeree par le systeme.
+        if owner == search.pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            search.found.push(hwnd);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { pid, found: Vec::new() };
+    // SAFETY : `search` survit a l'appel.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(std::ptr::from_mut(&mut search) as isize)) };
+    search.found
+}
+
+fn pid_of(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY : lecture du PID proprietaire de `hwnd`.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+#[test]
+#[ignore = "affiche de vraies fenetres en plein ecran ; exige un GPU et les fils construits"]
+fn given_fullscreen_when_seekbar_clicked_then_main_gets_foreground_and_arrow_jumps_at_once() {
+    commun::assert_children_readable_by_appcontainer();
+    let _ = (commun::child_exe("utsushi-decode"), commun::child_exe("utsushi-analyze-child"));
+
+    let root: PathBuf = std::env::temp_dir().join(format!("utsushi-e2e-seekbar-pe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let local = root.join("local");
+    let data = local.join("Utsushi");
+    std::fs::create_dir_all(&data).expect("dossier local");
+    std::fs::write(
+        data.join("preferences.toml"),
+        "# Preferences\nversion = 4\nlanguage = \"fr\"\ntheme = \"dark\"\ncolor_matrix = \"auto\"\n\
+         resume = true\nrecents = true\nvolume = 60\nprivate_mode = false\nalways_on_top = false\n\
+         start_fullscreen = true\nmagnetic_edges = false\n",
+    )
+    .expect("prefs");
+
+    let video = commun::video(commun::LONG);
+    let child: Child = Command::new(env!("CARGO_BIN_EXE_utsushi"))
+        .arg("--fullscreen")
+        .arg(&video)
+        .current_dir(&root)
+        .env("LOCALAPPDATA", &local)
+        .env("UTSUSHI_TEST_PIPE_TAG", format!("zz-test-seekbar-pe-{}", std::process::id()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("lancement de utsushi.exe");
+    let child_pid = child.id();
+    let mut guard = TestGuard { child: Some(child), main_hwnd: None, root };
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (main_hwnd, bar_hwnd) = loop {
+        let mut wins = windows_of(child_pid);
+        if wins.len() >= 2 {
+            wins.sort_by_key(|h| {
+                let r = rect_of(*h);
+                r.bottom - r.top
+            });
+            break (wins[wins.len() - 1], wins[0]);
+        }
+        assert!(Instant::now() < deadline, "fenetre plein ecran ou barre introuvable (trouve {})", wins.len());
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    guard.main_hwnd = Some(main_hwnd);
+
+    // Active BarWindow (simule le clic souris sur la barre du plein ecran) et verifie le PID avant tout clic.
+    // SAFETY : fenetre vivante du processus fils.
+    let _ = unsafe { SetForegroundWindow(bar_hwnd) };
+    std::thread::sleep(Duration::from_millis(250));
+    let fg_before = unsafe { GetForegroundWindow() };
+    assert_eq!(fg_before, bar_hwnd, "PREMIER PLAN REFUSE PAR WINDOWS a BarWindow");
+    assert_eq!(pid_of(bar_hwnd), child_pid, "BarWindow doit appartenir au processus de test");
+
+    // Clic au milieu de la SeekBar dans BarWindow.
+    let bar_rect = rect_of(bar_hwnd);
+    let seek_x = (bar_rect.right - bar_rect.left) / 2;
+    let seek_y = (bar_rect.bottom - bar_rect.top) / 2;
+    click_client(bar_hwnd, seek_x, seek_y);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Critere : MainWindow doit recuperer aussitot le premier plan (bien avant IDLE_DELAY = 3 s).
+    let fg_after = unsafe { GetForegroundWindow() };
+    assert_eq!(
+        fg_after, main_hwnd,
+        "MainWindow n'a pas recupere le premier plan apres clic sur SeekBar (obtenu={fg_after:?}, bar={bar_hwnd:?}, main={main_hwnd:?})"
+    );
+    assert_eq!(pid_of(fg_after), child_pid, "le premier plan doit appartenir au processus de test");
+
+    // Envoie Fleche droite a la fenetre au premier plan : l'OSD (+5 s) doit apparaitre tout de suite (< 500 ms).
+    let before_osd = all_visible_windows_of(child_pid);
+    send_key(fg_after, VK_RIGHT.0);
+    let osd_deadline = Instant::now() + Duration::from_millis(600);
+    let mut osd_appeared = false;
+    while Instant::now() < osd_deadline {
+        let now_vis = all_visible_windows_of(child_pid);
+        if now_vis.iter().any(|h| !before_osd.contains(h)) {
+            osd_appeared = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        osd_appeared,
+        "la fleche droite envoyee juste apres le clic SeekBar n'a pas ete prise en compte (OSD absent)"
+    );
 }

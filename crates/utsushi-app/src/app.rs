@@ -2626,6 +2626,7 @@ impl App {
             move |name| {
                 if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
                     app.on_action(&name);
+                    app.restore_focus_after_bar_click();
                 }
             }
         });
@@ -2634,6 +2635,7 @@ impl App {
             move |seconds| {
                 if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
                     app.on_seek((f64::from(seconds) * 1_000_000.0) as i64);
+                    app.restore_focus_after_bar_click();
                 }
             }
         });
@@ -2733,6 +2735,16 @@ impl App {
         if bar_had_foreground {
             // SAFETY : fenetre du lecteur, vivante ; la barre de ce processus avait le premier plan.
             let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+        }
+    }
+
+    /// Apres un clic ou un glissement souris sur la barre du plein ecran (sans focus clavier dans la barre),
+    /// rend aussitot le premier plan au lecteur pour que les fleches agissent sans attendre `IDLE_DELAY` (3 s).
+    fn restore_focus_after_bar_click(&self) {
+        let controls_focused = self.bar.borrow().as_ref().is_some_and(BarWindow::get_controls_focused);
+        if panels::should_return_focus_after_bar_click(controls_focused, self.bar_has_foreground()) {
+            self.return_foreground_from_bar(true);
+            self.main.invoke_focus_window();
         }
     }
 

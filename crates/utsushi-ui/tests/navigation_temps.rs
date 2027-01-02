@@ -299,6 +299,58 @@ fn given_the_remaining_mode_when_another_file_opens_then_the_mode_is_kept_for_th
     assert!(m.remaining(), "affichage de la session");
 }
 
+// --- Latence des fleches apres un grand saut ---
+
+#[test]
+fn given_a_fast_drag_burst_when_it_ends_then_only_the_last_position_is_sought() {
+    let mut gate = utsushi_ui::seek::SeekGate::new();
+    let mut sent = Vec::new();
+    for pos_s in [15, 40, 80, 120, 140] {
+        sent.extend(gate.request(pos_s * 1_000_000));
+    }
+    assert_eq!(sent, [15_000_000], "un seul saut en vol pendant la rafale");
+    assert_eq!(gate.completed(), Some(140_000_000), "les sauts intermediaires depasses sont abandonnes");
+    assert_eq!(gate.completed(), None);
+}
+
+#[test]
+fn given_a_seek_in_flight_when_arrow_keys_are_pressed_then_they_stack_from_the_target_immediately() {
+    let mut m = playing(DURATION);
+    at(&mut m, 10_000_000);
+    // Grand saut a la souris vers 100 s (encore en cours : aucune nouvelle Event::Position du moteur).
+    assert_eq!(seeks(&m.seek_absolute(100_000_000)), [100_000_000]);
+    // Une ancienne position tardive (avant le grand saut) ne doit pas ecraser la cible.
+    m.position(10_500_000, m.seek_serial().wrapping_sub(1));
+    const SHIFT: Modifiers = Modifiers { ctrl: false, alt: false, shift: true };
+    // Fleche droite (+5 s), puis Maj+Fleche droite (+30 s), puis Fleche gauche (-5 s).
+    assert_eq!(seeks(&press(&mut m, KeyCode::Right, Modifiers::NONE)), [105_000_000]);
+    assert_eq!(seeks(&press(&mut m, KeyCode::Right, SHIFT)), [135_000_000]);
+    assert_eq!(seeks(&press(&mut m, KeyCode::Left, Modifiers::NONE)), [130_000_000]);
+    assert_eq!(m.position_us(), 130_000_000);
+}
+
+#[test]
+fn given_a_seek_near_start_or_end_when_arrows_are_pressed_then_position_stays_within_bounds() {
+    const SHIFT: Modifiers = Modifiers { ctrl: false, alt: false, shift: true };
+    let mut m = playing(DURATION);
+    // Pres du debut (2 s) : fleche gauche (-5 s) et Maj+gauche (-30 s) restent a 0.
+    assert_eq!(seeks(&m.seek_absolute(2_000_000)), [2_000_000]);
+    assert_eq!(seeks(&press(&mut m, KeyCode::Left, Modifiers::NONE)), [0]);
+    assert_eq!(seeks(&press(&mut m, KeyCode::Left, SHIFT)), [0]);
+    assert_eq!(m.position_us(), 0);
+
+    // Pres de la fin (DURATION - 2 s) : fleche droite (+5 s) et Maj+droite (+30 s) restent bornes sans erreur.
+    let near_end = DURATION - 2_000_000;
+    assert_eq!(seeks(&m.seek_absolute(near_end)), [near_end]);
+    let right1 = seeks(&press(&mut m, KeyCode::Right, Modifiers::NONE));
+    let right2 = seeks(&press(&mut m, KeyCode::Right, SHIFT));
+    assert_eq!(right1.len(), 1);
+    assert_eq!(right2.len(), 1);
+    assert!(right1[0] <= DURATION && right2[0] <= DURATION);
+    assert_eq!(right1[0], right2[0], "borne haute stable");
+    assert!(!m.is_ended());
+}
+
 // --- La table (C76) ---
 
 #[test]
