@@ -2626,6 +2626,7 @@ impl App {
             move |name| {
                 if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
                     app.on_action(&name);
+                    app.restore_focus_after_bar_click();
                 }
             }
         });
@@ -2634,6 +2635,7 @@ impl App {
             move |seconds| {
                 if let Some(app) = weak.as_ref().and_then(Weak::upgrade) {
                     app.on_seek((f64::from(seconds) * 1_000_000.0) as i64);
+                    app.restore_focus_after_bar_click();
                 }
             }
         });
@@ -2733,6 +2735,16 @@ impl App {
         if bar_had_foreground {
             // SAFETY : fenetre du lecteur, vivante ; la barre de ce processus avait le premier plan.
             let _ = unsafe { SetForegroundWindow(self.main_hwnd) };
+        }
+    }
+
+    /// Apres un clic ou un glissement souris sur la barre du plein ecran (sans focus clavier dans la barre),
+    /// rend aussitot le premier plan au lecteur pour que les fleches agissent sans attendre `IDLE_DELAY` (3 s).
+    fn restore_focus_after_bar_click(&self) {
+        let controls_focused = self.bar.borrow().as_ref().is_some_and(BarWindow::get_controls_focused);
+        if should_return_focus_after_bar_click(controls_focused, self.bar_has_foreground()) {
+            self.return_foreground_from_bar(true);
+            self.main.invoke_focus_window();
         }
     }
 
@@ -4340,6 +4352,12 @@ fn after_redraw_dialog(run: impl FnOnce(&App) + 'static) {
     });
 }
 
+/// Indique si un clic souris sur la barre du plein ecran doit rendre aussitot le premier plan au lecteur :
+/// oui si la barre a ete activee par la souris sans focus clavier interne (C37), non sinon.
+fn should_return_focus_after_bar_click(controls_focused: bool, bar_has_foreground: bool) -> bool {
+    !controls_focused && bar_has_foreground
+}
+
 #[cfg(test)]
 mod tests {
     /// La saisie directe du début passe par le même enregistrement et le même message que la ligne « ici ».
@@ -5815,5 +5833,64 @@ mod tests {
                 "{name} doit garder main_hwnd comme proprietaire modal"
             );
         }
+    }
+
+    /// Après un clic ou glissement souris sur la barre du plein écran, Windows (et macOS) active `BarWindow` alors
+    /// qu'aucun `FocusScope` de la barre n'a le focus Slint (`controls_focused == false`) : les touches (flèches,
+    /// Maj+flèches) étaient alors ignorées pendant `IDLE_DELAY` (3 s) jusqu'au masquage automatique.
+    /// `bar.on_seek_to` et `bar.on_action` doivent rendre immédiatement le premier plan au lecteur quand la barre
+    /// n'a pas le focus clavier et est encore au premier plan.
+    #[test]
+    fn given_a_mouse_click_on_the_fullscreen_bar_when_seek_or_action_runs_then_focus_returns_to_main_without_waiting_idle()
+     {
+        assert!(
+            should_return_focus_after_bar_click(false, true),
+            "clic souris sur la barre au premier plan : doit rendre le premier plan au lecteur"
+        );
+        assert!(
+            !should_return_focus_after_bar_click(true, true),
+            "barre ouverte au clavier par Tab (C37) : ne doit pas voler le focus clavier de la barre"
+        );
+        assert!(
+            !should_return_focus_after_bar_click(false, false),
+            "autre fenetre deja au premier plan (ex. Raccourcis) : aucun vol de focus"
+        );
+
+        let win_source = include_str!("app.rs");
+        let create_bar = {
+            let s = win_source.find("fn create_bar(&self)").expect("Windows create_bar");
+            let r = &win_source[s..];
+            let e = r.find("fn drop_failed_window(&self)").expect("fin Windows create_bar");
+            &r[..e]
+        };
+        let on_seek_pos = create_bar.find("bar.on_seek_to(").expect("Windows bar.on_seek_to");
+        let on_seek_body = &create_bar[on_seek_pos..create_bar.find("bar.on_pointer_moved(").expect("fin on_seek_to")];
+        assert!(
+            on_seek_body.contains("app.restore_focus_after_bar_click();"),
+            "Windows bar.on_seek_to doit rendre le premier plan apres le saut"
+        );
+        let on_action_pos = create_bar.find("bar.on_action(").expect("Windows bar.on_action");
+        let on_action_body = &create_bar[on_action_pos..on_seek_pos];
+        assert!(
+            on_action_body.contains("app.restore_focus_after_bar_click();"),
+            "Windows bar.on_action doit rendre le premier plan apres le clic"
+        );
+        let restore_start = win_source.find("fn restore_focus_after_bar_click(&self)").expect("Windows helper");
+        let restore_body = &win_source[restore_start..restore_start + 500];
+        assert!(restore_body.contains("should_return_focus_after_bar_click("));
+        assert!(restore_body.contains("self.return_foreground_from_bar(true)"));
+        assert!(restore_body.contains("self.main.invoke_focus_window()"));
+
+        let mac_source = include_str!("macos/app.rs");
+        let wire_bar = {
+            let s = mac_source.find("fn wire_bar(&self, bar: &BarWindow)").expect("macOS wire_bar");
+            let r = &mac_source[s..];
+            let e = r.find("fn return_key_from_bar(&self)").expect("fin macOS wire_bar");
+            &r[..e]
+        };
+        assert!(
+            wire_bar.matches("restore_focus_after_bar_click()").count() >= 2,
+            "macOS wire_bar doit appeler restore_focus_after_bar_click sur on_action et on_seek_to"
+        );
     }
 }

@@ -1,0 +1,1 @@
+- En plein écran, après un clic ou un glissement à la souris sur la barre de lecture, les flèches droite/gauche et Maj+flèches répondent aussitôt au lieu d'attendre les 3 secondes de masquage de la barre.

@@ -1470,8 +1470,12 @@ impl App {
         bar.on_action(self.callback(|app, name: slint::SharedString| {
             app.on_activity();
             app.on_action_name(&name);
+            app.restore_focus_after_bar_click();
         }));
-        bar.on_seek_to(self.callback(|app, seconds| app.on_seek(seconds)));
+        bar.on_seek_to(self.callback(|app, seconds| {
+            app.on_seek(seconds);
+            app.restore_focus_after_bar_click();
+        }));
         let on_moved = self.callback(|app, ()| app.on_activity());
         bar.on_pointer_moved(move || on_moved(()));
     }
@@ -1498,6 +1502,16 @@ impl App {
     fn return_foreground_from_bar(&self, bar_had_foreground: bool) {
         if bar_had_foreground {
             self.window.makeKeyAndOrderFront(None);
+        }
+    }
+
+    /// Apres un clic ou un glissement souris sur la barre du plein ecran (sans focus clavier dans la barre),
+    /// rend aussitot la fenetre cle au lecteur pour que les fleches agissent sans attendre `IDLE_DELAY` (3 s).
+    fn restore_focus_after_bar_click(&self) {
+        let controls_focused = self.bar.borrow().as_ref().is_some_and(|bar| bar.component().get_controls_focused());
+        if !controls_focused && self.bar_has_foreground() {
+            self.return_foreground_from_bar(true);
+            self.main.invoke_focus_window();
         }
     }
 
