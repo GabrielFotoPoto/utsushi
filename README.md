@@ -168,7 +168,7 @@ Ce tableau rassemble les raccourcis principaux ; la référence complète (y com
 - **Langue** : langue du système (français, sinon anglais), Français ou English. Le changement est immédiat, sans relancer ; le nom de chaque langue s'écrit dans cette langue.
 - **Thème** : sombre ou clair (« Sumi Prune » : papier, encre et indigo), ou contraste élevé (bordures pleines, texte plus grand, focus épais). Le thème s'applique aussi à la barre du plein écran.
 - **Matrice de couleur** : automatique (d'après la taille de l'image, quand le fichier n'indique rien), BT.601 ou BT.709. Elle s'applique à l'image affichée et aux suivantes.
-- **Vie privée** : reprise de la lecture, liste des fichiers récents, mode privé, « Effacer l'historique... » et « Réinitialiser les réglages... » (chacun demande confirmation), et **dossiers exclus** (les fichiers de ces dossiers ne laissent aucune trace).
+- **Vie privée** : reprise de la lecture, liste des fichiers récents, mode privé, « Effacer l'historique... » et « Réinitialiser les réglages... » (chacun demande confirmation), et **dossiers exclus** (les fichiers de ces dossiers ne laissent aucune trace). En mode privé ou dans un dossier exclu, la barre de titre garde « Utsushi » : le nom du fichier n'apparaît ni dans la barre des tâches ni dans Alt+Tab.
 - **Fenêtre** : « toujours au-dessus » et « ouvrir en plein écran au démarrage ». La position et la taille de la fenêtre sont retenues ; le zoom ne l'est pas.
 
 | Sombre | Clair | Contraste élevé |
@@ -177,7 +177,7 @@ Ce tableau rassemble les raccourcis principaux ; la référence complète (y com
 
 ### Langues
 
-Français et anglais, tous les textes traduits (erreurs, états, panneau, messages). Au démarrage : le réglage enregistré, sinon la langue d'affichage de Windows (français si c'est le français, anglais pour toute autre langue). La barre de titre reste « Utsushi » dans les deux langues.
+Français et anglais, tous les textes traduits (erreurs, états, panneau, messages). Au démarrage : le réglage enregistré, sinon la langue d'affichage de Windows (français si c'est le français, anglais pour toute autre langue). Dans les deux langues, la barre de titre affiche « Utsushi - nom du fichier » pendant la lecture (nom seul, sans chemin) et reste « Utsushi » sans fichier, en mode privé ou dans un dossier exclu ; la barre du plein écran reste « Utsushi ».
 
 ### Données locales
 

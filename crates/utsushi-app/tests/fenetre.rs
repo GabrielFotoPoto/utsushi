@@ -25,8 +25,8 @@ use windows::core::BOOL;
 /// Nom fictif de la vidéo : rien dans les données ne doit le contenir hors liste des récents.
 const MARKER: &str = "ZZ-TEST-fenetre";
 
-/// Les fenêtres visibles de ce processus qui portent le titre « Utsushi » (la fenêtre du lecteur, puis sa barre du
-/// plein écran quand elle est montrée).
+/// Les fenêtres visibles de ce processus qui portent « Utsushi » ou « Utsushi - <nom> » (la fenêtre du lecteur, puis
+/// sa barre du plein écran quand elle est montrée, toujours titrée « Utsushi »).
 fn windows_of(pid: u32) -> Vec<HWND> {
     struct Search {
         pid: u32,
@@ -44,7 +44,10 @@ fn windows_of(pid: u32) -> Vec<HWND> {
         };
         let title = String::from_utf16_lossy(&title[..usize::try_from(len).unwrap_or(0)]);
         // SAFETY : fenêtre énumérée par le système.
-        if owner == search.pid && title == "Utsushi" && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if owner == search.pid
+            && (title == "Utsushi" || title.starts_with("Utsushi - "))
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        {
             search.found.push(hwnd);
         }
         BOOL(1)

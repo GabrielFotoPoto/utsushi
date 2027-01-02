@@ -37,7 +37,7 @@ use utsushi_ui::theme::{Theme, ThemeId};
 use utsushi_ui::wheel::{WheelAccumulator, scroll_inputs};
 use utsushi_ui::{
     BarWindow, Language, MainWindow, RecentRow, Texts, apply_theme_to_bar, apply_theme_to_main, format_time,
-    wire_seek_time_bar, wire_seek_time_main,
+    sanitize_display_name, wire_seek_time_bar, wire_seek_time_main,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
@@ -2347,6 +2347,7 @@ impl App {
     }
 
     fn sync_smtc(&self) {
+        self.sync_title();
         let mut slot = self.smtc.borrow_mut();
         let Some(smtc) = slot.as_mut() else { return };
         let data = self.data.borrow();
@@ -2361,6 +2362,12 @@ impl App {
             &title,
         );
         smtc.apply(&snapshot);
+    }
+
+    /// Titre de la fenetre : le nom du fichier en cours, jamais son chemin, sauf mode prive ou dossier exclu.
+    fn sync_title(&self) {
+        let title = window_title(self.file.borrow().path(), self.data.borrow().is_private(), self.file_excluded.get());
+        self.main.set_window_title(title.into());
     }
 
     /// Note sur la matrice de couleur devinée (C5) : le nom de la matrice et le nombre de lignes, ou rien.
@@ -4162,6 +4169,20 @@ fn store_probe_if_current(
     true
 }
 
+/// Titre de la barre native : « Utsushi - <nom> » pour le fichier courant, « Utsushi » sinon ou nom masque.
+fn window_title(path: Option<&Path>, private: bool, excluded: bool) -> String {
+    let concealed = private || excluded;
+    let name = if concealed {
+        None
+    } else {
+        path.and_then(Path::file_name).map(|name| sanitize_display_name(&name.to_string_lossy()))
+    };
+    match name {
+        Some(name) if !name.is_empty() => format!("Utsushi - {name}"),
+        _ => "Utsushi".to_owned(),
+    }
+}
+
 fn build_properties(
     probe: Option<&LastProbe>,
     shown_file: Option<&Path>,
@@ -5815,5 +5836,68 @@ mod tests {
                 "{name} doit garder main_hwnd comme proprietaire modal"
             );
         }
+    }
+
+    #[test]
+    fn given_no_current_file_when_title_is_built_then_it_is_utsushi() {
+        assert_eq!(window_title(None, false, false), "Utsushi");
+        let file = CurrentFile::default();
+        assert_eq!(window_title(file.path(), false, false), "Utsushi");
+    }
+
+    #[test]
+    fn given_a_current_file_when_title_is_built_then_it_shows_only_the_file_name_and_follows_changes() {
+        let path = Path::new(r"C:\ZZ-TEST-Dossier\ZZ-TEST-Mes vacances.mkv");
+        assert_eq!(window_title(Some(path), false, false), "Utsushi - ZZ-TEST-Mes vacances.mkv");
+        let mut file = CurrentFile::default();
+        file.started(path.to_path_buf());
+        assert_eq!(window_title(file.path(), false, false), "Utsushi - ZZ-TEST-Mes vacances.mkv");
+        file.opening();
+        assert_eq!(window_title(file.path(), false, false), "Utsushi", "un autre fichier efface l'ancien nom");
+        file.started(PathBuf::from(r"C:\ZZ-TEST-Dossier\ZZ-TEST-autre.mp4"));
+        assert_eq!(window_title(file.path(), false, false), "Utsushi - ZZ-TEST-autre.mp4");
+        file.closed();
+        assert_eq!(window_title(file.path(), false, false), "Utsushi", "un echec ou une fermeture efface le nom");
+    }
+
+    #[test]
+    fn given_hostile_or_long_names_when_title_is_built_then_controls_bidi_and_length_are_bounded() {
+        let path = Path::new("C:\\ZZ-TEST\\ZZ-TEST-été 😀\u{202E}fkv\u{0007}m.mp4");
+        let title = window_title(Some(path), false, false);
+        assert_eq!(title, "Utsushi - ZZ-TEST-été 😀fkvm.mp4");
+        assert!(title.ends_with(".mp4"), "l'extension reste a la fin : {title}");
+        assert!(!title.chars().any(|c| c.is_control() || c == '\u{202E}'), "{title}");
+        let long = "é".repeat(200);
+        let title = window_title(Some(Path::new(&long)), false, false);
+        assert_eq!(title, format!("Utsushi - {}...", "é".repeat(120)));
+        assert_eq!(window_title(Some(Path::new(r"C:\ZZ-TEST\.mp4")), false, false), "Utsushi - .mp4");
+        assert_eq!(window_title(Some(Path::new(r"C:\ZZ-TEST\..")), false, false), "Utsushi");
+    }
+
+    #[test]
+    fn given_private_mode_or_excluded_folder_when_title_is_built_then_it_stays_utsushi() {
+        let path = Path::new(r"C:\ZZ-TEST\ZZ-TEST-Mes vacances.mkv");
+        assert_eq!(window_title(Some(path), true, false), "Utsushi");
+        assert_eq!(window_title(Some(path), false, true), "Utsushi");
+        assert_eq!(window_title(Some(path), true, true), "Utsushi");
+        assert_eq!(window_title(Some(path), false, false), "Utsushi - ZZ-TEST-Mes vacances.mkv");
+    }
+
+    #[test]
+    fn given_data_or_model_refresh_when_title_is_synced_then_both_paths_update_it_without_smtc() {
+        let source = include_str!("app.rs");
+        let source = &source[..source.find("mod tests {").expect("module de tests")];
+        let body_of = |needle: &str| {
+            let rest = &source[source.find(needle).expect(needle)..];
+            &rest[..rest[needle.len()..].find("\n    fn ").map_or(rest.len(), |end| end + needle.len())]
+        };
+        let smtc = body_of("fn sync_smtc(&self) {");
+        let title = smtc.find("self.sync_title();").expect("le titre suit sync_smtc");
+        let early = smtc.find("let Some(smtc) = slot.as_mut() else { return };").expect("sortie sans SMTC");
+        assert!(title < early, "le titre doit etre pose avant la sortie sans SMTC");
+        let sync_title = body_of("fn sync_title(&self) {");
+        assert!(sync_title.contains("self.data.borrow().is_private()"), "{sync_title}");
+        assert!(sync_title.contains("self.file_excluded.get()"), "{sync_title}");
+        assert!(sync_title.contains("self.main.set_window_title("), "{sync_title}");
     }
 }

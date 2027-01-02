@@ -133,4 +133,6 @@ windows = { version = "0.62", features = [
   "Win32_Security_Authorization",
   "Win32_System_Pipes",
   "Win32_System_IO",
+  # Titre de la fenetre : UI Automation pour ouvrir les preferences et basculer le mode prive.
+  "Win32_UI_Accessibility",
 ] }
